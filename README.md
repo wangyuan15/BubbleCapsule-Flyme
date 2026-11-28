@@ -76,3 +76,7 @@ gradle --no-daemon clean assembleRelease
 ## 说明
 
 本仓库不含历史 APK、签名证书、`local.properties` 与构建缓存；`refs/` 下克隆来的参考工程未收录。
+
+## License
+
+MIT License，见 [LICENSE](LICENSE)。
