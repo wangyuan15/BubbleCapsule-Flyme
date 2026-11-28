@@ -1,0 +1,559 @@
+package com.example.dynamicislandxposed
+
+import android.app.PendingIntent
+import android.content.Context
+import android.content.Intent
+import android.os.Handler
+import android.os.Looper
+import android.util.Log
+
+/**
+ * 运行在 SystemUI 进程里的灵动岛宿主。
+ *
+ * 只有 SystemUI 进程里的窗口能拿到「状态栏之上」的窗口类型（2041 / 2017 / 2040），
+ * 参考 FlymeStatusBarSizer 的做法：窗口类型 + token=new Binder() + setTrustedOverlay()，
+ * 这样灵动岛才能压住状态栏，而不是像 2038 那样被状态栏盖住。
+ */
+object IslandSystemUiHost {
+
+    private const val TAG = "DynamicIsland"
+
+    private var context: Context? = null
+    private var island: IslandView? = null
+    private var panel: InboxPanelView? = null
+    private var miniReceiver: android.content.BroadcastReceiver? = null
+
+    /** 最近一次由 App 下发的位置配置，点花朵展开时沿用 */
+    /** 大胶囊当前展示的那一条 */
+    private var shown: IslandMessage? = null
+
+    /** 是否真的收到过 App 的 CONFIG 快照（SystemUI 进程读不到 App 的 SharedPreferences） */
+    @Volatile
+    var configReceived = false
+
+    private var lastSnapshot = IslandPrefs.Snapshot(
+        IslandPrefs.DEFAULT_Y_DP, IslandPrefs.DEFAULT_X_DP, IslandPrefs.DEFAULT_WIDTH_PERCENT
+    )
+
+    val isReady: Boolean get() = island != null
+
+    /** 我们自己在宿主里画的那颗胶囊的根视图 */
+    fun islandRootView(): android.view.View? = island?.hostRootView()
+
+    /** 这轮进程里窗口是否成功建起来过（哪怕已经收掉）：一旦建过，注入层的花永久让位 */
+    private var windowEverCreated = false
+
+    /** 窗口是否真的建起来了：窗口态下花长在窗口里，注入状态栏那条不许再画一朵 */
+    private fun windowActive(): Boolean = island?.hasWindow == true
+
+    /** 注入层那朵花还有没有资格出现 */
+    private fun injectedFlowerAllowed(): Boolean = StatusBarIsland.isReady
+
+    /** 实际用上的窗口类型（0 = 还没建过窗口；9999 = 直接注入状态栏视图，不需要窗口） */
+    fun windowType(): Int {
+        val t = island?.chosenWindowType ?: 0
+        return if (t >= 2000) t else if (StatusBarIsland.isReady) 9999 else 0
+    }
+
+    /** 状态栏视图树挂好之后，把三层收纳的回调绑到注入模式上 */
+    fun bindStatusBarIsland(ctx: Context) {
+        val appCtx = ctx.applicationContext ?: ctx
+        context = appCtx
+        CapsuleCountdown.fireRelay = {
+            IslandBridge.capsuleTimer(appCtx, IslandBridge.CAPSULE_EVENT_COLLAPSE, CapsuleSwipe.AUTO_COLLAPSE_MS, false)
+        }
+        CapsuleCountdown.closeVisible = {
+            island?.let { runCatching { it.hide(animateCollapse = false) } }
+            if (StatusBarIsland.isReady) runCatching { StatusBarIsland.hide() }
+        }
+        StatusBarIsland.onFlowerTap = {
+            noteStatusBarFlowerTap()
+            // 队列在 App 进程里：SystemUI 自己这份 IslandInbox 永远是空的，
+            // 以前先判 size==0 就只 hide()，表现就是「点在盘面上一点反应没有」。
+            // 这里无条件转发，开面板/开播放器/提示没东西，都交给 App 决定。
+            StatusBarIsland.hide()
+            IslandBridge.openInbox(
+                appCtx,
+                android.os.SystemClock.uptimeMillis(),
+                lastSnapshot.mediaCollapseMs
+            )
+        }
+        StatusBarIsland.onCapsuleTap = { onBigCapsuleTap(appCtx) }
+        StatusBarIsland.onDismissed = {
+            IslandInbox.clear()
+            panel?.hide()
+            StatusBarIsland.setBadge(0)
+            DockBus.remove()
+        }
+        startInjectionHeartbeat(appCtx)
+        Log.d(TAG, "statusbar island callbacks bound")
+    }
+
+    /**
+     * 所有宿主回执统一走这里：注入模式没有自己的窗口，不能把 liveWindows=0 报给 App。
+     * App 收到 0 会以为「宿主没在画」，回头用 2038 自己画一朵 —— 那朵在状态栏下面，点不动，
+     * 还会和注入花叠在一起。注入就绪时一律报 1 个「逻辑窗口」+ 9999。
+     */
+    fun ackNow(ctx: Context) {
+        val injected = StatusBarIsland.isReady
+        runCatching {
+            IslandBridge.hostAck(
+                ctx,
+                if (injected) 1 else IslandView.liveWindowCount(),
+                if (injected) 9999 else 0
+            )
+        }
+    }
+
+    /**
+     * App 判断「宿主在画」靠的是 host_window_type=9999 + 10 分钟内的回执。
+     * 注入模式没有自己的窗口，不会在 make window 时顺手回执，所以必须自己心跳：
+     * 否则装完 10 分钟一到，App 就以为宿主死了，回头自己画一朵 2038 花 —— 那朵点不动。
+     */
+    private val heartbeatHandler = Handler(Looper.getMainLooper())
+    private var heartbeatRunning = false
+    private val heartbeatRunnable = object : Runnable {
+        override fun run() {
+            val c = context
+            if (c != null) {
+                ackNow(c)
+                heartbeatHandler.postDelayed(this, 2 * 60 * 1000L)
+            } else {
+                heartbeatRunning = false
+            }
+        }
+    }
+
+    private fun startInjectionHeartbeat(ctx: Context) {
+        if (heartbeatRunning) return
+        heartbeatRunning = true
+        // 立刻回一条：App 可能刚打开页面，正是它读 hostInjected 的时刻
+        ackNow(ctx)
+        heartbeatHandler.postDelayed(heartbeatRunnable, 2 * 60 * 1000L)
+    }
+
+    private fun stopInjectionHeartbeat() {
+        heartbeatRunning = false
+        heartbeatHandler.removeCallbacks(heartbeatRunnable)
+    }
+
+    fun ensure(ctx: Context): IslandView {
+        island?.let { return it }
+        val appCtx = ctx.applicationContext ?: ctx
+        CapsuleCountdown.fireRelay = {
+            IslandBridge.capsuleTimer(appCtx, IslandBridge.CAPSULE_EVENT_COLLAPSE, CapsuleSwipe.AUTO_COLLAPSE_MS, false)
+        }
+        CapsuleCountdown.closeVisible = {
+            island?.let { runCatching { it.hide(animateCollapse = false) } }
+            if (StatusBarIsland.isReady) runCatching { StatusBarIsland.hide() }
+        }
+        // 这一进程还没收到过 CONFIG：花/胶囊只能按默认值画（「初始状态没读取设置」就是这个）
+        if (!configReceived) IslandBridge.requestConfig(appCtx)
+        val view = IslandView(appCtx, systemWindow = true)
+        view.onFlowerTap = {
+            // 队列为空也要转发：这时花里装的是播放器，点花应该把音乐岛拉回来，
+            // 以前这里直接 view.hide()，表现就是「点小花没有任何反应」
+            view.hide()
+            IslandBridge.openInbox(
+                appCtx,
+                android.os.SystemClock.uptimeMillis(),
+                lastSnapshot.mediaCollapseMs
+            )
+        }
+        view.onCapsuleTap = { onBigCapsuleTap(appCtx) }
+        // 花上左右滑：清空收纳 + 撤花
+        view.onFlowerSwipe = {
+            IslandInbox.clear()
+            lastBadge = 0
+            IslandBridge.clearInbox(appCtx)
+            IslandBridge.hostFlowerState(appCtx, false)
+        }
+
+        view.onDismissed = {
+            IslandInbox.clear()
+            view.setBadge(0)
+            panel?.hide()
+            DockBus.remove()
+        }
+        context = appCtx
+        island = view
+        // 窗口一建成，注入状态栏那条就永久停用：它自己还有一个 2.2s 的收起定时器，
+        // 不关掉就会在窗口的花旁边再摆一朵（双花的另一个来源）
+        if (StatusBarIsland.isReady) runCatching { StatusBarIsland.hideAll() }
+        Log.d(TAG, "systemui host created")
+        return view
+    }
+
+    /**
+     * 小窗跳转只在这个进程里才成立：Flyme 的 `WindowManagerExt` 要求调用方持有
+     * `START_TASKS_FROM_RECENTS`（只有 SystemUI 有），App 进程调了不生效。
+     * flymebobo-next / FlymeIsland 都是在 SystemUI 里调，原因就在这里。
+     */
+    /** 小窗请求最近一次的处置结果，给诊断页看 */
+    @Volatile
+    private var miniLast = "小窗=还没收到请求"
+
+    fun miniDiag(): String = miniLast
+
+    @Volatile
+    private var flowerLast = "点花=还没有"
+
+    fun flowerDiag(): String =
+        // 配置是否已从 App 同步过来：没同步就会按默认位置画（花往摄像头那边跑）
+        (if (configReceived) "配置=已同步 ${lastSnapshot.dockXDp},${lastSnapshot.dockYDp} ${lastSnapshot.dockDp}dp"
+        else "配置=默认（还没收到 App 的 CONFIG）") +
+            "｜图标=${island?.flowerIconCount() ?: 0}个/包名=${lastIconPkgs.size}个｜" +
+            StatusBarIsland.styleDiag() + "｜" + flowerLast
+
+    /** IslandView 的花被点到了（用来区分“没点到花”还是“点到了但面板没开”） */
+    fun noteStatusBarFlowerTap() {
+        val t = java.text.SimpleDateFormat("HH:mm:ss", java.util.Locale.getDefault()).format(java.util.Date())
+        flowerLast = "注入花点击=$t"
+        Log.d(TAG, "statusbar flower tapped")
+    }
+
+    fun noteFlowerTap(badge: Int) {
+        val t = java.text.SimpleDateFormat("HH:mm:ss", java.util.Locale.getDefault()).format(java.util.Date())
+        flowerLast = "点花=$t badge=$badge"
+        Log.d(TAG, "flower tapped badge=$badge")
+    }
+
+    private fun stamp(message: String) {
+        val t = java.text.SimpleDateFormat("HH:mm:ss", java.util.Locale.getDefault()).format(java.util.Date())
+        miniLast = "小窗=$t $message"
+        Log.d(TAG, "mini $message")
+    }
+
+    /**
+     * 小窗请求统一走 DynamicIslandHook 的**主接收器**转进来。
+     * 之前单独 registerReceiver 那份在 SystemUI 里收不到广播（PING/PONG 用主接收器就是好的），
+     * 表现就是 App 侧永远“宿主无回执”。
+     */
+    fun handleMiniJump(ctx: Context, intent: Intent, senderUid: Int, senderPackage: String? = null) {
+        // 校验发送方，但不能只靠 sentFromUid：实测这台 Flyme 上它恒为 -1（系统没回填），
+        // 一拒了之就等于把自己的请求也拒掉。顺序：UID 对得上 → 放行；系统给了包名且是本模块 → 放行；
+        // UID 未知(-1) → 放行但在诊断里留痕；UID 明确是别人 → 拒绝。
+        if (android.os.Build.VERSION.SDK_INT >= 34) {
+            val expected = runCatching {
+                ctx.packageManager.getPackageUid("com.example.dynamicislandxposed", 0)
+            }.getOrDefault(android.os.Process.INVALID_UID)
+            val unknown = senderUid == android.os.Process.INVALID_UID || senderUid == -1
+            val byPackage = senderPackage == "com.example.dynamicislandxposed"
+            when {
+                senderUid == expected -> Unit
+                byPackage -> Unit
+                unknown -> stamp("UID 未知(sender=-1)，按包名=${senderPackage ?: "系统未回填"} 放行")
+                else -> {
+                    stamp("UID 不符 sender=$senderUid expected=$expected pkg=$senderPackage，已拒绝")
+                    return
+                }
+            }
+        }
+        val pkg = intent.getStringExtra("extra_pkg").orEmpty()
+        @Suppress("DEPRECATION")
+        val pi = intent.getParcelableExtra<android.app.PendingIntent>("extra_pending_intent")
+        stamp("收到 $pkg pending=${pi != null}")
+        var reason = ""
+        val ok = runCatching { launchMini(ctx, pkg, pi) }
+            .onFailure { reason = "${it.javaClass.simpleName}:${it.message}" }
+            .getOrDefault(false)
+        if (!ok && reason.isEmpty()) {
+            reason = if (pkg.isBlank() && pi == null) "没有包名也没有 PendingIntent" else "startActivity 被拒"
+        }
+        stamp("pkg=$pkg ok=$ok reason=$reason")
+        // 成败都要回执：失败也必须让 App 知道，否则它要白等 600ms
+        runCatching {
+            ctx.sendBroadcast(Intent(IslandBridge.ACTION_MINI_JUMP_ACK).apply {
+                addFlags(0x01000000)
+                putExtra(IslandBridge.EXTRA_STARTED, ok)
+                putExtra(IslandBridge.EXTRA_REASON, reason)
+                putExtra(IslandBridge.EXTRA_PKG, pkg)
+            })
+        }
+    }
+
+    private fun launchMini(ctx: Context, pkg: String, pi: android.app.PendingIntent?): Boolean {
+        if (pkg.isBlank() && pi == null) return false
+        val modeClass = runCatching { Class.forName("flyme.view.WindowManagerExt") }.getOrNull()
+        val prepared = if (modeClass != null) runCatching {
+            val inst = modeClass.getMethod("getInstance", Context::class.java)
+                .invoke(null, ctx.applicationContext ?: ctx)
+            if (inst == null) false else {
+                modeClass.getMethod("setStartWindowMode", String::class.java).invoke(inst, pkg)
+                true
+            }
+        }.getOrDefault(false) else false
+
+        val opts = android.app.ActivityOptions.makeBasic()
+        if (android.os.Build.VERSION.SDK_INT >= 34) {
+            runCatching { opts.setPendingIntentBackgroundActivityStartMode(1) }
+        }
+        val bundle = opts.toBundle()
+        if (prepared) bundle.putBoolean("start_windowmode", true)
+
+        if (pi != null) {
+            return runCatching {
+                pi.send(ctx, 0, null, null, null, null, bundle)
+                true
+            }.getOrElse {
+                Log.d(TAG, "mini pending rejected: ${it.javaClass.simpleName}")
+                runCatching { pi.send(); true }.getOrDefault(false)
+            }
+        }
+        val launch = runCatching { ctx.packageManager.getLaunchIntentForPackage(pkg) }
+            .getOrNull() ?: return false
+        launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
+        return runCatching {
+            ctx.startActivity(launch, bundle)
+            true
+        }.getOrElse {
+            Log.d(TAG, "mini start failed: ${it.javaClass.simpleName}")
+            false
+        }
+    }
+
+    /**
+     * 音乐胶囊收花：消息队列为空也得有一朵花当落点，不然收起来就再也点不开。
+     * badge<0 表示撤掉（音乐重新展开，且没有消息）。
+     */
+    /** 「播放器收在花里」不能当成永真：宿主重启后没人来通知，花就永远撤不掉 */
+    fun mediaDockAlive(): Boolean = DockBus.mediaDocked
+
+    /** App 下发的角标（宿主进程不能拿自己的队列算，那份不会跟着 App 的删除变） */
+    @Volatile
+    var lastBadge = 0
+
+    /** App 下发的收纳应用包名：宿主进程画图标环绕要用 */
+    @Volatile
+    var lastIconPkgs: List<String> = emptyList()
+
+    fun showFlowerOnly(
+        ctx: Context,
+        badge: Int,
+        mediaDocked: Boolean = false,
+        mediaLive: Boolean = false
+    ) {
+        if (badge >= 0) lastBadge = badge
+        // 这两个是两回事：mediaDocked 只影响点击行为；mediaLive 决定花上有没有唱片层
+        if (StatusBarIsland.isReady) StatusBarIsland.setMediaDocked(mediaDocked)
+        // badge 清空就顺手把图标环清空：不然盘上会挂着上一轮的应用图标
+        if (badge == 0) runCatching { island?.refreshFlowerIcons() }
+        // 计时只由「这次开花有没有含着播放器」决定：
+        // 之前 badge>=0 就重置成 now，导致队列 0 条、也没在播时 keepForMedia 仍为 true，花删不掉
+        // 不再用 15 分钟时间窗判断「音乐还在」：歌停了窗口还留着一朵空花，
+        // 点它又没东西可展开。现在直接看 App 下发的 mediaDocked。
+        if (badge < 0) {
+            DockBus.mediaDocked = false
+            DockBus.mediaTap = null
+            // 撤花请求（队列已清空 / 播放器走了）。以前这里拿 lastBadge 又 showFlower 一遍，
+            // 结果队列 0 条时屏幕上的花还顶着上一轮的角标（截图上那个「2」就是这么来的），
+            // 点它又没东西可展开 —— 成了死活都点不掉的一朵。现在真撤：角标清零，
+            // 只有播放器确实还在放才留一朵「唱片花」。
+            lastBadge = 0
+            StatusBarIsland.setBadge(0)
+            StatusBarIsland.setMediaDocked(mediaDocked)
+            StatusBarIsland.setMediaLive(mediaLive)
+            val v = island
+            if (v != null && v.hasWindow) {
+                v.setBadge(0)
+                if (mediaDockAlive()) {
+                    v.showFlower(0, keepForMedia = true)
+                } else {
+                    runCatching { v.hide(animateCollapse = false) }
+                }
+            }
+            IslandBridge.hostFlowerState(ctx, mediaLive || badge > 0)
+            return
+        }
+        // 宿主侧这份状态只用于「点花/保留」判断，别无条件写成 true
+        DockBus.mediaDocked = mediaDocked
+        DockBus.musicLive = mediaLive
+        // 点花：有消息走消息面板；只有音乐时让 App 把播放器展开回来
+        DockBus.mediaTap = {
+            IslandBridge.openInbox(
+                ctx,
+                android.os.SystemClock.uptimeMillis(),
+                lastSnapshot.mediaCollapseMs
+            )
+        }
+        // 注入状态栏就绪时，花只由注入层画：宿主这扇窗口在状态栏下面，
+        // 再画一朵既会「多一个唱片盘」，又因为被状态栏挡着点不动。
+        if (StatusBarIsland.isReady) {
+            StatusBarIsland.setBadge(badge)
+            StatusBarIsland.setMediaDocked(mediaDocked)
+            StatusBarIsland.setMediaLive(mediaLive)
+            // 位置页正在预览胶囊时不能收这扇窗：ACk/心跳会把 App 的通路再走一遍
+            // （App 收 ACK 就补发一次 hostFlower），以前这里无条件 hide，
+            // 表现出来就是「胶囊刚出现就被收起」，位置根本拖不了。
+            island?.let { v ->
+                if (!v.isPreviewShowing()) runCatching { v.hide(animateCollapse = false) }
+            }
+            IslandBridge.hostFlowerState(ctx, badge > 0 || mediaLive)
+            return
+        }
+        val view = ensure(ctx)
+        view.setBadge(badge.coerceAtLeast(0))
+        // 图标环要在每次开花时重算：第一朵花开的时候队列可能还是空的
+        view.refreshFlowerIcons()
+        Log.d("DynamicIsland", "host flower badge=$badge icons=${view.flowerIconCount()} pkgs=${lastIconPkgs}")
+        // 走「只开花、没走大胶囊」这条路时 show() 的 disabled 设不到，这里补一次
+        if (StatusBarIsland.isReady) runCatching { StatusBarIsland.hideAll() }
+        // 保留条件：确实有播放器收在这里才留花；否则队列 0 条就该整朵撤掉
+        // keepForMedia 只看「这次有没有把播放器收进来」，不再用 15 分钟时间窗：
+        // 那个窗口会让「队列 0 条、音乐早停了」也留着一朵唱片花
+        val ok = view.showFlower(badge.coerceAtLeast(0), keepForMedia = mediaDocked)
+        IslandBridge.hostFlowerState(ctx, ok)
+    }
+
+    /** App 的位置/花朵配置变更：存快照 + 让岛上的花立刻挪过去 */
+    fun updateConfig(snapshot: IslandPrefs.Snapshot, pkgs: List<String> = emptyList()) {
+        val first = !configReceived
+        configReceived = true
+        lastSnapshot = snapshot
+        CapsuleSwipe.animationsEnabled = snapshot.animationsEnabled
+        StatusBarIsland.setConfig(snapshot)
+        // 必须无条件覆盖：只在非空时才写，会出现「队列 0 条但图标=1 个」的僵尸包名
+        lastIconPkgs = pkgs
+        island?.updateDock(snapshot)
+        // 之前因为没有位置信息而没画的花，配置到手后补上
+        if (first) {
+            val ctx = context
+            val v = island
+            if (ctx != null && v != null && v.hasWindow) {
+                v.setBadge(lastBadge)
+                if (lastBadge > 0 || mediaDockAlive()) v.showFlower(lastBadge, mediaDockAlive())
+                else v.dismissQuietly()
+                IslandBridge.hostFlowerState(ctx, lastBadge > 0)
+            }
+        }
+    }
+
+    fun show(
+        ctx: Context,
+        title: String,
+        text: String,
+        pkg: String,
+        pendingIntent: PendingIntent?,
+        preview: Boolean,
+        snapshot: IslandPrefs.Snapshot
+    ): Boolean {
+        lastSnapshot = snapshot
+        CapsuleSwipe.animationsEnabled = snapshot.animationsEnabled
+        val message = IslandMessage(pkg, title, text, System.currentTimeMillis(), pendingIntent)
+        if (!preview) {
+            IslandInbox.add(message)
+            shown = message
+        }
+
+        // 自建窗口优先。状态栏注入只能画进状态栏那条 ~34dp 高的窗口表面，
+        // 62dp 的胶囊下半截会被裁掉（就是「小花被主界面遮住」的样子）。
+        val view = ensure(ctx)
+        // 预览不要带角标：宿主自己那份队列是落盘旧快照，预览上顶个「×N」很怪
+        view.setBadge(if (preview) 0 else IslandInbox.size)
+        if (view.show(title, text, pkg, pendingIntent, snapshot, preview, animated = true)) {
+            windowEverCreated = true
+            // 窗口接管了显示就不要再让注入层留花，一朵就够；
+            // 预览例外：位置页要同时看见花和胶囊，不能把注入花收掉
+            if (!preview && StatusBarIsland.isReady) StatusBarIsland.hideAll()
+            return true
+        }
+        Log.d(TAG, "host window show failed, fallback to statusbar injection")
+
+        if (StatusBarIsland.isReady) {
+            bindStatusBarIsland(ctx)
+            StatusBarIsland.setBadge(IslandInbox.size)
+            if (StatusBarIsland.show(ctx, title, text, pkg, pendingIntent, preview, snapshot)) {
+                return true
+            }
+            Log.d(TAG, "statusbar injection show failed too")
+        }
+        return false
+    }
+
+    /** 点大胶囊：跳转 → 删这条 → 同应用还有就显示下一条，否则收花 */
+    private fun onBigCapsuleTap(context: Context) {
+        val message = shown ?: return
+        IslandLaunch.open(context, message.pending, message.pkg, message.push)
+        IslandInbox.removeMessage(message)
+        shown = null
+        val next = IslandInbox.newestOf(message.pkg)
+        if (next != null) showMessage(context, next, preview = false) else hide()
+    }
+
+    fun showMessage(ctx: Context, message: IslandMessage, preview: Boolean) {
+        shown = message
+        val view = ensure(ctx)
+        view.setBadge(IslandInbox.size)
+        if (view.show(
+                title = message.title,
+                text = message.text,
+                pkg = message.pkg,
+                pendingIntent = message.pending,
+                config = lastSnapshot,
+                preview = preview,
+                animated = true
+            )
+        ) return
+        Log.d(TAG, "host window showMessage failed, fallback to statusbar injection")
+        if (StatusBarIsland.isReady) {
+            StatusBarIsland.setBadge(IslandInbox.size)
+            if (StatusBarIsland.show(
+                    ctx, message.title, message.text, message.pkg, message.pending, preview, lastSnapshot
+                )
+            ) return
+        }
+    }
+
+    fun removeMessage(pkg: String, text: String?) {
+        val left = IslandInbox.remove(pkg, text)
+        if (left <= 0) {
+            hide()
+            island?.setBadge(0)
+        } else {
+            island?.setBadge(left)
+            if (injectedFlowerAllowed()) StatusBarIsland.setBadge(left)
+        }
+    }
+
+    /** 音乐岛在 App 里展开/收起：宿主消息胶囊同步让位，避免两个窗口压在同一个 y */
+    fun onMediaLayout(expanded: Boolean) {
+        DockBus.mediaExpanded = expanded
+        island?.let { runCatching { it.repositionForMedia() } }
+        if (StatusBarIsland.isReady) {
+            runCatching { StatusBarIsland.setMediaExpanded(expanded) }
+        }
+    }
+
+    /** 只收位置页预览：真实消息胶囊、未读花和音乐岛都不动 */
+    fun hidePreview() {
+        island?.hidePreviewIfShowing()
+        StatusBarIsland.hidePreview()
+    }
+
+    fun hide() {
+        panel?.hide()
+        // 关键：角标以 App 下发的 lastBadge 为准。
+        // 宿主自己的 IslandInbox 只有「这次经宿主显示的那条」，拿它判 0 会把 App 里
+        // 16 条消息的花当成空花 hideAll 掉 —— 表现就是「点一次花之后花再也没回来」。
+        val badgeNow = maxOf(lastBadge, IslandInbox.size)
+        context?.let { IslandBridge.hostFlowerState(it, badgeNow > 0 || mediaDockAlive()) }
+        // 一次只留一朵花。窗口态花朵在窗口里（island.hide() 会把窗口缩成花），
+        // 再顺手让注入状态栏也画一朵，就是屏幕上上下两朵花的来源。
+        if (injectedFlowerAllowed()) {
+            StatusBarIsland.setBadge(badgeNow)
+            if (badgeNow == 0 && !mediaDockAlive()) StatusBarIsland.hideAll() else StatusBarIsland.hide()
+        }
+        island?.hide()
+        if (!injectedFlowerAllowed()) StatusBarIsland.hideAll()
+    }
+
+    fun destroy() {
+        stopInjectionHeartbeat()
+        StatusBarIsland.destroy()
+        panel?.destroy()
+        panel = null
+        island?.destroy()
+        island = null
+        context = null
+    }
+}

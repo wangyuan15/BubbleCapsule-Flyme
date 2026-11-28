@@ -1,0 +1,1324 @@
+package com.example.dynamicislandxposed
+
+import android.app.Notification
+import android.app.PendingIntent
+import android.content.Context
+import android.content.Intent
+import android.os.SystemClock
+import android.service.notification.NotificationListenerService
+import android.service.notification.StatusBarNotification
+import android.util.Log
+import android.content.ComponentName
+import android.media.session.MediaController
+import android.media.session.MediaSessionManager
+import android.media.session.PlaybackState
+
+/**
+ * App 进程内的通知监听：不需要 Xposed 也能拿到系统通知，
+ * 作为灵动岛最可靠的触发来源（Xposed hook 只作为附加来源）。
+ *
+ * 需要在系统设置里授予「通知使用权」。
+ */
+class IslandNotificationListener : NotificationListenerService() {
+
+    companion object {
+        private const val TAG = "DynamicIsland"
+
+        @Volatile
+        private var instance: IslandNotificationListener? = null
+
+        /**
+         * 撤掉通知栏里那条原通知（开关打开时才做）。
+         * 走的是 NotificationListenerService.cancelNotification，需要通知使用权，不需要 root。
+         */
+        fun cancelFrom(context: Context, key: String): Boolean {
+            if (key.isBlank()) return false
+            if (!IslandPrefs.load(context).clearNotifOnDismiss) return false
+            val svc = instance ?: run {
+                record("撤通知跳过：监听器没连着")
+                return false
+            }
+            // 先拿到 sbn：撤委托推送（魅族推送服务代发）时只给 key 撤不掉，
+            // 还得按「key 里的原包名」「真正发通知的包名」各撤一次
+            val sbn = runCatching { svc.activeNotifications?.firstOrNull { it.key == key } }.getOrNull()
+            val keyPkg = key.split("|").getOrNull(1)?.takeIf { it.isNotBlank() }
+            val tag = sbn?.tag ?: key.split("|").getOrNull(3)?.takeIf { it != "null" }
+            val id = sbn?.id ?: key.split("|").getOrNull(2)?.toIntOrNull() ?: 0
+            var ok = false
+            // ① 按 key 撤（普通通知这条路就够）
+            ok = runCatching { svc.cancelNotification(key) }.isSuccess || ok
+            // ② 按「key 里的包名 + tag + id」撤（委托推送的原应用注册名）
+            if (keyPkg != null) {
+                ok = runCatching { svc.cancelNotification(keyPkg, tag, id) }.isSuccess || ok
+            }
+            // ③ 按「真正发通知的包名」撤（com.meizu.cloud 这类推送服务）
+            val postPkg = sbn?.packageName
+            if (postPkg != null && postPkg != keyPkg) {
+                ok = runCatching { svc.cancelNotification(postPkg, tag, id) }.isSuccess || ok
+            }
+            record("撤通知：key 撤=${ok} 原包=${keyPkg ?: "-"} 发件包=${postPkg ?: "-"}")
+            // 600ms 后确认还在不在：cancelNotification 对不存在/没权限的条目是静默空操作，
+            // 不抛异常，只能回查。还在就再补一次（有的推送会立刻重发）
+            svc.uiHandler.postDelayed({
+                val alive = runCatching {
+                    svc.activeNotifications?.any { it.key == key } == true
+                }.getOrDefault(false)
+                if (alive) {
+                    runCatching { svc.cancelNotification(key) }
+                    if (keyPkg != null) runCatching { svc.cancelNotification(keyPkg, tag, id) }
+                    if (postPkg != null && postPkg != keyPkg) {
+                        runCatching { svc.cancelNotification(postPkg, tag, id) }
+                    }
+                    record("撤通知复查：600ms 还在，已补撤一次")
+                } else {
+                    record("撤通知复查：已从通知栏消失")
+                }
+            }, 600L)
+            return ok
+        }
+
+        /** 诊断用：监听器是否真的连着，最近一条通知走到了哪一步 */
+        @Volatile
+        var connected = false
+            private set
+
+        @Volatile
+        var lastEvent = "（还没有收到通知）"
+            private set
+
+        fun debugInfo(): String = lastEvent
+
+        /**
+         * 通知还在系统里时，把它**活的** PendingIntent 取回来。
+         * 收纳队列落盘时不存 PendingIntent（不能序列化），服务重启后点收纳胶囊就只能靠包名硬拉，
+         * Flyme 的小窗多数不认这种拉法。这里按通知 key / 包名去 NLS 的活动通知里捡回来。
+         */
+        fun livePending(key: String, pkg: String): android.app.PendingIntent? {
+            val svc = instance ?: return null
+            val list = runCatching { svc.activeNotifications }.getOrNull() ?: return null
+            if (key.isNotEmpty()) {
+                list.firstOrNull { it.key == key }?.let { sbn ->
+                    sbn.notification?.contentIntent?.let { return it }
+                }
+            }
+            return list.filter { it.packageName == pkg }
+                .maxByOrNull { it.postTime }
+                ?.notification?.contentIntent
+        }
+
+        fun record(message: String) {
+            lastEvent = "${java.text.SimpleDateFormat("HH:mm:ss", java.util.Locale.getDefault()).format(java.util.Date())} $message"
+        }
+
+        /**
+         * 系统里现在有没有别的应用在真正播放。
+         * 「播放器收在花里」这个状态必须靠它校验：只靠一个布尔值，音乐会停下来很久花还在。
+         */
+        fun anyPlaying(): Boolean = runCatching {
+            val svc = instance ?: return false
+            val mgr = svc.getSystemService(Context.MEDIA_SESSION_SERVICE) as MediaSessionManager
+            mgr.getActiveSessions(ComponentName(svc, IslandNotificationListener::class.java))
+                .any { it.packageName != svc.packageName && svc.isPlaying(it) }
+        }.getOrDefault(false)
+
+        /** 某个应用的渠道重要性：0=已关闭，被关掉的渠道发来的通知会被系统直接撤掉（reason=10） */
+        fun channelSummary(pkg: String): List<String> {
+            val service = instance ?: return emptyList()
+            return runCatching {
+                service.getNotificationChannels(pkg, android.os.Process.myUserHandle()).orEmpty().map { ch ->
+                    val level = when (ch.importance) {
+                        0 -> "已关闭"
+                        1, 2 -> "低"
+                        3 -> "默认"
+                        4 -> "高"
+                        5 -> "紧急"
+                        else -> ch.importance.toString()
+                    }
+                    "${ch.id}=$level"
+                }
+            }.getOrDefault(emptyList())
+        }
+
+        /** 点花朵展开收纳面板时调用：只有真在播才把音乐岛重新显示到置顶位。
+         *  暂停/停止时点花不该把音乐岛拉出来 —— 那种「点了花冒出一条暂停的胶囊」没有意义 */
+        fun ensureMediaVisible(): Boolean {
+            val svc = instance ?: return false
+            return runCatching { svc.restoreMediaIfPlaying(allowPaused = false) }.getOrDefault(false)
+        }
+
+        /** 音乐岛窗口是否已展开：展开时新消息并入同一个窗口，不再另开消息胶囊 */
+        fun mediaCapsuleVisible(): Boolean {
+            val svc = instance ?: return false
+            return svc.mediaIsland?.hasWindow() == true
+        }
+
+        /** 点掉/换下一条时收起大胶囊面板里的消息行（监听器没连上也要能找到服务建的面板） */
+        fun hideMessageOnMedia() {
+            BigCapsulePanelHost.peek()?.hideMessage()
+        }
+
+        /**
+         * 把新消息送进大胶囊面板：有音乐时排在音乐下面，没有音乐时消息自己开一扇
+         * 只含消息行的面板；两者共用同一套 rootStack。监听器没起来才返回 false。
+         */
+        fun showMessageOnMedia(
+            message: IslandMessage,
+            count: Int,
+            durationMs: Long,
+            onTap: () -> Unit
+        ): Boolean {
+            val svc = instance ?: return false
+            val island = svc.mediaIsland ?: BigCapsulePanelHost.obtain(svc).also { svc.mediaIsland = it }
+            val snapshot = IslandPrefs.load(svc)
+            return if (island.hasWindow()) {
+                island.showMessage(message, count, onTap, durationMs)
+            } else {
+                island.showMessageOnly(message, count, onTap, durationMs, snapshot)
+            }
+        }
+
+        /** 供主界面「通知诊断」使用：当前系统里还活着的通知 */
+        fun activeSummary(): List<String> {
+            val service = instance ?: return emptyList()
+            return runCatching {
+                service.activeNotifications.orEmpty().map { sbn ->
+                    val title = sbn.notification?.extras
+                        ?.getCharSequence(android.app.Notification.EXTRA_TITLE)
+                        ?.toString().orEmpty()
+                    "${sbn.packageName} · $title"
+                }
+            }.getOrDefault(emptyList())
+        }
+    }
+
+    private var mediaIsland: MediaIslandView? = null
+    /** 旧通话窗口不再使用：通话改画在大胶囊里（保留字段只为兼容旧调用） */
+    private var callIsland: CallIslandView? = null
+
+    // ---- 通话行（大胶囊） ----
+    private var currentCallKey: String? = null
+
+    // ---- 下载行（大胶囊） ----
+    private val downloadHandler = android.os.Handler(android.os.Looper.getMainLooper())
+    private val uiHandler = android.os.Handler(android.os.Looper.getMainLooper())
+    private var downloadTick: Runnable? = null
+    private var downloadKey: String? = null
+    /** 当前挂在「导航行」上的通知 key（同一条重发只更新文案，不重弹） */
+    private var currentNavKey: String? = null
+    /** 导航行的点击动作：Link 结构化数据刷新时沿用同一条通知的跳转 */
+    private var navOpenAction: (() -> Unit)? = null
+    /** 高德 Link 结构化数据是否正在给导航行供数（true 时通知只做兜底） */
+    private var navLinkLive = false
+    private var downloadPkg: String = ""
+    private var downloadPct = -1
+    private var downloadBytes = -1L
+    private var downloadSpeed = -1L
+    private var downloadGoneTicks = 0
+    /** 上一帧的两行文案 + 百分比签名：百分比没变但速度/剩余时间变了也要刷新 */
+    private var downloadLineSig = ""
+
+    /** 用户自己横滑取消掉的那条下载：同 key 不再弹回来，直到它变成完成/消失 */
+    private val dismissedDownloads = HashSet<String>()
+    /** 已经「完成转消息」的那条下载：同 key 再刷新也不重复弹消息 */
+    private val completedDownloads = HashSet<String>()
+
+    private var lastKey: String? = null
+    private var lastKeyAt = 0L
+
+    /** 同一条通知（同一个 key）反复刷同样的正文时不再重复弹，避免「一直占用」 */
+    private val recentByNotificationKey = HashMap<String, String>()
+    /** 标题+正文 → 最近是谁发的（包名, 时间）：丢弃「真实应用已发过、推送服务又转一份」的副本 */
+    private val recentContentPoster = HashMap<String, Pair<String, Long>>()
+
+    private var configReceiver: android.content.BroadcastReceiver? = null
+
+    private fun registerConfigReceiver() {
+        if (configReceiver != null) return
+        val receiver = object : android.content.BroadcastReceiver() {
+            override fun onReceive(ctx: Context?, intent: Intent?) {
+                if (intent?.action != IslandBridge.ACTION_CONFIG) return
+                val snapshot = IslandPrefs.load(this@IslandNotificationListener)
+                CapsuleSwipe.animationsEnabled = snapshot.animationsEnabled
+                mediaIsland?.applySnapshot(snapshot)
+            }
+        }
+        configReceiver = receiver
+        val filter = android.content.IntentFilter().apply {
+            addAction(IslandBridge.ACTION_CONFIG)
+        }
+        runCatching {
+            if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.TIRAMISU) {
+                registerReceiver(receiver, filter, RECEIVER_EXPORTED)
+            } else {
+                registerReceiver(receiver, filter)
+            }
+        }.onFailure { Log.d(TAG, "config receiver failed: ${it.message}") }
+    }
+
+    override fun onCreate() {
+        super.onCreate()
+        registerConfigReceiver()
+        registerSessionWatcher()
+        AmapLinkNav.onUpdate = { guide -> onAmapLinkGuide(guide) }
+        runCatching { LiveMediaCapsule.clear(this) }
+    }
+
+    override fun onListenerConnected() {
+        super.onListenerConnected()
+        instance = this
+        connected = true
+        record("监听器已连接")
+        refreshLiveReserve()
+        if (sessionWatcher == null) registerSessionWatcher()
+        startPolling()
+        // 监听器连上说明 App 进程活着：顺手把配置补给宿主一份
+        runCatching { IslandBridge.updateConfig(this, IslandPrefs.load(this)) }
+        Log.d(TAG, "listener connected")
+    }
+
+    override fun onListenerDisconnected() {
+        instance = null
+        connected = false
+        polling = false
+        pollHandler.removeCallbacks(pollRunnable)
+        record("监听器已断开")
+        super.onListenerDisconnected()
+    }
+
+    override fun onDestroy() {
+        configReceiver?.let { runCatching { unregisterReceiver(it) } }
+        configReceiver = null
+        sessionWatcher?.let { w ->
+            runCatching {
+                (getSystemService(Context.MEDIA_SESSION_SERVICE) as MediaSessionManager)
+                    .removeOnActiveSessionsChangedListener(w)
+            }
+        }
+        sessionWatcher = null
+        AmapLinkNav.onUpdate = null
+        AmapLinkNav.stop()
+        LiveNavCapsule.clear(this)
+        mediaIsland?.destroy()
+        mediaIsland = null
+        instance = null
+        super.onDestroy()
+    }
+
+    private fun stillActive(sbn: StatusBarNotification): Boolean = runCatching {
+        activeNotifications.orEmpty().any { it.key == sbn.key && it.id == sbn.id }
+    }.getOrDefault(false)
+
+    override fun onNotificationRemoved(sbn: StatusBarNotification?, rankingMap: RankingMap?, reason: Int) {
+        Log.d(TAG, "notification removed: ${sbn?.packageName} reason=$reason")
+        // 实况被撤 → 自绘胶囊要把让位收回来（800ms 确认之前先按当前状态算一次，
+        // 「先撤再发」的话下一次 posted 会再刷回去，不会抖）
+        refreshLiveReserve()
+        val pkg = sbn?.packageName ?: return
+        // 电话挂断/对方取消后通知会消失：同一条通话通知撤掉就把通话行收起来。
+        // 延迟 800ms 再确认，是因为很多机「先撤再发」（响铃→接通会换 key），
+        // 立刻收会把刚接通的通话行抹掉。
+        val removedKey = sbn?.let { "$pkg|${it.key}" }
+        removedKey?.let { dismissedDownloads.remove(it) }
+        if (removedKey != null && removedKey == currentNavKey) {
+            uiHandler.postDelayed({
+                val alive = runCatching { activeNotifications }.getOrNull()
+                    ?.any { "${it.packageName}|${it.key}" == removedKey } == true
+                if (!alive && currentNavKey == removedKey) {
+                    // 高德导航通知被撤且 800ms 内没再发：实况胶囊一起撤，Link 也停掉
+                    LiveNavCapsule.clear(this@IslandNotificationListener)
+                    AmapLinkNav.stop()
+                    currentNavKey = null
+                    record("高德导航通知被撤，实况胶囊撤掉")
+                    refreshLiveReserve()
+                }
+            }, 800L)
+        }
+        if (removedKey != null && removedKey == currentCallKey) {
+            uiHandler.postDelayed({
+                val alive = runCatching { activeNotifications }.getOrNull()
+                    ?.any { "${it.packageName}|${it.key}" == removedKey } == true
+                if (!alive && currentCallKey == removedKey) {
+                    mediaIsland?.hideCall("通知被撤")
+                    currentCallKey = null
+                }
+            }, 800L)
+        }
+
+        // 只做一件事：如果是音乐通知被撤，把音乐岛收掉。消息收纳一律不动——
+        // 微信/QQ 大量「先撤再发」刷新同一条通知，一删就会把刚收进来的消息抹掉，
+        // 表现就是「闪两下就没了」。收纳条目只在用户点大胶囊或滑走时才清。
+        val why = when (reason) {
+            1 -> "用户点了"
+            2 -> "应用主动撤"
+            3 -> "全部清空"
+            8, 9 -> "应用撤自己（先撤再发）"
+            10 -> "渠道被禁用（通知渠道 importance=none）"
+            11 -> "被延后/收纳"
+            12 -> "超时"
+            15, 16 -> "分组摘要被合并"
+            else -> "其它"
+        }
+        record("移除 $pkg reason=$reason（$why）")
+
+        val notification = sbn.notification
+        if (notification != null && MediaIslandView.isMedia(notification)) {
+            // 番茄畅听/QQ 音乐会「先撤通知再发」，只要会话还在播就别把音乐岛收掉
+            if (mediaIsland?.matchesPkg(pkg) == true && !pkgPlaying(pkg)) {
+                mediaIsland?.dismissFor(pkg)
+            }
+        }
+    }
+
+    override fun onNotificationPosted(sbn: StatusBarNotification?) {
+        sbn ?: return
+        runCatching { handle(sbn) }.onFailure { Log.d(TAG, "listener handle failed: ${it.message}") }
+        refreshLiveReserve()
+    }
+
+    /** 数一下状态栏上画着几条实况，交给自绘胶囊让位（自己发的实况不会回调 posted，也在各处手动补一次） */
+    private fun refreshLiveReserve() {
+        runCatching { LiveReserve.refresh(this, activeNotifications) }
+    }
+
+    // ---------------------------------------------------------------- 媒体会话判定
+
+    private var mediaPkgs: Set<String> = emptySet()
+    private var mediaCheckedAt = 0L
+
+    /**
+     * 用 MediaSessionManager 的活跃会话判断这个包是不是在放歌。
+     * 比只看通知模板可靠：Meizu 音乐等不写 MediaStyle 模板的播放器也能认出来；
+     * 微信/QQ 没有活跃会话，就不会被误判成音乐。
+     */
+    /** MediaSession 全局监听（方案 A）：不依赖通知，只跟系统活跃会话对齐 */
+    private var sessionWatcher: MediaSessionManager.OnActiveSessionsChangedListener? = null
+
+    private fun registerSessionWatcher() {
+        runCatching {
+            val mgr = getSystemService(Context.MEDIA_SESSION_SERVICE) as MediaSessionManager
+            val comp = ComponentName(this, IslandNotificationListener::class.java)
+            val watcher = MediaSessionManager.OnActiveSessionsChangedListener { controllers ->
+                handleActiveSessions(controllers.orEmpty())
+            }
+            sessionWatcher = watcher
+            mgr.addOnActiveSessionsChangedListener(watcher, comp, null)
+            runCatching { mgr.getActiveSessions(comp) }.getOrNull()?.let { handleActiveSessions(it) }
+        }.onFailure { Log.d(TAG, "session watcher failed: ${it.message}") }
+    }
+
+    private fun restoreMediaIfPlaying(allowPaused: Boolean = false): Boolean {
+        val sessions = runCatching {
+            val mgr = getSystemService(Context.MEDIA_SESSION_SERVICE) as MediaSessionManager
+            mgr.getActiveSessions(ComponentName(this, IslandNotificationListener::class.java))
+        }.getOrNull().orEmpty().filter { it.packageName != packageName }
+        // 用户点花就是想看到播放器：暂停着也该放回来，所以优先在播的，其次任何还活着的会话
+        val ctrl: MediaController = sessions.firstOrNull { isPlaying(it) }
+            ?: (if (allowPaused) sessions.firstOrNull() else null)
+            ?: run {
+                // 以前这里直接 return false，诊断里就写成「也没有播放器会话」，
+                // 实际会话还在、只是暂停——很容易误判成链路断了。
+                if (sessions.isNotEmpty()) {
+                    record("点花：${sessions.first().packageName} 会话在但暂停，按口径不展开音乐岛")
+                }
+                return false
+            }
+        val island = mediaIsland ?: BigCapsulePanelHost.obtain(this).also { mediaIsland = it }
+        // 用户点了花朵就是明确要看到音乐岛：强制展开，不受「收在花里」「已划走」影响
+        val snapshot = IslandPrefs.load(this)
+        // 现查一次这个播放器的通知：标题、歌词、封面基本都在里面，比缓存的更新
+        val notif = freshNotification(ctrl.packageName)
+        val ok = island.showBest(ctrl, notif, ctrl.packageName, snapshot, force = true)
+        if (!ok) record("点花后音乐岛仍未能显示（建窗失败？）")
+        island.bindIfPossible(ctrl)
+        return ok
+    }
+
+    /** 现查某包还没被撤掉的媒体通知（优先 MediaStyle / transport） */
+    private fun freshNotification(pkg: String): Notification? = runCatching {
+        val list = activeNotifications.orEmpty().filter { it.packageName == pkg }
+        val media = list.firstOrNull { sbn ->
+            sbn.notification?.let { MediaIslandView.isMedia(it) } == true
+        }
+        val any = list.firstOrNull { sbn ->
+            val e = sbn.notification?.extras
+            !e?.getCharSequence(Notification.EXTRA_TITLE).isNullOrBlank()
+        }
+        (media ?: any)?.notification
+    }.getOrNull()
+
+    private fun liveMediaOn(): Boolean = IslandPrefs.liveMedia(this)
+
+    private fun handleActiveSessions(controllers: List<MediaController>) {
+        if (!IslandPrefs.moduleEnabled(this)) {
+            mediaIsland?.currentPackage()?.let { mediaIsland?.dismissFor(it) }
+            return
+        }
+        watchControllers(controllers)
+        // 音乐固定自绘，不再走系统实况（用户口径：音乐走我们自己的，高德走实况）。
+        // 这里顺手把历史残留的实况音乐通知收掉，避免状态栏再留一条空白卡。
+        runCatching { LiveMediaCapsule.clear(this) }
+        val snapshot = IslandPrefs.load(this)
+        val current = mediaIsland?.currentPackage()
+        val others = controllers.filter { it.packageName != packageName }
+        val playing = others.firstOrNull { isPlaying(it) }
+        // 没有任何会话在播、队列也空：花没有存在理由。
+        // 之前只判 active==null，可暂停的会话仍然在活跃列表里，于是「队列 0 条 + 暂停」
+        // 会一直留一朵唱片花（截图里那种）。
+        if (playing == null) {
+            // 没有会话在播（暂停/停止）：花上的唱片盘必须撤掉。
+            // 队列还有消息时花留着，但只以「图标环 + 角标」的形态存在。
+            // 口径：暂停态一律不自动弹——这里只刷新已经在屏上的窗口，绝不再新建。
+            DockBus.clearMediaDock(this)
+            DockBus.setBadge(IslandInbox.size)
+            if (IslandInbox.size == 0) {
+                current?.let { mediaIsland?.dismissFor(it) }
+                return
+            }
+            if (current != null && mediaIsland?.isShowing(current) == true) {
+                others.firstOrNull { it.packageName == current }?.let {
+                    mediaIsland?.refreshFromSession(it)
+                }
+            }
+            return
+        }
+        val active = playing
+        if (active.packageName == current) {
+            // 窗口还在就只刷状态；被左右滑「暂停+关闭」之后窗口没了，要重新建出来
+            if (mediaIsland?.isShowing(active.packageName) == true) {
+                mediaIsland?.refreshFromSession(active)
+            } else if (mediaIsland?.isDismissed(active.packageName) != true) {
+                mediaIsland?.showFromSession(active, active.packageName, snapshot)
+            }
+            return
+        }
+        if (mediaIsland?.isDismissed(active.packageName) == true) return
+        val island = mediaIsland ?: BigCapsulePanelHost.obtain(this).also { mediaIsland = it }
+        record("会话监听：${active.packageName} 活跃")
+        island.showFromSession(active, active.packageName, snapshot)
+    }
+
+    /** 会话是不是在播（含缓冲/连播状态） */
+    private fun isPlaying(controller: MediaController): Boolean {
+        val state = controller.playbackState?.state ?: PlaybackState.STATE_NONE
+        return state == PlaybackState.STATE_PLAYING ||
+            state == PlaybackState.STATE_BUFFERING ||
+            state == PlaybackState.STATE_CONNECTING
+    }
+
+    /** 包名 → 已挂上回调的控制器；会话状态一变就立刻重算，不再等轮询 */
+    private val watched = HashMap<String, Pair<MediaController, MediaController.Callback>>()
+
+    private fun watchControllers(controllers: List<MediaController>) {
+        for (c in controllers) {
+            if (c.packageName == packageName) continue
+            val old = watched[c.packageName]
+            if (old != null && old.first.sessionToken == c.sessionToken) continue
+            old?.let { runCatching { it.first.unregisterCallback(it.second) } }
+            var lastState: Int? = null
+            var lastTrackKey: String? = null
+            val cb = object : MediaController.Callback() {
+                override fun onPlaybackStateChanged(state: PlaybackState?) {
+                    // 播放/暂停/缓冲这些只在 PlaybackState 里变，OnActiveSessionsChanged 不会响，
+                    // 以前全靠 3 秒轮询，花和胶囊就跟着慢半拍。
+                    // 但进度也在 PlaybackState 里滚，所以只在「状态真的换了」时才重算：
+                    // 否则每一秒的进度回调都会把胶囊重新弹一次。
+                    val s = state?.state ?: android.media.session.PlaybackState.STATE_NONE
+                    if (s == lastState) return
+                    lastState = s
+                    pollHandler.post { refreshFromSessions() }
+                }
+
+                override fun onMetadataChanged(metadata: android.media.MediaMetadata?) {
+                    // 换歌词、滚动歌词、封面懒加载都会重发 metadata。只有「换了一首」
+                    // （歌名/歌手变了）才算新一轮，其余一律忽略 —— 之前这里无条件重算，
+                    // 就是「一换歌词音乐岛自己跳出来」的来源。
+                    val key = (metadata?.getString(android.media.MediaMetadata.METADATA_KEY_TITLE).orEmpty() +
+                        "|" + metadata?.getString(android.media.MediaMetadata.METADATA_KEY_ARTIST).orEmpty())
+                    if (key == lastTrackKey) return
+                    lastTrackKey = key
+                    pollHandler.post { refreshFromSessions() }
+                }
+            }
+            runCatching { c.registerCallback(cb, pollHandler) }
+            watched[c.packageName] = c to cb
+        }
+    }
+
+    private fun refreshFromSessions() {
+        if (!connected) return
+        runCatching {
+            val mgr = getSystemService(Context.MEDIA_SESSION_SERVICE) as MediaSessionManager
+            val sessions = mgr.getActiveSessions(
+                ComponentName(this, IslandNotificationListener::class.java)
+            )
+            handleActiveSessions(sessions)
+        }
+    }
+
+    private fun controllerFor(pkg: String): MediaController? = runCatching {
+        val mgr = getSystemService(Context.MEDIA_SESSION_SERVICE) as MediaSessionManager
+        mgr.getActiveSessions(ComponentName(this, IslandNotificationListener::class.java))
+            .firstOrNull { it.packageName == pkg }
+    }.getOrNull()
+
+    private fun pkgPlaying(pkg: String): Boolean = controllerFor(pkg)?.let { isPlaying(it) } == true
+
+    // ---------------------------------------------------------------- 轮询兜底
+
+    private val pollHandler = android.os.Handler(android.os.Looper.getMainLooper())
+    private var polling = false
+    private val pollRunnable = object : Runnable {
+        override fun run() {
+            if (!connected) { polling = false; return }
+            if (!IslandPrefs.moduleEnabled(this@IslandNotificationListener)) {
+                pollHandler.postDelayed(this, 1200L)
+                return
+            }
+            runCatching {
+                val mgr = getSystemService(Context.MEDIA_SESSION_SERVICE) as MediaSessionManager
+                val sessions = mgr.getActiveSessions(
+                    ComponentName(this@IslandNotificationListener, IslandNotificationListener::class.java)
+                )
+                val playing = sessions.firstOrNull { it.packageName != packageName && isPlaying(it) }
+                val wasLive = DockBus.musicLive
+                DockBus.musicLive = playing != null
+                if (wasLive != DockBus.musicLive && IslandPrefs.hostInjected(this@IslandNotificationListener)) {
+                    // 播放/暂停切换：唱片层要在/不要立刻通知宿主，不能等 2 分钟心跳
+                    if (DockBus.musicLive || IslandInbox.size > 0) {
+                        IslandBridge.hostFlower(
+                            this@IslandNotificationListener,
+                            IslandInbox.size,
+                            DockBus.mediaDocked,
+                            DockBus.musicLive
+                        )
+                    } else {
+                        IslandBridge.hostFlower(this@IslandNotificationListener, -1, false, false)
+                    }
+                }
+                if (playing == null && IslandInbox.size == 0) {
+                    // 兜底：会话回调漏了、App 被重启过，都可能把「收在花里」留成永真
+                    DockBus.clearMediaDock(this@IslandNotificationListener)
+                }
+                if (playing != null) {
+                    val showing = mediaIsland?.isShowing(playing.packageName) == true
+                    val dismissed = mediaIsland?.isDismissed(playing.packageName) == true
+                    // 只在「没显示」时补一次；已经在显示就交给内部 tick 和会话回调，
+                    // 每 3 秒重渲染一遍正是封面、按钮来回闪的原因
+                    if (!showing && !dismissed) {
+                        record("轮询发现 ${playing.packageName} 在播，补显示音乐岛")
+                        handleActiveSessions(sessions)
+                    }
+                }
+            }
+            pollHandler.postDelayed(this, 1200L)
+        }
+    }
+
+    private fun startPolling() {
+        if (polling) return
+        polling = true
+        pollHandler.removeCallbacks(pollRunnable)
+        pollHandler.postDelayed(pollRunnable, 600L)
+    }
+
+    private fun hasActiveMediaSession(pkg: String): Boolean {
+        val now = SystemClock.elapsedRealtime()
+        if (now - mediaCheckedAt > 3000L) {
+            mediaCheckedAt = now
+            mediaPkgs = runCatching {
+                val mgr = getSystemService(Context.MEDIA_SESSION_SERVICE) as android.media.session.MediaSessionManager
+                mgr.getActiveSessions(
+                    android.content.ComponentName(this, IslandNotificationListener::class.java)
+                ).map { it.packageName }.toSet()
+            }.getOrDefault(emptySet())
+        }
+        return pkg in mediaPkgs
+    }
+
+    private fun handle(sbn: StatusBarNotification) {
+        instance = this
+        if (!IslandPrefs.moduleEnabled(this)) return
+        val pkg = sbn.packageName ?: return
+        if (pkg == packageName || pkg == "android" || pkg == "com.android.systemui") return
+
+        if (pkg in IslandPrefs.blockedPackages(this)) {
+            record("$pkg 在黑名单，忽略")
+            Log.d(TAG, "blocked: $pkg")
+            return
+        }
+
+        // 电话/微信语音视频通话：不看成白名单，单独走通话胶囊（接听/挂断直接发原通知的 Action）
+        val callNotification = sbn.notification
+        // 电话类通知先记一笔原文，方便「胶囊没出来」时直接看诊断里电话到底发了什么
+        if (callNotification != null && pkg in setOf(
+                "com.android.dialer", "com.android.incallui", "com.meizu.phone",
+                "com.android.telecom", "com.meizu.telecom", "com.android.phone"
+            )
+        ) {
+            val ex = callNotification.extras
+            val t = ex?.getCharSequence(Notification.EXTRA_TITLE)?.toString().orEmpty()
+            val tx = ex?.getCharSequence(Notification.EXTRA_TEXT)?.toString().orEmpty()
+            val acts = callNotification.actions.orEmpty().mapNotNull { it?.title?.toString() }
+            record("$pkg 电话通知：「$t」/「$tx」｜动作=$acts｜类=${callNotification.category}")
+        }
+        if (callNotification != null && IslandPrefs.callIslandEnabled(this) &&
+            CallNotify.matches(callNotification, pkg)
+        ) {
+            // 通话改画进大胶囊（不再单独开窗）：一行「姓名/号码 + 状态 + 接听/挂断」
+            val island = mediaIsland ?: BigCapsulePanelHost.obtain(this).also { mediaIsland = it }
+            val key = "$pkg|${sbn.key}"
+            if (CallNotify.isEnded(callNotification)) {
+                island.hideCall("已结束")
+                currentCallKey = null
+                return
+            }
+            val title = CallNotify.title(callNotification)
+            val text = CallNotify.text(callNotification)
+            val answer = CallNotify.answerAction(callNotification)
+            val end = CallNotify.endAction(callNotification)
+            // 还有接听按钮 = 还在响铃；接听后系统重发的那条只剩挂断
+            val answered = answer == null
+            val status = text.ifBlank { if (answered) "通话中" else "来电" }
+            currentCallKey = key
+            val shown = island.showCall(
+                key = key,
+                pkg = pkg,
+                caller = title.ifBlank { pkg },
+                status = status,
+                canAnswer = answer != null,
+                canEnd = end != null,
+                answered = answered,
+                onAnswer = { CallNotify.fire(this@IslandNotificationListener, answer, pkg) },
+                onEnd = { CallNotify.fire(this@IslandNotificationListener, end, pkg) },
+                onOpen = {
+                    IslandLaunch.open(
+                        this@IslandNotificationListener,
+                        callNotification.contentIntent, pkg, false
+                    )
+                }
+            )
+            if (shown) {
+                record("$pkg 通话行（大胶囊）：「$title」/「$text」 已接通=$answered")
+                return
+            }
+            record("$pkg 通话行没有显示出来（大胶囊窗口没建出来）")
+        }
+
+        // 导航通知：自绘大胶囊不再画导航行（用户口径：导航信息全部推给 Flyme 实况通知）。
+        // 高德：Link SDK 有结构化数据时由 onAmapLinkGuide 推实况；
+        // 这里只负责兜底（Link 没连上时用通知文案）以及阻止它落进消息胶囊。
+        val navNotification = sbn.notification
+        if (navNotification != null && IslandPrefs.navIslandEnabled(this) &&
+            NavNotify.matches(navNotification, pkg)
+        ) {
+            if (NavNotify.isEnded(navNotification)) {
+                LiveNavCapsule.clear(this)
+                currentNavKey = null
+                navLinkLive = false
+                AmapLinkNav.stop()
+                return
+            }
+            if (pkg != "com.autonavi.minimap") {
+                // 百度导航按口径先不做；腾讯 / Google 同样不画、不推
+                record("$pkg 导航通知：当前只支持高德实况胶囊，忽略")
+                return
+            }
+            val key = "$pkg|${sbn.key}"
+            if (currentNavKey != key) {
+                record("$pkg 导航通知开始：" + NavNotify.dump(navNotification))
+            }
+            currentNavKey = key
+            AmapLinkNav.ensureStarted(this)
+            // current() 会把超过 15s 没更新的快照判成过期返回 null，
+            // 这时必须回落到通知文案，否则卡片会一直显示上一份旧转向。
+            val guide = AmapLinkNav.current()
+            if (guide != null && guide.state == 1) {
+                // 结构化优先：onAmapLinkGuide 会同步推，这里再补一次保证第一时间有胶囊
+                LiveNavCapsule.sync(this, guide)
+                navLinkLive = true
+            } else {
+                val lines = NavNotify.lines(navNotification)
+                LiveNavCapsule.syncLines(this, lines.first, lines.second)
+                navLinkLive = false
+                record("$pkg 导航实况（通知兜底）：「${lines.first}」/「${lines.second}」")
+            }
+            // 自己发的实况不会回调到本监听器，这里手动刷新让位数
+            refreshLiveReserve()
+            return
+        }
+
+        val notification = sbn.notification ?: return
+
+        // 这里只「读」通知，不调用 cancelNotification：
+        // 截获的消息必须继续留在系统通知栏里，气泡胶囊只是额外的一份收纳与展示
+
+        // 媒体播放通知走「音乐灵动岛」：专辑图 + 滚动歌词 + 三个控制键。
+        // 必须先于白名单判断：番茄畅听/QQ 音乐这类媒体通知不能因为
+        // “接管列表只剩微信”就被丢掉，否则 lastNotification 一直是空的，
+        // 从花朵展开时只能拿旧缓存画出一块没有标题/按钮的黑壳。
+        val looksMedia = MediaIslandView.isMedia(notification)
+        val sessionMedia = if (looksMedia) false else hasActiveMediaSession(pkg)
+        if (looksMedia || sessionMedia) {
+            // 音乐固定自绘：实况通道只留给高德导航
+            // 媒体不看通知白名单：QQ 音乐 / 番茄畅听这类只挂会话的也要能拉起胶囊
+            record("$pkg 走音乐岛（媒体通知=$looksMedia，有会话=$sessionMedia）")
+            val island = mediaIsland ?: BigCapsulePanelHost.obtain(this).also { mediaIsland = it }
+            val prefs = IslandPrefs.load(this)
+            var shown = island.show(notification, pkg, prefs)
+            if (!shown) {
+                // 通知里没有媒体模板/封面时 show() 会返回 false，改从 MediaSession 建胶囊
+                val ctl = controllerFor(pkg)
+                if (ctl != null) {
+                    shown = island.showFromSession(ctl, pkg, prefs)
+                    if (shown) record("$pkg 用 MediaSession 兜底显示")
+                }
+            }
+            if (!shown) record("$pkg 音乐岛没有显示出来（通知无媒体信息且无会话）")
+            return
+        }
+
+        // 下载任务：作为大胶囊一行，不要求进接管列表（商店/浏览器一般都不在白名单）
+        if (handleDownload(sbn, notification)) return
+
+        // 下载类通知一律不进收纳小胶囊：本轮没挂上行（进度还没读出来）也不收，
+        // 避免浏览器/商店下载进度被当成普通消息塞进应用胶囊
+        if (DownloadNotify.hasSignal(pkg, runCatching { notification.channelId }.getOrNull(), notification)) {
+            record("$pkg 下载类通知，不进收纳小胶囊")
+            return
+        }
+
+        // 普通消息才走接管列表；媒体分支在上面已经放行
+        if (pkg !in IslandPrefs.allowedPackages(this)) {
+            record("$pkg 不在接管列表，忽略")
+            return
+        }
+
+        val handleOngoing = IslandPrefs.handleOngoing(this)
+        if (!handleOngoing && isPersistent(notification)) {
+            record("$pkg 是常驻通知，未勾选接管")
+            return
+        }
+        // 下载/安装/传输这类进度通知：百分比和速度每秒刷新一次，
+        // 每条都会当成「新消息」弹大胶囊，点掉后下一条又把它顶回来。
+        // 进度没跑完时一律不接管；跑完（进度=满或没有进度条）的那一条照常收纳。
+        if (isProgressNotification(notification)) {
+            record("$pkg 是进度类通知（非下载，忽略）")
+            return
+        }
+
+        // 魅族/小米这类「推送服务」会把各家的通知统一代发，sbn.packageName 是推送服务本身。
+        // 这里尽量还原真正是谁推的，收纳里才能显示对的图标和应用名
+        val clickPis = if (pkg in PUSH_AGGREGATORS) collectClickPis(notification) else emptyList()
+        val ownerPkg = resolveOwnerPkg(sbn, pkg, clickPis)
+        val bestPi = bestPendingIntent(notification.contentIntent, clickPis, ownerPkg)
+        if (ownerPkg != pkg) record("$pkg 是聚合推送，归属应用=$ownerPkg")
+
+        val extras = notification.extras ?: return
+        val title = extras.getCharSequence(Notification.EXTRA_TITLE)?.toString().orEmpty().trim()
+        // 导航/出行类应用真正的提示常在 bigText / subText / textLines 里，只看 EXTRA_TEXT
+        // 会拿到「百度地图 · 百度地图」这种无意义内容
+        val big = extras.getCharSequence(Notification.EXTRA_BIG_TEXT)?.toString().orEmpty().trim()
+        val small = extras.getCharSequence(Notification.EXTRA_TEXT)?.toString().orEmpty().trim()
+        val sub = extras.getCharSequence(Notification.EXTRA_SUB_TEXT)?.toString().orEmpty().trim()
+        val info = extras.getCharSequence(Notification.EXTRA_INFO_TEXT)?.toString().orEmpty().trim()
+        val lines = extras.getCharSequenceArray(Notification.EXTRA_TEXT_LINES)
+            ?.joinToString("  ") { it.toString().trim() }?.trim().orEmpty()
+        val candidates = listOf(big, small, sub, info, lines).filter { it.isNotBlank() }
+        val text = candidates.maxByOrNull { it.length }.orEmpty()
+        val ticker = notification.tickerText?.toString().orEmpty().trim()
+        if (title.isBlank() && text.isBlank() && ticker.isBlank()) return
+        // 百度地图这类：真正的指路文案在标题里，正文只有应用名（「百度地图」）。
+        // 这种占位正文直接丢掉，让面板/胶囊用标题兜底，不然收纳里只剩一个应用名。
+        val appLabelHere = runCatching {
+            val pm = packageManager
+            pm.getApplicationLabel(pm.getApplicationInfo(pkg, 0)).toString()
+        }.getOrDefault("")
+        val cleanText = if (text.isNotBlank() && text != appLabelHere && text != title) text else ""
+
+        // 推送服务转抄：15 秒内真实应用已发过同一条，这份副本不再收纳
+        val digest = "$title|$cleanText"
+        val nowAt = SystemClock.elapsedRealtime()
+        val lastPoster = recentContentPoster[digest]
+        if (pkg in PUSH_AGGREGATORS && lastPoster != null &&
+            lastPoster.first !in PUSH_AGGREGATORS && nowAt - lastPoster.second < 15_000L
+        ) {
+            record("推送副本（$pkg）与 ${lastPoster.first} 重复，忽略")
+            return
+        }
+        recentContentPoster[digest] = pkg to nowAt
+        if (recentContentPoster.size > 64) recentContentPoster.clear()
+
+        val key = "$pkg|$title|$text"
+        val now = SystemClock.elapsedRealtime()
+        if (key == lastKey && now - lastKeyAt < 1200L) return
+        lastKey = key
+        lastKeyAt = now
+
+        val notificationKey = sbn.key.orEmpty()
+        val bodyKey = "\u0001$title\u0001$text"
+        if (notificationKey.isNotEmpty()) {
+            val previous = recentByNotificationKey[notificationKey]
+            if (previous == bodyKey &&
+                SystemClock.elapsedRealtime() - lastKeyAt < 4000L
+            ) {
+                Log.d(TAG, "skip repeated update: $pkg")
+                return
+            }
+            if (recentByNotificationKey.size > 60) recentByNotificationKey.clear()
+            recentByNotificationKey[notificationKey] = bodyKey
+        }
+
+        // 只做「读通知 + 收纳 + 自己画胶囊」：不 cancel、不重发、不修改系统通知栏
+
+        val channel = runCatching { notification.channelId }.getOrNull().orEmpty()
+        val isSummary = runCatching {
+            notification.extras?.getBoolean("android.isGroupSummary", false) == true
+        }.getOrDefault(false)
+        val code = detectCode(title, cleanText)
+        if (code != null) record("$pkg 识别到验证码/取件码：$code（已钉住）")
+        if (pkg in PUSH_AGGREGATORS) record("推送extras：${dumpExtras(extras)}")
+
+        // 会话头像：聊天类通知里常带 Person/会话图标，取到就给联系人胶囊用
+        val avatarBytes = runCatching {
+            val bmp = IslandAvatarCache.extract(this, notification) ?: return@runCatching null
+            val out = java.io.ByteArrayOutputStream()
+            bmp.compress(android.graphics.Bitmap.CompressFormat.PNG, 100, out)
+            bmp.recycle()
+            out.toByteArray().takeIf { it.size <= 32 * 1024 }
+        }.getOrNull()
+        record("$pkg 收纳：${title.take(10)} / ${cleanText.take(10)} ｜渠道=${channel.ifEmpty { "无" }}｜摘要=${if (isSummary) "是" else "否"}")
+        Log.d(TAG, "collect: $pkg $title")
+
+        val snapshot = IslandPrefs.load(this)
+        val intent = Intent(this, IslandOverlayService::class.java).apply {
+            action = IslandOverlayService.ACTION_SHOW_ISLAND
+            putExtra(IslandOverlayService.EXTRA_USER, runCatching { sbn.userId }.getOrDefault(0))
+            putExtra(IslandOverlayService.EXTRA_NAV, isNavNotification(pkg, notification))
+            putExtra(IslandOverlayService.EXTRA_PUSH, ownerPkg != pkg)
+            putExtra(IslandOverlayService.EXTRA_NOTIF_KEY, sbn.key.orEmpty())
+            putExtra(IslandOverlayService.EXTRA_TITLE, title.ifBlank { ticker })
+            putExtra(IslandOverlayService.EXTRA_TEXT, cleanText)
+            putExtra(IslandOverlayService.EXTRA_PKG, ownerPkg)
+            putExtra(IslandOverlayService.EXTRA_PENDING_INTENT, bestPi)
+            putExtra(IslandOverlayService.EXTRA_Y_DP, snapshot.yDp)
+            putExtra(IslandOverlayService.EXTRA_X_DP, snapshot.xDp)
+            putExtra(IslandOverlayService.EXTRA_WIDTH_PERCENT, snapshot.widthPercent)
+            putExtra(IslandOverlayService.EXTRA_DOCK_DP, snapshot.dockDp)
+            putExtra(IslandOverlayService.EXTRA_DOCK_X_DP, snapshot.dockXDp)
+            putExtra(IslandOverlayService.EXTRA_DOCK_Y_DP, snapshot.dockYDp)
+            putExtra(IslandOverlayService.EXTRA_CODE, code)
+            if (avatarBytes != null) putExtra(IslandOverlayService.EXTRA_AVATAR, avatarBytes)
+        }
+        Log.d(TAG, "listener dispatch: $pkg $title")
+        startService(intent)
+    }
+
+    /**
+     * 聚合推送（魅族「推送服务」com.meizu.cloud、小米 xmsf 等）代发的通知：
+     * 依次尝试 extras 里带包名的字段、contentIntent 的 creatorPackage、以及 extras 里
+     * 任何形似包名且已安装的值，找出真正推送的应用。找不到就回退到推送服务本身。
+     */
+    private val pkgLike = Regex("^[A-Za-z][A-Za-z0-9_]*(\\.[A-Za-z0-9_]+)+$")
+
+    private val PUSH_AGGREGATORS = setOf(
+        "com.meizu.cloud",                 // 魅族推送服务
+        "com.meizu.cloud.pushservice",
+        "com.xiaomi.xmsf",                 // MIUI 推送服务
+        "com.huawei.android.pushagent",
+        "com.hihonor.push",
+        "com.coloros.mcs", "com.coloros.mcsservice",
+        "com.heytap.mcs", "com.heytap.msp",
+        "com.vivo.pushservice", "com.vivo.push",
+        "com.meizu.push", "com.meizu.flyme.push", "com.meizu.cloud.pushsdk",
+        "com.samsung.android.push", "com.oplus.push"
+    )
+
+    private fun installed(pkg: String): Boolean =
+        runCatching { packageManager.getApplicationInfo(pkg, 0) }.isSuccess
+
+    private fun resolveOwnerPkg(
+        sbn: StatusBarNotification,
+        fallback: String,
+        clickPis: List<PendingIntent> = emptyList()
+    ): String {
+        val pkg = sbn.packageName ?: return fallback
+        if (pkg !in PUSH_AGGREGATORS) return fallback
+        val extras = sbn.notification?.extras ?: return fallback
+        val keys = extras.keySet()
+        // 1) key 名里明确写了 package/pkg 的
+        for (k in keys) {
+            val lower = k.lowercase()
+            if (!(lower.contains("pkg") || lower.contains("package"))) continue
+            val v = extras.get(k)?.toString()?.trim().orEmpty()
+            if (v != pkg && v != "android" && pkgLike.matches(v) && installed(v)) {
+                record("推送归属：extras[$k]=$v")
+                return v
+            }
+        }
+        // 2) 魅族/小米推送会把业务参数放在 payload 里（常见 meizu_push_payload / payload / extra）
+        payloadOwner(extras)?.let {
+            record("推送归属：payload=$it")
+            return it
+        }
+        // 3) 自定义布局里点击 PendingIntent 的创建者（很多魅族推送把可点区域放在 RemoteViews 里）
+        for (pi in clickPis) {
+            val creator = piCreator(pi)
+            if (!creator.isNullOrBlank() && creator != pkg && installed(creator)) {
+                record("推送归属：RemoteViews creator=$creator")
+                return creator
+            }
+        }
+        // 4) contentIntent 的创建者就是真正发起点击跳转的应用
+        val creator = piCreator(sbn.notification?.contentIntent)
+        if (!creator.isNullOrBlank() && creator != pkg && installed(creator)) {
+            record("推送归属：contentIntent creator=$creator")
+            return creator
+        }
+        // 4) extras 里任何形似包名、且确实装了的字符串
+        for (k in keys) {
+            val v = extras.get(k)?.toString()?.trim().orEmpty()
+            if (v != pkg && v != "android" && pkgLike.matches(v) && installed(v)) {
+                record("推送归属：extras[$k]=$v")
+                return v
+            }
+        }
+        return fallback
+    }
+
+    /** 把 extras 全倒进诊断（截断），魅族推送的真实包名/跳转经常藏在里面 */
+    private fun dumpExtras(extras: android.os.Bundle): String = runCatching {
+        extras.keySet().take(18).joinToString(" ｜ ") { k ->
+            val v = extras.get(k)?.toString()?.replace('\n', ' ')?.take(48)
+            "$k=$v"
+        }
+    }.getOrDefault("")
+
+    /** 解析推送 payload 里的真实包名：MeizuPush 常用 JSON 字符串塞进 extras */
+    private fun payloadOwner(extras: android.os.Bundle): String? {
+        val jsonKeys = listOf("pkg", "package", "appPkg", "app_package", "clientPackage", "app_pkg")
+        for (k in extras.keySet()) {
+            val raw = extras.get(k) as? String ?: continue
+            val trimmed = raw.trim()
+            if (!trimmed.startsWith("{") || trimmed.length > 4096) continue
+            val obj = runCatching { org.json.JSONObject(trimmed) }.getOrNull() ?: continue
+            for (jk in jsonKeys) {
+                val v = obj.optString(jk).trim()
+                if (v.isNotEmpty() && v != packageName && pkgLike.matches(v) && installed(v)) return v
+            }
+            // 有些 payload 把业务参数再包一层
+            val nested = obj.optJSONObject("extra") ?: obj.optJSONObject("payload")
+            if (nested != null) {
+                for (jk in jsonKeys) {
+                    val v = nested.optString(jk).trim()
+                    if (v.isNotEmpty() && pkgLike.matches(v) && installed(v)) return v
+                }
+            }
+        }
+        return null
+    }
+
+    /** 从自定义 RemoteViews 里把所有点击 PendingIntent 抠出来（参考 flymebobo 的 mActions 反射） */
+    private fun collectClickPis(n: android.app.Notification): List<PendingIntent> {
+        val out = ArrayList<PendingIntent>()
+        for (rv in listOfNotNull(n.contentView, n.bigContentView)) {
+            runCatching {
+                val f = android.widget.RemoteViews::class.java.getDeclaredField("mActions")
+                f.isAccessible = true
+                val actions = f.get(rv) as? ArrayList<*> ?: return@runCatching
+                for (a in actions) {
+                    val cls = a?.javaClass ?: continue
+                    val piField = listOf("actionIntent", "intent")
+                        .firstNotNullOfOrNull { runCatching { cls.getDeclaredField(it) }.getOrNull() }
+                        ?: continue
+                    piField.isAccessible = true
+                    val pi = piField.get(a) as? PendingIntent ?: continue
+                    out.add(pi)
+                }
+            }
+        }
+        return out.distinct()
+    }
+
+    private fun piCreator(pi: PendingIntent?): String? =
+        runCatching { pi?.creatorPackage }.getOrNull()
+
+    /** 优先选「创建者就是目标应用」的 PI；其次 contentIntent；最后才是 RemoteViews 里的 */
+    private fun bestPendingIntent(
+        contentIntent: PendingIntent?,
+        clickPis: List<PendingIntent>,
+        owner: String
+    ): PendingIntent? {
+        val ownPi = clickPis.firstOrNull { piCreator(it) == owner }
+        if (ownPi != null) return ownPi
+        if (contentIntent != null) return contentIntent
+        return clickPis.firstOrNull()
+    }
+
+    /** 导航类通知：地图 App 的实时指路，每条都换文案，收纳时只保留最新一条 */
+    private fun isNavNotification(pkg: String, notification: Notification): Boolean {
+        if (pkg in NAV_PACKAGES) return true
+        val category = runCatching { notification.category }.getOrNull()
+        if (category == Notification.CATEGORY_NAVIGATION) return true
+        if (category == "navigation" || category == "nav") return true
+        val scenic = runCatching { notification.extras?.getBoolean("android.isNav") == true }
+            .getOrDefault(false)
+        return scenic
+    }
+
+    private val NAV_PACKAGES = setOf(
+        "com.baidu.BaiduMap",              // 百度地图
+        "com.autonavi.minimap",            // 高德地图
+        "com.tencent.map",                 // 腾讯地图
+        "com.google.android.apps.maps",    // Google 地图
+        "com.sogou.map.android.maps"       // 搜狗地图
+    )
+
+    /** 验证码 / 取件码：命中关键词后再抓 4~8 位连续数字 */
+    private fun detectCode(title: String, text: String): String? {
+        val body = "$title $text"
+        val keywords = listOf(
+            "验证码", "校验码", "动态码", "动态密码", "确认码", "激活码",
+            "取件码", "取货码", "提货码", "取餐码", "取票码", "口令"
+        )
+        if (keywords.none { body.contains(it) }) return null
+        val match = Regex("(?<!\\d)(\\d{4,8})(?!\\d)").find(body) ?: return null
+        return match.groupValues[1]
+    }
+
+    private fun isPersistent(notification: Notification): Boolean {
+        val flags = notification.flags
+        if (flags and Notification.FLAG_ONGOING_EVENT != 0) return true
+        if (flags and Notification.FLAG_NO_CLEAR != 0) return true
+        val extras = notification.extras
+        return extras != null && extras.getBoolean("android.foregroundService", false)
+    }
+
+    /**
+     * 进度类通知（应用商店下载、安装、文件传输、备份）：
+     * extras 里带 progress/progressMax，或者明确标成 indeterminate 的进度条。
+     * 这类通知内容每次都变，必须过滤，否则大胶囊会一直显示、点掉又弹回来。
+     * 进度跑满（完成）或根本没有进度条的通知不算在内，完成提示还能正常弹一次。
+     */
+    // ---------------------------------------------------------------- 下载任务（大胶囊一行）
+
+    /**
+     * @return true = 这条通知由下载行接住了，调用方不要再走消息收纳
+     */
+    /**
+     * 高德 Link 结构化引导每秒推送一次：已经有导航行就原地换文案（不重建、不记事件），
+     * 没有就按当前 key 建一行；state 不再是导航中就把行收掉并解绑。
+     */
+    private fun onAmapLinkGuide(guide: AmapLinkNav.Guide) {
+        if (guide.state != 1) {
+            LiveNavCapsule.clear(this)
+            currentNavKey = null
+            navLinkLive = false
+            AmapLinkNav.stop()
+            record("高德 Link 导航${if (guide.state == 2) "已到达" else "结束"}，实况胶囊撤掉")
+            refreshLiveReserve()
+            return
+        }
+        if (!IslandPrefs.navIslandEnabled(this)) return
+        val key = currentNavKey ?: "com.autonavi.minimap|link"
+        currentNavKey = key
+        navLinkLive = true
+        LiveNavCapsule.sync(this, guide)
+        refreshLiveReserve()
+    }
+
+    private fun handleDownload(sbn: StatusBarNotification, n: Notification): Boolean {
+        if (!IslandPrefs.downloadIslandEnabled(this)) return false
+        val pkg = sbn.packageName ?: return false
+        val key = "$pkg|${sbn.key}"
+        val pct = DownloadNotify.pctOf(n)
+        val complete = DownloadNotify.isComplete(n)
+        val signal = DownloadNotify.hasSignal(pkg, n.channelId, n)
+        val installOnly = DownloadNotify.isInstallSignal(pkg, n)
+        // 双条件：有进度（或已完成） + 有下载信号；商店「正在安装」允许没有百分比
+        if (!signal) {
+            if (pct >= 0 || complete) record("$pkg 有进度但不是下载信号（pct=$pct 完成=$complete），忽略")
+            return false
+        }
+        if (pct < 0 && !complete && !installOnly) {
+            record("$pkg 像下载但读不到进度（pct=-1），先忽略；真机日志可补解析")
+            return false
+        }
+        if (key in dismissedDownloads) return true
+        if (key in completedDownloads) return true
+        if (key != downloadKey) {
+            stopDownloadTick()
+            downloadKey = key
+            downloadPkg = pkg
+            downloadPct = -1
+            downloadBytes = -1L
+            downloadSpeed = -1L
+            downloadGoneTicks = 0
+            downloadLineSig = ""
+            record("$pkg 下载行开始：pct=$pct 完成=$complete")
+            startDownloadTick()
+        }
+        pushDownloadRow(sbn, if (complete) 100 else pct, complete)
+        return true
+    }
+
+    /** 把当前进度刷到那一行；行没建过就是首弹，已有就原地更新 */
+    private fun pushDownloadRow(sbn: StatusBarNotification, pct: Int, complete: Boolean) {
+        val n = sbn.notification ?: return
+        val key = downloadKey ?: return
+        val pkg = sbn.packageName ?: downloadPkg
+        val island = mediaIsland ?: BigCapsulePanelHost.obtain(this).also { mediaIsland = it }
+        val onOpen = {
+            runCatching { IslandLaunch.open(this, n.contentIntent, pkg, false) }
+            Unit
+        }
+        if (complete) {
+            // 完成之后不再是一条「下载行」：转成普通消息进大胶囊的消息行，并收纳进应用小胶囊
+            val doneText = if (DownloadNotify.title(n).contains("安装")) "安装完成" else "下载完成"
+            island.hideDownload("完成转消息")
+            stopDownloadTick()
+            downloadKey = null
+            dismissedDownloads.remove(key)
+            if (completedDownloads.size > 32) completedDownloads.clear()
+            completedDownloads.add(key)
+            dispatchDownloadDone(sbn, n, pkg, doneText)
+            return
+        }
+        val bytes = DownloadNotify.bytesOf(n)
+        val b = bytes?.getOrNull(0) ?: -1L
+        var sp = DownloadNotify.speedOf(n)
+        if (sp < 0 && b >= 0 && downloadBytes >= 0 && b >= downloadBytes) {
+            sp = (b - downloadBytes) * 1000 / 500
+        }
+        downloadBytes = b
+        downloadSpeed = sp
+        val total = bytes?.getOrNull(1) ?: -1L
+        val eta = DownloadNotify.etaSec(n)
+        val lines = DownloadNotify.normalize(
+            DownloadNotify.title(n), DownloadNotify.text(n), pct, b, total, sp, eta,
+            DownloadNotify.isPaused(n)
+        )
+        val sig = lines.first + "|" + lines.second + "|" + pct
+        if (sig == downloadLineSig && island.isDownloadShowing()) return
+        downloadLineSig = sig
+        val shown = island.showDownload(
+            key = key, pkg = pkg, line1 = lines.first, line2 = lines.second, pct = pct,
+            onOpen = onOpen,
+            onCancel = { dismissedDownloads.add(key); stopDownloadTick(); downloadKey = null }
+        )
+        if (!shown) record("$pkg 下载行没显示出来（大胶囊窗口没建出来）")
+    }
+
+    /**
+     * 下载完成 → 当成一条新消息投递：走和普通通知同一条通道，
+     * 大胶囊出现一条消息行，同时进 IslandInbox（应用小胶囊的收纳队列）。
+     */
+    private fun dispatchDownloadDone(
+        sbn: StatusBarNotification,
+        n: Notification,
+        pkg: String,
+        doneText: String
+    ) {
+        val snapshot = IslandPrefs.load(this)
+        val name = DownloadNotify.title(n).trim()
+        val text = name.ifBlank { DownloadNotify.text(n).trim() }.ifBlank { "文件已保存" }
+        val intent = Intent(this, IslandOverlayService::class.java).apply {
+            action = IslandOverlayService.ACTION_SHOW_ISLAND
+            putExtra(IslandOverlayService.EXTRA_USER, runCatching { sbn.userId }.getOrDefault(0))
+            putExtra(IslandOverlayService.EXTRA_NAV, false)
+            putExtra(IslandOverlayService.EXTRA_PUSH, false)
+            putExtra(IslandOverlayService.EXTRA_NOTIF_KEY, sbn.key.orEmpty())
+            putExtra(IslandOverlayService.EXTRA_TITLE, doneText)
+            putExtra(IslandOverlayService.EXTRA_TEXT, text.take(120))
+            putExtra(IslandOverlayService.EXTRA_PKG, pkg)
+            putExtra(IslandOverlayService.EXTRA_PENDING_INTENT, n.contentIntent)
+            putExtra(IslandOverlayService.EXTRA_Y_DP, snapshot.yDp)
+            putExtra(IslandOverlayService.EXTRA_X_DP, snapshot.xDp)
+            putExtra(IslandOverlayService.EXTRA_WIDTH_PERCENT, snapshot.widthPercent)
+            putExtra(IslandOverlayService.EXTRA_DOCK_DP, snapshot.dockDp)
+            putExtra(IslandOverlayService.EXTRA_DOCK_X_DP, snapshot.dockXDp)
+            putExtra(IslandOverlayService.EXTRA_DOCK_Y_DP, snapshot.dockYDp)
+        }
+        runCatching { startService(intent) }
+            .onFailure { record("$pkg 下载完成消息投递失败：${it.message}") }
+        record("$pkg 下载完成 → 转新消息大胶囊并收纳：「$doneText」/「${text.take(16)}」")
+    }
+
+    private fun startDownloadTick() {
+        stopDownloadTick()
+        val r = object : Runnable {
+            override fun run() {
+                runCatching { refreshDownload() }
+                    .onFailure { Log.d(TAG, "download tick failed: ${it.message}") }
+                if (downloadKey != null && downloadTick === this) {
+                    downloadHandler.postDelayed(this, 500L)
+                }
+            }
+        }
+        downloadTick = r
+        downloadHandler.postDelayed(r, 500L)
+    }
+
+    private fun stopDownloadTick() {
+        downloadTick?.let { downloadHandler.removeCallbacks(it) }
+        downloadTick = null
+    }
+
+    /** 500ms 一次重读活跃通知：进度只增不回、读不到要连续两轮才判「没了」 */
+    private fun refreshDownload() {
+        val key = downloadKey ?: return
+        val sbn = runCatching { activeNotifications }.getOrNull()
+            ?.firstOrNull { "${it.packageName}|${it.key}" == key }
+        val n = sbn?.notification
+        if (sbn == null || n == null) {
+            if (++downloadGoneTicks >= 2) {
+                mediaIsland?.hideDownload("通知消失")
+                dismissedDownloads.remove(key)
+                downloadKey = null
+                stopDownloadTick()
+            }
+            return
+        }
+        downloadGoneTicks = 0
+        val pct = DownloadNotify.pctOf(n)
+        val complete = DownloadNotify.isComplete(n)
+        if (complete || pct >= 100) {
+            pushDownloadRow(sbn, 100, true)
+            stopDownloadTick()
+            return
+        }
+        if (pct < 0) {
+            // 进度暂时读不到（通知刷新慢、布局没拆开）：下载完成前不删行，
+            // 继续挂着等下一轮 tick，不在这里自动收起
+            return
+        }
+        // 不再只比百分比：字节 / 速度 / 剩余时间也可能变（flymebobo v241 同一个坑）
+        downloadPct = pct
+        pushDownloadRow(sbn, pct, false)
+    }
+
+    private fun isProgressNotification(notification: Notification): Boolean {
+        val extras = notification.extras ?: return false
+        val category = runCatching { notification.category }.getOrNull()
+        if (category == Notification.CATEGORY_PROGRESS || category == "progress") return true
+        val max = extras.getInt(Notification.EXTRA_PROGRESS_MAX, -1)
+        val progress = extras.getInt(Notification.EXTRA_PROGRESS, -1)
+        val indeterminate = extras.getBoolean(Notification.EXTRA_PROGRESS_INDETERMINATE, false)
+        if (indeterminate && progress < 0) return true
+        if (max > 0 && progress >= 0 && progress < max) return true
+        // 有的商店/管家把进度画在自定义布局里，extras 什么都没有，
+        // 只能看文案：既要出现「下载/安装/传输…」，又要带百分比或 MB/s 速率
+        val body = buildString {
+            append(extras.getCharSequence(Notification.EXTRA_TITLE)?.toString().orEmpty())
+            append(' ')
+            append(extras.getCharSequence(Notification.EXTRA_TEXT)?.toString().orEmpty())
+            append(' ')
+            append(extras.getCharSequence(Notification.EXTRA_BIG_TEXT)?.toString().orEmpty())
+        }
+        val flowWord = FLOW_WORDS.any { body.contains(it) }
+        return flowWord && (PERCENT.containsMatchIn(body) || RATE.containsMatchIn(body))
+    }
+
+    private val FLOW_WORDS = listOf("下载", "安装", "更新中", "传输", "备份", "复制中", "同步中")
+    private val PERCENT = Regex("(?<!\\d)\\d{1,3}%")
+    private val RATE = Regex("\\d+(\\.\\d+)?\\s*(B|KB|MB|GB)/s", RegexOption.IGNORE_CASE)
+}

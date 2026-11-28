@@ -1,0 +1,905 @@
+package com.example.dynamicislandxposed
+
+import android.app.Notification
+import android.app.PendingIntent
+import android.content.BroadcastReceiver
+import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
+import android.graphics.Canvas
+import android.os.Build
+import android.os.Handler
+import android.os.Looper
+import android.os.SystemClock
+import android.service.notification.StatusBarNotification
+import android.view.View
+import android.view.ViewGroup
+import java.util.WeakHashMap
+import java.lang.reflect.Modifier
+import java.util.concurrent.CopyOnWriteArraySet
+
+/**
+ * 系统通知 -> 灵动岛。
+ *
+ * 主路径 hook SystemUI（作用域 com.android.systemui）：
+ *   1. 框架类 NotificationListenerService$NotificationListenerWrapper#onNotificationPosted
+ *      —— 与 ROM 定制的通知 UI 无关，Flyme / AOSP / MIUI 都走这里；
+ *   2. SystemUI 自研 NotificationListener 作为兜底（含魅族命名）；
+ *   3. 作用域含 android 时额外 hook NotificationManagerService 作为补充来源。
+ *
+ * 灵动岛窗口也创建在 SystemUI 进程里（见 [IslandView]）：只有系统窗口类型
+ * 才能压住状态栏，普通应用的 TYPE_APPLICATION_OVERLAY 按设计位于状态栏之下。
+ */
+class DynamicIslandHook {
+
+    companion object {
+        private const val TAG = "DynamicIsland"
+
+        /** 已经装过点击的时钟 View，避免每次刷新都重复 set */
+        private val clockHooked = WeakHashMap<View, Boolean>()
+
+        private const val PKG_SYSTEMUI = "com.android.systemui"
+
+        /** SystemUI 内的通知入口类（框架 wrapper 最前，其后为 ROM 自研监听器） */
+        private val SYSTEMUI_LISTENER_CLASSES = arrayOf(
+            "android.service.notification.NotificationListenerService\$NotificationListenerWrapper",
+            "com.android.systemui.statusbar.NotificationListener",
+            "com.android.systemui.statusbar.notification.NotificationListener",
+            "com.android.systemui.statusbar.phone.NotificationListener",
+            "com.meizu.systemui.statusbar.NotificationListener",
+            "com.meizu.systemui.notification.NotificationListener"
+        )
+
+        /** system_server 侧候选类（附加来源） */
+        private val SERVER_CLASSES = arrayOf(
+            "com.android.server.notification.NotificationManagerService",
+            "com.android.server.notification.FlymeNotificationManagerService",
+            "com.meizu.server.notification.NotificationManagerService",
+            "com.meizu.notification.NotificationManagerService"
+        )
+
+        private val SERVER_KEYWORDS = arrayOf("enqueue", "post", "notify", "publish", "show", "dispatch")
+
+        private const val MAX_HOOK_PER_CLASS = 8
+    }
+
+    private val allowedPackages = CopyOnWriteArraySet(setOf("com.tencent.mm"))
+
+    /** 黑名单：这些应用的通知一律不接管 */
+    private val blockedPackages = CopyOnWriteArraySet<String>()
+
+    private val hookedSignatures = CopyOnWriteArraySet<String>()
+
+    private val handler = Handler(Looper.getMainLooper())
+
+    @Volatile
+    private var isReceiverRegistered = false
+
+    /** 是否接管常驻通知（前台服务 / ongoing / no-clear） */
+    @Volatile
+    private var handleOngoing = false
+
+    /** 位置与尺寸配置，由 App 广播下发 */
+    @Volatile
+    private var config = IslandPrefs.Snapshot(
+        IslandPrefs.DEFAULT_Y_DP, IslandPrefs.DEFAULT_X_DP, IslandPrefs.DEFAULT_WIDTH_PERCENT
+    )
+
+    /** SystemUI 的 Application，hook 早期可能还没创建，靠 Application#onCreate 补 */
+    @Volatile
+    private var appContext: Context? = null
+
+    /** 是否把灵动岛画在 SystemUI 进程里（系统窗口类型，能压住状态栏） */
+    @Volatile
+    private var hostMode = false
+
+    /** 是否跳过 SystemUI 画的挖孔黑边 */
+    @Volatile
+    private var hideCutout = true
+
+    /** 已装上的 SystemUI 通知监听方法数（0 说明一个候选类都没命中） */
+    @Volatile
+    private var hookedListenerCount = 0
+
+    /** 状态栏容器类命中数（0 说明只能自己建窗口） */
+    @Volatile
+    private var statusBarCandidateCount = 0
+
+    /** 挖孔 hook 是否已装上 */
+    @Volatile
+    private var cutoutHooked = false
+
+    private var lastKey: String? = null
+    private var lastKeyAt = 0L
+
+    /** 同一条通知反复刷同样的正文时不再重复弹 */
+    private val recentByNotificationKey = HashMap<String, String>()
+
+    /** 由现代 API 的 onPackageLoaded 调进来：pkg + 该进程的 ClassLoader */
+    fun onPackageLoaded(packageName: String, cl: ClassLoader) {
+        Hooks.log("onPackageLoaded $packageName")
+        when (packageName) {
+            // SystemUI 有子进程（实测 com.android.systemui:screenshot 也会被注入）。
+            // 子进程里注入的结果只会污染诊断（窗口=0、共建N 来回跳），不参与画岛，所以直接跳过。
+            PKG_SYSTEMUI -> if (isSystemUiMainProcess()) hookSystemUi(cl)
+            else Hooks.log("skip systemui subprocess")
+            "android" -> hookSystemServer(cl)
+        }
+    }
+
+    /** 当前进程是不是 SystemUI 主进程（`/proc/self/cmdline` 里没有 `:`） */
+    private fun isSystemUiMainProcess(): Boolean {
+        val name = runCatching {
+            java.io.File("/proc/self/cmdline").readText().trim('\u0000', '\n', ' ')
+        }.getOrNull().orEmpty()
+        return name.isBlank() || !name.contains(':')
+    }
+
+    // ---------------------------------------------------------------- SystemUI 主路径
+
+    private fun hookSystemUi(cl: ClassLoader) {
+        var total = 0
+        for (name in SYSTEMUI_LISTENER_CLASSES) {
+            val clazz = Hooks.findClass(name, cl) ?: continue
+            log("systemui: found $name")
+            total += hookPostedMethods(clazz)
+        }
+        hookedListenerCount = total
+        log("systemui hooks: $total")
+
+        hookCutout(cl)
+        hookStatusBarInject(cl)
+        hookClockTap(cl)
+
+        installHostBootstrap(cl)
+    }
+
+    /**
+     * SystemUI 宿主的保底启动，照 `1enmon/flymebobo-next` 的 `hookAppOnCreate` 思路：
+     * 只依赖 `android.app.Application#onCreate` 这种一定存在、一定触发的方法来拿 Context，
+     * 不再把「能不能接管」绑死在厂商的状态栏/通知监听类名上。
+     *
+     * 我们之前的失败就在这里：Context 只有在 `Hooks.currentApplication()`
+     * 或状态栏容器 hook 命中时才拿得到，Flyme 12 上类名对不上时整套宿主都不注册，
+     * App 侧探测自然一直「SystemUI 没有应答」。
+     */
+    private fun installHostBootstrap(cl: ClassLoader) {
+        tryBindHost(resolveContext(null), "direct")
+        // SystemUI 已经在跑（模块后启用）时 onCreate 不会再来一次，直接从 ActivityThread 取
+        runCatching {
+            val at = Hooks.findClass("android.app.ActivityThread", cl)
+            val m = at?.getMethod("currentApplication")
+            val app = m?.invoke(null) as? Context
+            if (app != null) tryBindHost(app, "currentApplication")
+        }.onFailure { log("currentApplication failed: ${it.message}") }
+
+        // 新进程/重启 SystemUI 的正常路径：Application.onCreate 之后一定拿得到 Context
+        hookApplicationCreate(cl)
+
+        // 再补一段时间重试：有的 ROM 里 Application 创建晚于本模块加载
+        val retries = intArrayOf(1, 1, 2, 3, 5)
+        var delay = 0L
+        for (step in retries) {
+            delay += step * 500L
+            handler.postDelayed({
+                if (!isReceiverRegistered) {
+                    tryBindHost(
+                        appContext ?: resolveContext(null) ?: currentApp(),
+                        "retry@${delay}ms"
+                    )
+                }
+            }, delay)
+        }
+    }
+
+    @Suppress("DEPRECATION")
+    private fun currentApp(): Context? = runCatching {
+        Hooks.currentApplication()
+    }.getOrNull()
+
+    private fun tryBindHost(ctx: Context?, from: String) {
+        if (ctx == null) return
+        if (isReceiverRegistered && appContext != null) return
+        appContext = ctx.applicationContext ?: ctx
+        ensureReceiverRegistered(appContext!!)
+        // 宿主窗口对象先建好：真的没命中状态栏类时，消息会走这个自建系统窗口
+        runCatching { IslandSystemUiHost.ensure(appContext!!) }
+        log("host bootstrap from $from, receiver=$isReceiverRegistered")
+    }
+
+    /** SystemUI 的 Application 创建后再拿 Context（早期 AndroidAppHelper 可能是 null） */
+    private fun hookApplicationCreate(cl: ClassLoader) {
+        runCatching {
+            val appClass = Hooks.findClass("android.app.Application", cl) ?: return
+            Hooks.hookAll(appClass, "onCreate") { param ->
+                val context = param.thisObject as? Context ?: return@hookAll
+                tryBindHost(context, "Application.onCreate")
+                log("application onCreate captured, context ready")
+            }
+        }.onFailure { log("hook Application#onCreate failed: ${it.message}") }
+    }
+
+    private fun hookPostedMethods(clazz: Class<*>): Int {
+        var count = 0
+        val methods = runCatching { clazz.declaredMethods }.getOrElse {
+            log("systemui: read methods failed on ${clazz.name}: ${it.message}")
+            return 0
+        }
+
+        for (method in methods) {
+            if (count >= MAX_HOOK_PER_CLASS) break
+            if (Modifier.isAbstract(method.modifiers) || Modifier.isNative(method.modifiers)) continue
+            val hasSbn = method.parameterTypes.any { it == StatusBarNotification::class.java }
+            if (!hasSbn) continue
+            val name = method.name
+            if (!name.contains("Posted", true) && !name.contains("notify", true) &&
+                !name.contains("enqueue", true)
+            ) continue
+
+            val signature = clazz.name + "#" + name +
+                method.parameterTypes.joinToString(",") { it.name }
+            if (!hookedSignatures.add(signature)) continue
+
+            runCatching {
+                Hooks.hookMethod(method) { param -> onStatusBarNotification(param) }
+                log("systemui hooked $signature")
+                count++
+            }.onFailure { log("systemui hook failed $signature -> ${it.message}") }
+        }
+        return count
+    }
+
+    private fun onStatusBarNotification(param: HookParam) {
+        runCatching {
+            val sbn = param.args?.filterIsInstance<StatusBarNotification>()?.firstOrNull() ?: return
+            handleNotification(sbn.packageName, sbn.notification, sbn)
+        }.onFailure { log("systemui handle failed: ${it.message}") }
+    }
+
+    /**
+     * 点状态栏时间 → 弹出我们的控制面板。
+     *
+     * 这是从 ClassicPanel 学到的思路：它 hook Flyme 的 StatusBarHeaderView / QSStatusBarController
+     * 拿控制中心的视图；我们不去改厂商面板，只接状态栏时钟的点击，弹自己的面板，
+     * 这样 ROM 换版本也不会把面板结构搞坏。
+     */
+    private fun hookClockTap(cl: ClassLoader) {
+        val clockNames = arrayOf(
+            "com.android.systemui.statusbar.policy.Clock",
+            "com.flyme.systemui.statusbar.policy.Clock",
+            "com.flyme.systemui.statusbar.policy.FlymeClock",
+            "com.flyme.systemui.statusbar.phone.Clock",
+            "com.flyme.systemui.statusbar.phone.FlymeClock"
+        )
+        val after: (HookParam) -> Unit = { param ->
+            val view = param.thisObject as? View
+            if (view != null) installClockClick(view)
+        }
+        for (name in clockNames) {
+            val clazz = Hooks.findClass(name, cl) ?: continue
+            runCatching {
+                Hooks.hookAll(clazz, "onAttachedToWindow", after)
+                Hooks.hookAll(clazz, "updateClock", after)
+                Hooks.hookAll(clazz, "refreshClock", after)
+                log("clock tap hooked: $name")
+            }.onFailure { log("clock tap hook failed $name: ${it.message}") }
+        }
+    }
+
+    private fun installClockClick(view: View) {
+        val ctx = view.context ?: return
+        if (clockHooked[view] == true) return
+        clockHooked[view] = true
+        view.isClickable = true
+        view.setOnClickListener {
+            log("clock tapped, open control panel")
+            IslandBridge.openPanel(ctx)
+        }
+    }
+
+    /**
+     * 把灵动岛直接挂进状态栏 View 树（参考 rikumi/flyme-mod）：
+     * 状态栏 inflate / attach 之后拿到 `PhoneStatusBarView` 这个 ViewGroup，
+     * 直接 addView，内容就成了状态栏窗口的一部分。
+     */
+    private fun hookStatusBarInject(cl: ClassLoader) {
+        // 优先挂到整屏的状态栏窗口容器：这样花朵的点击热区能覆盖到状态栏下面一圈
+        val candidates = arrayOf(
+            // 注意：不要把 NotificationShadeWindowView 放进来。它是下拉面板的整屏容器，
+            // 注入进去的胶囊只有拉开控制中心才可见（v1.14.30 的「花跑到面板里」就是这么来的）
+            "com.android.systemui.statusbar.phone.StatusBarWindowView",
+            "com.flyme.systemui.statusbar.phone.FlymeStatusBarWindowView",
+            "com.android.systemui.statusbar.phone.PhoneStatusBarView",
+            "com.android.systemui.statusbar.phone.CentralSurfacesPhoneStatusBarView",
+            "com.flyme.systemui.statusbar.phone.FlymePhoneStatusBarView",
+            "com.flyme.systemui.statusbar.FlymePhoneStatusBarView"
+        )
+        for (name in candidates) {
+            val clazz = Hooks.findClass(name, cl) ?: continue
+            statusBarCandidateCount++
+            runCatching {
+                val callback: (HookParam) -> Unit = { param ->
+                    val view = param.thisObject as? ViewGroup
+                    val ctx = view?.context
+                    if (view != null && ctx != null && !StatusBarIsland.isAttachedTo(view)) {
+                        if (StatusBarIsland.attach(view)) {
+                            IslandSystemUiHost.bindStatusBarIsland(ctx)
+                        }
+                    }
+                }
+                Hooks.hookAll(clazz, "onFinishInflate", callback)
+                Hooks.hookAll(clazz, "onAttachedToWindow", callback)
+                log("statusbar inject hooked: $name")
+            }.onFailure { log("statusbar inject hook failed $name: ${it.message}") }
+        }
+    }
+
+    /**
+     * 跳过 SystemUI 的挖孔黑边填充，让画在挖孔位置的花朵能露出来。
+     * 只拦 DisplayCutoutBaseView#drawCutouts，不动 onDraw，避免圆角与 HWC 图层一起被抹掉。
+     */
+    private fun hookCutout(cl: ClassLoader) {
+        if (cutoutHooked) return
+        runCatching {
+            val clazz = Hooks.findClass(
+                "com.android.systemui.DisplayCutoutBaseView", cl
+            ) ?: run {
+                log("cutout: DisplayCutoutBaseView not found")
+                return
+            }
+            val method = Hooks.findMethodExact(clazz, "drawCutouts", Canvas::class.java)
+            if (method != null) {
+                Hooks.hookMethodBefore(method) { param ->
+                    if (hideCutout) {
+                        param.result = null
+                        param.resultSet = true
+                    }
+                }
+            }
+            cutoutHooked = true
+            log("cutout: drawCutouts hooked")
+        }.onFailure { log("cutout hook failed: ${it.message}") }
+    }
+
+    /** App 请求在 SystemUI 进程里渲染，并回执一条 ACK */
+    private fun dispatchToHost(ctx: Context, intent: Intent) {
+        if (!hostMode) return
+        runCatching {
+            val snapshot = readSnapshot(intent, config)
+            config = snapshot
+            val pending = readPendingIntent(intent)
+            IslandSystemUiHost.show(
+                ctx = ctx,
+                title = intent.getStringExtra(IslandBridge.EXTRA_TITLE).orEmpty(),
+                text = intent.getStringExtra(IslandBridge.EXTRA_TEXT).orEmpty(),
+                pkg = intent.getStringExtra(IslandBridge.EXTRA_PKG).orEmpty(),
+                pendingIntent = pending,
+                preview = intent.getBooleanExtra(IslandBridge.EXTRA_PREVIEW, false),
+                snapshot = snapshot
+            )
+            IslandSystemUiHost.ackNow(ctx)
+            log("host: island shown in systemui")
+        }.onFailure { log("host show failed: ${it.message}") }
+    }
+
+    private fun readSnapshot(intent: Intent, base: IslandPrefs.Snapshot): IslandPrefs.Snapshot =
+        IslandPrefs.Snapshot(
+            yDp = intent.getIntExtra(IslandBridge.EXTRA_Y_DP, base.yDp),
+            xDp = intent.getIntExtra(IslandBridge.EXTRA_X_DP, base.xDp),
+            widthPercent = intent.getIntExtra(IslandBridge.EXTRA_WIDTH_PERCENT, base.widthPercent),
+            dockDp = intent.getIntExtra(IslandBridge.EXTRA_DOCK_DP, base.dockDp),
+            dockXDp = intent.getIntExtra(IslandBridge.EXTRA_DOCK_X_DP, base.dockXDp),
+            dockYDp = intent.getIntExtra(IslandBridge.EXTRA_DOCK_Y_DP, base.dockYDp),
+            flowerInCutout = intent.getBooleanExtra(
+                IslandBridge.EXTRA_FLOWER_CUTOUT, base.flowerInCutout
+            ),
+            animationsEnabled = intent.getBooleanExtra(
+                IslandBridge.EXTRA_ANIMATIONS_ENABLED, base.animationsEnabled
+            )
+        )
+
+    private fun readPendingIntent(intent: Intent): PendingIntent? =
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            intent.getParcelableExtra(IslandBridge.EXTRA_PENDING_INTENT, PendingIntent::class.java)
+        } else {
+            @Suppress("DEPRECATION")
+            intent.getParcelableExtra(IslandBridge.EXTRA_PENDING_INTENT)
+        }
+
+    // ---------------------------------------------------------------- system_server 附加路径
+
+    private fun hookSystemServer(cl: ClassLoader) {
+        hookSystemReady(cl)
+
+        var total = 0
+        for (name in SERVER_CLASSES) {
+            val clazz = Hooks.findClass(name, cl) ?: continue
+            log("server: found $name")
+            total += hookServerClass(clazz)
+        }
+        log("server hooks: $total")
+    }
+
+    private fun hookSystemReady(cl: ClassLoader) {
+        runCatching {
+            val amsClass = Hooks.findClass(
+                "com.android.server.am.ActivityManagerService",
+                cl
+            ) ?: return
+            Hooks.hookAll(amsClass, "systemReady") { param ->
+                resolveContext(param.thisObject)?.let { ensureReceiverRegistered(it) }
+            }
+        }.onFailure { log("hook systemReady failed: ${it.message}") }
+    }
+
+    private fun hookServerClass(clazz: Class<*>): Int {
+        var count = 0
+        val methods = runCatching { clazz.declaredMethods }.getOrElse { return 0 }
+        for (method in methods) {
+            if (count >= MAX_HOOK_PER_CLASS) break
+            if (Modifier.isAbstract(method.modifiers) || Modifier.isNative(method.modifiers)) continue
+            if (!SERVER_KEYWORDS.any { method.name.contains(it, true) }) continue
+            val hasNotification = method.parameterTypes.any {
+                it == Notification::class.java ||
+                    it == StatusBarNotification::class.java ||
+                    it.name.endsWith("NotificationRecord")
+            }
+            if (!hasNotification) continue
+
+            val signature = clazz.name + "#" + method.name +
+                method.parameterTypes.joinToString(",") { it.name }
+            if (!hookedSignatures.add(signature)) continue
+
+            runCatching {
+                Hooks.hookMethod(method) { param -> onServerNotification(param) }
+                log("server hooked $signature")
+                count++
+            }.onFailure { log("server hook failed $signature -> ${it.message}") }
+        }
+        return count
+    }
+
+    private fun onServerNotification(param: HookParam) {
+        runCatching {
+            val pkg = resolvePackage(param.args) ?: return
+            val notification = resolveNotification(param.args) ?: return
+            handleNotification(pkg, notification, null)
+        }.onFailure { log("server handle failed: ${it.message}") }
+    }
+
+    // ---------------------------------------------------------------- 通知处理
+
+    private fun handleNotification(pkg: String, notification: Notification, sbn: StatusBarNotification?) {
+        if (pkg.isEmpty()) return
+        if (pkg == BuildConfig.APPLICATION_ID || pkg == "android" || pkg == PKG_SYSTEMUI) return
+        if (pkg in blockedPackages) return
+        if (pkg !in allowedPackages) return
+
+        if (sbn != null && sbn.isGroup &&
+            notification.extras?.getCharSequence(Notification.EXTRA_TEXT) == null
+        ) return
+
+        // 常驻通知默认不接管：长期占着状态栏，盖上胶囊会像通知被取消了
+        if (!handleOngoing && isPersistent(notification)) return
+
+        // 下载/安装进度通知每秒刷新，不能当消息胶囊处理（会一直弹、点掉又回来）
+        if (isProgressNotification(notification)) return
+
+        // 媒体播放通知交给 App 内的音乐灵动岛处理（那边能拿到控制键和歌词）
+        if (MediaIslandView.isMedia(notification)) return
+
+        val extras = notification.extras ?: return
+        val title = extras.getCharSequence(Notification.EXTRA_TITLE)?.toString().orEmpty()
+        val text = extras.getCharSequence(Notification.EXTRA_TEXT)?.toString().orEmpty()
+        if (title.isBlank() && text.isBlank()) return
+
+        val key = "$pkg|$title|$text"
+        val now = SystemClock.elapsedRealtime()
+        if (key == lastKey && now - lastKeyAt < 1200L) return
+        lastKey = key
+        lastKeyAt = now
+
+        val notificationKey = sbn?.key.orEmpty()
+        val bodyKey = "\u0001$title\u0001$text"
+        if (notificationKey.isNotEmpty() && recentByNotificationKey[notificationKey] == bodyKey) return
+        if (notificationKey.isNotEmpty()) {
+            if (recentByNotificationKey.size > 60) recentByNotificationKey.clear()
+            recentByNotificationKey[notificationKey] = bodyKey
+        }
+
+        val context = resolveContext(null) ?: appContext ?: return
+        ensureReceiverRegistered(context)
+        showOnMain(context, title, text, pkg, notification.contentIntent, preview = false)
+    }
+
+    private fun isPersistent(notification: Notification): Boolean {
+        val flags = notification.flags
+        if (flags and Notification.FLAG_ONGOING_EVENT != 0) return true
+        if (flags and Notification.FLAG_NO_CLEAR != 0) return true
+        val extras = notification.extras
+        return extras != null && extras.getBoolean("android.foregroundService", false)
+    }
+
+    /** 进度类通知（下载/安装/传输）：进度没跑完就完全不接管 */
+    private fun isProgressNotification(notification: Notification): Boolean {
+        val extras = notification.extras ?: return false
+        val category = runCatching { notification.category }.getOrNull()
+        if (category == Notification.CATEGORY_PROGRESS || category == "progress") return true
+        val max = extras.getInt(Notification.EXTRA_PROGRESS_MAX, -1)
+        val progress = extras.getInt(Notification.EXTRA_PROGRESS, -1)
+        val indeterminate = extras.getBoolean(Notification.EXTRA_PROGRESS_INDETERMINATE, false)
+        if (indeterminate && progress < 0) return true
+        if (max > 0 && progress >= 0 && progress < max) return true
+        val body = buildString {
+            append(extras.getCharSequence(Notification.EXTRA_TITLE)?.toString().orEmpty())
+            append(' ')
+            append(extras.getCharSequence(Notification.EXTRA_TEXT)?.toString().orEmpty())
+            append(' ')
+            append(extras.getCharSequence(Notification.EXTRA_BIG_TEXT)?.toString().orEmpty())
+        }
+        val flowWord = listOf("下载", "安装", "更新中", "传输", "备份", "复制中", "同步中")
+            .any { body.contains(it) }
+        return flowWord &&
+            (Regex("(?<!\\d)\\d{1,3}%").containsMatchIn(body) ||
+                Regex("\\d+(\\.\\d+)?\\s*(B|KB|MB|GB)/s", RegexOption.IGNORE_CASE).containsMatchIn(body))
+    }
+
+    // ---------------------------------------------------------------- 渲染
+
+    /**
+     * 回到 v1.4 的渲染路径：hook 只负责转发，画面由 App 进程的
+     * [IslandOverlayService] 用 TYPE_APPLICATION_OVERLAY 绘制。
+     * 这条路径牺牲了「压住状态栏」，但最稳。
+     */
+    private fun showOnMain(
+        context: Context,
+        title: String,
+        text: String,
+        pkg: String,
+        pendingIntent: PendingIntent?,
+        preview: Boolean
+    ) {
+        handler.post { startFallback(context, title, text, pkg, pendingIntent, preview) }
+    }
+
+    /** 把通知转发给 App 进程的悬浮窗服务 */
+    private fun startFallback(
+        context: Context,
+        title: String,
+        text: String,
+        pkg: String,
+        pendingIntent: PendingIntent?,
+        preview: Boolean
+    ) {
+        val intent = Intent().apply {
+            setClassName(BuildConfig.APPLICATION_ID, IslandOverlayService::class.java.name)
+            action = IslandOverlayService.ACTION_SHOW_ISLAND
+            putExtra(IslandOverlayService.EXTRA_TITLE, title)
+            putExtra(IslandOverlayService.EXTRA_TEXT, text)
+            putExtra(IslandOverlayService.EXTRA_PKG, pkg)
+            putExtra(IslandOverlayService.EXTRA_PENDING_INTENT, pendingIntent)
+            putExtra(IslandOverlayService.EXTRA_PREVIEW, preview)
+            putExtra(IslandOverlayService.EXTRA_Y_DP, config.yDp)
+            putExtra(IslandOverlayService.EXTRA_X_DP, config.xDp)
+            putExtra(IslandOverlayService.EXTRA_WIDTH_PERCENT, config.widthPercent)
+            putExtra(IslandOverlayService.EXTRA_FROM_HOOK, true)
+        }
+        runCatching { context.startService(intent) }.onSuccess { return }
+        runCatching {
+            val flags = PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+            PendingIntent.getService(context, 1001, intent, flags).send()
+        }.onFailure { log("fallback dispatch failed: ${it.message}") }
+    }
+
+    // ---------------------------------------------------------------- 参数解析
+
+    private fun resolvePackage(args: Array<Any?>?): String? {
+        val strings = args?.filterIsInstance<String>() ?: return null
+        strings.firstOrNull { it in allowedPackages }?.let { return it }
+        return strings.firstOrNull { looksLikePackage(it) }
+    }
+
+    private fun looksLikePackage(value: String): Boolean {
+        if (value.length !in 3..120) return false
+        if (value.any { it.isWhitespace() }) return false
+        return value.count { it == '.' } >= 2
+    }
+
+    private fun resolveNotification(args: Array<Any?>?): Notification? {
+        args ?: return null
+        for (arg in args) {
+            when (arg) {
+                is Notification -> return arg
+                is StatusBarNotification -> return arg.notification
+                null -> Unit
+                else -> {
+                    runCatching {
+                        (Hooks.getObjectField(arg, "sbn") as? StatusBarNotification)
+                            ?.notification?.let { return it }
+                    }
+                    runCatching {
+                        (Hooks.getObjectField(arg, "mNotification") as? Notification)
+                            ?.let { return it }
+                    }
+                }
+            }
+        }
+        return null
+    }
+
+    private fun resolveContext(host: Any?): Context? {
+        if (host is Context) return host
+        if (host != null) {
+            for (field in arrayOf("mContext", "context", "mSystemContext")) {
+                runCatching { Hooks.getObjectField(host, field) as? Context }
+                    .getOrNull()?.let { return it }
+            }
+        }
+        runCatching { Hooks.currentApplication() }.getOrNull()?.let { return it }
+        return runCatching {
+            val cls = Class.forName("android.app.ActivityThread")
+            cls.getMethod("currentApplication").invoke(null) as? Context
+        }.getOrNull()
+    }
+
+    // ---------------------------------------------------------------- 配置接收器
+
+    private fun ensureReceiverRegistered(context: Context) {
+        if (isReceiverRegistered) return
+        synchronized(this) {
+            if (isReceiverRegistered) return
+            val receiver = object : BroadcastReceiver() {
+                override fun onReceive(ctx: Context?, intent: Intent?) {
+                    val action = intent?.action ?: return
+                    when (action) {
+                        IslandBridge.ACTION_CAPSULE_TIMER -> {
+                            val event = intent.getIntExtra(IslandBridge.EXTRA_CAPSULE_EVENT, 0)
+                            val duration = intent.getLongExtra(IslandBridge.EXTRA_CAPSULE_DURATION, 3000L)
+                            val deadline = intent.getLongExtra(IslandBridge.EXTRA_CAPSULE_DEADLINE, 0L)
+                            when (event) {
+                                IslandBridge.CAPSULE_EVENT_SHOW -> CapsuleCountdown.remoteShow(duration, deadline)
+                                IslandBridge.CAPSULE_EVENT_DOWN -> CapsuleCountdown.remoteTouchDown()
+                                IslandBridge.CAPSULE_EVENT_UP -> CapsuleCountdown.remoteTouchUp(duration, deadline)
+                                IslandBridge.CAPSULE_EVENT_COLLAPSE -> CapsuleCountdown.remoteCollapse()
+                            }
+                        }
+                        IslandBridge.ACTION_UPDATE_PACKAGES -> {
+                            val list = intent.getStringArrayListExtra(IslandBridge.EXTRA_PACKAGE_LIST) ?: return
+                            handleOngoing = intent.getBooleanExtra(IslandBridge.EXTRA_HANDLE_ONGOING, false)
+                            allowedPackages.clear()
+                            allowedPackages.addAll(list.filter { it != BuildConfig.APPLICATION_ID })
+                            val blocked = intent.getStringArrayListExtra(IslandBridge.EXTRA_BLOCKED_LIST)
+                                ?.filter { it.isNotBlank() }
+                                .orEmpty()
+                            blockedPackages.clear()
+                            blockedPackages.addAll(blocked)
+                            log("updated packages: $allowedPackages blocked=$blockedPackages handleOngoing=$handleOngoing")
+                        }
+                        IslandBridge.ACTION_CONFIG -> {
+                            config = readSnapshot(intent, config)
+                            val pkgs = intent.getStringArrayExtra(IslandBridge.EXTRA_TOP_PKGS)?.toList().orEmpty()
+                            handler.post { IslandSystemUiHost.updateConfig(config, pkgs) }
+                            log("config updated: $config")
+                        }
+                        IslandBridge.ACTION_PREVIEW -> {
+                            val c = ctx ?: Hooks.currentApplication() ?: return
+                            config = readSnapshot(intent, config)
+                            showOnMain(
+                                c,
+                                intent.getStringExtra(IslandBridge.EXTRA_TITLE).orEmpty(),
+                                intent.getStringExtra(IslandBridge.EXTRA_TEXT).orEmpty(),
+                                intent.getStringExtra(IslandBridge.EXTRA_PKG).orEmpty(),
+                                null,
+                                preview = true
+                            )
+                        }
+                        IslandBridge.ACTION_HOST_MODE -> {
+                            hostMode = intent.getBooleanExtra(IslandBridge.EXTRA_HOST_ENABLED, false)
+                            hideCutout = intent.getBooleanExtra(IslandBridge.EXTRA_HIDE_CUTOUT, true)
+                            log("host mode=$hostMode hideCutout=$hideCutout")
+                            if (!hostMode) IslandSystemUiHost.destroy()
+                        }
+                        IslandBridge.ACTION_SHOW_TO_HOST -> {
+                            val c = ctx ?: appContext ?: Hooks.currentApplication()
+                            if (c != null) {
+                                handler.post { dispatchToHost(c, intent) }
+                            } else {
+                                log("host show skipped: no context")
+                            }
+                        }
+                        IslandBridge.ACTION_HOST_FLOWER -> {
+                            val c = ctx ?: appContext ?: currentApp() ?: return
+                            val badge = intent.getIntExtra(IslandBridge.EXTRA_BADGE, 0)
+                            val pkgs = intent.getStringArrayExtra(IslandBridge.EXTRA_TOP_PKGS)?.toList().orEmpty()
+                            // 广播里自带位置时先落地，宿主就不必再索要一次配置
+                            if (intent.hasExtra(IslandBridge.EXTRA_DOCK_DP)) {
+                                config = readSnapshot(intent, config)
+                            }
+                            handler.post {
+                                IslandSystemUiHost.lastIconPkgs = pkgs
+                                runCatching {
+                                    IslandSystemUiHost.updateConfig(config, pkgs)
+                                    IslandSystemUiHost.showFlowerOnly(
+                                        c, badge,
+                                        intent.getBooleanExtra(IslandBridge.EXTRA_MEDIA_DOCKED, false),
+                                        intent.getBooleanExtra(IslandBridge.EXTRA_MEDIA_LIVE, false)
+                                    )
+                                }
+                            }
+                        }
+                        IslandBridge.ACTION_MINI_JUMP -> {
+                            val c = ctx ?: appContext ?: currentApp() ?: return
+                            // sentFromUid 只在 onReceive 内有效，post 出去之前先取下来
+                            val fromUid = runCatching { sentFromUid }.getOrDefault(-1)
+                            val fromPkg = runCatching { sentFromPackage }.getOrNull()
+                            handler.post {
+                                runCatching { IslandSystemUiHost.handleMiniJump(c, intent, fromUid, fromPkg) }
+                                    .onFailure { log("mini jump failed: ${it.message}") }
+                            }
+                        }
+                        IslandBridge.ACTION_PING -> {
+                            val c = ctx ?: appContext ?: currentApp()
+                            if (c != null) {
+                                val type = IslandSystemUiHost.windowType()
+                                // 默认不扫窗口树：只在用户点「抓一帧顶部结构」时扫一次，
+                                // 把这一帧存成「抓帧顶部结构」，不再每 3 秒后台轮询。
+                                handler.post {
+                                    val forceCapture = intent?.getBooleanExtra(
+                                        IslandBridge.EXTRA_FORCE_CAPTURE, false
+                                    ) == true
+                                    if (forceCapture) {
+                                        IslandStackProbe.forceNextSnapshot()
+                                        runCatching { IslandStackProbe.scanNow() }
+                                            .onFailure { log("stack probe failed: ${it.message}") }
+                                        val best = IslandStackProbe.best()
+                                            .ifBlank { IslandStackProbe.summary() }
+                                        runCatching { IslandBridge.stackProbe(c, best, best = true) }
+                                    }
+                                    runCatching { IslandBridge.pongHost(c, type, true, hostDiag()) }
+                                    log("host ping -> pong type=$type diag=${hostDiag()}")
+                                }
+                            }
+                        }
+                        IslandBridge.ACTION_MEDIA_LAYOUT -> {
+                            val expanded = intent?.getBooleanExtra(
+                                IslandBridge.EXTRA_MEDIA_EXPANDED, false
+                            ) == true
+                            handler.post {
+                                runCatching { IslandSystemUiHost.onMediaLayout(expanded) }
+                                    .onFailure { log("media layout failed: ${it.message}") }
+                            }
+                        }
+                        IslandBridge.ACTION_REMOVE_MESSAGE -> {
+                            val pkg = intent.getStringExtra(IslandBridge.EXTRA_PKG).orEmpty()
+                            val text = intent.getStringExtra(IslandBridge.EXTRA_TEXT)
+                            handler.post { IslandSystemUiHost.removeMessage(pkg, text) }
+                        }
+                        IslandBridge.ACTION_HIDE_PREVIEW -> {
+                            handler.post {
+                                runCatching { IslandSystemUiHost.hidePreview() }
+                                    .onFailure { log("hide preview failed: ${it.message}") }
+                            }
+                        }
+                        IslandBridge.ACTION_HIDE -> {
+                            val c = ctx ?: return
+                            handler.post {
+                                runCatching {
+                                    c.startService(Intent().apply {
+                                        setClassName(
+                                            BuildConfig.APPLICATION_ID,
+                                            IslandOverlayService::class.java.name
+                                        )
+                                        this.action = IslandOverlayService.ACTION_HIDE_ISLAND
+                                    })
+                                }.onFailure { log("hide dispatch failed: ${it.message}") }
+                            }
+                        }
+                    }
+                }
+            }
+
+            val filter = IntentFilter().apply {
+                addAction(IslandBridge.ACTION_UPDATE_PACKAGES)
+                addAction(IslandBridge.ACTION_CONFIG)
+                addAction(IslandBridge.ACTION_PREVIEW)
+                addAction(IslandBridge.ACTION_HIDE)
+                addAction(IslandBridge.ACTION_HIDE_PREVIEW)
+                addAction(IslandBridge.ACTION_HOST_MODE)
+                addAction(IslandBridge.ACTION_SHOW_TO_HOST)
+                addAction(IslandBridge.ACTION_PING)
+                addAction(IslandBridge.ACTION_MINI_JUMP)
+                addAction(IslandBridge.ACTION_HOST_FLOWER)
+                addAction(IslandBridge.ACTION_REMOVE_MESSAGE)
+                addAction(IslandBridge.ACTION_CAPSULE_TIMER)
+                addAction(IslandBridge.ACTION_MEDIA_LAYOUT)
+            }
+            runCatching {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    context.registerReceiver(receiver, filter, Context.RECEIVER_EXPORTED)
+                } else {
+                    context.registerReceiver(receiver, filter)
+                }
+                isReceiverRegistered = true
+                log("bridge receiver registered")
+                runCatching { IslandBridge.pongHost(context, IslandSystemUiHost.windowType(), true) }
+            }.onFailure { log("registerReceiver failed: ${it.message}") }
+        }
+    }
+
+
+    /** 一句话宿主自检：钩子命中、状态栏类命中、接收器是否注册、当前窗口类型 */
+    private fun hostDiag(): String {
+        val bar = if (statusBarCandidateCount > 0) "状态栏类=${statusBarCandidateCount}" else "状态栏类=未命中"
+        return "监听钩子=$hookedListenerCount｜$bar｜接收器=${if (isReceiverRegistered) "已注册" else "未注册"}" +
+            "｜窗口类型=${IslandSystemUiHost.windowType()}" +
+            "｜注入就绪=${if (StatusBarIsland.isReady) "是" else "否"}" +
+            "｜注入花=${if (StatusBarIsland.flowerVisible) "在" else "无"}" +
+            (IslandWindowDiag.lastFailure.takeIf { it.isNotBlank() }?.let { "｜建窗失败=$it" } ?: "") +
+            "｜宿主=${if (appContext != null) "有Context" else "无Context"}" +
+            "｜${IslandView.windowStat()}" +
+            "｜${IslandSystemUiHost.miniDiag()}" +
+            "｜${IslandSystemUiHost.flowerDiag()}" +
+            "｜注入花px=${StatusBarIsland.sizeDiag()}" +
+            "｜触碰板=${StatusBarIsland.touchPadDiag()}" +
+            "｜挖孔板=${StatusBarIsland.cutoutPadDiag()}" +
+            "｜触摸=${StatusBarIsland.touchDiag()}" +
+            "｜自检=${java.text.SimpleDateFormat("HH:mm:ss", java.util.Locale.US).format(java.util.Date())}" +
+            "｜代码=${BuildConfig.VERSION_CODE}(${BuildConfig.VERSION_NAME})" +
+            "｜进程=${moduleProc()}" +
+            "｜模块=${moduleApkDiag()}"
+    }
+
+    /**
+     * 宿主到底从哪个文件加载了模块代码。
+     *
+     * 实测踩过的坑：App 已经升到 1.15.69，SystemUI 里的代码还是 148 ——「重启作用域」
+     * 「重启 Zygote」都点过，注入的仍是旧代码。这种情况多半是 LSPosed/Flyme Mod 还
+     * 拿着旧 APK 路径（更新后 data/app 路径会换），需要把模块关掉再打开重新登记。
+     * 所以这里把「加载到的 APK 路径 + 它的版本号 + 进程名」一起回传，一眼就能看出来。
+     */
+    private fun moduleApkDiag(): String {
+        val path = runCatching {
+            DynamicIslandHook::class.java.protectionDomain?.codeSource?.location?.path
+        }.getOrNull()
+        // inMemoryDexClassLoader 没有 codeSource：去 /proc/self/maps 捞模块 APK 的真实路径，
+        // 只有这条路能看出「宿主到底加载了新包还是旧包」
+        val fromMaps = runCatching {
+            java.io.File("/proc/self/maps").readLines()
+                .mapNotNull { line -> line.substringAfter(' ').trim().takeIf { it.contains(".apk") } }
+                .firstOrNull { it.contains("dynamicisland") }
+        }.getOrNull()
+        val chain = runCatching {
+            var cl: ClassLoader? = DynamicIslandHook::class.java.classLoader
+            val sb = StringBuilder()
+            var depth = 0
+            while (cl != null && depth < 3) {
+                sb.append(cl.javaClass.simpleName).append('|')
+                cl = cl.parent
+                depth++
+            }
+            sb.toString()
+        }.getOrNull() ?: "?"
+        if (path.isNullOrBlank()) {
+            return "内存/未知" + (fromMaps?.let { "｜maps=" + it.substringAfterLast('/') } ?: "｜maps=无") + "｜cl=$chain"
+        }
+        val vc = runCatching {
+            @Suppress("DEPRECATION")
+            val pkg = appContext?.packageManager?.getPackageArchiveInfo(path, 0)
+            pkg?.longVersionCode?.toString() ?: "?"
+        }.getOrNull() ?: "?"
+        return "$path@vc$vc｜cl=$chain"
+    }
+
+    private fun moduleProc(): String {
+        val pid = android.os.Process.myPid()
+        val name = runCatching {
+            val am = appContext?.getSystemService(android.app.ActivityManager::class.java)
+            am?.runningAppProcesses?.firstOrNull { it.pid == pid }?.processName
+        }.getOrNull()
+        return "${name ?: "?"}($pid)"
+    }
+
+    private fun log(message: String) {
+        Hooks.log(message)
+    }
+}

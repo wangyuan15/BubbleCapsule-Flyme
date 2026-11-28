@@ -1,0 +1,948 @@
+package com.example.dynamicislandxposed
+
+import android.app.PendingIntent
+import android.content.Context
+import android.graphics.Color
+import android.graphics.Path
+import android.graphics.Region
+import android.graphics.drawable.GradientDrawable
+import android.os.Build
+import android.os.Handler
+import android.os.Looper
+import android.util.Log
+import android.util.TypedValue
+import android.view.Gravity
+import android.view.MotionEvent
+import android.view.View
+import android.view.ViewGroup
+import android.view.ViewParent
+import android.view.WindowManager
+import android.widget.FrameLayout
+import android.widget.ImageView
+import android.widget.LinearLayout
+import android.widget.TextView
+import kotlin.math.abs
+
+/**
+ * 直接注入状态栏视图树里的灵动岛（参考 rikumi/flyme-mod 的做法）。
+ *
+ * flyme-mod 不在 SystemUI 里抢窗口类型，而是 hook 状态栏自己的 View：
+ * hook `PhoneStatusBarView`（Flyme 是 `com.flyme.systemui.statusbar...`），
+ * 从已知的 Clock 子 View 往上找到状态栏根 ViewGroup，然后把自绘内容 addView 进去。
+ * 这样内容就是状态栏窗口的一部分：天然压在状态栏上面、触摸也不会被状态栏吃掉。
+ *
+ * 这里做同样的事：把胶囊和花朵作为子 View 挂进状态栏根布局，靠 LayoutParams 定位，
+ * 不再需要 WindowManager，也就没有 2038 被状态栏盖住的问题。
+ */
+object StatusBarIsland {
+
+    private const val TAG = "DynamicIsland"
+    private const val EXPANDED_HEIGHT_DP = 62
+    private const val MAX_CAPSULE_DP = 320
+    private const val DOCK_DP = 26
+    private const val BAND_DP = 180
+
+    private var parent: FrameLayout? = null
+    private var capsule: FrameLayout? = null
+    private var iconView: ImageView? = null
+    private var titleView: TextView? = null
+    private var textView: TextView? = null
+    private var flower: FlowerView? = null
+    private var flowerHit: FrameLayout? = null
+    private var attachedFull = false
+    private var background: GradientDrawable? = null
+
+    /** 花下方那截「溢出状态栏窗口」的透明触摸窗（2038，只负责把点击转回来） */
+    private var touchPad: View? = null
+    private var touchPadWm: WindowManager? = null
+    private var touchPadParams: WindowManager.LayoutParams? = null
+    private var touchPadType = 0
+    fun touchPadDiag(): String = if (touchPad != null) "在($touchPadType)" else "无"
+
+    /**
+     * 挖孔那一块是独立的屏幕装饰窗（RegionInterceptingFrameLayout）的触摸区，
+     * 状态栏窗口和 2038 都在它下面，点子落在挖孔里根本到不了花。
+     * 这里往那扇装饰窗里塞一个透明可点 View，专门接挖孔内的点击。
+     */
+    private var cutoutPad: View? = null
+    private var cutoutHost: ViewGroup? = null
+
+    /**
+     * RegionInterceptingFrameLayout 算触摸区时只 UNION 实现 RegionInterceptableView 的子 View，
+     * 我们塞进去的普通 View 不贡献任何区域 —— 103 里那个「挖孔板」其实一直是死的。
+     * 这里往装饰窗的 ViewTreeObserver 再挂一个 insets 监听：它排在宿主监听之后执行，
+     * 把花的圆重新 op 进 touchableRegion，那颗透明 View 才真的收得到事件。
+     */
+    private var cutoutInsetsProxy: Any? = null
+    private var cutoutInsetsIface: Class<*>? = null
+
+    fun cutoutPadDiag(): String = when {
+        cutoutPad != null && cutoutInsetsProxy != null -> "在(并区)"
+        cutoutPad != null -> "在(无区)"
+        touchPadType == 2024 -> "不需要(2024板已接管)"
+        else -> "无"
+    }
+
+    /** 最近一次按到我们某个触摸层是哪一层、坐标多少（判断事件到底有没有进 SystemUI） */
+    @Volatile
+    private var lastTouch = "无"
+    fun touchDiag(): String = lastTouch
+
+    private val handler = Handler(Looper.getMainLooper())
+    private var hideRunnable: Runnable? = null
+    /** 当前这条胶囊是不是位置页的预览（预览不可点，也不能一直压着花） */
+    private var previewShowing = false
+    private val previewHideRunnable = Runnable {
+        if (previewShowing) {
+            previewShowing = false
+            hide()
+        }
+    }
+    private var badge = 0
+    /** 最近一次真正画上去的直径（诊断用） */
+    private var lastSizePx = 0
+    /** 花顶边到状态栏视图顶部的距离：三处花统一按「花顶边」算，不再按热区边算 */
+    private var flowerTopPx = 0f
+    fun sizeDiag(): String = "${lastSizePx}px"
+    /** 播放器收进花里（badge 可能是 0）：此时这朵花也要画，花心是唱片 */
+    @Volatile
+    private var mediaDocked = false
+    /** 真有音乐在播（不要求已收进花）：决定花上有没有唱片层 */
+    private var mediaLive = false
+    /** 音乐岛（App 进程）已经展开：消息胶囊要整体下移，别和它叠在同一 y */
+    private var mediaExpanded = false
+    private var expanded = false
+
+    /** App 下发的配置快照：宿主进程读不到 App 的 prefs，花的位置/尺寸只能用它 */
+    @Volatile
+    private var config: IslandPrefs.Snapshot? = null
+
+    fun setConfig(snapshot: IslandPrefs.Snapshot) {
+        config = snapshot
+        CapsuleSwipe.animationsEnabled = snapshot.animationsEnabled
+        showFlowerIfNeeded()
+    }
+
+    var onCapsuleTap: (() -> Unit)? = null
+    var onFlowerTap: (() -> Unit)? = null
+    var onDismissed: (() -> Unit)? = null
+
+    val isReady: Boolean get() = parent != null
+
+    /** 是不是挂到了整屏的状态栏窗口容器（这样就不必再挂到状态栏窄带里） */
+    fun attachedIsFullWindow(): Boolean = attachedFull
+
+    /** 是不是已经挂在这个状态栏视图上（同一窗口不重复挂；旋转换了新视图才重挂） */
+    fun isAttachedTo(statusBarView: ViewGroup): Boolean {
+        val container = parent ?: return false
+        // 同一个窗口里的 StatusBarWindowView / PhoneStatusBarView 会各触发一次 hook，
+        // 按实例比会来回摘挂；按 rootView 比，同一扇窗只挂一次。
+        return container.parent === statusBarView || container.rootView === statusBarView.rootView
+    }
+
+    fun attach(statusBarView: ViewGroup): Boolean {
+        // 只挂状态栏自己的窗口。不要往上爬：再上一层在 Flyme 上是 ScreenDecorations 的
+        // RegionInterceptingFrameLayout，它的窗口触摸区只算「摄像头挖孔」那一小块，
+        // 花画进去看着没问题，点上去的事件全被那块装饰窗吃掉 —— 这就是 v1.15.101 点不动的根因。
+        val host = statusBarView
+        if (parent != null && parent?.parent === host) return true
+        // 旋转屏幕时 Flyme 会重建状态栏视图：旧容器还挂在旧视图上，再 attach 一次就是两朵花
+        // （横屏截图里「状态栏一朵、屏幕中间一朵」就是这么来的）。这里先把旧的摘掉。
+        parent?.let { old ->
+            runCatching { (old.parent as? ViewGroup)?.removeView(old) }
+            Log.d(TAG, "statusbar island: detach stale container")
+        }
+        parent = null
+        capsule = null
+        flower = null
+        flowerHit = null
+        removeTouchPad()
+        removeCutoutPad()
+        val ctx = host.context ?: return false
+
+        // 让子 View 可以溢出状态栏那条窄带，否则 62dp 的胶囊会被裁成 34dp
+        openClip(host)
+
+        // 高度只取顶部一带（180dp），既覆盖状态栏又让花朵/胶囊下面一圈也能点到，
+        // 又不至于整块盖住下拉通知栏的手势
+        val container = FrameLayout(ctx).apply {
+            layoutParams = FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                dp(ctx, BAND_DP),
+                Gravity.TOP or Gravity.START
+            )
+            clipChildren = false
+            clipToPadding = false
+            isClickable = false
+        }
+
+        val pill = FrameLayout(ctx).apply {
+            visibility = View.GONE
+            background = GradientDrawable().apply {
+                setColor(Color.parseColor("#F20A0A0C"))
+                cornerRadius = dp(ctx, EXPANDED_HEIGHT_DP) / 2f
+                setStroke(dp(ctx, 1), Color.parseColor("#26FFFFFF"))
+            }.also { background = it }
+            layoutParams = FrameLayout.LayoutParams(
+                dp(ctx, 240), dp(ctx, EXPANDED_HEIGHT_DP), Gravity.TOP or Gravity.CENTER_HORIZONTAL
+            )
+        }
+        background = pill.background as GradientDrawable
+
+        val icon = ImageView(ctx).apply {
+            layoutParams = FrameLayout.LayoutParams(dp(ctx, 32), dp(ctx, 32), Gravity.START or Gravity.CENTER_VERTICAL)
+            scaleType = ImageView.ScaleType.FIT_CENTER
+        }
+        val textColumn = LinearLayout(ctx).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER_VERTICAL
+            layoutParams = FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                Gravity.CENTER_VERTICAL
+            ).apply {
+                marginStart = dp(ctx, 52)
+                marginEnd = dp(ctx, 16)
+            }
+        }
+        val tvTitle = TextView(ctx).apply {
+            setTextColor(Color.WHITE)
+            textSize = 14f
+            maxLines = 1
+            ellipsize = android.text.TextUtils.TruncateAt.END
+            paint.isFakeBoldText = true
+        }
+        val tvText = TextView(ctx).apply {
+            setTextColor(Color.parseColor("#CCFFFFFF"))
+            textSize = 12f
+            maxLines = 1
+            ellipsize = android.text.TextUtils.TruncateAt.END
+        }
+        textColumn.addView(tvTitle)
+        textColumn.addView(tvText)
+
+        // 花朵的点击热区比花瓣本身大一圈：按下圆点外 12dp 也算点到
+        val flowerBox = FrameLayout(ctx).apply {
+            visibility = View.GONE
+            layoutParams = FrameLayout.LayoutParams(
+                dp(ctx, DOCK_DP + 44), dp(ctx, DOCK_DP + 44),
+                Gravity.TOP or Gravity.CENTER_HORIZONTAL
+            )
+            clipChildren = false
+            isClickable = true
+        }
+        val fl = FlowerView(ctx).apply {
+            layoutParams = FrameLayout.LayoutParams(
+                dp(ctx, DOCK_DP), dp(ctx, DOCK_DP), Gravity.CENTER
+            )
+        }
+        flowerBox.addView(fl)
+
+        pill.addView(icon)
+        pill.addView(textColumn)
+        container.addView(pill)
+        container.addView(flowerBox)
+
+        pill.setOnClickListener {
+            Log.d(TAG, "statusbar capsule tapped")
+            onCapsuleTap?.invoke()
+        }
+        flowerBox.setOnClickListener {
+            Log.d(TAG, "statusbar flower tapped, badge=$badge")
+            onFlowerTap?.invoke()
+        }
+        flowerBox.setOnTouchListener { _, event ->
+            noteTouch("注入花", event)
+            false
+        }
+        attachSwipe(pill, container)
+
+        val ok = runCatching { host.addView(container) }.onFailure {
+            Log.d(TAG, "statusbar inject failed: ${it.message}")
+        }.isSuccess
+        if (!ok) return false
+
+        parent = container
+        capsule = pill
+        this.iconView = icon
+        titleView = tvTitle
+        textView = tvText
+        flower = fl
+        flowerHit = flowerBox
+        attachedFull = host.height >= dp(ctx, 120)
+        Log.d(TAG, "statusbar island injected into ${host.javaClass.name} h=${host.height} full=$attachedFull")
+        attachCutoutPad(statusBarView, ctx)
+        return true
+    }
+
+    fun show(
+        ctx: Context,
+        title: String,
+        text: String,
+        pkg: String,
+        pendingIntent: PendingIntent?,
+        preview: Boolean,
+        snapshot: IslandPrefs.Snapshot
+    ): Boolean {
+        val pill = capsule ?: return false
+        // 位置页预览不能把正在显示的真实消息顶掉：预览只是调位置用的，
+        // 真消息在时保持真消息，避免一进位置页消息就消失。
+        if (preview && expanded && !previewShowing) {
+            return true
+        }
+        // 位置页拖滑杆会连续发预览：第一条做入场动画，后续只更新位置/文字，
+        // 否则每次 show 都把 alpha 从 0 拉起，肉眼看到的就是胶囊闪个不停。
+        val repeatPreview = preview && previewShowing
+        hideRunnable?.let { handler.removeCallbacks(it) }
+        pill.animate().cancel()
+        pill.visibility = View.VISIBLE
+        pill.translationX = 0f
+        if (!repeatPreview) {
+            pill.alpha = 0f
+            pill.scaleX = 0.86f
+            pill.scaleY = 0.86f
+        } else {
+            pill.alpha = 1f
+            pill.scaleX = 1f
+            pill.scaleY = 1f
+        }
+        // 预览只是给人看位置，不能把花/状态栏的触摸吃掉
+        pill.isClickable = !preview
+        pill.isFocusable = false
+        pill.setOnTouchListener { _, _ -> false }
+
+        runCatching { ctx.packageManager.getApplicationIcon(pkg) }
+            .getOrNull()?.let { iconView?.setImageDrawable(it); iconView?.visibility = View.VISIBLE }
+            ?: run { iconView?.visibility = View.GONE }
+
+        titleView?.text = title.ifBlank { pkg }
+        textView?.text = text
+        textView?.visibility = if (text.isBlank()) View.GONE else View.VISIBLE
+
+        val width = capsuleWidth(ctx, snapshot)
+        pill.layoutParams = FrameLayout.LayoutParams(
+            width, dp(ctx, EXPANDED_HEIGHT_DP), Gravity.TOP or Gravity.CENTER_HORIZONTAL
+        ).apply {
+            // 花常驻：胶囊从花底 + 8dp 开始，不再从 0 盖住花
+            val flowerBottom = if (lastSizePx > 0) flowerTopPx + lastSizePx else (flowerHit?.translationY ?: 0f) + dp(ctx, snapshot.dockDp)
+            val mediaGap = if (mediaExpanded) dp(ctx, 68) else 0
+            topMargin = (flowerBottom + dp(ctx, 8) + mediaGap).toInt()
+        }
+        pill.requestLayout()
+
+        if (CapsuleAnimator.ENABLED && !repeatPreview) {
+            pill.animate()
+                .alpha(1f).scaleX(1f).scaleY(1f)
+                .setDuration(CapsuleSwipe.EXPAND_MS)
+                .setInterpolator(android.view.animation.OvershootInterpolator(1.15f))
+                .start()
+        } else {
+            pill.alpha = 1f
+            pill.scaleX = 1f
+            pill.scaleY = 1f
+        }
+        // 花常驻：胶囊只往下排，不再把花 GONE 掉。
+        // 让花保持在最上层（同一容器里后加的 View 天然在上）。
+        flowerHit?.bringToFront()
+        showFlowerIfNeeded()
+        expanded = true
+
+        previewShowing = preview
+        if (!preview) {
+            handler.removeCallbacks(previewHideRunnable)
+            // 注入兜底也接共享计时：主消息胶囊和它在同一个 SystemUI 进程，
+            // 同时把 SHOW 广播给 App，让音乐岛用同一个 deadline。
+            // 时长必须取设置里的「自动回缩延时」，不能写死 3 秒，否则会把整组拖早收。
+            val holdMs = IslandPrefs.load(ctx).mediaCollapseMs
+            CapsuleCountdown.showMessage(this, { collapseToFlower() }, holdMs)
+            IslandBridge.capsuleTimer(
+                ctx,
+                IslandBridge.CAPSULE_EVENT_SHOW,
+                holdMs,
+                false,
+                CapsuleCountdown.deadlineFor(holdMs)
+            )
+        } else {
+            // 预览也有兜底：位置页被系统杀掉时，10 秒后自己收，不能永久占着顶部。
+            handler.removeCallbacks(previewHideRunnable)
+            handler.postDelayed(previewHideRunnable, 10_000L)
+        }
+        return true
+    }
+
+    /**
+     * 窗口态接管后把注入层彻底关掉。
+     * 之前只在 hide() 里 hideAll() 一次，注入层自己的收起定时器随后又会把花摆出来，
+     * 于是「窗口一朵 + 注入一朵」又回来了。
+     */
+    @Volatile
+    var disabled: Boolean = false
+
+    /** 注入层那朵花现在是不是画着（诊断用：确认双花到底哪一朵是注入层） */
+    val flowerVisible: Boolean get() = flowerHit?.visibility == View.VISIBLE
+
+    /** 诊断：花现在是什么样式、音乐在不在 */
+    fun styleDiag(): String {
+        val style = when {
+            badge > 0 && mediaLive -> "混合"
+            badge > 0 -> "消息"
+            mediaLive -> "唱片"
+            else -> "无"
+        }
+        return "花=$style｜音乐=${if (mediaLive) "在播" else "没有"}"
+    }
+
+    fun setMediaDocked(docked: Boolean) {
+        mediaDocked = docked
+        showFlowerIfNeeded()
+    }
+
+    /** App 的音乐岛展开/收起：把已经画出来的消息胶囊跟着挪 68dp */
+    fun setMediaExpanded(expandedNow: Boolean) {
+        if (mediaExpanded == expandedNow) return
+        mediaExpanded = expandedNow
+        val pill = capsule ?: return
+        val lp = pill.layoutParams as? FrameLayout.LayoutParams ?: return
+        val ctx = pill.context ?: return
+        val flowerBottom = if (lastSizePx > 0) flowerTopPx + lastSizePx else (flowerHit?.translationY ?: 0f) + dp(ctx, config?.dockDp ?: IslandPrefs.DEFAULT_DOCK_DP)
+        lp.topMargin = (flowerBottom + dp(ctx, 8) + if (expandedNow) dp(ctx, 68) else 0).toInt()
+        pill.layoutParams = lp
+        pill.requestLayout()
+    }
+
+    fun setMediaLive(live: Boolean) {
+        mediaLive = live
+        showFlowerIfNeeded()
+    }
+
+    fun setBadge(count: Int) {
+        badge = count.coerceIn(0, 99)
+        if (disabled) return
+        flower?.setBadge(badge)
+        if (badge == 0) flower?.setAppIcons(emptyList())
+        showFlowerIfNeeded()
+    }
+
+    /** 收起：有消息进花朵，没有就整体隐藏 */
+    fun collapseToFlower() {
+        CapsuleCountdown.hideMessage(this)
+        previewShowing = false
+        handler.removeCallbacks(previewHideRunnable)
+        val pill = capsule ?: return
+        if (!expanded) return
+        expanded = false
+        // 和主消息胶囊/音乐岛一样：回缩只淡出，不缩圆
+        if (!CapsuleAnimator.ENABLED) {
+            pill.alpha = 0f
+            pill.visibility = View.GONE
+            showFlowerIfNeeded()
+            return
+        }
+        pill.animate().alpha(0f)
+            .setDuration(CapsuleSwipe.COLLAPSE_MS)
+            .withEndAction {
+                pill.visibility = View.GONE
+                showFlowerIfNeeded()
+            }
+            .start()
+    }
+
+    /** badge 有值就把花朵摆出来，位置跟着「位置调整」里的花朵偏移走，允许负值挪到状态栏上面 */
+    private fun showFlowerIfNeeded() {
+        val box = flowerHit ?: return
+        if (disabled) {
+            box.visibility = View.GONE
+            flower?.stopSpin()
+            removeTouchPad()
+            removeCutoutPad()
+            return
+        }
+        // 注入层是唯一画花的人（宿主那扇 2038 窗口在状态栏下面，画花也点不到）：
+        // badge>0 是消息花，badge=0 且播放器收着是唱片花，两者都没有才隐藏。
+        if (badge <= 0 && !mediaLive) {
+            box.visibility = View.GONE
+            flower?.stopSpin()
+            removeTouchPad()
+            removeCutoutPad()
+            return
+        }
+        val ctx = box.context
+        val snapshot = config ?: runCatching { IslandPrefs.load(ctx) }.getOrDefault(
+            IslandPrefs.Snapshot(
+                IslandPrefs.DEFAULT_Y_DP, IslandPrefs.DEFAULT_X_DP, IslandPrefs.DEFAULT_WIDTH_PERCENT
+            )
+        )
+        // 贴挖孔：花按孔宽缩放、居中到孔心，底板纯黑，和摄像头玻璃连成一片
+        val hole = if (snapshot.flowerInCutout) CutoutHole.of(ctx) else null
+        // 直径严格等于配置值：挖孔只用来定心。之前「孔宽 + 偏差」在拿不到 CutoutHole 时会
+        // 回落到固定 DOCK_DP=26dp，滑杆怎么拉都不变大
+        val sizePx = dp(ctx, snapshot.dockDp.coerceIn(14, 72))
+        lastSizePx = sizePx
+        // 触摸热区至少 48dp，但花必须在热区正中：之前按 sizePx/2 算热区顶边，
+        // 热区大于花时整朵花会被往下推 (48dp−直径)/2 —— 这就是「直径一变、花心也跟着跑」。
+        val touchPx = maxOf(sizePx, dp(ctx, 48))
+        box.layoutParams = FrameLayout.LayoutParams(touchPx, touchPx, Gravity.TOP or Gravity.CENTER_HORIZONTAL)
+        flower?.layoutParams = FrameLayout.LayoutParams(sizePx, sizePx, Gravity.CENTER)
+        // 黑底必须画在「花」这一层，尺寸＝直径；以前画在触摸热区上（至少 48dp），
+        // 于是 14dp 的花也套着 48dp 的黑圆，看上去和 72dp 差不多大。
+        box.background = null
+        // 透明盘：图标直接浮在状态栏上
+        flower?.background = null
+        box.visibility = View.VISIBLE
+        val pm = ctx.packageManager
+        // 只认 App 广播里带下来的包名：宿主进程自己的 IslandInbox 是落盘旧快照，
+        // 队列清空后它还在，会把应用图标留在盘上
+        val icons = IslandSystemUiHost.lastIconPkgs.take(6).mapNotNull { pkg ->
+            runCatching { pm.getApplicationIcon(pkg) }.getOrNull()
+        }
+        flower?.setAppIcons(icons)
+        val inset = (touchPx - sizePx) / 2f
+        if (hole != null) {
+            box.translationX = (hole.centerX - ctx.resources.displayMetrics.widthPixels / 2 +
+                dp(ctx, snapshot.dockXDp)).toFloat()
+            // 热区中心对准孔心 → 花心恒定，与直径无关
+            box.translationY = (hole.centerY - touchPx / 2f + dp(ctx, snapshot.dockYDp)).toFloat()
+        } else {
+            box.translationX = dp(ctx, snapshot.dockXDp).toFloat()
+            // 统一口径：dockYDp 指「花顶边」。热区比花大时要把热区整体上提 inset，
+            // 否则 26dp 的花会被热区推低约 11dp（这就是自绘花和注入花对不上的原因）。
+            box.translationY = dp(ctx, snapshot.dockYDp) - inset
+        }
+        flowerTopPx = box.translationY + inset
+        flower?.setBadge(badge)
+        // 只有「没有消息、播放器收在这里」时才是唱片；有消息就是图标环/花瓣，不能画成唱片
+        // 唱片层看「音乐是否在播」，与消息条数无关：
+        // 有消息 + 在播时是唱片上叠图标环，没消息 + 在播时是纯唱片
+        flower?.setMediaActive(mediaLive)
+        flower?.startSpin()
+        // 状态栏窗口只有 84px 高：花的下半截画得出来，却收不到触摸。
+        // 这里补一扇和花等大的透明触摸窗（2038），专收「状态栏窗口之外」那半截。
+        val host = parent?.parent as? View
+        // 首次显示时宿主可能还没量过高度；状态栏就是一条 30dp 的带子，用这个兜底
+        val bandBottom = (host?.height ?: 0).takeIf { it > 0 } ?: dp(ctx, 30)
+        val flowerBottom = box.translationY + touchPx
+        val screenW = ctx.resources.displayMetrics.widthPixels
+        val padLeft = ((screenW - touchPx) / 2f + box.translationX).toInt()
+        val needPad = bandBottom > 0 && flowerBottom > bandBottom + dp(ctx, 2)
+        syncTouchPad(ctx, touchPx, padLeft, box.translationY.toInt(), needPad)
+        // 挖孔那一块归屏幕装饰窗管：把同样大小的一块透明可点 View 放到它最上层，
+        // 不然点在盘面上（挖孔里）会被装饰窗吃掉。
+        syncCutoutPad(touchPx, padLeft, box.translationY.toInt())
+    }
+
+    /** 只收胶囊，花朵（未读角标）保留 —— 通知被别的逻辑 hide 一下不会把花闪没 */
+    fun hide() {
+        CapsuleCountdown.hideMessage(this)
+        previewShowing = false
+        handler.removeCallbacks(previewHideRunnable)
+        hideRunnable?.let { handler.removeCallbacks(it) }
+        hideRunnable = null
+        expanded = false
+        capsule?.visibility = View.GONE
+        capsule?.isClickable = true
+        capsule?.translationX = 0f
+        showFlowerIfNeeded()
+    }
+
+    /** 位置页退出时只收预览，绝不动正在显示的真实消息胶囊 */
+    fun hidePreview() {
+        if (!previewShowing) return
+        hide()
+    }
+
+    /** 彻底收掉：消息清空、用户划走时用 */
+    fun hideAll() {
+        hide()
+        badge = 0
+        flower?.stopSpin()
+        flowerHit?.visibility = View.GONE
+        removeTouchPad()
+        removeCutoutPad()
+    }
+
+    fun destroy() {
+        hide()
+        removeTouchPad()
+        removeCutoutPad()
+        parent?.let { p -> runCatching { (p.parent as? ViewGroup)?.removeView(p) } }
+        parent = null
+        capsule = null
+        flower = null
+        flowerHit = null
+        iconView = null
+        titleView = null
+        textView = null
+        background = null
+    }
+
+    // ---------------------------------------------------------------- 手势
+
+    private fun attachSwipe(view: View, root: FrameLayout) {
+        val slop = android.view.ViewConfiguration.get(view.context).scaledTouchSlop
+        var downX = 0f
+        var downY = 0f
+        var swiping = false
+        view.setOnTouchListener { v, event ->
+            when (event.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    downX = event.rawX
+                    downY = event.rawY
+                    swiping = false
+                    CapsuleCountdown.touchDown()
+                    IslandBridge.capsuleTimer(
+                        v.context,
+                        IslandBridge.CAPSULE_EVENT_DOWN,
+                        IslandPrefs.load(v.context).mediaCollapseMs,
+                        false
+                    )
+                    true
+                }
+                MotionEvent.ACTION_MOVE -> {
+                    val dx = event.rawX - downX
+                    val dy = event.rawY - downY
+                    if (!swiping && abs(dx) > slop && abs(dx) > abs(dy) * 1.2f) swiping = true
+                    if (swiping) {
+                        // 和本地窗里的四种胶囊同一口径：跟手 1:1，透明度 160dp 参照最多淡一半
+                        v.translationX = dx
+                        v.alpha = 1f -
+                            (abs(dx) / dp(v.context, CapsuleSwipe.H_FOLLOW_FADE_DP)).coerceIn(0f, 1f) * 0.5f
+                    }
+                    true
+                }
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                    CapsuleCountdown.touchUp()
+                    IslandBridge.capsuleTimer(
+                        v.context,
+                        IslandBridge.CAPSULE_EVENT_UP,
+                        IslandPrefs.load(v.context).mediaCollapseMs,
+                        false
+                    )
+                    if (swiping) {
+                        swiping = false
+                        val dx = event.rawX - downX
+                        // 临界点统一 96dp：过 → 从当前位置和当前颜色继续飞出（230ms），没过 → 220ms 回弹
+                        if (abs(dx) > dp(v.context, CapsuleSwipe.H_DISMISS_DP)) {
+                            CapsuleAnimator.rowSwipeOut(
+                                v,
+                                if (dx < 0) -v.context.resources.displayMetrics.widthPixels.toFloat()
+                                else v.context.resources.displayMetrics.widthPixels.toFloat()
+                            ) {
+                                hide()
+                                onDismissed?.invoke()
+                            }.start()
+                        } else {
+                            CapsuleAnimator.rowSwipeBack(v).start()
+                        }
+                    } else if (event.actionMasked == MotionEvent.ACTION_UP) {
+                        val dy = event.rawY - downY
+                        if (dy <= -dp(view.context, 12).toFloat()) {
+                            // 上滑回缩：和 App 进程里的消息胶囊、播放胶囊同一套阈值
+                            collapseToFlower()
+                        } else {
+                            v.performClick()
+                        }
+                    }
+                    true
+                }
+                else -> false
+            }
+        }
+    }
+
+    // ---------------------------------------------------------------- 小工具
+
+    private fun noteTouch(from: String, event: MotionEvent) {
+        if (event.actionMasked == MotionEvent.ACTION_DOWN) {
+            lastTouch = "$from@${event.rawX.toInt()},${event.rawY.toInt()}"
+        }
+    }
+
+    /** 从状态栏视图往上找屏幕装饰窗的根（RegionInterceptingFrameLayout） */
+    private fun findDecorationHost(v: ViewGroup): ViewGroup? {
+        var p: ViewParent? = v.parent
+        var depth = 0
+        while (p is ViewGroup && depth < 4) {
+            if (p.javaClass.name.contains("RegionInterceptingFrameLayout")) return p
+            p = p.parent
+            depth++
+        }
+        return null
+    }
+
+    private fun attachCutoutPad(statusBarView: ViewGroup, ctx: Context) {
+        if (cutoutPad != null) return
+        val host = findDecorationHost(statusBarView) ?: run {
+            Log.d(TAG, "cutout pad: decoration host not found")
+            return
+        }
+        val pad = View(ctx).apply {
+            isClickable = true
+            // 压在挖孔装饰 View 上面：它默认只是个 View，谁后加谁在上面
+            elevation = 1f
+            setOnTouchListener { _, event ->
+                noteTouch("挖孔板", event)
+                false
+            }
+            setOnClickListener {
+                Log.d(TAG, "cutout pad tapped, badge=$badge")
+                onFlowerTap?.invoke()
+            }
+        }
+        val ok = runCatching {
+            host.addView(pad, ViewGroup.LayoutParams(dp(ctx, 48), dp(ctx, 48)))
+        }.isSuccess
+        if (!ok) {
+            Log.d(TAG, "cutout pad add failed")
+            return
+        }
+        cutoutPad = pad
+        cutoutHost = host
+        installCutoutRegionUnion(host)
+        host.post {
+            runCatching {
+                pad.bringToFront()
+                pad.requestLayout()
+                host.requestLayout()
+            }
+        }
+        Log.d(TAG, "cutout pad added to ${host.javaClass.name} h=${host.height}")
+    }
+
+    private fun installCutoutRegionUnion(host: ViewGroup) {
+        if (cutoutInsetsProxy != null) return
+        runCatching {
+            val iface = Class.forName("android.view.ViewTreeObserver\$OnComputeInternalInsetsListener")
+            val holder = arrayOfNulls<Any>(1)
+            val proxy = java.lang.reflect.Proxy.newProxyInstance(
+                iface.classLoader, arrayOf(iface)
+            ) { _, method, args ->
+                when (method.name) {
+                    "onComputeInternalInsets" -> {
+                        if (args != null && args.size == 1) {
+                            val info = args[0]
+                            val pad = cutoutPad
+                            if (pad != null && pad.parent != null && pad.isShown && pad.width > 0) {
+                                val region = info.javaClass.getField("touchableRegion").get(info) as? Region
+                                if (region != null) {
+                                    val loc = IntArray(2)
+                                    pad.getLocationInWindow(loc)
+                                    val r = maxOf(pad.width, pad.height) / 2
+                                    val cx = loc[0] + pad.width / 2
+                                    val cy = loc[1] + pad.height / 2
+                                    val path = Path().apply {
+                                        addCircle(cx.toFloat(), cy.toFloat(), r.toFloat(), Path.Direction.CW)
+                                    }
+                                    val circle = Region().apply {
+                                        setPath(path, Region(cx - r, cy - r, cx + r, cy + r))
+                                    }
+                                    region.op(circle, Region.Op.UNION)
+                                }
+                            }
+                        }
+                        null
+                    }
+                    "equals" -> holder[0] != null && args?.getOrNull(0) === holder[0]
+                    "hashCode" -> System.identityHashCode(holder[0])
+                    "toString" -> "cutoutRegionUnion"
+                    else -> null
+                }
+            }
+            holder[0] = proxy
+            val add = android.view.ViewTreeObserver::class.java.getMethod(
+                "addOnComputeInternalInsetsListener", iface
+            )
+            add.invoke(host.viewTreeObserver, proxy)
+            cutoutInsetsProxy = proxy
+            cutoutInsetsIface = iface
+            Log.d(TAG, "cutout region union installed")
+        }.onFailure { Log.d(TAG, "cutout region union failed: ${it.message}") }
+    }
+
+    private fun uninstallCutoutRegionUnion() {
+        val host = cutoutHost ?: return
+        val proxy = cutoutInsetsProxy ?: return
+        val iface = cutoutInsetsIface ?: return
+        cutoutInsetsProxy = null
+        cutoutInsetsIface = null
+        runCatching {
+            val remove = android.view.ViewTreeObserver::class.java.getMethod(
+                "removeOnComputeInternalInsetsListener", iface
+            )
+            remove.invoke(host.viewTreeObserver, proxy)
+        }
+    }
+
+    private fun syncCutoutPad(sizePx: Int, left: Int, top: Int) {
+        val pad = cutoutPad ?: return
+        val lp = pad.layoutParams
+        if (lp != null && (lp.width != sizePx || lp.height != sizePx)) {
+            pad.layoutParams = ViewGroup.LayoutParams(sizePx, sizePx)
+        }
+        pad.x = left.toFloat()
+        pad.y = top.toFloat()
+        runCatching { pad.bringToFront() }
+        // 位置/直径变了，装饰窗要重算一次 touchableRegion
+        runCatching { cutoutHost?.requestLayout() }
+    }
+
+    private fun removeCutoutPad() {
+        val pad = cutoutPad ?: return
+        uninstallCutoutRegionUnion()
+        cutoutPad = null
+        cutoutHost = null
+        runCatching { (pad.parent as? ViewGroup)?.removeView(pad) }
+    }
+
+    /**
+     * 状态栏窗口只有 84px 高，花的下半截在这里是「画得出来、收不到触摸」。
+     * 补一扇和花等大的透明 2038 窗，只负责把那一截的点击转回 onFlowerTap。
+     * 触摸区做成圆形，方形窗口四角的透明区域不会抢下面 App 的点击。
+     */
+    private fun syncTouchPad(ctx: Context, sizePx: Int, left: Int, top: Int, need: Boolean) {
+        if (!need) {
+            removeTouchPad()
+            return
+        }
+        val wm = ctx.getSystemService(Context.WINDOW_SERVICE) as? WindowManager ?: return
+        var v = touchPad
+        if (v == null) {
+            var downX = 0f
+            var downY = 0f
+            var downAt = 0L
+            v = View(ctx).apply {
+                isClickable = true
+                // 自己判 UP：透明浮窗上 setOnClickListener 偶尔收不到完整 click 序列，
+                // 表现就是「触摸=触碰板」有 DOWN、面板却不出来。这里 DOWN 自己吃掉，
+                // UP 时按位移/时长确认是「点」再 performClick，绕开 View 的点击判定。
+                setOnTouchListener { view, event ->
+                    noteTouch("触碰板", event)
+                    when (event.actionMasked) {
+                        MotionEvent.ACTION_DOWN -> {
+                            downX = event.rawX
+                            downY = event.rawY
+                            downAt = android.os.SystemClock.elapsedRealtime()
+                            true
+                        }
+                        MotionEvent.ACTION_UP -> {
+                            val dx = abs(event.rawX - downX)
+                            val dy = abs(event.rawY - downY)
+                            val dt = android.os.SystemClock.elapsedRealtime() - downAt
+                            if (dx < dp(ctx, 12) && dy < dp(ctx, 12) && dt < 450L) {
+                                view.performClick()
+                            }
+                            true
+                        }
+                        MotionEvent.ACTION_CANCEL -> true
+                        else -> true
+                    }
+                }
+                setOnClickListener {
+                    Log.d(TAG, "touch pad tapped, badge=$badge")
+                    onFlowerTap?.invoke()
+                }
+            }
+            val p = WindowManager.LayoutParams(
+                sizePx, sizePx,
+                2024, // TYPE_NAVIGATION_BAR_PANEL（@hide）
+                WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                    WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
+                    WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS or
+                    WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL,
+                android.graphics.PixelFormat.TRANSLUCENT
+            ).apply {
+                gravity = Gravity.TOP or Gravity.START
+                x = left
+                y = top
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                    runCatching { fitInsetsTypes = 0; fitInsetsSides = 0 }
+                }
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                    // 花就压在摄像头挖孔上，窗口必须允许自己进挖孔
+                    layoutInDisplayCutoutMode =
+                        WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
+                }
+            }
+            // 先试和屏幕装饰同层的 NAVIGATION_BAR_PANEL：它在状态栏和挖孔装饰窗上面，
+            // 点在挖孔里也能到；被 Flyme 拒了再退 DISPLAY_OVERLAY，最后退 2038。
+            val types = intArrayOf(
+                2024, // TYPE_NAVIGATION_BAR_PANEL（@hide，SDK 里没有常量，屏幕装饰窗同层）
+                2026, // TYPE_DISPLAY_OVERLAY（@hide）
+                WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
+            )
+            var added = false
+            var used = 0
+            for (type in types) {
+                p.type = type
+                val ok = runCatching { wm.addView(v, p) }.onFailure {
+                    Log.d(TAG, "touch pad type=$type rejected: ${it.javaClass.simpleName}: ${it.message}")
+                }.isSuccess
+                if (ok) {
+                    added = true
+                    used = type
+                    break
+                }
+                runCatching { wm.removeViewImmediate(v) }
+            }
+            if (!added) return
+            touchPad = v
+            touchPadWm = wm
+            touchPadParams = p
+            touchPadType = used
+            Log.d(TAG, "touch pad added type=$used size=$sizePx at $left,$top")
+        } else {
+            val p = touchPadParams ?: return
+            if (p.width != sizePx || p.height != sizePx || p.x != left || p.y != top) {
+                p.width = sizePx
+                p.height = sizePx
+                p.x = left
+                p.y = top
+                runCatching { wm.updateViewLayout(v, p) }
+            }
+        }
+        val pad = v
+        pad.post { applyCircleRegion(pad, sizePx) }
+    }
+
+    private fun applyCircleRegion(v: View, sizePx: Int) {
+        if (Build.VERSION.SDK_INT < 33 || sizePx <= 0) return
+        runCatching {
+            val path = Path().apply { addCircle(sizePx / 2f, sizePx / 2f, sizePx / 2f, Path.Direction.CW) }
+            val clip = Region(0, 0, sizePx, sizePx)
+            val region = Region().apply { setPath(path, clip) }
+            v.rootSurfaceControl?.setTouchableRegion(region)
+        }
+    }
+
+    private fun removeTouchPad() {
+        val v = touchPad ?: return
+        touchPad = null
+        val wm = touchPadWm
+        touchPadWm = null
+        touchPadParams = null
+        runCatching { wm?.removeView(v) }
+    }
+
+    private fun capsuleWidth(ctx: Context, snapshot: IslandPrefs.Snapshot): Int {
+        val screen = ctx.resources.displayMetrics.widthPixels
+        val percent = (screen * (snapshot.widthPercent.coerceIn(60, 100) / 100f)).toInt()
+        return percent.coerceAtMost(dp(ctx, MAX_CAPSULE_DP))
+    }
+
+    /** 状态栏那条窄带默认会裁剪子 View，这里把整条父链的裁剪关掉 */
+    private fun openClip(start: View) {
+        var view: View? = start
+        var depth = 0
+        while (view != null && depth < 6) {
+            (view as? ViewGroup)?.let {
+                it.clipChildren = false
+                it.clipToPadding = false
+            }
+            val p: ViewParent? = view.parent
+            view = p as? View
+            depth++
+        }
+    }
+
+    private fun dp(ctx: Context, value: Int): Int =
+        TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, value.toFloat(), ctx.resources.displayMetrics).toInt()
+}

@@ -1,0 +1,467 @@
+package com.example.dynamicislandxposed
+
+import android.content.Context
+import android.content.Intent
+
+/**
+ * App 进程 ↔ SystemUI 进程之间的协议。
+ * 灵动岛画在 SystemUI 里（只有系统窗口类型才能压住状态栏），
+ * App 只负责改配置、发预览/隐藏指令。
+ */
+object IslandBridge {
+
+    const val ACTION_UPDATE_PACKAGES = "com.example.dynamicislandxposed.UPDATE_PACKAGES"
+    const val ACTION_CONFIG = "com.example.dynamicislandxposed.CONFIG"
+
+    /** SystemUI → App：我没收到过配置，请把当前位置/尺寸推给我 */
+    const val ACTION_REQUEST_CONFIG = "com.example.dynamicislandxposed.REQUEST_CONFIG"
+    const val ACTION_CLEAR_INBOX = "com.example.dynamicislandxposed.CLEAR_INBOX"
+    const val MODULE_PACKAGE = "com.example.dynamicislandxposed"
+    const val ACTION_PREVIEW = "com.example.dynamicislandxposed.PREVIEW"
+    const val ACTION_HIDE = "com.example.dynamicislandxposed.HIDE_ISLAND"
+    /** 只收位置页预览，不碰真实消息；位置页退出/回到设置页时发 */
+    const val ACTION_HIDE_PREVIEW = "com.example.dynamicislandxposed.HIDE_PREVIEW"
+
+    /** App → SystemUI：请求在 SystemUI 进程里用系统窗口类型渲染（可压住状态栏） */
+    const val ACTION_SHOW_TO_HOST = "com.example.dynamicislandxposed.SHOW_TO_HOST"
+
+    /** SystemUI → App：宿主收到了渲染请求（用于判断是否要退回本地渲染） */
+    const val ACTION_HOST_ACK = "com.example.dynamicislandxposed.HOST_ACK"
+
+    /** App → SystemUI：开关「接管状态栏」与挖孔黑边 */
+    const val ACTION_HOST_MODE = "com.example.dynamicislandxposed.HOST_MODE"
+
+    /** App → SystemUI：探测宿主是否存在 */
+    const val ACTION_PING = "com.example.dynamicislandxposed.PING_HOST"
+
+    /** SystemUI → App：宿主应答，带回实际窗口类型 */
+    const val ACTION_PONG = "com.example.dynamicislandxposed.PONG_HOST"
+
+    /** App → SystemUI：音乐岛展开/收起，宿主消息胶囊要跟着让位 */
+    const val ACTION_MEDIA_LAYOUT = "com.example.dynamicislandxposed.MEDIA_LAYOUT"
+    const val EXTRA_MEDIA_EXPANDED = "extra_media_expanded"
+
+    /** SystemUI → App：通知堆叠探测结果（单独一条，不挤在宿主自检里） */
+    const val ACTION_STACK_PROBE = "com.example.dynamicislandxposed.STACK_PROBE"
+
+    /** SystemUI → App：栈探测文本 */
+    const val EXTRA_STACK_PROBE = "extra_stack_probe"
+    const val EXTRA_FORCE_CAPTURE = "extra_force_capture"
+
+    /** 这条探测文本是不是「命中最多」的那一次快照 */
+    const val EXTRA_STACK_PROBE_BEST = "extra_stack_probe_best"
+
+    /** App → 服务：消息已由系统原生胶囊显示，只需要把收纳花朵和角标亮出来 */
+    const val ACTION_SHOW_FLOWER = "com.example.dynamicislandxposed.SHOW_FLOWER"
+
+    /** App → SystemUI：用它的小窗权限拉起应用（Flyme 小窗只有 SystemUI 进程调得动） */
+    const val ACTION_MINI_JUMP = "com.example.dynamicislandxposed.MINI_JUMP"
+
+    /** SystemUI → App：小窗跳转已经发出去（没收到就当宿主不在，App 自己兜底跳） */
+    const val ACTION_MINI_JUMP_ACK = "com.example.dynamicislandxposed.MINI_JUMP_ACK"
+
+    /** SystemUI → App：点状态栏时间要打开控制面板 */
+    const val ACTION_OPEN_PANEL = "com.example.dynamicislandxposed.OPEN_PANEL"
+    /** 请 App 进程弹出「收纳面板」：面板只由 App 进程画，SystemUI 宿主只负责转发点击 */
+    const val ACTION_OPEN_INBOX = "com.example.dynamicislandxposed.OPEN_INBOX"
+
+    /** App → SystemUI：通知被撤回，删掉对应收纳条目 */
+    const val ACTION_REMOVE_MESSAGE = "com.example.dynamicislandxposed.REMOVE_MESSAGE"
+    const val EXTRA_WINDOW_TYPE = "extra_window_type"
+    const val EXTRA_HOST_READY = "extra_host_ready"
+    const val EXTRA_HOST_DIAG = "extra_host_diag"
+
+    /** App → SystemUI：请宿主把花朵亮出来（badge<0 表示收掉），音乐收花时没有消息也要有落点 */
+    const val ACTION_HOST_FLOWER = "com.example.dynamicislandxposed.HOST_FLOWER"
+    const val EXTRA_BADGE = "extra_badge"
+    /** SystemUI → App：宿主那朵花现在到底有没有画出来（App 靠它判断「有没有落点」） */
+    const val ACTION_HOST_FLOWER_STATE = "com.example.dynamicislandxposed.HOST_FLOWER_STATE"
+    const val EXTRA_HOST_FLOWER = "extra_host_flower"
+    /** 小窗回执里带上成功与否和失败原因，App 侧据此决定兜底 */
+    const val EXTRA_STARTED = "extra_started"
+    const val EXTRA_REASON = "extra_reason"
+
+    const val EXTRA_PACKAGE_LIST = "extra_package_list"
+    const val EXTRA_BLOCKED_LIST = "extra_blocked_list"
+    const val EXTRA_HANDLE_ONGOING = "extra_handle_ongoing"
+
+    const val EXTRA_DOCK_DP = "extra_dock_dp"
+    const val EXTRA_DOCK_X_DP = "extra_dock_x_dp"
+    const val EXTRA_TOP_PKGS = "top_pkgs"
+    /** 这次开花里是否含着「播放器收在这里」 */
+    const val EXTRA_MEDIA_DOCKED = "extra_media_docked"
+    /** 是否真有音乐在播（不要求已收进花里）：混合盘的唱片层用这个 */
+    const val EXTRA_MEDIA_LIVE = "extra_media_live"
+    /** 宿主当前活着的窗口数：0 表示它没在画，App 必须自己补一朵 */
+    const val EXTRA_HOST_WINDOWS = "extra_host_windows"
+    const val EXTRA_DOCK_Y_DP = "extra_dock_y_dp"
+
+    const val EXTRA_Y_DP = "extra_y_dp"
+    const val EXTRA_X_DP = "extra_x_dp"
+    const val EXTRA_WIDTH_PERCENT = "extra_width_percent"
+
+    /** 花是否自动贴进摄像头挖孔 */
+    const val EXTRA_FLOWER_CUTOUT = "extra_flower_cutout"
+    /** 胶囊动画总开关 */
+    const val EXTRA_ANIMATIONS_ENABLED = "extra_animations_enabled"
+
+    const val EXTRA_TITLE = "extra_title"
+    const val EXTRA_TEXT = "extra_text"
+    const val EXTRA_PKG = "extra_pkg"
+    const val EXTRA_PENDING_INTENT = "extra_pending_intent"
+    const val EXTRA_PREVIEW = "extra_preview"
+    const val EXTRA_HOST_ENABLED = "extra_host_enabled"
+    const val EXTRA_HIDE_CUTOUT = "extra_hide_cutout"
+
+
+    /** 跨进程同步胶囊回缩：SystemUI 里的消息胶囊和 App 里的音乐岛不在一个进程 */
+    const val ACTION_CAPSULE_TIMER = "com.example.dynamicislandxposed.CAPSULE_TIMER"
+    const val EXTRA_CAPSULE_EVENT = "extra_capsule_event"
+    const val EXTRA_CAPSULE_DURATION = "extra_capsule_duration"
+    const val EXTRA_CAPSULE_DEADLINE = "extra_capsule_deadline"
+    const val EXTRA_FLOWER_TAP_AT = "extra_flower_tap_at"
+    const val EXTRA_FLOWER_COLLAPSE_MS = "extra_flower_collapse_ms"
+    const val CAPSULE_EVENT_SHOW = 1
+    const val CAPSULE_EVENT_DOWN = 2
+    const val CAPSULE_EVENT_UP = 3
+    const val CAPSULE_EVENT_COLLAPSE = 4
+
+    /**
+     * 把本进程的胶囊计时事件同步给另一个进程。
+     * @param toSystemUi true：App → SystemUI；false：SystemUI → App
+     */
+    fun capsuleTimer(
+        context: Context,
+        event: Int,
+        durationMs: Long,
+        toSystemUi: Boolean,
+        deadlineMs: Long = 0L
+    ) {
+        val deadline = if (deadlineMs > 0L) deadlineMs
+        else android.os.SystemClock.uptimeMillis() + durationMs
+        if (!toSystemUi) {
+            // SystemUI → App 走 binder Provider：App 在后台时普通广播会被系统压掉，
+            // 而 Provider 调用一定能进 App 进程，和音乐岛共用同一个 CapsuleCountdown。
+            val extras = android.os.Bundle().apply {
+                putInt(CapsuleClockProvider.EXTRA_EVENT, event)
+                putLong(CapsuleClockProvider.EXTRA_DURATION, durationMs)
+                putLong(CapsuleClockProvider.EXTRA_DEADLINE, deadline)
+            }
+            val ok = runCatching {
+                context.contentResolver.call(
+                    CapsuleClockProvider.URI,
+                    CapsuleClockProvider.METHOD_EVENT,
+                    null,
+                    extras
+                )
+            }.getOrNull() != null
+            if (ok) return
+            // Provider 不可用（旧版本/进程被冻结）再退回广播
+        }
+        val target = if (toSystemUi) "com.android.systemui" else MODULE_PACKAGE
+        val intent = Intent(ACTION_CAPSULE_TIMER).apply {
+            addFlags(0x01000000)
+            setPackage(target)
+            putExtra(EXTRA_CAPSULE_EVENT, event)
+            putExtra(EXTRA_CAPSULE_DURATION, durationMs)
+            // 绝对截止时间：接收进程按同一个 uptime 排计时，广播晚到也不会把
+            // 3 秒拖长，两个胶囊到点更齐
+            putExtra(EXTRA_CAPSULE_DEADLINE, deadline)
+        }
+        runCatching { context.sendBroadcast(intent) }
+    }
+
+    /** 从 SystemUI 里请 App 弹出控制面板（点状态栏时间时用） */
+    fun openPanel(context: Context) {
+        val intent = Intent(ACTION_OPEN_PANEL).apply {
+            addFlags(0x01000000) // FLAG_RECEIVER_INCLUDE_BACKGROUND
+        }
+        runCatching { context.sendBroadcast(intent) }
+    }
+
+    /** SystemUI 宿主里点了花朵：让 App 进程去弹收纳面板（宿主自己不再建面板窗口） */
+    fun openInbox(
+        context: Context,
+        tapAt: Long = android.os.SystemClock.uptimeMillis(),
+        durationMs: Long = CapsuleSwipe.AUTO_COLLAPSE_MS
+    ) {
+        // 点花这一下就是整组胶囊的共同起点：宿主和 App 都用这个绝对时间，
+        // 谁先建窗、面板开多久都不影响最终回缩时刻。
+        CapsuleCountdown.beginSession(
+            tapAt + durationMs,
+            tapAt + 1500L
+        )
+        val intent = Intent(ACTION_OPEN_INBOX).apply {
+            addFlags(0x01000000)
+            setPackage("com.example.dynamicislandxposed")
+            putExtra(EXTRA_FLOWER_TAP_AT, tapAt)
+            putExtra(EXTRA_FLOWER_COLLAPSE_MS, durationMs)
+        }
+        runCatching { context.sendBroadcast(intent) }
+        // 广播依赖 App 进程活着；再补一条显式 startService，进程被杀了系统也能把它拉起来
+        runCatching {
+            context.startService(Intent().apply {
+                setClassName("com.example.dynamicislandxposed", "com.example.dynamicislandxposed.IslandOverlayService")
+                action = ACTION_OPEN_INBOX
+                putExtra(EXTRA_FLOWER_TAP_AT, tapAt)
+                putExtra(EXTRA_FLOWER_COLLAPSE_MS, durationMs)
+            })
+        }
+    }
+
+    /** 请 SystemUI 以 Flyme 小窗方式打开应用；pending 可为空（为空就按包名拉起） */
+    fun miniJump(context: Context, pkg: String, pending: android.app.PendingIntent?) {
+        val intent = Intent(ACTION_MINI_JUMP).apply {
+            addFlags(0x01000000)
+            // 显式定向 SystemUI：隐式广播在部分 Flyme 上会被后台管理吃掉，定向后才稳
+            setPackage("com.android.systemui")
+            putExtra("extra_pkg", pkg)
+            if (pending != null) putExtra("extra_pending_intent", pending)
+        }
+        runCatching { context.sendBroadcast(intent) }.onFailure {
+            IslandTapDiag.record(context, "小窗广播发送失败：${it.javaClass.simpleName}:${it.message}")
+        }
+    }
+
+    fun hostFlowerState(context: Context, visible: Boolean) {
+        val intent = Intent(ACTION_HOST_FLOWER_STATE).apply {
+            addFlags(0x01000000)
+            setPackage("com.example.dynamicislandxposed")
+            putExtra(EXTRA_HOST_FLOWER, visible)
+        }
+        runCatching { context.sendBroadcast(intent) }
+    }
+
+    fun hostFlower(
+        context: Context,
+        badge: Int,
+        mediaDocked: Boolean = DockBus.mediaDocked,
+        mediaLive: Boolean = DockBus.musicLive
+    ) {
+        // 每次请宿主开花前，先把当前位置/尺寸推一遍。宿主进程读不到 App 的 prefs，
+        // 一旦它手里是默认配置，花就会按默认位置（摄像头那一片）画出来 —— 就是「小花往摄像头跑」
+        runCatching { updateConfig(context, IslandPrefs.load(context)) }
+        val intent = Intent(ACTION_HOST_FLOWER).apply {
+            addFlags(0x01000000)
+            setPackage("com.android.systemui")
+            putExtra(EXTRA_BADGE, badge)
+            putExtra(EXTRA_MEDIA_DOCKED, mediaDocked)
+            putExtra(EXTRA_MEDIA_LIVE, mediaLive)
+            // 位置/尺寸直接塞进这一条广播：宿主不用再发 requestConfig、App 再补发一次，
+            // 少两个往返，「花出来得慢」大半就出在那个往返上
+            val snap = IslandPrefs.load(context)
+            putExtra(EXTRA_Y_DP, snap.yDp)
+            putExtra(EXTRA_X_DP, snap.xDp)
+            putExtra(EXTRA_WIDTH_PERCENT, snap.widthPercent)
+            putExtra(EXTRA_DOCK_DP, snap.dockDp)
+            putExtra(EXTRA_DOCK_X_DP, snap.dockXDp)
+            putExtra(EXTRA_DOCK_Y_DP, snap.dockYDp)
+            putExtra(EXTRA_TOP_PKGS, IslandInbox.groups().take(6).map { it.pkg }.toTypedArray())
+        }
+        runCatching { context.sendBroadcast(intent) }
+    }
+
+    /** 发送白名单 + 常驻通知开关 */
+    fun updatePackages(
+        context: Context,
+        packages: Set<String>,
+        handleOngoing: Boolean,
+        blocked: Set<String> = emptySet()
+    ) {
+        broadcast(
+            context,
+            Intent(ACTION_UPDATE_PACKAGES).apply {
+                putStringArrayListExtra(EXTRA_PACKAGE_LIST, ArrayList(packages))
+                putStringArrayListExtra(EXTRA_BLOCKED_LIST, ArrayList(blocked))
+                putExtra(EXTRA_HANDLE_ONGOING, handleOngoing)
+            }
+        )
+    }
+
+    /** 推送位置 / 尺寸配置 */
+    fun updateConfig(context: Context, snapshot: IslandPrefs.Snapshot) {
+        broadcast(
+            context,
+            Intent(ACTION_CONFIG).apply {
+                putExtra(EXTRA_Y_DP, snapshot.yDp)
+                putExtra(EXTRA_X_DP, snapshot.xDp)
+                putExtra(EXTRA_WIDTH_PERCENT, snapshot.widthPercent)
+                putExtra(EXTRA_DOCK_DP, snapshot.dockDp)
+                putExtra(EXTRA_DOCK_X_DP, snapshot.dockXDp)
+                putExtra(EXTRA_DOCK_Y_DP, snapshot.dockYDp)
+                putExtra(EXTRA_FLOWER_CUTOUT, snapshot.flowerInCutout)
+                putExtra(EXTRA_ANIMATIONS_ENABLED, snapshot.animationsEnabled)
+                putExtra(EXTRA_TOP_PKGS, IslandInbox.groups().take(6).map { it.pkg }.toTypedArray())
+            }
+        )
+    }
+
+    /**
+     * 宿主（SystemUI）读不到 App 的 SharedPreferences：窗口刚建、还没收到过 CONFIG 时，
+     * 花只能按默认值画（位置/大小全不对）。这里主动向 App 要一份。
+     */
+    /** 宿主上滑删了那朵花：通知 App 把收纳队列一起清掉（队列的权威在 App 进程） */
+    fun clearInbox(context: Context) {
+        broadcast(
+            context,
+            Intent(ACTION_CLEAR_INBOX).apply { setPackage(MODULE_PACKAGE) }
+        )
+    }
+
+    fun requestConfig(context: Context) {
+        broadcast(
+            context,
+            Intent(ACTION_REQUEST_CONFIG).apply { setPackage(MODULE_PACKAGE) }
+        )
+    }
+
+    /** 请求 SystemUI 弹一次预览（停留在小圆状态，不自动收起） */
+    fun preview(context: Context, title: String, text: String, pkg: String, snapshot: IslandPrefs.Snapshot) {
+        broadcast(
+            context,
+            Intent(ACTION_PREVIEW).apply {
+                putExtra(EXTRA_TITLE, title)
+                putExtra(EXTRA_TEXT, text)
+                putExtra(EXTRA_PKG, pkg)
+                putExtra(EXTRA_Y_DP, snapshot.yDp)
+                putExtra(EXTRA_X_DP, snapshot.xDp)
+                putExtra(EXTRA_WIDTH_PERCENT, snapshot.widthPercent)
+                putExtra(EXTRA_DOCK_DP, snapshot.dockDp)
+                putExtra(EXTRA_DOCK_X_DP, snapshot.dockXDp)
+                putExtra(EXTRA_DOCK_Y_DP, snapshot.dockYDp)
+                putExtra(EXTRA_FLOWER_CUTOUT, snapshot.flowerInCutout)
+                putExtra(EXTRA_ANIMATIONS_ENABLED, snapshot.animationsEnabled)
+                putExtra(EXTRA_TOP_PKGS, IslandInbox.groups().take(6).map { it.pkg }.toTypedArray())
+            }
+        )
+    }
+
+    /** 请求 SystemUI 进程渲染（接管状态栏模式） */
+    fun showToHost(
+        context: Context,
+        title: String,
+        text: String,
+        pkg: String,
+        pendingIntent: android.app.PendingIntent?,
+        preview: Boolean,
+        snapshot: IslandPrefs.Snapshot
+    ) {
+        broadcast(
+            context,
+            Intent(ACTION_SHOW_TO_HOST).apply {
+                putExtra(EXTRA_TITLE, title)
+                putExtra(EXTRA_TEXT, text)
+                putExtra(EXTRA_PKG, pkg)
+                putExtra(EXTRA_PENDING_INTENT, pendingIntent)
+                putExtra(EXTRA_PREVIEW, preview)
+                putExtra(EXTRA_Y_DP, snapshot.yDp)
+                putExtra(EXTRA_X_DP, snapshot.xDp)
+                putExtra(EXTRA_WIDTH_PERCENT, snapshot.widthPercent)
+                putExtra(EXTRA_DOCK_DP, snapshot.dockDp)
+                putExtra(EXTRA_DOCK_X_DP, snapshot.dockXDp)
+                putExtra(EXTRA_DOCK_Y_DP, snapshot.dockYDp)
+                putExtra(EXTRA_FLOWER_CUTOUT, snapshot.flowerInCutout)
+                putExtra(EXTRA_ANIMATIONS_ENABLED, snapshot.animationsEnabled)
+                putExtra(EXTRA_TOP_PKGS, IslandInbox.groups().take(6).map { it.pkg }.toTypedArray())
+            }
+        )
+    }
+
+    /** 把「通知堆叠探测」结果回传给 App（写入诊断） */
+    fun stackProbe(context: Context, text: String, best: Boolean = false) {
+        broadcast(
+            context,
+            Intent(ACTION_STACK_PROBE).apply {
+                putExtra(EXTRA_STACK_PROBE, text)
+                putExtra(EXTRA_STACK_PROBE_BEST, best)
+            }
+        )
+    }
+
+    /** 探测 SystemUI 宿主是否可用（谁应答说明模块进了 SystemUI） */
+    /** App 的音乐岛展开/收起：让宿主那边的消息胶囊同步下移/上移 */
+    fun mediaLayout(context: Context, expanded: Boolean) {
+        broadcast(
+            context,
+            Intent(ACTION_MEDIA_LAYOUT).apply {
+                putExtra(EXTRA_MEDIA_EXPANDED, expanded)
+            }
+        )
+    }
+
+    fun pingHost(context: Context, forceCapture: Boolean = false) {
+        broadcast(
+            context,
+            Intent(ACTION_PING).apply {
+                if (forceCapture) putExtra(EXTRA_FORCE_CAPTURE, true)
+            }
+        )
+    }
+
+    /** SystemUI 回应探测，带上实际用上的窗口类型 */
+    fun pongHost(context: Context, windowType: Int, ready: Boolean, diag: String? = null) {
+        broadcast(
+            context,
+            Intent(ACTION_PONG).apply {
+                putExtra(EXTRA_HOST_WINDOWS, IslandView.liveWindowCount())
+                putExtra(EXTRA_WINDOW_TYPE, windowType)
+                putExtra(EXTRA_HOST_READY, ready)
+                if (!diag.isNullOrBlank()) putExtra(EXTRA_HOST_DIAG, diag)
+            }
+        )
+    }
+
+    /** 通知被撤回时同步清掉宿主里的收纳条目 */
+    fun removeMessage(context: Context, pkg: String, text: String?) {
+        broadcast(
+            context,
+            Intent(ACTION_REMOVE_MESSAGE).apply {
+                putExtra(EXTRA_PKG, pkg)
+                putExtra(EXTRA_TEXT, text)
+            }
+        )
+    }
+
+    /** SystemUI 侧回执：宿主活着并且已经接过这条消息 */
+    fun hostAck(context: Context, liveWindows: Int = IslandView.liveWindowCount(), windowType: Int = 0) {
+        broadcast(
+            context,
+            Intent(ACTION_HOST_ACK).apply {
+                putExtra(EXTRA_HOST_WINDOWS, liveWindows)
+                // 注入状态栏这条通路没有自己的窗口，App 只能靠回执里的 9999 认出「宿主在画」。
+                // 不带这个值，App 会把 host_window_type 一直当成上一版的 2038，
+                // 10 分钟回执过期后就自己画一朵 2038 花 —— 那朵在状态栏下面，点不动。
+                if (windowType != 0) putExtra(EXTRA_WINDOW_TYPE, windowType)
+            }
+        )
+    }
+
+    /** 同步「接管状态栏 / 隐藏挖孔黑边」开关 */
+    fun hostMode(context: Context, enabled: Boolean, hideCutout: Boolean) {
+        broadcast(
+            context,
+            Intent(ACTION_HOST_MODE).apply {
+                putExtra(EXTRA_HOST_ENABLED, enabled)
+                putExtra(EXTRA_HIDE_CUTOUT, hideCutout)
+            }
+        )
+    }
+
+    fun hide(context: Context) {
+        broadcast(context, Intent(ACTION_HIDE))
+    }
+
+    /** 只让宿主收掉位置页预览；不影响正在显示的真实消息 */
+    fun hidePreview(context: Context) {
+        broadcast(context, Intent(ACTION_HIDE_PREVIEW))
+    }
+
+    /**
+     * 显式发到本应用（SystemUI 里注册的接收器属于同一 uid 的包），
+     * 并允许在后台送达。
+     */
+    private fun broadcast(context: Context, intent: Intent) {
+        intent.addFlags(0x01000000) // FLAG_RECEIVER_INCLUDE_BACKGROUND（@hide 常量）
+        runCatching { context.sendBroadcast(intent) }
+    }
+}

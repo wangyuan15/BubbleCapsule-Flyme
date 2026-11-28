@@ -1,0 +1,437 @@
+package com.example.dynamicislandxposed
+
+import android.content.Context
+import android.graphics.Color
+import android.graphics.Typeface
+import android.graphics.drawable.GradientDrawable
+import android.text.TextUtils
+import android.view.Gravity
+import android.view.View
+import android.widget.FrameLayout
+import android.widget.ImageView
+import android.widget.LinearLayout
+import android.widget.TextView
+
+/**
+ * 大胶囊里的「附加行」：下载任务、通话。
+ *
+ * 都是 58dp 一条，外壳和音乐岛/消息行完全一致（同一个圆角、描边、内边距），
+ * 由 [MediaIslandView] 插进自己的 rootStack，不单独开窗、也不进收纳小胶囊。
+ * 这两行都是「自动常驻」的：不跑 3s 回缩，只能由业务结束（下载完成/取消、通话挂断）收掉。
+ */
+internal object ExtraRowStyle {
+    const val HEIGHT_DP = 58
+    const val GAP_DP = 6
+    const val BG = "#F20A0A0C"
+    const val STROKE = "#26FFFFFF"
+    const val TITLE_SP = 15f
+    const val SUB_SP = 11.5f
+    const val ACCENT = "#FF5AC8FA"
+}
+
+private fun Context.dpExtra(v: Number): Int =
+    (v.toFloat() * resources.displayMetrics.density).toInt()
+
+private fun capsuleBackground(context: Context): GradientDrawable = GradientDrawable().apply {
+    setColor(Color.parseColor(ExtraRowStyle.BG))
+    cornerRadius = context.dpExtra(ExtraRowStyle.HEIGHT_DP / 2).toFloat()
+    setStroke(context.dpExtra(1), Color.parseColor(ExtraRowStyle.STROKE))
+}
+
+/**
+ * 通话行：左侧图标 + 姓名/号码 + 状态（来电 / 通话中 · 计时），右侧 1~2 个圆钮。
+ *
+ * 按钮直接发原通知里的 Action PendingIntent，所以不需要任何通话权限；
+ * 微信语音/视频通话、系统电话走同一套。
+ */
+internal class CallCapsuleRow(context: Context) : FrameLayout(context) {
+
+    private val icon: ImageView
+    private val title: TextView
+    private val sub: TextView
+    private val buttons: LinearLayout
+
+    /** 接听/挂断动作；null 表示这条通知没有对应按钮 */
+    var onAnswer: (() -> Unit)? = null
+    var onEnd: (() -> Unit)? = null
+    var onOpen: (() -> Unit)? = null
+
+    init {
+        layoutParams = LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT,
+            context.dpExtra(ExtraRowStyle.HEIGHT_DP)
+        )
+        background = capsuleBackground(context)
+        clipToOutline = true
+        visibility = View.GONE
+        isClickable = false
+
+        val inner = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(context.dpExtra(10), 0, context.dpExtra(6), 0)
+        }
+        icon = ImageView(context).apply {
+            layoutParams = LinearLayout.LayoutParams(
+                context.dpExtra(32), context.dpExtra(32)
+            ).apply { rightMargin = context.dpExtra(10) }
+            scaleType = ImageView.ScaleType.CENTER_CROP
+            background = GradientDrawable().apply {
+                setColor(Color.parseColor("#1FFFFFFF"))
+                cornerRadius = context.dpExtra(16).toFloat()
+            }
+            clipToOutline = true
+        }
+        val texts = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER_VERTICAL
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        title = TextView(context).apply {
+            setTextColor(Color.WHITE)
+            textSize = ExtraRowStyle.TITLE_SP
+            typeface = Typeface.DEFAULT_BOLD
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+        }
+        sub = TextView(context).apply {
+            setTextColor(Color.parseColor("#B3FFFFFF"))
+            textSize = ExtraRowStyle.SUB_SP
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+            setPadding(0, context.dpExtra(2), 0, 0)
+        }
+        texts.addView(title)
+        texts.addView(sub)
+        buttons = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        inner.addView(icon)
+        inner.addView(texts)
+        inner.addView(buttons)
+        addView(inner, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
+    }
+
+    /**
+     * @param canAnswer 还在响铃（有接听动作）
+     * @param canEnd 有挂断动作
+     * @param timer 已接通时的计时文字（"通话中 · 00:12"）；没接通传 null
+     */
+    fun bind(
+        pkg: String,
+        caller: String,
+        status: String,
+        canAnswer: Boolean,
+        canEnd: Boolean,
+        timer: String?,
+        onAnswer: (() -> Unit)?,
+        onEnd: (() -> Unit)?,
+        onOpen: (() -> Unit)?
+    ) {
+        this.onAnswer = onAnswer
+        this.onEnd = onEnd
+        this.onOpen = onOpen
+        runCatching { context.packageManager.getApplicationIcon(pkg) }
+            .getOrNull()?.let {
+                icon.setImageDrawable(it)
+                icon.visibility = View.VISIBLE
+            } ?: run { icon.visibility = View.GONE }
+        title.text = caller.ifBlank { pkg }
+        sub.text = timer ?: status
+        rebuildButtons(canAnswer, canEnd)
+    }
+
+    fun setTimer(text: String) {
+        sub.text = text
+    }
+
+    private fun rebuildButtons(canAnswer: Boolean, canEnd: Boolean) {
+        buttons.removeAllViews()
+        if (canAnswer) {
+            buttons.addView(circleButton("✓", "#FF23C15F") { onAnswer?.invoke() })
+        }
+        if (canEnd) {
+            buttons.addView(circleButton("✕", "#FFE5484D") { onEnd?.invoke() })
+        }
+        if (!canAnswer && !canEnd) {
+            // 通知里没有任何动作（部分 Flyme 通话中通知）：点整条去通话界面
+            buttons.addView(circleButton("›", "#33FFFFFF") { onOpen?.invoke() })
+        }
+    }
+
+    private fun circleButton(glyph: String, colorHex: String, click: () -> Unit): TextView {
+        val size = context.dpExtra(34)
+        return TextView(context).apply {
+            text = glyph
+            setTextColor(Color.WHITE)
+            textSize = 15f
+            typeface = Typeface.DEFAULT_BOLD
+            gravity = Gravity.CENTER
+            background = GradientDrawable().apply {
+                setColor(Color.parseColor(colorHex))
+                cornerRadius = size / 2f
+            }
+            layoutParams = LinearLayout.LayoutParams(size, size).apply {
+                leftMargin = context.dpExtra(4)
+                rightMargin = context.dpExtra(4)
+            }
+            isClickable = true
+            isFocusable = false
+            setOnClickListener {
+                click()
+                performClick()
+            }
+        }
+    }
+
+    /** 触摸是否落在按钮上：是的话把手势让给按钮，不抢横滑 */
+    fun hasButtonAt(x: Float, y: Float): Boolean {
+        if (visibility != View.VISIBLE) return false
+        val loc = IntArray(2)
+        for (i in 0 until buttons.childCount) {
+            val child = buttons.getChildAt(i) ?: continue
+            child.getLocationOnScreen(loc)
+            if (x >= loc[0] && x <= loc[0] + child.width &&
+                y >= loc[1] && y <= loc[1] + child.height
+            ) return true
+        }
+        return false
+    }
+}
+
+/**
+ * 下载行：文件名 / 「正在下载 45% · 12.5MB/48MB · 2.3MB/s」，底部 2dp 进度条。
+ * 百分比原地刷新，不重建行；完成时显示「下载完成」，3s 后由业务收掉。
+ */
+internal class DownloadCapsuleRow(context: Context) : FrameLayout(context) {
+
+    private val icon: ImageView
+    private val title: TextView
+    private val sub: TextView
+    private val track: View
+    private val fill: View
+    var onOpen: (() -> Unit)? = null
+
+    init {
+        layoutParams = LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT,
+            context.dpExtra(ExtraRowStyle.HEIGHT_DP)
+        )
+        background = capsuleBackground(context)
+        clipToOutline = true
+        visibility = View.GONE
+        isClickable = false
+
+        val inner = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(context.dpExtra(10), 0, context.dpExtra(14), 0)
+        }
+        icon = ImageView(context).apply {
+            layoutParams = LinearLayout.LayoutParams(
+                context.dpExtra(32), context.dpExtra(32)
+            ).apply { rightMargin = context.dpExtra(10) }
+            scaleType = ImageView.ScaleType.CENTER_CROP
+            background = GradientDrawable().apply {
+                setColor(Color.parseColor("#1FFFFFFF"))
+                cornerRadius = context.dpExtra(16).toFloat()
+            }
+            clipToOutline = true
+        }
+        val texts = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER_VERTICAL
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        title = TextView(context).apply {
+            setTextColor(Color.WHITE)
+            textSize = ExtraRowStyle.TITLE_SP
+            typeface = Typeface.DEFAULT_BOLD
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+        }
+        sub = TextView(context).apply {
+            setTextColor(Color.parseColor("#B3FFFFFF"))
+            textSize = ExtraRowStyle.SUB_SP
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+            setPadding(0, context.dpExtra(2), 0, 0)
+        }
+        texts.addView(title)
+        texts.addView(sub)
+        inner.addView(icon)
+        inner.addView(texts)
+        addView(inner, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
+
+        // 底部 2dp 进度条：只铺在行内，左右各留 26dp，和音乐进度条同一视觉
+        track = View(context).apply {
+            background = GradientDrawable().apply {
+                setColor(Color.parseColor("#33FFFFFF"))
+                cornerRadius = context.dpExtra(1).toFloat()
+            }
+            visibility = View.GONE
+        }
+        fill = View(context).apply {
+            background = GradientDrawable().apply {
+                setColor(Color.parseColor(ExtraRowStyle.ACCENT))
+                cornerRadius = context.dpExtra(1).toFloat()
+            }
+            visibility = View.GONE
+        }
+        addView(track, LayoutParams(LayoutParams.MATCH_PARENT, context.dpExtra(2), Gravity.BOTTOM).apply {
+            leftMargin = context.dpExtra(26)
+            rightMargin = context.dpExtra(26)
+            bottomMargin = context.dpExtra(3)
+        })
+        addView(fill, LayoutParams(LayoutParams.MATCH_PARENT, context.dpExtra(2), Gravity.BOTTOM).apply {
+            leftMargin = context.dpExtra(26)
+            rightMargin = context.dpExtra(26)
+            bottomMargin = context.dpExtra(3)
+        })
+    }
+
+    fun bind(pkg: String, line1: String, line2: String, pct: Int, onOpen: (() -> Unit)?) {
+        this.onOpen = onOpen
+        runCatching { context.packageManager.getApplicationIcon(pkg) }
+            .getOrNull()?.let {
+                icon.setImageDrawable(it)
+                icon.visibility = View.VISIBLE
+            } ?: run { icon.visibility = View.GONE }
+        title.text = line1
+        sub.text = line2
+        setPct(pct)
+    }
+
+    fun update(line1: String?, line2: String?, pct: Int) {
+        if (line1 != null) title.text = line1
+        if (line2 != null) sub.text = line2
+        setPct(pct)
+    }
+
+    private fun setPct(pct: Int) {
+        val show = pct in 0..100
+        track.visibility = if (show) View.VISIBLE else View.GONE
+        fill.visibility = if (show) View.VISIBLE else View.GONE
+        if (show) fill.scaleX = (pct.coerceIn(0, 100) / 100f)
+    }
+}
+
+/**
+ * 导航行：和下载行同一套外壳（58dp、圆角、2dp 进度条），
+ * 第一行「预计 21:35 到达」，第二行「距目的地 5.7km · 9分钟」。
+ *
+ * 数据来自 [NavNotify]：导航 App 的卡片是自定义 RemoteViews，距离/时间常只在
+ * 它自己的布局里，所以文案有两路来源；读不到就退回原文案，进度条只在有百分比时出现。
+ */
+internal class NavCapsuleRow(context: Context) : FrameLayout(context) {
+
+    private val icon: ImageView
+    private val title: TextView
+    private val sub: TextView
+    private val track: View
+    private val fill: View
+    var onOpen: (() -> Unit)? = null
+
+    init {
+        layoutParams = LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT,
+            context.dpExtra(ExtraRowStyle.HEIGHT_DP)
+        )
+        background = capsuleBackground(context)
+        clipToOutline = true
+        visibility = View.GONE
+        isClickable = false
+
+        val inner = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(context.dpExtra(10), 0, context.dpExtra(14), 0)
+        }
+        icon = ImageView(context).apply {
+            layoutParams = LinearLayout.LayoutParams(
+                context.dpExtra(32), context.dpExtra(32)
+            ).apply { rightMargin = context.dpExtra(10) }
+            scaleType = ImageView.ScaleType.CENTER_CROP
+            background = GradientDrawable().apply {
+                setColor(Color.parseColor("#1FFFFFFF"))
+                cornerRadius = context.dpExtra(16).toFloat()
+            }
+            clipToOutline = true
+        }
+        val texts = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER_VERTICAL
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        title = TextView(context).apply {
+            setTextColor(Color.WHITE)
+            textSize = ExtraRowStyle.TITLE_SP
+            typeface = Typeface.DEFAULT_BOLD
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+        }
+        sub = TextView(context).apply {
+            setTextColor(Color.parseColor("#B3FFFFFF"))
+            textSize = ExtraRowStyle.SUB_SP
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+            setPadding(0, context.dpExtra(2), 0, 0)
+        }
+        texts.addView(title)
+        texts.addView(sub)
+        inner.addView(icon)
+        inner.addView(texts)
+        addView(inner, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
+
+        track = View(context).apply {
+            background = GradientDrawable().apply {
+                setColor(Color.parseColor("#33FFFFFF"))
+                cornerRadius = context.dpExtra(1).toFloat()
+            }
+            visibility = View.GONE
+        }
+        fill = View(context).apply {
+            background = GradientDrawable().apply {
+                setColor(Color.parseColor(ExtraRowStyle.ACCENT))
+                cornerRadius = context.dpExtra(1).toFloat()
+            }
+            visibility = View.GONE
+        }
+        addView(track, LayoutParams(LayoutParams.MATCH_PARENT, context.dpExtra(2), Gravity.BOTTOM).apply {
+            leftMargin = context.dpExtra(26)
+            rightMargin = context.dpExtra(26)
+            bottomMargin = context.dpExtra(3)
+        })
+        addView(fill, LayoutParams(LayoutParams.MATCH_PARENT, context.dpExtra(2), Gravity.BOTTOM).apply {
+            leftMargin = context.dpExtra(26)
+            rightMargin = context.dpExtra(26)
+            bottomMargin = context.dpExtra(3)
+        })
+    }
+
+    fun bind(pkg: String, line1: String, line2: String, pct: Int, onOpen: (() -> Unit)?) {
+        this.onOpen = onOpen
+        runCatching { context.packageManager.getApplicationIcon(pkg) }
+            .getOrNull()?.let {
+                icon.setImageDrawable(it)
+                icon.visibility = View.VISIBLE
+            } ?: run { icon.visibility = View.GONE }
+        title.text = line1
+        sub.text = line2
+        setPct(pct)
+    }
+
+    fun update(line1: String?, line2: String?, pct: Int) {
+        if (line1 != null) title.text = line1
+        if (line2 != null) sub.text = line2
+        setPct(pct)
+    }
+
+    private fun setPct(pct: Int) {
+        val show = pct in 0..100
+        track.visibility = if (show) View.VISIBLE else View.GONE
+        fill.visibility = if (show) View.VISIBLE else View.GONE
+        if (show) fill.scaleX = (pct.coerceIn(0, 100) / 100f)
+    }
+}

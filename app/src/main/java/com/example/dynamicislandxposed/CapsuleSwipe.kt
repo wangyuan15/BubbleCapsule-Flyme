@@ -1,0 +1,62 @@
+package com.example.dynamicislandxposed
+
+/**
+ * 三种胶囊（消息 / 音乐 / 通话）和收纳面板共用的上划口径。
+ * 以前每个文件各写一份 110 / 0.4，改一处就容易只剩一处生效，这里统一成一个来源。
+ *
+ * 净上滑门槛 = VERTICAL_FADE_DP × UP_DISMISS_RATIO ≈ 44dp：
+ * 不到就回弹，到了才淡出收起。
+ */
+internal object CapsuleSwipe {
+    const val VERTICAL_FADE_DP = 110
+    const val UP_DISMISS_RATIO = 0.4f
+
+    /** 动画总开关：设置页可以关掉；运行时由配置广播/SharedPreferences 同步到各进程 */
+    @Volatile
+    var animationsEnabled = true
+
+    @Suppress("unused")
+    val ANIMATIONS_ENABLED: Boolean get() = animationsEnabled
+
+    /** 展开 / 回缩：消息胶囊和音乐岛用同一组时长与曲线 */
+    const val EXPAND_MS = 260L
+    const val COLLAPSE_MS = 230L
+    /** 子弹入场横向位移 */
+    const val ENTER_MS = 260L
+    /** 右出退场横向位移 */
+    const val EXIT_MS = 230L
+    /** 落点果冻回弹 */
+    const val JELLY_MS = 230L
+    /** 小胶囊给大胶囊让位 */
+    const val Y_SHIFT_MS = 190L
+
+    /**
+     * 整组胶囊的逐一入场/退场节奏：从上到下每颗错开 70ms。
+     * 展开时大胶囊在最上面先走，小胶囊列表按同样步长跟上；
+     * 收起时从上到下依次右出，看起来是一道自上而下的波。
+     */
+    const val CASCADE_STAGGER_MS = 70L
+    /** 小胶囊列表比它上面的大胶囊晚这么多久开始，保证「先大后小」 */
+    const val CASCADE_LEAD_MS = 90L
+
+    /** 展开后自动回缩的倒计时：默认 3 秒，两边共用同一个配置值 */
+    const val AUTO_COLLAPSE_MS = 3000L
+
+    /** 左右滑统一口径：跟手淡出参照 160dp、划走临界点 96dp（大小胶囊同一套） */
+    const val H_FOLLOW_FADE_DP = 160
+    const val H_DISMISS_DP = 96
+
+    /** 左右滑：阈值按胶囊宽比例，夹在 48–120dp */
+    const val H_DISMISS_FRACTION = 0.35f
+    const val H_DISMISS_MIN_DP = 48
+    const val H_DISMISS_MAX_DP = 120
+    const val H_SWIPE_MS = 280L
+    const val H_SPRING_MS = 220L
+    const val H_EXIT_FRACTION = 0.9f
+
+    /** 上划没到阈值 / 横滑没到临界点回原位：统一 140ms 平滑归位，不弹过头 */
+    const val SPRING_BACK_MS = 140L
+
+    /** 入场起跑点：从自身宽度再往外这么多，保证是「从屏外切进来」；大小胶囊同一口径 */
+    const val ENTER_FROM_GAP_DP = 16
+}

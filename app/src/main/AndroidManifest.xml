@@ -1,0 +1,74 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+    <!-- Android 11+ 查询已安装应用 -->
+    <queries>
+        <intent>
+            <action android:name="android.intent.action.MAIN" />
+            <category android:name="android.intent.category.LAUNCHER" />
+        </intent>
+    </queries>
+
+    <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+
+    <application
+        android:allowBackup="true"
+        android:icon="@drawable/ic_island"
+        android:roundIcon="@drawable/ic_island"
+        android:label="气泡胶囊"
+        android:theme="@style/Theme.AppCompat.DayNight.NoActionBar">
+
+        <meta-data
+            android:name="xposedmodule"
+            android:value="true" />
+        <meta-data
+            android:name="xposeddescription"
+            android:value="支持应用白名单实时勾选的灵动岛通知模块" />
+        <meta-data
+            android:name="xposedminversion"
+            android:value="102" />
+        <meta-data
+            android:name="xposedscope"
+            android:resource="@array/xposed_scope" />
+
+        <activity
+            android:name=".MainActivity"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+
+        <activity
+            android:name=".IslandPositionActivity"
+            android:exported="false"
+            android:label="气泡胶囊位置" />
+
+        <provider
+            android:name=".CapsuleClockProvider"
+            android:authorities="com.example.dynamicislandxposed.capsuletimer"
+            android:exported="true" />
+
+        <service
+            android:name=".IslandOverlayService"
+            android:enabled="true"
+            android:exported="true" />
+
+        <!-- 实况通知上的按钮回调（自己发自己的广播，不导出） -->
+        <receiver
+            android:name=".MediaCommandReceiver"
+            android:exported="false" />
+
+        <!-- App 内通知监听：不依赖 Xposed 也能弹灵动岛，需要授予「通知使用权」 -->
+        <service
+            android:name=".IslandNotificationListener"
+            android:exported="true"
+            android:permission="android.permission.BIND_NOTIFICATION_LISTENER_SERVICE">
+            <intent-filter>
+                <action android:name="android.service.notification.NotificationListenerService" />
+            </intent-filter>
+        </service>
+    </application>
+</manifest>

@@ -1,0 +1,10 @@
+id=com.example.dynamicislandxposed
+name=气泡胶囊
+version=1.03.12
+versionCode=280
+author=island
+description=支持应用白名单实时勾选的灵动岛通知模块
+minApiVersion=102
+targetApiVersion=102
+staticScope=false
+exceptionMode=protective

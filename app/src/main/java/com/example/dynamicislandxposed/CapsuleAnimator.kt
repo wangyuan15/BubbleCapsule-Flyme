@@ -1,0 +1,708 @@
+package com.example.dynamicislandxposed
+
+import android.animation.Animator
+import android.animation.AnimatorListenerAdapter
+import android.animation.ValueAnimator
+import android.view.View
+import android.view.WindowManager
+import android.view.animation.AccelerateInterpolator
+import android.view.animation.DecelerateInterpolator
+import android.view.animation.OvershootInterpolator
+
+/**
+ * 所有顶部胶囊共用的动画原语。
+ *
+ * 以前 `IslandView` / `MediaIslandView` / `CallIslandView` / `StatusBarIsland`
+ * 各写一份 ValueAnimator，时长和曲线看着一样，实际改一处漏三处。
+ * 这里只负责“怎么动”，不负责窗口业务；业务仍由各 View 决定何时调用。
+ */
+internal object CapsuleAnimator {
+
+    /** 动画总开关。运行时可变，设置页关掉后所有原语立即到位。 */
+    val ENABLED: Boolean get() = CapsuleSwipe.animationsEnabled
+
+    /** 立即执行，返回一个不会跑帧的 animator，调用方的 start()/cancel() 仍有对象可接 */
+    private fun instant(onUpdate: () -> Unit = {}, onEnd: () -> Unit = {}): ValueAnimator {
+        onUpdate()
+        onEnd()
+        return ValueAnimator.ofFloat(0f, 1f).apply { duration = 0L }
+    }
+
+    /** 消息胶囊：从停靠圆按窗口宽高展开 */
+    fun expandFrame(
+        onUpdate: (Float) -> Unit,
+        onEnd: () -> Unit = {}
+    ): ValueAnimator {
+        if (!ENABLED) return instant({ onUpdate(1f) }, onEnd)
+        return ValueAnimator.ofFloat(0f, 1f).apply {
+        duration = CapsuleSwipe.EXPAND_MS
+        interpolator = OvershootInterpolator(1.15f)
+        addUpdateListener { onUpdate(it.animatedValue as Float) }
+        addListener(endListener(onEnd))
+        }
+    }
+
+    /** 音乐岛：整体缩放展开，内容 30% 后淡入 */
+    fun expandScale(
+        view: View,
+        content: View?,
+        startScaleX: Float,
+        startScaleY: Float,
+        pivotX: Float = view.width / 2f,
+        pivotY: Float = 0f,
+        onEnd: () -> Unit = {}
+    ): ValueAnimator {
+        if (!ENABLED) {
+            view.pivotX = pivotX
+            view.pivotY = pivotY
+            view.scaleX = 1f
+            view.scaleY = 1f
+            view.alpha = 1f
+            content?.alpha = 1f
+            return instant(onEnd = onEnd)
+        }
+        view.pivotX = pivotX
+        view.pivotY = pivotY
+        view.scaleX = startScaleX
+        view.scaleY = startScaleY
+        view.alpha = 0f
+        content?.alpha = 0f
+        return ValueAnimator.ofFloat(0f, 1f).apply {
+            duration = CapsuleSwipe.EXPAND_MS
+            interpolator = OvershootInterpolator(1.15f)
+            addUpdateListener { a ->
+                val f = a.animatedValue as Float
+                view.alpha = f.coerceIn(0f, 1f)
+                view.scaleX = startScaleX + (1f - startScaleX) * f
+                view.scaleY = startScaleY + (1f - startScaleY) * f
+                content?.alpha = ((f - 0.30f) / 0.70f).coerceIn(0f, 1f)
+            }
+            addListener(endListener {
+                view.scaleX = 1f
+                view.scaleY = 1f
+                view.alpha = 1f
+                content?.alpha = 1f
+                onEnd()
+            })
+        }
+    }
+
+    /**
+     * 子弹入场：窗口从左侧屏外横向切入，同时做明显的淡入。
+     * 直接移动 WindowManager.LayoutParams.x，避免 view translation 被 Overlay 窗口裁掉。
+     */
+    fun bulletIn(
+        view: View,
+        p: WindowManager.LayoutParams,
+        fromX: Int,
+        toX: Int,
+        onFrame: () -> Unit = {},
+        onEnd: () -> Unit = {}
+    ): ValueAnimator {
+        if (!ENABLED) {
+            p.x = toX
+            view.alpha = 1f
+            onFrame()
+            return instant(onEnd = onEnd)
+        }
+        return ValueAnimator.ofFloat(0f, 1f).apply {
+            duration = CapsuleSwipe.ENTER_MS
+            interpolator = DecelerateInterpolator(1.55f)
+            addUpdateListener { a ->
+                val f = (a.animatedValue as Float).coerceIn(0f, 1f)
+                p.x = (fromX + (toX - fromX) * f).toInt()
+                // 0 → 0.12（前 42%）→ 0.72（78%）→ 1：比单纯线性淡入更明显
+                view.alpha = when {
+                    f < 0.42f -> 0.12f * (f / 0.42f)
+                    f < 0.78f -> 0.12f + 0.60f * ((f - 0.42f) / 0.36f)
+                    else -> 0.72f + 0.28f * ((f - 0.78f) / 0.22f)
+                }.coerceIn(0f, 1f)
+                onFrame()
+            }
+            addListener(endListener {
+                p.x = toX
+                view.alpha = 1f
+                onFrame()
+                onEnd()
+            })
+        }
+    }
+
+    /**
+     * 右出退场：窗口向右飞出屏幕，同时 1 → 0.7 → 0.16 → 0 淡出。
+     * 与入场共用同一套横向位移，让“新从左来、旧往右走”看起来是一条时间线。
+     */
+    fun bulletOut(
+        view: View,
+        p: WindowManager.LayoutParams,
+        fromX: Int,
+        toX: Int,
+        onFrame: () -> Unit = {},
+        onEnd: () -> Unit = {}
+    ): ValueAnimator {
+        if (!ENABLED) {
+            p.x = toX
+            view.alpha = 0f
+            onFrame()
+            return instant(onEnd = onEnd)
+        }
+        return ValueAnimator.ofFloat(0f, 1f).apply {
+            duration = CapsuleSwipe.EXIT_MS
+            interpolator = AccelerateInterpolator(1.15f)
+            addUpdateListener { a ->
+                val f = (a.animatedValue as Float).coerceIn(0f, 1f)
+                p.x = (fromX + (toX - fromX) * f).toInt()
+                view.alpha = when {
+                    f < 0.35f -> 1f - 0.30f * (f / 0.35f)
+                    f < 0.72f -> 0.70f - 0.54f * ((f - 0.35f) / 0.37f)
+                    else -> 0.16f * (1f - ((f - 0.72f) / 0.28f))
+                }.coerceIn(0f, 1f)
+                onFrame()
+            }
+            addListener(endListener {
+                p.x = toX
+                view.alpha = 0f
+                onFrame()
+                onEnd()
+            })
+        }
+    }
+
+    /**
+     * 单条小胶囊的子弹入场（view 级位移，窗口本身不动）：
+     * 从左侧屏外滑到原位，alpha 走 0→0.12→0.72→1，和大胶囊同一条曲线。
+     */
+    fun rowInX(view: View, fromX: Float, onEnd: () -> Unit = {}): ValueAnimator {
+        if (!ENABLED) {
+            view.translationX = 0f
+            view.alpha = 1f
+            return instant(onEnd = onEnd)
+        }
+        return ValueAnimator.ofFloat(0f, 1f).apply {
+            duration = CapsuleSwipe.ENTER_MS
+            interpolator = DecelerateInterpolator(1.55f)
+            addUpdateListener { a ->
+                val f = (a.animatedValue as Float).coerceIn(0f, 1f)
+                view.translationX = fromX * (1f - f)
+                view.alpha = when {
+                    f < 0.42f -> 0.12f * (f / 0.42f)
+                    f < 0.78f -> 0.12f + 0.60f * ((f - 0.42f) / 0.36f)
+                    else -> 0.72f + 0.28f * ((f - 0.78f) / 0.22f)
+                }.coerceIn(0f, 1f)
+            }
+            addListener(endListener {
+                view.translationX = 0f
+                view.alpha = 1f
+                onEnd()
+            })
+        }
+    }
+
+    /**
+     * 横向划走（统一口径）：从手指带到的位置继续飞出，
+     * **透明度接当前值往下走到 0**，不再像 rowOutX 那样从 1 重新开始淡——
+     * 否则松手那一刻胶囊会突然「恢复颜色」再消失。
+     */
+    fun rowSwipeOut(
+        view: View,
+        toX: Float,
+        fromX: Float = view.translationX,
+        fromAlpha: Float = view.alpha,
+        durationMs: Long = CapsuleSwipe.EXIT_MS,
+        onEnd: () -> Unit = {}
+    ): ValueAnimator {
+        if (!ENABLED) {
+            view.translationX = toX
+            view.alpha = 0f
+            return instant(onEnd = onEnd)
+        }
+        return ValueAnimator.ofFloat(0f, 1f).apply {
+            duration = durationMs
+            interpolator = AccelerateInterpolator(1.15f)
+            addUpdateListener { a ->
+                val f = (a.animatedValue as Float).coerceIn(0f, 1f)
+                view.translationX = fromX + (toX - fromX) * f
+                // 曲线形状不变（1→0.7→0.16→0），整体乘上手指松开时的透明度
+                val curve = when {
+                    f < 0.35f -> 1f - 0.30f * (f / 0.35f)
+                    f < 0.72f -> 0.70f - 0.54f * ((f - 0.35f) / 0.37f)
+                    else -> 0.16f * (1f - ((f - 0.72f) / 0.28f))
+                }
+                view.alpha = (fromAlpha * curve).coerceIn(0f, 1f)
+            }
+            addListener(endListener {
+                view.alpha = 0f
+                onEnd()
+            })
+        }
+    }
+
+    /** 横向没到阈值：回弹回原位，透明度补回 1（轻 Overshoot，不硬跳） */
+    fun rowSwipeBack(
+        view: View,
+        fromX: Float = view.translationX,
+        fromAlpha: Float = view.alpha,
+        durationMs: Long = CapsuleSwipe.H_SPRING_MS,
+        onEnd: () -> Unit = {}
+    ): ValueAnimator {
+        if (!ENABLED) {
+            view.translationX = 0f
+            view.alpha = 1f
+            return instant(onEnd = onEnd)
+        }
+        return ValueAnimator.ofFloat(0f, 1f).apply {
+            duration = durationMs
+            interpolator = OvershootInterpolator(1.1f)
+            addUpdateListener { a ->
+                val f = (a.animatedValue as Float).coerceIn(0f, 1f)
+                view.translationX = fromX * (1f - f)
+                view.alpha = fromAlpha + (1f - fromAlpha) * f.coerceIn(0f, 1f)
+            }
+            addListener(endListener {
+                view.translationX = 0f
+                view.alpha = 1f
+                onEnd()
+            })
+        }
+    }
+
+    /**
+     * 单条胶囊横向划出：从「手指带到的位置」继续飞出屏外，alpha 1→0.7→0.16→0。
+     * 以前内部固定 `translationX = toX * f`，起点被写死成 0，松手瞬间会先弹回原位再飞，
+     * 看起来就是「横滑划走要回弹一下」。fromX 默认取当前 translationX，接着飞。
+     */
+    fun rowOutX(
+        view: View,
+        toX: Float,
+        fromX: Float = view.translationX,
+        durationMs: Long = CapsuleSwipe.EXIT_MS,
+        onEnd: () -> Unit = {}
+    ): ValueAnimator {
+        if (!ENABLED) {
+            view.translationX = toX
+            view.alpha = 0f
+            return instant(onEnd = onEnd)
+        }
+        return ValueAnimator.ofFloat(0f, 1f).apply {
+            duration = durationMs
+            interpolator = AccelerateInterpolator(1.15f)
+            addUpdateListener { a ->
+                val f = (a.animatedValue as Float).coerceIn(0f, 1f)
+                view.translationX = fromX + (toX - fromX) * f
+                view.alpha = when {
+                    f < 0.35f -> 1f - 0.30f * (f / 0.35f)
+                    f < 0.72f -> 0.70f - 0.54f * ((f - 0.35f) / 0.37f)
+                    else -> 0.16f * (1f - ((f - 0.72f) / 0.28f))
+                }.coerceIn(0f, 1f)
+            }
+            addListener(endListener {
+                view.alpha = 0f
+                onEnd()
+            })
+        }
+    }
+
+    /** 落点果冻：内容 1 → 1.025 → 0.982 → 1.006 → 1，轻微回弹不裁边 */
+    fun jelly(
+        content: View,
+        onEnd: () -> Unit = {}
+    ): ValueAnimator {
+        if (!ENABLED) {
+            content.scaleX = 1f
+            content.scaleY = 1f
+            return instant(onEnd = onEnd)
+        }
+        content.pivotX = content.width / 2f
+        content.pivotY = content.height / 2f
+        val keys = floatArrayOf(0f, 0.22f, 0.50f, 0.76f, 1f)
+        val scales = floatArrayOf(1f, 1.025f, 0.982f, 1.006f, 1f)
+        return ValueAnimator.ofFloat(0f, 1f).apply {
+            duration = CapsuleSwipe.JELLY_MS
+            interpolator = DecelerateInterpolator(1.1f)
+            addUpdateListener { a ->
+                val t = (a.animatedValue as Float).coerceIn(0f, 1f)
+                var s = 1f
+                for (i in keys.indices) {
+                    if (t <= keys[i]) {
+                        val prev = if (i == 0) 0f else keys[i - 1]
+                        val prevS = if (i == 0) 1f else scales[i - 1]
+                        val f = if (i == 0 || keys[i] == prev) 1f else (t - prev) / (keys[i] - prev)
+                        s = prevS + (scales[i] - prevS) * f
+                        break
+                    }
+                }
+                content.scaleX = s
+                content.scaleY = s
+            }
+            addListener(endListener {
+                content.scaleX = 1f
+                content.scaleY = 1f
+                onEnd()
+            })
+        }
+    }
+
+    /** 回缩：原地纯 alpha 淡出，不缩圆 */
+    fun fadeOut(        view: View,
+        fromAlpha: Float = view.alpha,
+        onEnd: () -> Unit = {}
+    ): ValueAnimator {
+        if (!ENABLED) {
+            view.alpha = 0f
+            return instant(onEnd = onEnd)
+        }
+        return ValueAnimator.ofFloat(fromAlpha, 0f).apply {
+        duration = CapsuleSwipe.COLLAPSE_MS
+        interpolator = AccelerateInterpolator(1.4f)
+        addUpdateListener { view.alpha = it.animatedValue as Float }
+        addListener(endListener(onEnd))
+        }
+    }
+
+    /** 上滑收起：向上浮 28dp，同时淡出 */
+    fun fadeUp(
+        view: View,
+        p: WindowManager.LayoutParams,
+        fromY: Int,
+        toY: Int,
+        fromAlpha: Float = view.alpha,
+        onFrame: () -> Unit = {},
+        onEnd: () -> Unit = {}
+    ): ValueAnimator {
+        if (!ENABLED) {
+            p.y = toY
+            view.alpha = 0f
+            onFrame()
+            return instant(onEnd = onEnd)
+        }
+        return ValueAnimator.ofFloat(0f, 1f).apply {
+            duration = CapsuleSwipe.COLLAPSE_MS
+            addUpdateListener { a ->
+                val f = a.animatedValue as Float
+                p.y = (fromY + (toY - fromY) * f).toInt()
+                view.alpha = fromAlpha * (1f - f)
+                onFrame()
+            }
+            addListener(endListener(onEnd))
+        }
+    }
+
+    /** 上滑没到阈值：回弹到原位并恢复 alpha */
+    fun springUp(
+        view: View,
+        p: WindowManager.LayoutParams,
+        fromY: Int,
+        toY: Int,
+        fromAlpha: Float,
+        onFrame: () -> Unit = {},
+        onEnd: () -> Unit = {}
+    ): ValueAnimator {
+        if (!ENABLED) {
+            p.y = toY
+            view.alpha = 1f
+            onFrame()
+            return instant(onEnd = onEnd)
+        }
+        return ValueAnimator.ofFloat(0f, 1f).apply {
+            duration = CapsuleSwipe.H_SPRING_MS
+            addUpdateListener { a ->
+                val f = a.animatedValue as Float
+                p.y = (fromY + (toY - fromY) * f).toInt()
+                view.alpha = fromAlpha + (1f - fromAlpha) * f
+                onFrame()
+            }
+            addListener(endListener(onEnd))
+        }
+    }
+
+    /** 左右滑过阈值：飞出去 0.9 屏宽并淡出 */
+    fun flyOutX(
+        view: View,
+        p: WindowManager.LayoutParams,
+        fromX: Int,
+        toX: Int,
+        onFrame: () -> Unit = {},
+        onEnd: () -> Unit = {}
+    ): ValueAnimator {
+        if (!ENABLED) {
+            p.x = toX
+            view.alpha = 0f
+            onFrame()
+            return instant(onEnd = onEnd)
+        }
+        return ValueAnimator.ofFloat(0f, 1f).apply {
+            duration = CapsuleSwipe.H_SWIPE_MS
+            interpolator = AccelerateInterpolator(1.2f)
+            addUpdateListener { a ->
+                val f = a.animatedValue as Float
+                p.x = (fromX + (toX - fromX) * f).toInt()
+                view.alpha = 1f - f
+                onFrame()
+            }
+            addListener(endListener(onEnd))
+        }
+    }
+
+    /** 左右滑没到阈值：回弹 */
+    fun springX(
+        view: View,
+        p: WindowManager.LayoutParams,
+        fromX: Int,
+        toX: Int,
+        onFrame: () -> Unit = {},
+        onEnd: () -> Unit = {}
+    ): ValueAnimator {
+        if (!ENABLED) {
+            p.x = toX
+            view.alpha = 1f
+            onFrame()
+            return instant(onEnd = onEnd)
+        }
+        return ValueAnimator.ofFloat(0f, 1f).apply {
+            duration = CapsuleSwipe.H_SPRING_MS
+            interpolator = OvershootInterpolator(1.1f)
+            addUpdateListener { a ->
+                val f = a.animatedValue as Float
+                p.x = (fromX + (toX - fromX) * f).toInt()
+                view.alpha = 1f
+                onFrame()
+            }
+            addListener(endListener(onEnd))
+        }
+    }
+
+    /** 消息胶囊给音乐岛让位：纵向平移一格 */
+    fun shiftY(
+        view: View,
+        p: WindowManager.LayoutParams,
+        fromY: Int,
+        toY: Int,
+        onFrame: () -> Unit = {},
+        onEnd: () -> Unit = {}
+    ): ValueAnimator {
+        if (!ENABLED) {
+            p.y = toY
+            onFrame()
+            return instant(onEnd = onEnd)
+        }
+        return ValueAnimator.ofFloat(0f, 1f).apply {
+            duration = CapsuleSwipe.Y_SHIFT_MS
+            interpolator = DecelerateInterpolator(1.5f)
+            addUpdateListener { a ->
+                val f = a.animatedValue as Float
+                p.y = (fromY + (toY - fromY) * f).toInt()
+                onFrame()
+            }
+            addListener(endListener(onEnd))
+        }
+    }
+
+    /** 从花朵圆展开成整条胶囊：同时改宽高、x/y */
+    fun resizeWindow(
+        view: View,
+        p: WindowManager.LayoutParams,
+        fromW: Int,
+        fromH: Int,
+        toW: Int,
+        toH: Int,
+        fromX: Int,
+        toX: Int,
+        fromY: Int,
+        toY: Int,
+        onFrame: () -> Unit = {},
+        onEnd: () -> Unit = {}
+    ): ValueAnimator {
+        if (!ENABLED) {
+            p.width = toW
+            p.height = toH
+            p.x = toX
+            p.y = toY
+            (view.background as? android.graphics.drawable.GradientDrawable)?.cornerRadius = p.height / 2f
+            onFrame()
+            return instant(onEnd = onEnd)
+        }
+        return ValueAnimator.ofFloat(0f, 1f).apply {
+            duration = CapsuleSwipe.EXPAND_MS
+            interpolator = OvershootInterpolator(1.15f)
+            addUpdateListener { a ->
+                val f = a.animatedValue as Float
+                p.width = (fromW + (toW - fromW) * f).toInt()
+                p.height = (fromH + (toH - fromH) * f).toInt()
+                p.x = (fromX + (toX - fromX) * f).toInt()
+                p.y = (fromY + (toY - fromY) * f).toInt()
+                (view.background as? android.graphics.drawable.GradientDrawable)?.cornerRadius = p.height / 2f
+                onFrame()
+            }
+            addListener(endListener(onEnd))
+        }
+    }
+
+    /**
+     * 划走某一行：从「此刻手指带到的位置」继续飞出去并淡出。
+     * 以前划走是 resetRow() 先瞬移回原位再收，肉眼就是「松手后弹回原地消失」。
+     */
+    fun rowFlyOut(
+        view: View,
+        toX: Float,
+        toY: Float,
+        durationMs: Long = 210L,
+        onEnd: () -> Unit = {}
+    ): ValueAnimator {
+        val fromX = view.translationX
+        val fromY = view.translationY
+        val fromAlpha = view.alpha
+        if (!ENABLED) {
+            view.translationX = toX
+            view.translationY = toY
+            view.alpha = 0f
+            return instant(onEnd = onEnd)
+        }
+        return ValueAnimator.ofFloat(0f, 1f).apply {
+            duration = durationMs
+            interpolator = AccelerateInterpolator(1.3f)
+            addUpdateListener { a ->
+                val f = (a.animatedValue as Float).coerceIn(0f, 1f)
+                view.translationX = fromX + (toX - fromX) * f
+                view.translationY = fromY + (toY - fromY) * f
+                view.alpha = (fromAlpha * (1f - f)).coerceIn(0f, 1f)
+            }
+            addListener(endListener { onEnd() })
+        }
+    }
+
+    /**
+     * 单行上划收起：和小面板 [InboxPanelView] 的 fadePanelUp 同一条曲线——
+     * 从当前位置再往上浮 28dp 的同时 alpha 线性到 0（230ms），落点不弹回。
+     */
+    fun fadeUpRow(
+        view: View,
+        riseDp: Float,
+        fromAlpha: Float = view.alpha,
+        onEnd: () -> Unit = {}
+    ): ValueAnimator {
+        val fromY = view.translationY
+        if (!ENABLED) {
+            view.translationY = fromY - riseDp
+            view.alpha = 0f
+            return instant(onEnd = onEnd)
+        }
+        return ValueAnimator.ofFloat(0f, 1f).apply {
+            duration = CapsuleSwipe.COLLAPSE_MS
+            addUpdateListener { a ->
+                val f = a.animatedValue as Float
+                view.translationY = fromY - riseDp * f
+                view.alpha = fromAlpha * (1f - f)
+            }
+            addListener(endListener(onEnd))
+        }
+    }
+
+    /**
+     * 单行入场（统一口径）：从「自身宽度再往外 gapPx」处切进来，260ms + 同一条 alpha 曲线。
+     * 以前大胶囊从 -整屏宽起、小面板从 -胶囊宽起，同样 260ms 一个跑 1080px、一个跑 720px，
+     * 观感就是「大胶囊嗖一下、小胶囊慢慢挪」。现在两边都按自身宽度算起跑点。
+     */
+    fun rowEnter(view: View, gapPx: Float, onEnd: () -> Unit = {}): ValueAnimator {
+        val w = when {
+            view.width > 0 -> view.width
+            view.measuredWidth > 0 -> view.measuredWidth
+            // 还没量过尺寸（刚 addView 就动画）：用整屏宽兜底，别让起跑点缩成 16dp
+            else -> view.resources.displayMetrics.widthPixels
+        }
+        val fromX = -(w.toFloat() + gapPx)
+        view.translationX = fromX
+        view.alpha = 0f
+        return rowInX(view, fromX, onEnd)
+    }
+
+    /**
+     * 逐行右出（整组收起共用）：rows 自上而下按 stagger 错峰，每行自己跑 EXIT_MS 的右出曲线。
+     * 以前大胶囊是「音乐行飞完再飞消息行」串行 460ms，小面板是 70ms 错峰并行，
+     * 同一次收起的节奏两边对不上。
+     */
+    fun rowsOutRight(
+        rows: List<View>,
+        baseDelayMs: Long,
+        toX: Float,
+        staggerMs: Long = CapsuleSwipe.CASCADE_STAGGER_MS,
+        onEnd: () -> Unit = {}
+    ): ValueAnimator {
+        if (rows.isEmpty()) return instant(onEnd = onEnd)
+        if (!ENABLED) {
+            rows.forEach { it.translationX = toX; it.alpha = 0f }
+            return instant(onEnd = onEnd)
+        }
+        val total = baseDelayMs + (rows.size - 1).coerceAtLeast(0) * staggerMs + CapsuleSwipe.EXIT_MS
+        var cancelled = false
+        val anim = ValueAnimator.ofFloat(0f, 1f).apply {
+            duration = total
+            interpolator = null
+            addUpdateListener { a ->
+                val elapsed = (a.animatedValue as Float) * total
+                rows.forEachIndexed { i, row ->
+                    val f = ((elapsed - baseDelayMs - i * staggerMs) / CapsuleSwipe.EXIT_MS)
+                        .coerceIn(0f, 1f)
+                    row.translationX = toX * f
+                    row.alpha = when {
+                        f < 0.35f -> 1f - 0.30f * (f / 0.35f)
+                        f < 0.72f -> 0.70f - 0.54f * ((f - 0.35f) / 0.37f)
+                        else -> 0.16f * (1f - ((f - 0.72f) / 0.28f))
+                    }.coerceIn(0f, 1f)
+                }
+            }
+        }
+        var done = false
+        anim.addListener(object : AnimatorListenerAdapter() {
+            override fun onAnimationCancel(animation: Animator) {
+                cancelled = true
+            }
+            override fun onAnimationEnd(animation: Animator) {
+                if (!cancelled && !done) {
+                    done = true
+                    onEnd()
+                }
+            }
+        })
+        return anim
+    }
+
+    /**
+     * 单行没到阈值回原位：140ms，位移与透明度一起归零/归满（无 overshoot）。
+     * 上划不到 44dp、横滑不到 96dp 都走这条，大胶囊和小胶囊同一套。
+     */
+    fun springBackRow(
+        view: View,
+        durationMs: Long = CapsuleSwipe.SPRING_BACK_MS,
+        onEnd: () -> Unit = {}
+    ): ValueAnimator {
+        val fromX = view.translationX
+        val fromY = view.translationY
+        val fromAlpha = view.alpha
+        if (!ENABLED) {
+            view.translationX = 0f
+            view.translationY = 0f
+            view.alpha = 1f
+            return instant(onEnd = onEnd)
+        }
+        return ValueAnimator.ofFloat(0f, 1f).apply {
+            duration = durationMs
+            interpolator = DecelerateInterpolator(1.2f)
+            addUpdateListener { a ->
+                val f = (a.animatedValue as Float).coerceIn(0f, 1f)
+                view.translationX = fromX * (1f - f)
+                view.translationY = fromY * (1f - f)
+                view.alpha = fromAlpha + (1f - fromAlpha) * f
+            }
+            addListener(endListener {
+                view.translationX = 0f
+                view.translationY = 0f
+                view.alpha = 1f
+                onEnd()
+            })
+        }
+    }
+
+    private fun endListener(onEnd: () -> Unit) = object : AnimatorListenerAdapter() {
+        override fun onAnimationEnd(animation: Animator) = onEnd()
+    }
+}

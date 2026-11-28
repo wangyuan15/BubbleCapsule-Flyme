@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- 主作用域：SystemUI（所有通知都经过框架的 NotificationListenerWrapper） -->
+    <string-array name="xposed_scope">
+        <item>com.android.systemui</item>
+        <item>android</item>
+    </string-array>
+</resources>
