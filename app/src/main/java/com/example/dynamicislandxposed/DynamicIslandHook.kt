@@ -77,7 +77,7 @@ class DynamicIslandHook {
 
     /** 是否接管常驻通知（前台服务 / ongoing / no-clear） */
     @Volatile
-    private var handleOngoing = false
+    private var handleOngoing = true
 
     /** 位置与尺寸配置，由 App 广播下发 */
     @Volatile
@@ -672,7 +672,7 @@ class DynamicIslandHook {
                         }
                         IslandBridge.ACTION_UPDATE_PACKAGES -> {
                             val list = intent.getStringArrayListExtra(IslandBridge.EXTRA_PACKAGE_LIST) ?: return
-                            handleOngoing = intent.getBooleanExtra(IslandBridge.EXTRA_HANDLE_ONGOING, false)
+                            handleOngoing = intent.getBooleanExtra(IslandBridge.EXTRA_HANDLE_ONGOING, true)
                             allowedPackages.clear()
                             allowedPackages.addAll(list.filter { it != BuildConfig.APPLICATION_ID })
                             val blocked = intent.getStringArrayListExtra(IslandBridge.EXTRA_BLOCKED_LIST)

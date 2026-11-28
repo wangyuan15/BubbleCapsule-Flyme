@@ -39,7 +39,6 @@ class MainActivity : AppCompatActivity() {
 
     private val prefsName = "island_prefs"
     private val keyPackages = "allowed_packages"
-    private val keyHandleOngoing = "handle_ongoing"
 
     private lateinit var recyclerView: RecyclerView
     private lateinit var savedSet: MutableSet<String>
@@ -409,8 +408,8 @@ class MainActivity : AppCompatActivity() {
                 settingRow(
                     "🔔", "通知使用权",
                     if (isNotificationAccessGranted()) "已开启，正在监听通知" else "未开启：收不到任何通知",
-                    chevron(), null
-                )
+                    chevron()
+                ) { openNotificationAccess() }
             )
             addView(divider())
             addView(settingRow("🪟", "悬浮窗权限", null, chevron()) {
@@ -454,13 +453,29 @@ class MainActivity : AppCompatActivity() {
     ): LinearLayout = settingRow(glyph, title, null, chevron(), onClick)
 
     private fun openNotificationAccess() {
-        runCatching {
-            startActivity(Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS))
-        }.onFailure {
-            runCatching {
-                startActivity(Intent("android.settings.ACTION_NOTIFICATION_LISTENER_SETTINGS"))
+        // 1) 标准通知使用权页面；2) 个别定制 ROM 组件被挪到设置包内，显式带包名再试；
+        // 都打不开就退回设置首页并提示手动找，避免点了没反应。
+        val candidates = listOf(
+            Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS),
+            Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS).apply {
+                setPackage("com.android.settings")
+            },
+            Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS).apply {
+                setPackage("com.meizu.settings")
+            }
+        )
+        for (intent in candidates) {
+            if (intent.resolveActivity(packageManager) != null) {
+                runCatching {
+                    startActivity(intent)
+                    return
+                }
             }
         }
+        runCatching { startActivity(Intent(Settings.ACTION_SETTINGS)) }
+        Toast.makeText(
+            this, "未自动打开通知使用权页面，请在系统设置里手动开启", Toast.LENGTH_SHORT
+        ).show()
     }
 
     private fun openOverlayPermission() {
@@ -592,13 +607,6 @@ class MainActivity : AppCompatActivity() {
         addView(card {
             addView(
                 settingRow(
-                    "📌", "接管常驻通知", null,
-                    sw(keyHandleOngoing, false) { syncPackagesToSystemServer(savedSet) }, null
-                )
-            )
-            addView(divider())
-            addView(
-                settingRow(
                     "🧹", "清除通知栏原通知", null,
                     sw(IslandPrefs.KEY_CLEAR_NOTIF, false), null
                 )
@@ -697,8 +705,8 @@ class MainActivity : AppCompatActivity() {
                 settingRow(
                     "🔔", "通知使用权",
                     if (isNotificationAccessGranted()) "已开启，正在监听通知" else "未开启，收不到任何通知",
-                    chevron(), null
-                )
+                    chevron()
+                ) { openNotificationAccess() }
             )
             addView(divider())
             addView(settingRow("🪟", "悬浮窗权限", null, chevron()) {
@@ -1286,9 +1294,8 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun syncPackagesToSystemServer(packages: Set<String>) {
-        val handleOngoing = getSharedPreferences(prefsName, Context.MODE_PRIVATE)
-            .getBoolean(keyHandleOngoing, false)
-        IslandBridge.updatePackages(this, packages, handleOngoing, blockedSet)
+        // 常驻通知固定接管（选项已删除）
+        IslandBridge.updatePackages(this, packages, true, blockedSet)
         IslandBridge.hostMode(this, IslandPrefs.systemUiHost(this), IslandPrefs.hideCutout(this))
     }
 

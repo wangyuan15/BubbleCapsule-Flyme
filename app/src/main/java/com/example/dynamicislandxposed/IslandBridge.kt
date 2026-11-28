@@ -16,7 +16,8 @@ object IslandBridge {
     /** SystemUI → App：我没收到过配置，请把当前位置/尺寸推给我 */
     const val ACTION_REQUEST_CONFIG = "com.example.dynamicislandxposed.REQUEST_CONFIG"
     const val ACTION_CLEAR_INBOX = "com.example.dynamicislandxposed.CLEAR_INBOX"
-    const val MODULE_PACKAGE = "com.example.dynamicislandxposed"
+    /** 模块自身包名：改 applicationId 后这里必须跟着变，否则跨进程广播全被拒 */
+    val MODULE_PACKAGE: String = BuildConfig.APPLICATION_ID
     const val ACTION_PREVIEW = "com.example.dynamicislandxposed.PREVIEW"
     const val ACTION_HIDE = "com.example.dynamicislandxposed.HIDE_ISLAND"
     /** 只收位置页预览，不碰真实消息；位置页退出/回到设置页时发 */
@@ -198,7 +199,7 @@ object IslandBridge {
         )
         val intent = Intent(ACTION_OPEN_INBOX).apply {
             addFlags(0x01000000)
-            setPackage("com.example.dynamicislandxposed")
+            setPackage(MODULE_PACKAGE)
             putExtra(EXTRA_FLOWER_TAP_AT, tapAt)
             putExtra(EXTRA_FLOWER_COLLAPSE_MS, durationMs)
         }
@@ -206,7 +207,7 @@ object IslandBridge {
         // 广播依赖 App 进程活着；再补一条显式 startService，进程被杀了系统也能把它拉起来
         runCatching {
             context.startService(Intent().apply {
-                setClassName("com.example.dynamicislandxposed", "com.example.dynamicislandxposed.IslandOverlayService")
+                setClassName(MODULE_PACKAGE, "com.example.dynamicislandxposed.IslandOverlayService")
                 action = ACTION_OPEN_INBOX
                 putExtra(EXTRA_FLOWER_TAP_AT, tapAt)
                 putExtra(EXTRA_FLOWER_COLLAPSE_MS, durationMs)
@@ -231,7 +232,7 @@ object IslandBridge {
     fun hostFlowerState(context: Context, visible: Boolean) {
         val intent = Intent(ACTION_HOST_FLOWER_STATE).apply {
             addFlags(0x01000000)
-            setPackage("com.example.dynamicislandxposed")
+            setPackage(MODULE_PACKAGE)
             putExtra(EXTRA_HOST_FLOWER, visible)
         }
         runCatching { context.sendBroadcast(intent) }

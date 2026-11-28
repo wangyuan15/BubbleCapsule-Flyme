@@ -21,7 +21,7 @@ import android.widget.TextView
  * 参考 Flyme 控制中心（com.flyme.systemui.controlcenter.phone.MzQSPanel / QSStatusBarController）
  * 的信息组织方式，但没有去 hook 厂商面板，而是自己画一张卡：
  *   上半部分是收纳的消息（点一条 = 跳到应用并删掉这条）
- *   下半部分是状态栏相关的开关（接管常驻通知 / 接管状态栏 / 隐藏挖孔黑边）
+ *   下半部分是状态栏相关的开关（接管状态栏 / 隐藏挖孔黑边）
  *
  * 这样即便 ROM 的控制中心结构变了，面板也不会跟着坏。
  */
@@ -109,7 +109,6 @@ class ControlPanelView(private val context: Context, private val systemWindow: B
                 LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
             ).apply { topMargin = dp(14) }
         })
-        column.addView(switchRow("接管常驻通知", IslandPrefs.KEY_HANDLE_ONGOING, IslandPrefs.handleOngoing(context)))
         column.addView(switchRow("接管状态栏（需 LSPosed 勾 SystemUI）", IslandPrefs.KEY_SYSTEM_UI_HOST, IslandPrefs.systemUiHost(context)))
         column.addView(switchRow("隐藏摄像头挖孔黑边", IslandPrefs.KEY_HIDE_CUTOUT, IslandPrefs.hideCutout(context)))
         column.addView(switchRow("花自动贴进摄像头", IslandPrefs.KEY_FLOWER_CUTOUT, IslandPrefs.flowerInCutout(context)))

@@ -50,7 +50,7 @@
 
         <provider
             android:name=".CapsuleClockProvider"
-            android:authorities="com.example.dynamicislandxposed.capsuletimer"
+            android:authorities="${applicationId}.capsuletimer"
             android:exported="true" />
 
         <service

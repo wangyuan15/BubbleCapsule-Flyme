@@ -235,10 +235,10 @@ object IslandSystemUiHost {
         // UID 未知(-1) → 放行但在诊断里留痕；UID 明确是别人 → 拒绝。
         if (android.os.Build.VERSION.SDK_INT >= 34) {
             val expected = runCatching {
-                ctx.packageManager.getPackageUid("com.example.dynamicislandxposed", 0)
+                ctx.packageManager.getPackageUid(com.example.dynamicislandxposed.IslandBridge.MODULE_PACKAGE, 0)
             }.getOrDefault(android.os.Process.INVALID_UID)
             val unknown = senderUid == android.os.Process.INVALID_UID || senderUid == -1
-            val byPackage = senderPackage == "com.example.dynamicislandxposed"
+            val byPackage = senderPackage == com.example.dynamicislandxposed.IslandBridge.MODULE_PACKAGE
             when {
                 senderUid == expected -> Unit
                 byPackage -> Unit

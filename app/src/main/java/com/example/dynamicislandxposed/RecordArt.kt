@@ -14,7 +14,7 @@ import java.util.zip.ZipFile
  */
 object RecordArt {
 
-    private const val PKG = "com.example.dynamicislandxposed"
+    private val PKG: String = BuildConfig.APPLICATION_ID
     private const val ENTRY = "assets/record.png"
     private const val TARGET_PX = 320
 

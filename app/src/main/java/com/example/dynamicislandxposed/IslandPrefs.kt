@@ -239,9 +239,12 @@ object IslandPrefs {
             .getBoolean(KEY_NAV_ISLAND, true)
     }
 
-    fun handleOngoing(context: Context): Boolean =
-        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-            .getBoolean(KEY_HANDLE_ONGOING, false)
+    /**
+     * 常驻通知（前台服务 / ongoing / no-clear）一律接管。
+     * 这个开关原本可关，但关掉后音乐、下载、通话这类常驻通知全被丢掉，没有关的意义，
+     * 所以选项已删除、固定为开；KEY_HANDLE_ONGOING 保留只为兼容旧配置。
+     */
+    fun handleOngoing(context: Context): Boolean = true
 
     /** 黑名单：这些应用的通知一律不接管 */
     fun blockedPackages(context: Context): Set<String> =

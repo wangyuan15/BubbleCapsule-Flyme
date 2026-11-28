@@ -8,16 +8,20 @@ android {
     compileSdk = 34
 
     defaultConfig {
-        applicationId = "com.example.dynamicislandxposed"
+        applicationId = "io.github.wangyuan15.bubblecapsule"
         minSdk = 26
         targetSdk = 34
-        versionCode = 287
-        versionName = "1.03.19"
+        versionCode = 291
+        versionName = "1.03.23"
+        // 只保留中英资源：appcompat 自带几十种语言，用不到却要占 resources.arsc
+        resourceConfigurations += listOf("zh", "en")
     }
 
     buildTypes {
         release {
-            isMinifyEnabled = false
+            // R8：只收缩 androidx / kotlin 这些第三方库，模块自身整包 keep（见 proguard-rules.pro）
+            isMinifyEnabled = true
+            isShrinkResources = true
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"
@@ -27,6 +31,18 @@ android {
     buildFeatures {
         // 代码里用到 BuildConfig.APPLICATION_ID，AGP 8 默认关闭 BuildConfig
         buildConfig = true
+    }
+    packaging {
+        resources {
+            // Kotlin 内建定义/元数据在运行时用不到，dex 里已有一份
+            excludes += listOf(
+                "kotlin/**",
+                "META-INF/*.kotlin_module",
+                "META-INF/*.version",
+                "DebugProbesKt.bin",
+                "**/*.kotlin_metadata"
+            )
+        }
     }
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17

@@ -60,7 +60,7 @@ class CapsuleClockProvider : ContentProvider() {
     ): Int = 0
 
     companion object {
-        const val AUTHORITY = "com.example.dynamicislandxposed.capsuletimer"
+        val AUTHORITY: String = BuildConfig.APPLICATION_ID + ".capsuletimer"
         const val PATH = "event"
         const val METHOD_EVENT = "event"
         const val EXTRA_EVENT = "event"

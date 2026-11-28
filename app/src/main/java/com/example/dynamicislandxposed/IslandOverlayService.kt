@@ -219,7 +219,7 @@ class IslandOverlayService : Service() {
         val msg = IslandInbox.current() ?: return
         val prefs = IslandPrefs.load(this)
         island.setBadge(IslandInbox.size)
-        if (IslandPrefs.systemUiHost(this)) {
+        if (IslandPrefs.systemUiHost(this) && IslandPrefs.hostInjected(this)) {
             // 和正常通知一样交给宿主：宿主窗口/注入胶囊会注册 CapsuleCountdown
             IslandBridge.showToHost(
                 this, msg.title, msg.text, msg.pkg, msg.pending,
@@ -717,13 +717,11 @@ class IslandOverlayService : Service() {
         return START_NOT_STICKY
     }
 
-    /** 上一次成功接管（窗口类型 >2000）且回执在 10 分钟内 */
-    private fun isHostTrusted(): Boolean {
-        val prefs = getSharedPreferences(IslandPrefs.PREFS_NAME, MODE_PRIVATE)
-        val type = prefs.getInt(IslandPrefs.KEY_HOST_WINDOW_TYPE, 0)
-        val ackAt = prefs.getLong(IslandPrefs.KEY_HOST_ACK_AT, 0L)
-        return type > 2000 && System.currentTimeMillis() - ackAt < 10 * 60 * 1000L
-    }
+    /**
+     * 宿主此刻是否真的在画：窗口类型 >2000、回执 10 分钟内、自报活窗数 > 0。
+     * 只要不满足就当注入失败——消息不再干等一个不会应答的宿主，直接由 App 自己画。
+     */
+    private fun isHostTrusted(): Boolean = IslandPrefs.hostInjected(this)
 
     /** 记下宿主回执：谁应答、用的哪个窗口类型，主界面直接读出来给用户看 */
     private fun saveHostState(windowType: Int) {
