@@ -80,3 +80,11 @@ gradle --no-daemon clean assembleRelease
 ## License
 
 MIT License，见 [LICENSE](LICENSE)。
+
+## 致谢与第三方声明
+
+编译期依赖、参考项目及其许可证见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。
+
+特别感谢：`1enmon/flymebobo-next`、`rikumi/flyme-mod`、`shenymo/FlymeStatusBarSizer`、
+`sisjxj/FlymeIsland`、`NymphQAQ/mback-for-coloros`、`xuanshenikun/flycaps` 协议文档与 HyperCar
+在窗口层级、通知反射、实况协议和动画交互上的公开参考；基础组件来自 AndroidX 与 libxposed API。
