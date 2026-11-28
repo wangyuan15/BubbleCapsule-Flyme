@@ -1,6 +1,6 @@
-# 气泡胶囊 DynamicIslandLSPosed
+# BubbleCapsule — 气泡胶囊
 
-把 Flyme / 小米 HyperOS 那种「顶部胶囊」形态做进通知、音乐、下载、通话和导航实况里的 Android 模块。
+**An LSPosed module for Flyme.** 把 Flyme / 小米 HyperOS 那种「顶部胶囊」形态做进通知、音乐、下载、通话和导航实况里的 Android 模块。
 同时具备两条运行路径：
 
 - **App 自绘悬浮窗**：只靠通知使用权 + 悬浮窗权限，不注入系统，标准 Android 部分可直接跑；
