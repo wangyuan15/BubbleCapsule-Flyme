@@ -192,8 +192,6 @@ class IslandNotificationListener : NotificationListenerService() {
     }
 
     private var mediaIsland: MediaIslandView? = null
-    /** 旧通话窗口不再使用：通话改画在大胶囊里（保留字段只为兼容旧调用） */
-    private var callIsland: CallIslandView? = null
 
     // ---- 通话行（大胶囊） ----
     private var currentCallKey: String? = null
@@ -680,23 +678,32 @@ class IslandNotificationListener : NotificationListenerService() {
             val answered = answer == null
             val status = text.ifBlank { if (answered) "通话中" else "来电" }
             currentCallKey = key
-            val shown = island.showCall(
-                key = key,
-                pkg = pkg,
-                caller = title.ifBlank { pkg },
-                status = status,
-                canAnswer = answer != null,
-                canEnd = end != null,
-                answered = answered,
-                onAnswer = { CallNotify.fire(this@IslandNotificationListener, answer, pkg) },
-                onEnd = { CallNotify.fire(this@IslandNotificationListener, end, pkg) },
-                onOpen = {
-                    IslandLaunch.open(
-                        this@IslandNotificationListener,
-                        callNotification.contentIntent, pkg, false
-                    )
-                }
-            )
+            val shown = runCatching {
+                island.showCall(
+                    key = key,
+                    pkg = pkg,
+                    caller = title.ifBlank { pkg },
+                    status = status,
+                    canAnswer = answer != null,
+                    canEnd = end != null,
+                    answered = answered,
+                    onAnswer = { CallNotify.fire(this@IslandNotificationListener, answer, pkg) },
+                    onEnd = { CallNotify.fire(this@IslandNotificationListener, end, pkg) },
+                    onOpen = {
+                        IslandLaunch.open(
+                            this@IslandNotificationListener,
+                            callNotification.contentIntent, pkg, false
+                        )
+                    },
+                    // 通知自带「免提/扬声器」动作时优先点它：那是通话界面自己的按钮，路由一定跟得上
+                    onSpeaker = CallNotify.speakerAction(callNotification)?.let { sp ->
+                        { CallNotify.fire(this@IslandNotificationListener, sp, pkg) }
+                    }
+                )
+            }.onFailure {
+                // 这里出异常以前会直接把监听进程带崩，通话胶囊就永远不出现；现在只记一笔诊断
+                record("通话胶囊显示异常：${it.javaClass.simpleName}: ${it.message}")
+            }.getOrDefault(false)
             if (shown) {
                 record("$pkg 通话行（大胶囊）：「$title」/「$text」 已接通=$answered")
                 return

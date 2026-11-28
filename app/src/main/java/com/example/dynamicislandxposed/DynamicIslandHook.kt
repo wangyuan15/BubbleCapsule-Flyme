@@ -663,6 +663,13 @@ class DynamicIslandHook {
                                 IslandBridge.CAPSULE_EVENT_COLLAPSE -> CapsuleCountdown.remoteCollapse()
                             }
                         }
+                        IslandBridge.ACTION_CALL_SPEAKER -> {
+                            // 系统上下文里才调得动 AudioSystem.setForceUse：这里跑的是
+                            // system_server / SystemUI，通话路由能真被改掉
+                            val on = intent.getBooleanExtra(IslandBridge.EXTRA_SPEAKER_ON, false)
+                            val detail = CallAudioRoute.apply(ctx ?: resolveContext(null), on)
+                            log("call speaker on=$on → $detail")
+                        }
                         IslandBridge.ACTION_UPDATE_PACKAGES -> {
                             val list = intent.getStringArrayListExtra(IslandBridge.EXTRA_PACKAGE_LIST) ?: return
                             handleOngoing = intent.getBooleanExtra(IslandBridge.EXTRA_HANDLE_ONGOING, false)
@@ -811,6 +818,7 @@ class DynamicIslandHook {
                 addAction(IslandBridge.ACTION_HOST_FLOWER)
                 addAction(IslandBridge.ACTION_REMOVE_MESSAGE)
                 addAction(IslandBridge.ACTION_CAPSULE_TIMER)
+                addAction(IslandBridge.ACTION_CALL_SPEAKER)
                 addAction(IslandBridge.ACTION_MEDIA_LAYOUT)
             }
             runCatching {

@@ -32,6 +32,9 @@ import android.widget.TextView
 import kotlin.math.abs
 import kotlin.math.max
 
+/** 消息刚更新后的「收起保护期」：这段时间内到点的收起一律作废、重新计时 */
+private const val REVOKE_MS = 300L
+
 /**
  * 音乐灵动岛：专辑图 + 歌名/歌词滚动 + 上一首/播放暂停/下一首。
  *
@@ -169,12 +172,24 @@ class MediaIslandView(private val context: Context) {
     private var callKey: String? = null
     private var downloadKey: String? = null
     private var callStartedAt = 0L
+    /** 通话中的音频路由：true = 扬声器，false = 听筒 */
+    private var callSpeakerOn = false
+    /** 通话通知自带的「免提」动作：有它就直接点，最可靠 */
+    private var callSpeakerAction: (() -> Unit)? = null
+    /** 最后一次消息行内容更新的时刻：收起时用它判断「刚出来就要被收」 */
+    private var lastMessageShownAt = 0L
+    /** 整块收起开始的时刻：退场动画期间来的新消息可以把收起撤回去 */
+    private var collapseAt = 0L
     private var callTimerRunnable: Runnable? = null
     private var callBaseSub = ""
     // 附加行（下载/通话/导航）各行动画分开存：以前共用一个字段，
     // 两行几乎同时进出场时后一个会把前一个 cancel 掉，前一行卡在半路、它的 done 也永远不回调。
     private val extraInAnimators = HashMap<View, android.animation.ValueAnimator>()
     private val extraOutAnimators = HashMap<View, android.animation.ValueAnimator>()
+    /** 行被收掉后，下面各行上滑补位用的纵向位移动画（不改动其他行的状态/计时） */
+    private val reflowAnimators = HashMap<View, android.animation.ValueAnimator>()
+    /** 面板变矮时窗口高度自己也是一条动画：底边和行的上滑同步 */
+    private var heightAnimator: android.animation.ValueAnimator? = null
     /**
      * 各行自动回缩策略统一登记在这张表里，不再在 scheduleAutoCollapse / collapse 里各写一遍：
      *
@@ -797,6 +812,8 @@ class MediaIslandView(private val context: Context) {
         DockBus.mediaExpanded = false
         DockBus.mediaDocked = false
         resetRow(musicBlock)
+        val removedTop = musicBlock?.top ?: 0
+        val before = topsBeforeHidden(musicBlock)
         musicBlock?.visibility = View.GONE
         IslandTapDiag.recordEvent(context, "HIDE", "音乐行", "MediaIslandView", "原因=$reason 消息=${messageShowing}")
         // 音乐行走了但消息也没有：整扇窗必须撤掉，不能留下 58dp 空壳
@@ -804,8 +821,8 @@ class MediaIslandView(private val context: Context) {
             hide(keepMessage = false)
             return
         }
-        syncWindowHeight()
-        DockBus.onMediaLayoutChanged?.invoke()
+        afterExtraRowChanged(shrink = true)
+        animateRowReflow(before, removedTop)
         callback?.let { cb -> runCatching { controller?.unregisterCallback(cb) } }
         callback = null
         controller = null
@@ -852,6 +869,10 @@ class MediaIslandView(private val context: Context) {
         extraInAnimators.clear()
         extraOutAnimators.values.forEach { it.cancel() }
         extraOutAnimators.clear()
+        reflowAnimators.values.forEach { it.cancel() }
+        reflowAnimators.clear()
+        heightAnimator?.cancel()
+        heightAnimator = null
         navShowing = false
         navKey = null
         resetRow(navRow)
@@ -946,15 +967,15 @@ class MediaIslandView(private val context: Context) {
     /** 大胶囊面板是否真的在屏幕上（收花/收进根窗口不算） */
     fun hasWindow(): Boolean = root != null && !docked
 
-    /** 当前真正在显示的行，顺序就是 stack 里的顺序：音乐 → 下载 → 消息 → 导航 → 通话 */
+    /** 当前真正在显示的行，顺序就是 stack 里的顺序：通话 → 音乐 → 下载 → 消息（导航不自绘） */
     private fun visibleRowList(): List<View> {
         val list = ArrayList<View>(4)
+        callRow?.takeIf { callShowing }?.let { list.add(it) }
         musicBlock?.takeIf { it.visibility == View.VISIBLE }?.let { list.add(it) }
         downloadRow?.takeIf { downloadShowing }?.let { list.add(it) }
         messageRow?.takeIf { messageShowing }?.let { list.add(it) }
         // 导航行不再自绘：高德导航信息走 Flyme 实况通知（LiveNavCapsule），
         // 所以这里刻意不把 navRow 计入可见行，堆高/错峰/回缩都不会再受它影响。
-        callRow?.takeIf { callShowing }?.let { list.add(it) }
         return list
     }
 
@@ -1009,16 +1030,30 @@ class MediaIslandView(private val context: Context) {
         messageShowing = true
         tapOnMessage = false
         closing = false
+        // 上一帧刚开始整块收起（逐行右出）就来了新消息：把收起撤回去，别让这条消息
+        // 跟着一扇正在飞走的窗一起消失。
+        reviveIfCollapsing()
+        // 行从「不存在」变「存在」才走左入；行已经在场时只换字，避免连发时反复从左边滑入
+        val rowWasHidden = messageRow?.visibility != View.VISIBLE
         resetRow(messageRow)
         messageRow?.visibility = View.VISIBLE
-        messageTitle?.text = message.title.ifBlank { message.pkg }
-        messageSub?.text = message.text.ifBlank { "新消息" }
+        val titleText = message.title.ifBlank { message.pkg }
+        val subText = message.text.ifBlank { "新消息" }
+        if (hadContent && !rowWasHidden) {
+            crossFadeMessageTexts(titleText, subText)
+        } else {
+            messageTitle?.alpha = 1f
+            messageSub?.alpha = 1f
+            messageTitle?.text = titleText
+            messageSub?.text = subText
+        }
+        lastMessageShownAt = SystemClock.uptimeMillis()
         messageCount?.visibility = View.GONE
         runCatching {
             context.packageManager.getApplicationIcon(message.pkg)
         }.getOrNull()?.let { messageIcon?.setImageDrawable(it) }
         // 面板里已有内容时，这一行按「新增」口径从左侧切入
-        if (hadContent) animateMessageRowIn()
+        if (hadContent && rowWasHidden) animateMessageRowIn()
         // 消息出现后，音乐侧不再自己先到点；整组统一由消息的 5s 计时触发整块收。
         cancelAutoCollapse()
         syncWindowHeight()
@@ -1118,8 +1153,9 @@ class MediaIslandView(private val context: Context) {
         return true
     }
 
-    private fun afterExtraRowChanged() {
-        syncWindowHeight()
+    /** shrink = true：行离场后窗口变矮，用和补位同一条曲线一起收，别让行被底边裁掉 */
+    private fun afterExtraRowChanged(shrink: Boolean = false) {
+        syncWindowHeight(animated = shrink)
         DockBus.onMediaLayoutChanged?.invoke()
     }
 
@@ -1226,6 +1262,8 @@ class MediaIslandView(private val context: Context) {
         if (!downloadShowing) return
         IslandTapDiag.recordEvent(context, "HIDE", "下载行", "MediaIslandView", "原因=$reason")
         val row = downloadRow
+        val removedTop = row?.top ?: 0
+        val before = topsBeforeHidden(row)
         flyExtraRowOut(row) {
             downloadShowing = false
             downloadKey = null
@@ -1234,7 +1272,9 @@ class MediaIslandView(private val context: Context) {
             if (visibleRowList().isEmpty()) {
                 hide(keepMessage = false)
             } else {
-                afterExtraRowChanged()
+                // 补位动画跑完再收窗口高度，避免下面的行被窗口底边裁掉
+                afterExtraRowChanged(shrink = true)
+                animateRowReflow(before, removedTop)
             }
         }
     }
@@ -1268,6 +1308,8 @@ class MediaIslandView(private val context: Context) {
         if (!navShowing) return
         IslandTapDiag.recordEvent(context, "HIDE", "导航行", "MediaIslandView", "原因=$reason")
         val row = navRow
+        val removedTop = row?.top ?: 0
+        val before = topsBeforeHidden(row)
         flyExtraRowOut(row) {
             navShowing = false
             navKey = null
@@ -1275,7 +1317,8 @@ class MediaIslandView(private val context: Context) {
             if (visibleRowList().isEmpty()) {
                 hide(keepMessage = false)
             } else {
-                afterExtraRowChanged()
+                afterExtraRowChanged(shrink = true)
+                animateRowReflow(before, removedTop)
             }
         }
     }
@@ -1294,11 +1337,13 @@ class MediaIslandView(private val context: Context) {
         onAnswer: (() -> Unit)?,
         onEnd: (() -> Unit)?,
         onOpen: (() -> Unit)?,
+        onSpeaker: (() -> Unit)? = null,
         snapshot: IslandPrefs.Snapshot = IslandPrefs.load(context),
         onEntered: (() -> Unit)? = null
     ): Boolean {
         lastSnapshot = snapshot
         val fresh = !callShowing
+        if (fresh) callSpeakerOn = false
         if (!ensureWindowForExtra(snapshot, onEntered)) return false
         val rowView = callRow ?: return false
         callKey = key
@@ -1315,6 +1360,7 @@ class MediaIslandView(private val context: Context) {
         callBaseSub = if (answered && status.matches(Regex("[0-9:：\\s]+"))) "通话中" else status
         callOpenAction = onOpen
         callEndAction = onEnd
+        callSpeakerAction = onSpeaker
         (rowView as CallCapsuleRow).bind(
             pkg = pkg,
             caller = caller,
@@ -1324,7 +1370,9 @@ class MediaIslandView(private val context: Context) {
             timer = if (answered) callTimerText(status) else null,
             onAnswer = onAnswer,
             onEnd = onEnd,
-            onOpen = onOpen
+            onOpen = onOpen,
+            speakerOn = callSpeakerOn,
+            onToggleSpeaker = { toggleCallSpeaker() }
         )
         if (answered) startCallTick() else stopCallTick()
         cancelAutoCollapse()
@@ -1337,13 +1385,57 @@ class MediaIslandView(private val context: Context) {
         return true
     }
 
+    /**
+     * 通话中切换「听筒 ⇄ 免提」。
+     *
+     * 三层按可靠性从高到低：
+     *  1. 通知自带的「免提/扬声器」Action —— 那是通话界面自己的按钮，点它路由一定跟着变；
+     *  2. AudioSystem.setForceUse(FOR_COMMUNICATION, FORCE_SPEAKER) —— 老的全局路由开关，
+     *     普通应用进程会被非 SDK 限制挡掉，SystemUI/系统上下文里才有效（做了反射兜底）；
+     *  3. AudioManager：setCommunicationDevice → setSpeakerphoneOn。
+     *
+     * Android 12 起「改别人正在进行的通话路由」被系统收紧了，普通应用调 2/3 常常直接无效
+     * （返回 false 或读回不变），所以第 1 条才是主力，后面两条只是尽力而为。
+     */
+    private fun toggleCallSpeaker() {
+        val target = !callSpeakerOn
+        // ① 通知自带免提钮：直接点，最可靠
+        val action = callSpeakerAction
+        if (action != null) {
+            runCatching { action() }
+            callSpeakerOn = target
+            (callRow as? CallCapsuleRow)?.setSpeakerOn(target)
+            IslandTapDiag.recordEvent(
+                context, "CLICK", "通话行", "MediaIslandView",
+                "免提 → ${if (target) "开" else "关"}｜方式=通知自带动作"
+            )
+            return
+        }
+        // ② 先让系统上下文（钩子进程）去改全局路由：只有那边的
+        //    AudioSystem.setForceUse(FOR_COMMUNICATION) 才覆盖得了正在进行的电话
+        runCatching { IslandBridge.callSpeaker(context, target) }
+        // ③ 本进程再兜底试一遍（多半无效，但某些 ROM 允许，且能把经过写进诊断）
+        val detail = CallAudioRoute.apply(context, target)
+        callSpeakerOn = target
+        (callRow as? CallCapsuleRow)?.setSpeakerOn(target)
+        IslandTapDiag.recordEvent(
+            context, "CLICK", "通话行", "MediaIslandView",
+            "免提 → ${if (target) "开" else "关"}｜系统侧已请求｜本进程=$detail"
+        )
+    }
+
     fun hideCall(reason: String = "结束") {
         if (!callShowing) return
         IslandTapDiag.recordEvent(context, "HIDE", "通话行", "MediaIslandView", "原因=$reason")
         val row = callRow
+        val removedTop = row?.top ?: 0
+        val before = topsBeforeHidden(row)
         flyExtraRowOut(row) {
             callShowing = false
             callKey = null
+            callSpeakerOn = false
+            callSpeakerAction = null
+            (row as? CallCapsuleRow)?.setSpeakerOn(false)
             stopCallTick()
             callStartedAt = 0L
             DockBus.callExpanded = false
@@ -1351,7 +1443,8 @@ class MediaIslandView(private val context: Context) {
             if (visibleRowList().isEmpty()) {
                 hide(keepMessage = false)
             } else {
-                afterExtraRowChanged()
+                afterExtraRowChanged(shrink = true)
+                animateRowReflow(before, removedTop)
             }
         }
     }
@@ -1428,6 +1521,77 @@ class MediaIslandView(private val context: Context) {
      * 消息行新增：整行从左侧滑入 + alpha 0→0.12→0.72→1，时长与大胶囊入场一致，
      * 让「大胶囊新增效果」在窗口已经存在时也看得见。
      */
+    /**
+     * 消息行换字：行本身不动，只把标题/正文短促压暗 → 换字 → 回亮。
+     * 连发时用它替代「重新左入」，否则行会被反复拽回左边，看起来一直在闪。
+     */
+    private fun crossFadeMessageTexts(title: String, sub: String) {
+        val t = messageTitle
+        val s = messageSub
+        if (t == null) return
+        if (!CapsuleAnimator.ENABLED) {
+            t.text = title
+            s?.text = sub
+            t.alpha = 1f
+            s?.alpha = 1f
+            return
+        }
+        t.animate().cancel()
+        s?.animate()?.cancel()
+        val out = 90L
+        val back = 110L
+        t.animate().alpha(0.2f).setDuration(out)
+            .setInterpolator(android.view.animation.DecelerateInterpolator())
+            .withEndAction {
+                t.text = title
+                s?.text = sub
+                t.animate().alpha(1f).setDuration(back).start()
+                s?.animate()?.alpha(1f)?.setDuration(back)?.start()
+            }.start()
+        if (s != null && s !== t) {
+            s.animate().alpha(0.2f).setDuration(out)
+                .setInterpolator(android.view.animation.DecelerateInterpolator())
+                .start()
+        }
+    }
+
+    /**
+     * 整块收起刚开始（逐行右出、还没摘窗）时收到新消息：撤销这次收起。
+     * 超过退场动画时长就不再硬拉回来（已经飞远），交由业务重新建窗更自然。
+     */
+    private fun reviveIfCollapsing(): Boolean {
+        // 撞到绝对上限的那一次收起不许撤销，否则消息连着来就永远收不掉
+        if (CapsuleCountdown.lastFireAtHardCap) return false
+        if (!closing && !collapsed) return false
+        if (jumpExit) return false
+        if (root == null || params == null) return false
+        if (collapseAt == 0L) return false
+        if (SystemClock.uptimeMillis() - collapseAt > CapsuleSwipe.EXIT_MS + 120L) return false
+        rowExitAnimator?.cancel()
+        rowExitAnimator = null
+        exitAnimator?.cancel()
+        exitAnimator = null
+        closing = false
+        collapsed = false
+        manuallyCollapsed = false
+        root?.animate()?.cancel()
+        root?.alpha = 1f
+        root?.translationX = 0f
+        root?.translationY = 0f
+        visibleRowList().forEach { v ->
+            v.animate().cancel()
+            v.alpha = 1f
+            v.translationX = 0f
+            v.translationY = 0f
+        }
+        collapseAt = 0L
+        IslandTapDiag.recordEvent(
+            context, "SHOW", "大胶囊面板", "MediaIslandView",
+            "新消息到达，撤销本次收起"
+        )
+        return true
+    }
+
     private fun animateMessageRowIn() {
         val rowView = messageRow ?: return
         messageRowAnimator?.cancel()
@@ -1484,6 +1648,8 @@ class MediaIslandView(private val context: Context) {
             context, "HIDE", "消息行", "MediaIslandView",
             "原因=$reason 音乐=${musicRowVisible()}"
         )
+        val removedTop = messageRow?.top ?: 0
+        val before = topsBeforeHidden(messageRow)
         messageShowing = false
         tapOnMessage = false
         messageTap = null
@@ -1495,9 +1661,9 @@ class MediaIslandView(private val context: Context) {
             hide(keepMessage = false)
             return
         }
-        syncWindowHeight()
+        afterExtraRowChanged(shrink = true)
         DockBus.mediaMessageExpanded = false
-        DockBus.onMediaLayoutChanged?.invoke()
+        animateRowReflow(before, removedTop)
         // 手动删掉消息后音乐不能永久停在 58dp：重新给音乐排一轮回缩
         scheduleAutoCollapse()
     }
@@ -1507,8 +1673,12 @@ class MediaIslandView(private val context: Context) {
     /**
      * 大胶囊面板总高：只有音乐/只有消息都是 58dp；音乐+消息是 58+6+58=122dp。
      * 高度真正落到 WindowManager 上，同时把当前高度写进 DockBus，让小胶囊面板按实测高度让位。
+     *
+     * animated = true 只用在「行离场、面板变矮」时：窗口底边和下面各行的上滑补位
+     * 走同一条 190ms 曲线，边动边收，行不会先跑到窗口外面被裁一条直边。
+     * 变高（新增行）永远瞬时——那时不存在越界问题。
      */
-    private fun syncWindowHeight() {
+    private fun syncWindowHeight(animated: Boolean = false) {
         val music = musicRowVisible()
         // 行数不再只有 1/2：音乐 + 消息 + 下载 + 通话都可能同时存在
         val targetDp = stackHeightDp().coerceAtLeast(if (music || messageShowing) HEIGHT_DP else 0)
@@ -1519,8 +1689,34 @@ class MediaIslandView(private val context: Context) {
         DockBus.mediaExpanded = music
         val p = params ?: return
         if (p.height == target) return
-        p.height = target
-        root?.let { runCatching { wm.updateViewLayout(it, p) } }
+        if (!animated || !CapsuleAnimator.ENABLED || target > p.height) {
+            heightAnimator?.cancel()
+            heightAnimator = null
+            p.height = target
+            root?.let { runCatching { wm.updateViewLayout(it, p) } }
+            return
+        }
+        // 变矮：从当前高度平滑收到目标高度，曲线/时长和 shrinkY 让位、补位位移一致
+        val from = p.height
+        heightAnimator?.cancel()
+        val anim = android.animation.ValueAnimator.ofFloat(0f, 1f).apply {
+            duration = CapsuleSwipe.Y_SHIFT_MS
+            interpolator = android.view.animation.DecelerateInterpolator(1.5f)
+            addUpdateListener { a ->
+                val f = (a.animatedValue as Float).coerceIn(0f, 1f)
+                p.height = (from + (target - from) * f).toInt().coerceAtLeast(dp(1))
+                root?.let { runCatching { wm.updateViewLayout(it, p) } }
+            }
+            addListener(object : android.animation.AnimatorListenerAdapter() {
+                override fun onAnimationEnd(animation: android.animation.Animator) {
+                    heightAnimator = null
+                    p.height = target
+                    root?.let { runCatching { wm.updateViewLayout(it, p) } }
+                }
+            })
+        }
+        heightAnimator = anim
+        anim.start()
     }
 
     /** 收成花之后窗口已经从屏幕撤掉（root 为空），但「收着」也算在显示，否则轮询会把它又弹回来 */
@@ -1827,7 +2023,6 @@ class MediaIslandView(private val context: Context) {
             clipChildren = false
             clipToPadding = false
         }
-        rootStack.addView(musicBlock)
         val nvRow = NavCapsuleRow(context).apply {
             layoutParams = (layoutParams as LinearLayout.LayoutParams).apply {
                 topMargin = dp(MESSAGE_GAP_DP)
@@ -1843,11 +2038,12 @@ class MediaIslandView(private val context: Context) {
                 topMargin = dp(MESSAGE_GAP_DP)
             }
         }
-        // 竖排顺序：音乐岛 → 下载行 → 消息行 → 导航行 → 通话行
+        // 竖排顺序：通话行（最高优先级）→ 音乐岛 → 下载行 → 消息行 → 导航行
+        rootStack.addView(cRow)
+        rootStack.addView(musicBlock)
         rootStack.addView(dlRow)
         rootStack.addView(msgRow)
         rootStack.addView(nvRow)
-        rootStack.addView(cRow)
         callRow = cRow
         downloadRow = dlRow
         navRow = nvRow
@@ -2074,6 +2270,18 @@ class MediaIslandView(private val context: Context) {
         )
         val view = root ?: return
         if (docked) return
+        // 内容刚刷新过（新消息刚换字/刚入场）：这次收起作废，重新排一轮。
+        // 否则面板计时到点正好撞上一条新消息，它就「刚出来就没了」。
+        if (!CapsuleCountdown.lastFireAtHardCap && messageShowing && lastMessageShownAt > 0L &&
+            SystemClock.uptimeMillis() - lastMessageShownAt < REVOKE_MS
+        ) {
+            IslandTapDiag.recordEvent(
+                context, "CANCEL", "大胶囊面板", "MediaIslandView",
+                "消息刚更新 ${SystemClock.uptimeMillis() - lastMessageShownAt}ms，收起作废并重新计时"
+            )
+            CapsuleCountdown.restart()
+            return
+        }
         // 通话 / 下载进行中都不自动收：下载行一直挂在面板里，
         // 用户想收就上滑（内容仍会留存），不该 3 秒自己消失
         if (blocksAutoCollapse()) {
@@ -2109,7 +2317,7 @@ class MediaIslandView(private val context: Context) {
         val notification = lastNotification
         val pkg = currentPkg
         val snapshot = lastSnapshot
-        // 收起的正面顺序：音乐行先右出，再让消息行走，最后摘窗；
+        // 收起的正面顺序：按面板自上而下的顺序逐行右出，最后摘窗；
         // 只有一行时整窗飞出即可。
         val tail: () -> Unit = {
             kotlin.run {
@@ -2194,6 +2402,7 @@ class MediaIslandView(private val context: Context) {
             Unit
             }
         }
+        collapseAt = SystemClock.uptimeMillis()
         if (jumpExit) {
             // 点击跳转：和小胶囊面板一样，单行也从右滑出屏 + 淡出，再摘窗收花。
             // 以前这里走整窗原地淡出，跟面板点击后的动作不一致。
@@ -2746,6 +2955,62 @@ class MediaIslandView(private val context: Context) {
         row.alpha = 1f
         row.translationX = 0f
         row.translationY = 0f
+    }
+
+    /** 收掉一行前：记下仍在场各行在父布局里的 top，供补位动画算上滑距离 */
+    private fun topsBeforeHidden(except: View?): Map<View, Int> =
+        visibleRowList().filter { it != except }.associateWith { it.top }
+
+    /**
+     * 某一行离场后，原本被它挤在下面的行顺着空隙平滑上滑补位。
+     *
+     * 只动 translationY，不改任何行的可见性、内容、计时或业务状态。
+     * 起跑点必须在「新位置已经排好、但还没上屏」的那一帧确定：用一次性的
+     * OnLayoutChangeListener 读重排后的真实 top，再把行压回旧位置，随后动画归零。
+     * ——以前用 post 里比新旧 top：post 往往跑在重排之前，delta 算成 0，
+     * 补位就成了瞬移；或者行先跳到新位置再被压回去，闪一下。
+     *
+     * 窗口底边由 [syncWindowHeight] 用同一条 190ms 曲线一起收，
+     * 行上滑和窗口变矮同步，任何一帧都不会越过底边被裁掉（就是「从黑边里钻出来」）。
+     */
+    private fun animateRowReflow(oldTops: Map<View, Int>, removedTop: Int) {
+        if (!CapsuleAnimator.ENABLED) return
+        val parent = stack ?: return
+        val listener = object : View.OnLayoutChangeListener {
+            override fun onLayoutChange(
+                v: View, left: Int, top: Int, right: Int, bottom: Int,
+                oldLeft: Int, oldTop: Int, oldRight: Int, oldBottom: Int
+            ) {
+                parent.removeOnLayoutChangeListener(this)
+                startReflow(oldTops, removedTop)
+            }
+        }
+        parent.addOnLayoutChangeListener(listener)
+    }
+
+    /** 重排已生效：把下面的行压回旧位置，再用 190ms（与窗口收缩同曲线）滑回新位置 */
+    private fun startReflow(oldTops: Map<View, Int>, removedTop: Int) {
+        visibleRowList().forEach { v ->
+            val old = oldTops[v] ?: return@forEach
+            if (old <= removedTop + 1) return@forEach
+            val delta = (old - v.top).toFloat()
+            if (delta <= 1f) return@forEach
+            reflowAnimators.remove(v)?.cancel()
+            v.translationY = delta
+            val anim = android.animation.ValueAnimator.ofFloat(delta, 0f).apply {
+                duration = CapsuleSwipe.Y_SHIFT_MS
+                interpolator = android.view.animation.DecelerateInterpolator(1.5f)
+                addUpdateListener { v.translationY = it.animatedValue as Float }
+                addListener(object : android.animation.AnimatorListenerAdapter() {
+                    override fun onAnimationEnd(animation: android.animation.Animator) {
+                        reflowAnimators.remove(v)
+                        v.translationY = 0f
+                    }
+                })
+            }
+            reflowAnimators[v] = anim
+            anim.start()
+        }
     }
 
     private fun springRowBack(row: View?) {

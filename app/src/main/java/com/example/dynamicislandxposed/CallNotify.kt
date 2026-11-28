@@ -28,6 +28,8 @@ internal object CallNotify {
     private val ENDED_WORD = Regex("已结束|已挂断|通话结束|通话已结束", RegexOption.IGNORE_CASE)
     private val ANSWER_WORD = Regex("接听|接起|answer|accept", RegexOption.IGNORE_CASE)
     private val END_WORD = Regex("挂断|拒接|结束|拒绝|hang|decline|end|reject", RegexOption.IGNORE_CASE)
+    /** 「免提 / 扬声器」：Flyme 通话中通知里常自带这颗钮，点它比我们自己改音频路由可靠 */
+    private val SPEAKER_WORD = Regex("免提|扬声器|外放|听筒|speaker", RegexOption.IGNORE_CASE)
 
     fun isCallPkg(pkg: String): Boolean = pkg in DIALER_PKGS
 
@@ -70,6 +72,13 @@ internal object CallNotify {
 
     fun endAction(n: Notification): Notification.Action? = n.actions.orEmpty().firstOrNull {
         END_WORD.containsMatchIn(it?.title?.toString().orEmpty())
+    }
+
+    /** 通知自带的「免提/扬声器」动作；没有就返回 null，由调用方退回 AudioManager */
+    fun speakerAction(n: Notification): Notification.Action? = n.actions.orEmpty().firstOrNull {
+        val title = it?.title?.toString().orEmpty()
+        SPEAKER_WORD.containsMatchIn(title) &&
+            !ANSWER_WORD.containsMatchIn(title) && !END_WORD.containsMatchIn(title)
     }
 
     fun fire(context: Context, action: Notification.Action?, fallbackPkg: String) {

@@ -11,8 +11,8 @@ android {
         applicationId = "com.example.dynamicislandxposed"
         minSdk = 26
         targetSdk = 34
-        versionCode = 280
-        versionName = "1.03.12"
+        versionCode = 287
+        versionName = "1.03.19"
     }
 
     buildTypes {

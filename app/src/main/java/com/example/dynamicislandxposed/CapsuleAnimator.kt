@@ -12,7 +12,7 @@ import android.view.animation.OvershootInterpolator
 /**
  * 所有顶部胶囊共用的动画原语。
  *
- * 以前 `IslandView` / `MediaIslandView` / `CallIslandView` / `StatusBarIsland`
+ * 以前 `IslandView` / `MediaIslandView` / `StatusBarIsland`
  * 各写一份 ValueAnimator，时长和曲线看着一样，实际改一处漏三处。
  * 这里只负责“怎么动”，不负责窗口业务；业务仍由各 View 决定何时调用。
  */

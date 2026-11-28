@@ -55,6 +55,14 @@ internal class CallCapsuleRow(context: Context) : FrameLayout(context) {
     var onAnswer: (() -> Unit)? = null
     var onEnd: (() -> Unit)? = null
     var onOpen: (() -> Unit)? = null
+    /** 通话中的「听筒 ⇄ 扬声器」切换 */
+    var onToggleSpeaker: (() -> Unit)? = null
+
+    // 按钮重建要记住当前状态（切换扬声器后原地换图标，不重排整行）
+    private var btnAnswer = false
+    private var btnEnd = false
+    private var btnInCall = false
+    private var speakerOn = false
 
     init {
         layoutParams = LinearLayout.LayoutParams(
@@ -127,45 +135,115 @@ internal class CallCapsuleRow(context: Context) : FrameLayout(context) {
         timer: String?,
         onAnswer: (() -> Unit)?,
         onEnd: (() -> Unit)?,
-        onOpen: (() -> Unit)?
+        onOpen: (() -> Unit)?,
+        speakerOn: Boolean = false,
+        onToggleSpeaker: (() -> Unit)? = null
     ) {
         this.onAnswer = onAnswer
         this.onEnd = onEnd
         this.onOpen = onOpen
-        runCatching { context.packageManager.getApplicationIcon(pkg) }
-            .getOrNull()?.let {
-                icon.setImageDrawable(it)
-                icon.visibility = View.VISIBLE
-            } ?: run { icon.visibility = View.GONE }
+        this.onToggleSpeaker = onToggleSpeaker
+        this.speakerOn = speakerOn
+        val appIcon = runCatching { context.packageManager.getApplicationIcon(pkg) }.getOrNull()
+        if (appIcon != null) {
+            icon.setImageDrawable(appIcon)
+            icon.imageTintList = null
+            icon.scaleType = ImageView.ScaleType.CENTER_CROP
+        } else {
+            // 包图标取不到（罕见 ROM / 包名对不上）：回退系统听筒，别让图标格空掉
+            val fallback = runCatching { context.getDrawable(android.R.drawable.ic_menu_call) }.getOrNull()
+            if (fallback != null) {
+                icon.setImageDrawable(fallback)
+                icon.imageTintList = android.content.res.ColorStateList.valueOf(Color.WHITE)
+                icon.scaleType = ImageView.ScaleType.CENTER_INSIDE
+            }
+        }
+        icon.visibility = View.VISIBLE
         title.text = caller.ifBlank { pkg }
         sub.text = timer ?: status
-        rebuildButtons(canAnswer, canEnd)
+        btnAnswer = canAnswer
+        btnEnd = canEnd
+        btnInCall = timer != null
+        rebuildButtons()
     }
 
     fun setTimer(text: String) {
         sub.text = text
     }
 
-    private fun rebuildButtons(canAnswer: Boolean, canEnd: Boolean) {
+    /** 通了话才有「听筒 ⇄ 扬声器」这第三颗钮；切换后只重建按钮，不动行内容 */
+    fun setSpeakerOn(on: Boolean) {
+        if (speakerOn == on) return
+        speakerOn = on
+        rebuildButtons()
+    }
+
+    private fun rebuildButtons() {
         buttons.removeAllViews()
-        if (canAnswer) {
-            buttons.addView(circleButton("✓", "#FF23C15F") { onAnswer?.invoke() })
+        // 通话中先给扬声器钮，接听/挂断排后面，和系统通话界面同序
+        if (btnInCall) {
+            buttons.addView(
+                circleIconButton(
+                    R.drawable.ic_call_speaker,
+                    // 免提打开时整颗钮变绿底白图标（和接听同色），关掉回到灰色半透明
+                    if (speakerOn) "#FF23C15F" else "#33FFFFFF",
+                    tintHex = "#FFFFFFFF",
+                    desc = if (speakerOn) "关闭免提" else "打开免提"
+                ) {
+                    onToggleSpeaker?.invoke() ?: onOpen?.invoke()
+                }
+            )
         }
-        if (canEnd) {
-            buttons.addView(circleButton("✕", "#FFE5484D") { onEnd?.invoke() })
+        if (btnAnswer) {
+            buttons.addView(circleIconButton(R.drawable.ic_call_answer, "#FF23C15F", desc = "接听") { onAnswer?.invoke() })
         }
-        if (!canAnswer && !canEnd) {
+        if (btnEnd) {
+            buttons.addView(circleIconButton(R.drawable.ic_call_end, "#FFE5484D", desc = "挂断") { onEnd?.invoke() })
+        }
+        if (!btnInCall && !btnAnswer && !btnEnd) {
             // 通知里没有任何动作（部分 Flyme 通话中通知）：点整条去通话界面
             buttons.addView(circleButton("›", "#33FFFFFF") { onOpen?.invoke() })
         }
     }
 
+    /** 圆形图标钮（听筒/挂断/扬声器）：40dp 圆底 + 矢量图标 */
+    private fun circleIconButton(
+        iconRes: Int,
+        colorHex: String,
+        tintHex: String = "#FFFFFFFF",
+        desc: String = "",
+        click: () -> Unit
+    ): ImageView {
+        val size = context.dpExtra(40)
+        return ImageView(context).apply {
+            setImageResource(iconRes)
+            imageTintList = android.content.res.ColorStateList.valueOf(Color.parseColor(tintHex))
+            scaleType = ImageView.ScaleType.CENTER_INSIDE
+            val pad = context.dpExtra(8)
+            setPadding(pad, pad, pad, pad)
+            background = GradientDrawable().apply {
+                setColor(Color.parseColor(colorHex))
+                cornerRadius = size / 2f
+            }
+            layoutParams = LinearLayout.LayoutParams(size, size).apply {
+                leftMargin = context.dpExtra(4)
+                rightMargin = context.dpExtra(4)
+            }
+            isClickable = true
+            isFocusable = false
+            contentDescription = desc
+            // 只回调业务动作：以前这里再调一次 performClick()，等于把同一个点击监听重新触发一遍，
+            // 无限递归直到 StackOverflowError —— 按接听/挂断就崩进程。
+            setOnClickListener { click() }
+        }
+    }
+
     private fun circleButton(glyph: String, colorHex: String, click: () -> Unit): TextView {
-        val size = context.dpExtra(34)
+        val size = context.dpExtra(40)
         return TextView(context).apply {
             text = glyph
             setTextColor(Color.WHITE)
-            textSize = 15f
+            textSize = 17f
             typeface = Typeface.DEFAULT_BOLD
             gravity = Gravity.CENTER
             background = GradientDrawable().apply {
@@ -178,10 +256,7 @@ internal class CallCapsuleRow(context: Context) : FrameLayout(context) {
             }
             isClickable = true
             isFocusable = false
-            setOnClickListener {
-                click()
-                performClick()
-            }
+            setOnClickListener { click() }
         }
     }
 

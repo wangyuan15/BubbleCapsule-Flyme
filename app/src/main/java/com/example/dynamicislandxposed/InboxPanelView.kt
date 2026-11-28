@@ -222,6 +222,8 @@ class InboxPanelView(private val context: Context, private val systemWindow: Boo
         val col = column ?: return
         val oldRows = (0 until col.childCount).map { col.getChildAt(it) }
         val oldKeys = appRowKeys
+        // 记下重排前的 top：行的位置会变，但补位动画要从旧位置起跑
+        val oldTops = oldRows.associateWith { it.top }
         var added = false
         col.removeAllViews()
         val newKeys = ArrayList<String>(ordered.size)
@@ -239,7 +241,65 @@ class InboxPanelView(private val context: Context, private val systemWindow: Boo
             col.addView(row)
         }
         appRowKeys = newKeys
+        // 有整组被删掉（例如超时/清空）：剩下的行从旧位置上滑补位，不做硬跳
+        val removed = oldKeys.count { it !in newKeys }
+        if (removed > 0) reflowRows(col, oldTops, removed * rowSlotPx())
         afterInPlaceChange(if (added && col.childCount > 0) col.getChildAt(col.childCount - 1) else null)
+    }
+
+    /** 小胶囊一行占的高度：胶囊高 + 间距 */
+    private fun rowSlotPx(): Int = dp(CAPSULE_H) + dp(GAP)
+
+    /**
+     * 小胶囊的补位：先在列底部撑出 padPx 的占位（窗口因此仍保持旧高度），
+     * 等重排生效后把上移过的行压回旧位置，再用 190ms 滑到位，最后收掉占位。
+     *
+     * 以前是「删完再读 top 补位移」：窗口已经矮了一格，压回去的行直接落在窗口外面，
+     * 被窗口底边裁成一条直边，看起来就是从黑边里往上钻。
+     */
+    private fun reflowRows(col: LinearLayout, oldTops: Map<View, Int>, padPx: Int) {
+        if (padPx <= 0 || oldTops.isEmpty()) return
+        col.setPadding(col.paddingLeft, col.paddingTop, col.paddingRight, padPx)
+        root?.let { r -> params?.let { runCatching { wm.updateViewLayout(r, it) } } }
+        val listener = object : View.OnLayoutChangeListener {
+            override fun onLayoutChange(
+                v: View, left: Int, top: Int, right: Int, bottom: Int,
+                oldLeft: Int, oldTop: Int, oldRight: Int, oldBottom: Int
+            ) {
+                col.removeOnLayoutChangeListener(this)
+                val moved = ArrayList<Pair<View, Float>>()
+                for (i in 0 until col.childCount) {
+                    val row = col.getChildAt(i)
+                    val old = oldTops[row] ?: continue
+                    val d = (old - row.top).toFloat()
+                    if (d > 1f) moved.add(row to d)
+                }
+                val release = {
+                    col.setPadding(col.paddingLeft, col.paddingTop, col.paddingRight, 0)
+                    root?.let { r -> params?.let { runCatching { wm.updateViewLayout(r, it) } } }
+                }
+                if (!CapsuleAnimator.ENABLED || moved.isEmpty()) {
+                    release()
+                    return
+                }
+                moved.forEach { (row, d) -> row.translationY = d }
+                android.animation.ValueAnimator.ofFloat(0f, 1f).apply {
+                    duration = CapsuleSwipe.Y_SHIFT_MS
+                    interpolator = android.view.animation.DecelerateInterpolator(1.5f)
+                    addUpdateListener { a ->
+                        val f = (a.animatedValue as Float).coerceIn(0f, 1f)
+                        moved.forEach { (row, d) -> row.translationY = d * (1f - f) }
+                    }
+                    addListener(object : android.animation.AnimatorListenerAdapter() {
+                        override fun onAnimationEnd(animation: android.animation.Animator) {
+                            moved.forEach { (row, _) -> row.translationY = 0f }
+                            release()
+                        }
+                    })
+                }.start()
+            }
+        }
+        col.addOnLayoutChangeListener(listener)
     }
 
     private fun appRowView(
@@ -793,8 +853,13 @@ class InboxPanelView(private val context: Context, private val systemWindow: Boo
             last.translationY = 0f
             return
         }
+        // 新行从下方 54dp 补进来：窗口底边原本只到上一行，直接下移会被底边裁掉，
+        // 先给列补 54dp 底边占位把手伸出去，跑完再收掉。
+        val rise = dp(54)
+        c.setPadding(c.paddingLeft, c.paddingTop, c.paddingRight, rise)
+        root?.let { r -> params?.let { runCatching { wm.updateViewLayout(r, it) } } }
         last.alpha = 0f
-        last.translationY = dp(54).toFloat()
+        last.translationY = rise.toFloat()
         android.animation.ValueAnimator.ofFloat(0f, 1f).apply {
             duration = 280L
             interpolator = android.view.animation.DecelerateInterpolator(1.4f)
@@ -804,12 +869,14 @@ class InboxPanelView(private val context: Context, private val systemWindow: Boo
                     f < 0.18f -> 0.15f * (f / 0.18f)
                     else -> 0.15f + 0.85f * ((f - 0.18f) / 0.82f)
                 }.coerceIn(0f, 1f)
-                last.translationY = dp(54) * (1f - f)
+                last.translationY = rise * (1f - f)
             }
             addListener(object : android.animation.AnimatorListenerAdapter() {
                 override fun onAnimationEnd(animation: android.animation.Animator) {
                     last.alpha = 1f
                     last.translationY = 0f
+                    c.setPadding(c.paddingLeft, c.paddingTop, c.paddingRight, 0)
+                    root?.let { r -> params?.let { runCatching { wm.updateViewLayout(r, it) } } }
                 }
             })
             start()
@@ -1353,22 +1420,20 @@ class InboxPanelView(private val context: Context, private val systemWindow: Boo
         onDeleted: (() -> Unit)? = null
     ) {
         val to = direction * (context.resources.displayMetrics.widthPixels.toFloat())
-        val index = col.indexOfChild(pill)
         val gap = dp(GAP)
         val finish: () -> Unit = {
-            val rowHeight = pill.height
+            val rowHeight = if (pill.height > 0) pill.height else dp(CAPSULE_H)
+            // 删之前先把还在场的各行 top 记下来（补位要按旧位置起跑）
+            val oldTops = (0 until col.childCount)
+                .mapNotNull { col.getChildAt(it) }
+                .filter { it !== pill }
+                .associateWith { it.top }
             runCatching { col.removeView(pill) }
             if (col.childCount == 0) {
                 hide()
             } else {
-                // 下面的行平滑补位：先按被删行的占位往下压一格，再动画归零。
-                // 以前 removeView 之后是硬跳一格。
-                for (i in index until col.childCount) {
-                    val v = col.getChildAt(i)
-                    v.translationY = (rowHeight + gap).toFloat()
-                    v.animate().translationY(0f).setDuration(180L).start()
-                }
-                root?.let { r -> params?.let { runCatching { wm.updateViewLayout(r, it) } } }
+                // 底边先撑住一格占位，窗口高度不跟着塌，下面的行才不会被底边裁掉
+                reflowRows(col, oldTops, rowHeight + gap)
             }
             onDeleted?.invoke()
         }

@@ -48,6 +48,11 @@ object IslandBridge {
     const val EXTRA_STACK_PROBE = "extra_stack_probe"
     const val EXTRA_FORCE_CAPTURE = "extra_force_capture"
 
+    /** App → 钩子进程（system_server/SystemUI）：把通话音频路由切到听筒/免提。
+     *  只有系统上下文里调 AudioSystem.setForceUse 才真正覆盖正在进行的电话。 */
+    const val ACTION_CALL_SPEAKER = "com.example.dynamicislandxposed.CALL_SPEAKER"
+    const val EXTRA_SPEAKER_ON = "extra_speaker_on"
+
     /** 这条探测文本是不是「命中最多」的那一次快照 */
     const val EXTRA_STACK_PROBE_BEST = "extra_stack_probe_best"
 
@@ -262,6 +267,13 @@ object IslandBridge {
     }
 
     /** 发送白名单 + 常驻通知开关 */
+    /** 请求钩子进程切通话路由（听筒/免提） */
+    fun callSpeaker(context: Context, on: Boolean) {
+        broadcast(context, Intent(ACTION_CALL_SPEAKER).apply {
+            putExtra(EXTRA_SPEAKER_ON, on)
+        })
+    }
+
     fun updatePackages(
         context: Context,
         packages: Set<String>,

@@ -25,6 +25,25 @@ internal object CapsuleCountdown {
     private var musicAction: (() -> Unit)? = null
     private var durationMs = CapsuleSwipe.AUTO_COLLAPSE_MS
     private var paused = false
+    /** 最后一次「内容更新」的时刻：新消息入场/换字、新面板弹出都算 */
+    private var lastContentAt = 0L
+    /** 整组首次出现的时刻：只用于硬顶，防止刷屏把整组无限续命 */
+    private var groupStartAt = 0L
+
+    /** 内容刚刷新后至少完整露面的时长：防止「刚换字就被同一把闸门收走」 */
+    private const val MIN_DWELL_MS = 1200L
+
+    /**
+     * 最近一次到点是不是撞在绝对上限上。
+     * 是的话这一次收起不许被「新消息撤销」，否则消息连着来就永远收不掉。
+     */
+    @Volatile
+    var lastFireAtHardCap = false
+        private set
+
+    /** 整组的绝对上限：max(2×停留时长, 6s)。到点必收，不再被新内容往后推 */
+    private fun hardCapMs(): Long =
+        groupStartAt + maxOf(durationMs.coerceIn(1000L, 10_000L) * 2, 6000L)
     // 点花那一下建立的「整组统一截止时间」：消息和音乐不管谁先建窗，
     // 只要在这次点花后的短窗口内出现，都排到同一个 uptime 上。
     private var sessionDeadlineMs = 0L
@@ -64,6 +83,7 @@ internal object CapsuleCountdown {
         durationMs = duration
         // 新到的消息必须从「它自己出现」开始数满整段；
         // 只有点花那一瞬间弹出的首条，才允许沿用 tapAt 的整组 deadline。
+        markContent()
         restartAt(0L, useSession)
     }
 
@@ -82,7 +102,23 @@ internal object CapsuleCountdown {
         durationMs = duration
         // 面板原地刷新（应用层/联系人层切换）只是换 action，不能把整组 deadline 又往后推；
         // 新消息那边已经用 restartAt(0,false) 把整组重置过一次了。
-        if (!had) restart()
+        if (!had) {
+            markContent()
+            restart()
+        }
+    }
+
+    /**
+     * 内容刷新（换字、新行入场、面板换层）：
+     * 语义统一成「最后一次内容更新 + duration」，并在 fire 时保证最小驻留，
+     * 这样新内容不会刚出现就被同一把闸门带走。
+     */
+    fun noteContent() {
+        markContent()
+    }
+
+    private fun markContent() {
+        lastContentAt = SystemClock.uptimeMillis()
     }
 
     /** 面板已经收起：只撤自己；消息/音乐还在就重新排同一组 */
@@ -151,6 +187,8 @@ internal object CapsuleCountdown {
         sessionDeadlineMs = 0L
         sessionValidUntil = 0L
         paused = false
+        groupStartAt = 0L
+        lastContentAt = 0L
         pa?.invoke()
         m?.invoke()
         mu?.invoke()
@@ -188,16 +226,21 @@ internal object CapsuleCountdown {
         runnable = r
         val duration = durationMs.coerceIn(1000L, 10_000L)
         val now = SystemClock.uptimeMillis()
-        val targetDeadline = when {
+        if (groupStartAt == 0L) {
+            groupStartAt = now
+            lastFireAtHardCap = false
+        }
+        var targetDeadline = when {
             deadlineMs > 0L -> deadlineMs
             useSession && sessionDeadlineMs > 0L && now <= sessionValidUntil -> sessionDeadlineMs
             else -> now + duration
         }
-        if (targetDeadline > now) {
-            handler.postAtTime(r, targetDeadline)
-        } else {
-            handler.postAtTime(r, now)
-        }
+        // 硬顶：整组最长 max(2×duration, 6s)。刷屏时「最后一次更新 + N 秒」会被无限续命，
+        // 这里把 deadline 钉在硬顶上，到点必收。
+        val cap = hardCapMs()
+        if (targetDeadline > cap) targetDeadline = cap
+        if (targetDeadline < now) targetDeadline = now
+        handler.postAtTime(r, targetDeadline)
     }
 
     fun cancelAll() {
@@ -207,11 +250,32 @@ internal object CapsuleCountdown {
         panelOwner = null
         musicAction = null
         paused = false
+        groupStartAt = 0L
+        lastContentAt = 0L
         cancelTimer()
     }
 
     private fun fire() {
         runnable = null
+        val now = SystemClock.uptimeMillis()
+        val hasWork = messageAction != null || musicAction != null || panelAction != null
+        // 最小驻留：内容刚刷新过（新消息换字、新行入场）就至少让它完整露面 MIN_DWELL_MS 再收。
+        // 以前闹钟到点立刻把三方 action 一起摘空，落在这一帧的新内容等于「刚出来就没」。
+        // 但最小驻留不能越过硬顶：否则「每条消息都刷新 lastContentAt」会让它无限推迟，
+        // 表现就是消息一直来、面板一直不收（1.03.17 实测就是这个死循环）。
+        val cap = if (groupStartAt > 0L) hardCapMs() else Long.MAX_VALUE
+        val atCap = cap != Long.MAX_VALUE && now >= cap - 50L
+        if (hasWork && lastContentAt > 0L && now < lastContentAt + MIN_DWELL_MS && !atCap) {
+            var target = lastContentAt + MIN_DWELL_MS
+            if (target > cap) target = cap
+            if (target > now) {
+                val r = Runnable { fire() }
+                runnable = r
+                handler.postAtTime(r, target)
+                return
+            }
+        }
+        lastFireAtHardCap = atCap
         // 先摘掉两边的动作再回调：否则 hide() 里调用 hideMessage/hideMusic
         // 会把剩下那一边重新排一轮，变成只收一个。
         val m = messageAction
@@ -222,6 +286,8 @@ internal object CapsuleCountdown {
         musicAction = null
         panelAction = null
         panelOwner = null
+        groupStartAt = 0L
+        lastContentAt = 0L
         pa?.invoke()
         m?.invoke()
         mu?.invoke()
