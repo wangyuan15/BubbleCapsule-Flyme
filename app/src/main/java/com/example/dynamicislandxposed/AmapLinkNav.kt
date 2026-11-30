@@ -47,8 +47,10 @@ internal object AmapLinkNav {
     private const val CONTROL = "com.amap.linksdk.aidldefine.ILinkSdkControl"
     private const val CALLBACK = "com.amap.linksdk.aidldefine.ILinkSdkCallback"
 
-    /** 没有 type4 更新超过这个时间，视为旧提示失效（和 hypercar 同一口径） */
+    /** 超过这个时间没更新只当「陈旧」（用于文案标记），数据本身继续留着兜底 */
     private const val STALE_MS = 15_000L
+    /** 真的把最后一份导航数据丢掉的时限：地铁/隧道里断流十几分钟很常见，别急着丢 */
+    private const val HOLD_MS = 10 * 60_000L
     /** 一轮快速重试的次数；超过后转入慢速重试，**不再永久放弃** */
     private const val MAX_ATTEMPTS = 8
     /** 慢速重试间隔：高德在后台被系统回收、或关联启动被拦时，链路要靠它自己爬回来 */
@@ -577,12 +579,20 @@ internal object AmapLinkNav {
 
     // ---------------------------------------------------------------- 对外文案
 
-    /** 新鲜的结构化快照；超过 15s 没更新就当失效，让通知兜底 */
+    /**
+     * 最后一份结构化快照：10 分钟内没更新仍然返回（弱信号时靠它撑着实况卡），
+     * 只有超过 HOLD_MS 才丢。新鲜度用 [isStale] 单独判断，别把「旧」当成「没导航」。
+     */
     fun current(now: Long = SystemClock.elapsedRealtime()): Guide? {
         val g = guide ?: return null
-        if (g.state == 1 && now - g.at !in 0..STALE_MS) return null
+        if (g.state != 1) return g
+        if (now - g.at !in 0..HOLD_MS) return null
         return g
     }
+
+    /** 超过 STALE_MS 没更新：数据还在，但要在文案上标明「信号弱」 */
+    fun isStale(g: Guide, now: Long = SystemClock.elapsedRealtime()): Boolean =
+        now - g.at > STALE_MS
 
     /**
      * 两行文案，和通知兜底保持同一套形状：

@@ -1817,18 +1817,11 @@ class MediaIslandView(private val context: Context) {
             // 大胶囊不是队列，只展示最新一条；不再显示 ×N
             visibility = View.GONE
         }
-        val chev = TextView(context).apply {
-            text = "›"
-            setTextColor(Color.parseColor("#99FFFFFF"))
-            textSize = 17f
-            gravity = Gravity.CENTER
-            layoutParams = LinearLayout.LayoutParams(dp(26), dp(32))
-        }
+        // 右侧不再画 › 箭头
 
         row.addView(icon)
         row.addView(texts)
         row.addView(count)
-        row.addView(chev)
         messageIcon = icon
         messageTitle = msgTitle
         messageSub = msgSub

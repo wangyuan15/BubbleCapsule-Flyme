@@ -249,6 +249,18 @@ object IslandInbox {
         return items.peekLast()
     }
 
+    /** 全部消息的快照：一键清空前先拿一份，好按开关逐条撤掉通知栏原通知 */
+    fun all(): List<IslandMessage> = items.toList()
+
+    /** 撤回：把清空前的快照按原顺序塞回队列（仍受 MAX 上限约束） */
+    fun restoreAll(snapshot: List<IslandMessage>) {
+        if (snapshot.isEmpty()) return
+        val kept = items.toList()
+        items.clear()
+        (snapshot + kept).forEach { items.addLast(it) }
+        while (items.size > MAX) items.removeFirst()
+    }
+
     fun clear() = items.clear()
 
     /** 点开具体消息后删掉这一条，返回剩余条数 */

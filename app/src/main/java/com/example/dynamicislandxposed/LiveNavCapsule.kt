@@ -29,32 +29,62 @@ object LiveNavCapsule {
     private const val NOTIFICATION_ID = 4103
 
     private const val DELEGATE_PKG = "com.autonavi.minimap"
+    private const val STALE_TAG = "信号弱"
     private var cachedAppIcon: Icon? = null
     private var lastSig = ""
     private var posted = false
-    /** 最后一次真的有数据进来的时间：看门狗靠它判断「链路是否还在动」 */
+    /** 最后一次真的有数据进来的时间：看门狗靠它判断链路是否还在动 */
     private var lastUpdateAt = 0L
     private var appCtx: Context? = null
     private val handler = android.os.Handler(android.os.Looper.getMainLooper())
-    /** 多久没有任何更新就认定导航已不在（路况拥堵时高德仍会刷剩余时间，所以给足 60s） */
-    private const val SILENCE_MS = 60_000L
+
+    /** 最后一次真正发出去的四件套，弱信号时要拿它重发一版带标记的卡 */
+    private var lastArrow = 0
+    private var lastMain = ""
+    private var lastSub = ""
+    private var lastIcon: Icon? = null
+    private var staleMarked = false
+
+    /**
+     * 45s 没有新数据 → 进入「弱信号态」：卡片留着，文案加「信号弱」，不再撤行。
+     * 地铁、隧道、地下车库这些场景 GPS 断掉时高德会停推，撤了卡用户就以为导航没了。
+     */
+    private const val SOFT_STALE_MS = 45_000L
+    /** 真正的兜底：半小时都没数据才撤，防「导航早结束但通知残留」的僵尸卡 */
+    private const val HARD_CLEAR_MS = 30 * 60_000L
+
     private val watchdog = object : Runnable {
         override fun run() {
             val c = appCtx ?: return
             if (!posted) return
             val now = android.os.SystemClock.elapsedRealtime()
+            val silence = if (lastUpdateAt > 0) now - lastUpdateAt else 0L
             when {
                 !IslandPrefs.navIslandEnabled(c) -> {
                     clear(c)
                     Log.d(TAG, "live nav cleared: 开关已关")
                 }
-                lastUpdateAt > 0 && now - lastUpdateAt > SILENCE_MS -> {
+                silence > HARD_CLEAR_MS -> {
                     clear(c)
-                    Log.d(TAG, "live nav cleared: ${SILENCE_MS / 1000}s 无数据更新")
+                    Log.d(TAG, "live nav cleared: ${HARD_CLEAR_MS / 60_000} 分钟无数据更新，按僵尸卡处理")
+                }
+                silence > SOFT_STALE_MS && !staleMarked -> {
+                    // 数据停了但导航很可能还在：原地降级，不撤卡
+                    staleMarked = true
+                    repostStale(c)
+                    Log.d(TAG, "live nav stale: ${SOFT_STALE_MS / 1000}s 无数据，标记信号弱")
                 }
             }
             if (posted) handler.postDelayed(this, 5_000L)
         }
+    }
+
+    /** 用最后一版内容重发，副文案加「信号弱」，主文案原样保留（转向指令仍然是有效的下一步） */
+    private fun repostStale(context: Context) {
+        if (lastArrow == 0 || (lastMain.isBlank() && lastSub.isBlank())) return
+        val sub = if (lastSub.contains(STALE_TAG)) lastSub else listOf(lastSub, STALE_TAG)
+            .filter { it.isNotBlank() }.joinToString(" · ")
+        post(context, "S|$lastMain|$sub|$lastArrow|${lastIcon != null}", lastArrow, lastMain, sub, lastIcon)
     }
 
     /** 结构化数据入口（高德 Link SDK） */
@@ -73,6 +103,9 @@ object LiveNavCapsule {
         val arrow = arrowOf(guide.maneuverId)
         val segBucket = guide.segmentMeters?.div(10) ?: -1
         val remBucket = guide.remainSec?.div(10) ?: -1
+        staleMarked = false
+        // 用 Guide 自带的时间戳：Link 的旧快照被拿出来兜底时不会假装「刚更新」
+        lastUpdateAt = guide.at.coerceAtMost(android.os.SystemClock.elapsedRealtime())
         val sig = "L|${guide.maneuverId}|$segBucket|$remBucket|${lines.first}|$sub|${amapIcon != null}"
         post(appCtx, sig, arrow, lines.first, sub, amapIcon)
     }
@@ -103,6 +136,9 @@ object LiveNavCapsule {
             clear(appCtx)
             return
         }
+        staleMarked = false
+        // 通知文案能读到，说明高德刚发过一条，按新鲜数据算
+        lastUpdateAt = android.os.SystemClock.elapsedRealtime()
         val sig = "N|$line1|$line2"
         post(appCtx, sig, arrowOfText(line1 + line2), line1, line2)
     }
@@ -115,6 +151,11 @@ object LiveNavCapsule {
         posted = false
         lastSig = ""
         lastUpdateAt = 0L
+        staleMarked = false
+        lastArrow = 0
+        lastMain = ""
+        lastSub = ""
+        lastIcon = null
         handler.removeCallbacks(watchdog)
         runCatching {
             val mgr = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
@@ -134,6 +175,10 @@ object LiveNavCapsule {
     ) {
         if (sig == lastSig && posted) return
         lastSig = sig
+        lastArrow = arrow
+        lastMain = main
+        lastSub = sub
+        lastIcon = amapIcon
         runCatching { ensureChannel(context) }
 
         val capsule = RemoteViews(context.packageName, R.layout.live_nav_capsule).apply {
@@ -230,7 +275,7 @@ object LiveNavCapsule {
         }.onFailure { Log.d(TAG, "live nav post failed: ${it.message}") }.isSuccess
         posted = ok
         if (ok) {
-            lastUpdateAt = android.os.SystemClock.elapsedRealtime()
+            handler.removeCallbacks(watchdog)
             appCtx = context.applicationContext ?: context
             handler.removeCallbacks(watchdog)
             handler.postDelayed(watchdog, 5_000L)

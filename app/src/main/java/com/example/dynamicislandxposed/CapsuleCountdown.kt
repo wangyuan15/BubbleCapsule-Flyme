@@ -121,15 +121,46 @@ internal object CapsuleCountdown {
         lastContentAt = SystemClock.uptimeMillis()
     }
 
-    /** 面板已经收起：只撤自己；消息/音乐还在就重新排同一组 */
+    /**
+     * 撤回恢复后的面板：当作一次全新露面——清掉上一轮点花的 session 截止时间、
+     * 整组硬顶和上次内容时刻，重新数满整段 duration。否则沿用旧的 groupStartAt，
+     * 硬顶已经到点，新面板上移到位就被立刻收走。
+     */
+    fun showPanelFresh(owner: Any? = null, action: () -> Unit, duration: Long) {
+        panelAction = action
+        panelOwner = owner
+        durationMs = duration
+        sessionDeadlineMs = 0L
+        sessionValidUntil = 0L
+        groupStartAt = 0L
+        lastContentAt = SystemClock.uptimeMillis()
+        paused = false
+        restart()
+    }
+
+    /** 面板已经收起：只撤自己；消息/音乐还在就重新排同一组，都不在了就把旧闸门一起摘了 */
     fun hidePanel(owner: Any? = null) {
         if (owner != null && panelOwner != owner) return
         val had = panelAction != null
         panelAction = null
         panelOwner = null
-        if (had && (messageAction != null || musicAction != null)) {
-            if (!paused) restart()
+        if (had) {
+            if (messageAction != null || musicAction != null) {
+                if (!paused) restart()
+            } else {
+                // 面板是最后一个在场动作时，旧 Runnable 不能继续挂着：
+                // 否则碎纸/撤回行刚出来，到点还会走一次 closeVisible 兜底把整组带走。
+                cancelTimer()
+            }
         }
+    }
+
+    /** 撤回胶囊露面：彻底退出整组，只跑自己的 5 秒本地计时，不参与整组硬顶/中继 */
+    fun detachPanelForUndo(owner: Any? = null) {
+        if (owner != null && panelOwner != owner) return
+        panelAction = null
+        panelOwner = null
+        if (messageAction == null && musicAction == null) cancelTimer()
     }
 
     /** 消息胶囊已经手动收起/被点掉：撤掉它的动作，别让计时到点再 hide 一次 */

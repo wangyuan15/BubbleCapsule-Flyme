@@ -302,6 +302,30 @@ class IslandNotificationListener : NotificationListenerService() {
         super.onDestroy()
     }
 
+    /**
+     * 导航通知被撤之后到底撤不撤实况，分三种情况：
+     *  - 通知又回来了（先撤再发）→ 什么都不做；
+     *  - 通知没了但 Link 还在导航中 → 实况保留，1 分钟后再看一次
+     *    （地铁、隧道里通知常被系统合并或清掉，一撤就再也回不来）；
+     *  - 通知和 Link 都没了 → 才撤卡并解绑。
+     */
+    private fun confirmNavStillGone(removedKey: String) {
+        val alive = runCatching { activeNotifications }.getOrNull()
+            ?.any { "${it.packageName}|${it.key}" == removedKey } == true
+        if (alive || currentNavKey != removedKey) return
+        if (AmapLinkNav.current() != null) {
+            record("导航通知被撤，但 Link 仍在导航，实况保留")
+            uiHandler.postDelayed({ confirmNavStillGone(removedKey) }, 60_000L)
+            return
+        }
+        LiveNavCapsule.clear(this)
+        AmapLinkNav.stop()
+        currentNavKey = null
+        navLinkLive = false
+        record("高德导航通知被撤且 Link 已断，实况胶囊撤掉")
+        refreshLiveReserve()
+    }
+
     private fun stillActive(sbn: StatusBarNotification): Boolean = runCatching {
         activeNotifications.orEmpty().any { it.key == sbn.key && it.id == sbn.id }
     }.getOrDefault(false)
@@ -318,18 +342,7 @@ class IslandNotificationListener : NotificationListenerService() {
         val removedKey = sbn?.let { "$pkg|${it.key}" }
         removedKey?.let { dismissedDownloads.remove(it) }
         if (removedKey != null && removedKey == currentNavKey) {
-            uiHandler.postDelayed({
-                val alive = runCatching { activeNotifications }.getOrNull()
-                    ?.any { "${it.packageName}|${it.key}" == removedKey } == true
-                if (!alive && currentNavKey == removedKey) {
-                    // 高德导航通知被撤且 800ms 内没再发：实况胶囊一起撤，Link 也停掉
-                    LiveNavCapsule.clear(this@IslandNotificationListener)
-                    AmapLinkNav.stop()
-                    currentNavKey = null
-                    record("高德导航通知被撤，实况胶囊撤掉")
-                    refreshLiveReserve()
-                }
-            }, 800L)
+            uiHandler.postDelayed({ confirmNavStillGone(removedKey) }, 800L)
         }
         if (removedKey != null && removedKey == currentCallKey) {
             uiHandler.postDelayed({
@@ -711,6 +724,20 @@ class IslandNotificationListener : NotificationListenerService() {
             record("$pkg 通话行没有显示出来（大胶囊窗口没建出来）")
         }
 
+        // 结束态优先判：文案里出现「已到达 / 导航结束」就直接收卡。
+        // 不能只靠 matches() 里那一支——结束文案本来就不含「正在导航」这类词，压根匹配不上。
+        if (currentNavKey != null && NavNotify.isNavPkg(pkg) &&
+            NavNotify.isEnded(sbn.notification ?: return)
+        ) {
+            LiveNavCapsule.clear(this)
+            currentNavKey = null
+            navLinkLive = false
+            AmapLinkNav.stop()
+            record("$pkg 导航结束，实况胶囊撤掉")
+            refreshLiveReserve()
+            return
+        }
+
         // 导航通知：自绘大胶囊不再画导航行（用户口径：导航信息全部推给 Flyme 实况通知）。
         // 高德：Link SDK 有结构化数据时由 onAmapLinkGuide 推实况；
         // 这里只负责兜底（Link 没连上时用通知文案）以及阻止它落进消息胶囊。
@@ -733,13 +760,17 @@ class IslandNotificationListener : NotificationListenerService() {
             val key = "$pkg|${sbn.key}"
             if (currentNavKey != key) {
                 record("$pkg 导航通知开始：" + NavNotify.dump(navNotification))
+            } else if (NavNotify.isMetroNav(navNotification)) {
+                // 公交地铁每次文案都会变，留一行便于核对解析结果
+                val l = NavNotify.lines(navNotification)
+                record("$pkg 公交/地铁实况：「${l.first}」/「${l.second}」")
             }
             currentNavKey = key
             AmapLinkNav.ensureStarted(this)
-            // current() 会把超过 15s 没更新的快照判成过期返回 null，
-            // 这时必须回落到通知文案，否则卡片会一直显示上一份旧转向。
+            // 结构化数据只在「还新鲜」时优先：15 秒没更新就说明 Link 这轮没在给数据
+            // （公交/地铁模式根本不推 type4），这时用高德通知里的文案刷新，别让卡停在旧内容。
             val guide = AmapLinkNav.current()
-            if (guide != null && guide.state == 1) {
+            if (guide != null && guide.state == 1 && !AmapLinkNav.isStale(guide)) {
                 // 结构化优先：onAmapLinkGuide 会同步推，这里再补一次保证第一时间有胶囊
                 LiveNavCapsule.sync(this, guide)
                 navLinkLive = true

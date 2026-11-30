@@ -26,6 +26,12 @@ class IslandOverlayService : Service() {
 
     private lateinit var island: IslandView
     private var panel: InboxPanelView? = null
+    /** 最近一次清空的快照：撤回用，5 秒后随撤回胶囊一起过期 */
+    private var lastCleared: List<IslandMessage> = emptyList()
+    /** 清空发生时所在的层：撤回后要回到这一层（1 应用层 / 2 联系人层） */
+    private var lastScopeLayer = 0
+    private var lastScopePkg = ""
+    private var lastScopeUser = 0
 
     /** 大胶囊当前展示的是哪一条（点它时跳转并删这条） */
     private var shown: IslandMessage? = null
@@ -266,8 +272,88 @@ class IslandOverlayService : Service() {
                 island.setBadge(left)
                 DockBus.setBadge(left)
                 if (left == 0) afterInboxChanged() else syncHostFlower()
-            }
+            },
+            onClearAll = { clearAllMessages() }
         )
+    }
+
+    /**
+     * 一键清空：只清当前层，不清别的层——
+     * 应用层清空这几个应用的消息；联系人层只清当前这个应用（分身）下的会话；
+     * 撤回胶囊层不响应清空。碎纸动画和撤回胶囊由 InboxPanelView 负责。
+     */
+    private fun clearAllMessages() {
+        val snapshot: List<IslandMessage>
+        when (panelMode) {
+            1 -> {
+                val groups = IslandInbox.appGroups()
+                if (groups.isEmpty()) return
+                snapshot = IslandInbox.all().filter { msg ->
+                    groups.any { it.pkg == msg.pkg && it.user == msg.user }
+                }
+                groups.forEach { IslandInbox.removeApp(it.pkg, it.user) }
+            }
+            2 -> {
+                val convs = IslandInbox.conversationsOf(panelPkg, panelUser)
+                if (convs.isEmpty()) return
+                snapshot = convs.flatMap { it.messages }
+                convs.forEach { conv ->
+                    IslandInbox.removeConversation(conv.pkg, conv.contact, conv.user)
+                    if (conv.contact.isBlank()) IslandInbox.removeMessage(conv.last)
+                }
+            }
+            else -> return
+        }
+        if (snapshot.isEmpty()) return
+        lastCleared = snapshot
+        lastScopeLayer = panelMode
+        lastScopePkg = panelPkg
+        lastScopeUser = panelUser
+        if (IslandPrefs.load(this).clearNotifOnDismiss) {
+            snapshot.forEach { clearSourceNotification(it) }
+        }
+        IslandInbox.persist(this)
+        val left = IslandInbox.size
+        island.setBadge(left)
+        DockBus.setBadge(left)
+        IslandTapDiag.recordEvent(
+            this, "CLICK", "清空", "InboxPanel",
+            "层=$panelMode 清=${snapshot.size} 剩=$left"
+        )
+        syncHostFlower()
+        panel?.showUndo(snapshot.size, { undoClearAll() }, panelMode)
+    }
+
+    /** 撤回：把清空前的消息塞回收纳，回到清空前那一层，角标和花跟着回来 */
+    private fun undoClearAll() {
+        val snapshot = lastCleared
+        if (snapshot.isEmpty()) return
+        lastCleared = emptyList()
+        val scopeLayer = lastScopeLayer
+        val scopePkg = lastScopePkg
+        val scopeUser = lastScopeUser
+        lastScopeLayer = 0
+        lastScopePkg = ""
+        lastScopeUser = 0
+        IslandInbox.restoreAll(snapshot)
+        IslandInbox.persist(this)
+        val left = IslandInbox.size
+        island.setBadge(left)
+        DockBus.setBadge(left)
+        IslandTapDiag.recordEvent(this, "CLICK", "撤回", "InboxPanel", "恢复 $left 条")
+        syncHostFlower()
+        panel?.let { p ->
+            if (!p.isShowing()) return@let
+            when (scopeLayer) {
+                1 -> showAppLayer(p)
+                2 -> showContactLayer(p, scopePkg, scopeUser)
+            }
+            // 撤回是一次新露面：不能沿用上一轮的硬顶/截止时间，否则刚上移到位就被收走
+            p.restartSharedTimerFresh()
+        }
+        runCatching {
+            android.widget.Toast.makeText(this, "已恢复 $left 条消息", android.widget.Toast.LENGTH_SHORT).show()
+        }
     }
 
     /** 点会话：只保留一条跳转实现，应用行直达和联系人行共用，顺带把跳转结果写进时间链路 */
@@ -329,7 +415,8 @@ class IslandOverlayService : Service() {
                 island.setBadge(left)
                 DockBus.setBadge(left)
                 if (left == 0) afterInboxChanged() else syncHostFlower()
-            }
+            },
+            onClearAll = { clearAllMessages() }
         )
     }
 

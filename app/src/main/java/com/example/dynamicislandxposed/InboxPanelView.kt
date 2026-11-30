@@ -41,6 +41,8 @@ class InboxPanelView(private val context: Context, private val systemWindow: Boo
         const val CONTACT_STRIP = "#FFFF7A8C"
         const val CAPSULE_H = 58
         const val GAP = 6
+        /** 撤回胶囊固定在列表第 6 个槽位（大概屏幕正中），清了几条都不挪 */
+        const val UNDO_SLOT = 6
         // 和播放胶囊同一套上划口径：跟手拖动、回弹、只有净上滑过 110dp×0.4 才消失
         const val VERTICAL_FADE_DP = CapsuleSwipe.VERTICAL_FADE_DP
         const val UP_DISMISS_RATIO = CapsuleSwipe.UP_DISMISS_RATIO
@@ -75,8 +77,35 @@ class InboxPanelView(private val context: Context, private val systemWindow: Boo
     private var layerLabel = "面板"
     private var lastLoggedLayer = ""
     private var pausedByTouch = false
+    /** 正在放碎纸动画：这期间不接受第二次清空 */
+    private var shredding = false
+    /** 碎纸期间面板窗被临时撑成满屏（碎片画在这扇窗里），收尾要还原几何 */
+    private var shredWindowExpanded = false
+    /**
+     * 手势已越过清空阈值（下划 72dp）：从这一刻到碎纸接手，面板窗只跟手，
+     * 换列 / 避让 / 回弹 / 松手补位全部让路，否则窗会先弹回面板顶再开始碎。
+     */
+    private var clearPending = false
+    /** 碎片动画句柄：收尾 / 收起时统一 cancel，避免窗口摘了动画还在跑 */
+    private val shredAnimators = mutableListOf<android.animation.ValueAnimator>()
+    /** 碎纸收尾回调句柄：面板中途收起时一并取消，避免残留窗口被延后摘除 */
+    private var shredFinishRunnable: Runnable? = null
+    /** 首帧交接兜底回调句柄 */
+    private var shredHandOffRunnable: Runnable? = null
+    /** 当前是不是撤回胶囊行：位置按固定槽位算，底边高度不能拿整扇窗算 */
+    private var undoMode = false
+    /** 碎纸期间攒下的让位回调：碎完再统一放行，避免窗口被拉走 */
+    private val pendingYieldOnEnd = mutableListOf<() -> Unit>()
+    /**
+     * 撤回胶囊在屏期间的保护截止时间。
+     * 整组倒计时（音乐那边的、宿主中继的）到点会走 closeVisible 把面板一起收，
+     * 会把 5 秒的撤回窗口随机截断——这段时间内除了用户主动关，一律不收。
+     */
+    private var undoGuardUntil = 0L
     /** 手指正按在某条胶囊上：这时新消息刷新会换掉整列，DOWN/UP 被拆成 CANCEL，点击就丢了 */
     private var touchActive = false
+    /** 上划淡出离场：淡出后直接摘窗，不再补一列右出动画 */
+    private var fadeOnlyOut = false
     private var pendingColumn: LinearLayout? = null
     private var pendingLayerLabel = ""
     /** 面板第一次出现的时间：新消息刷新可以重置计时，但不能无限往后拖 */
@@ -114,6 +143,7 @@ class InboxPanelView(private val context: Context, private val systemWindow: Boo
 
     /** B 方案：面板接入消息胶囊/音乐岛共用的 CapsuleCountdown，关掉自己的 5 秒自收 */
     fun bindSharedTimer() {
+        undoGuardUntil = 0L
         sharedTimer = true
         autoHideRunnable?.let { handler.removeCallbacks(it) }
         autoHideRunnable = null
@@ -138,6 +168,16 @@ class InboxPanelView(private val context: Context, private val systemWindow: Boo
         return dp(IslandLayout.yDp(context, snap.yDp) + offset) + LiveReserve.px(context)
     }
 
+    /**
+     * 撤回胶囊固定贴屏幕正中：行中心对齐屏幕中线，不跟面板顶、也不跟大胶囊高度走。
+     * 之前用「第 6 槽 = 面板顶 + 320dp」，面板一让位（音乐/新消息）它也跟着跑，位置飘。
+     */
+    private fun undoY(): Int {
+        val rowH = dp(CAPSULE_H + GAP)
+        val screenH = context.resources.displayMetrics.heightPixels
+        return ((screenH - rowH) / 2).coerceAtLeast(0)
+    }
+
     /** 面板窗口底边的屏幕坐标：新消息胶囊要排在它下面，不能盖住 */
     fun bottomPx(): Int? {
         val p = params ?: return null
@@ -151,6 +191,12 @@ class InboxPanelView(private val context: Context, private val systemWindow: Boo
     /** 实况胶囊出现/消失：小胶囊面板整列跟着让位/回位 */
     private val reserveHook: () -> Unit = { reposition(animated = true) }
 
+    /** 窗顶 y 变动追踪：排查「松手后自动下沉/上弹」时，看链路里 Y 事件就知道是谁改的 */
+    private fun traceY(tag: String, from: Int, to: Int) {
+        if (from == to) return
+        IslandTapDiag.recordEvent(context, "Y", tag, "InboxPanel", "y $from → $to")
+    }
+
     /**
      * 让位/回位。面板已展开时新消息的顺序是「小胶囊下移 → 大胶囊入场 → 小胶囊新增」：
      * 大胶囊窗口先停在屏外，等这里的下移动画结束再通过 onEnd 放行。
@@ -158,18 +204,31 @@ class InboxPanelView(private val context: Context, private val systemWindow: Boo
     fun reposition(animated: Boolean, onEnd: (() -> Unit)? = null) {
         val c = root ?: return
         val p = params ?: return
-        val target = panelY()
+        // 碎纸进行中：窗顶必须停在手指拖到的位置，碎片才不会和面板分离
+        // （以前音乐/实况高度一变就 reposition，把面板拉回顶部，看起来就是「先回弹再碎」）
+        if (shredding) {
+            onEnd?.let { pendingYieldOnEnd.add(it) }
+            return
+        }
+        val target = if (undoMode) undoY() else panelY()
         // groupDragActive：大胶囊正被手拖，面板这时不能被让位动画抢走 p.y
         if (groupDragActive) return
-        if (!animated || !CapsuleAnimator.ENABLED || hiding || touchActive || p.y == target) {
+        // clearPending：手势已越过清空阈值，窗顶必须留在手指位置交给碎纸
+        if (clearPending) return
+        // touchActive：手指正按在某一行上，避让链（音乐岛/实况高度变化）也不许挪面板，
+        // 否则按住这 480ms 里面板自己被推下移一截，松手进碎纸就像「先下沉再碎」。
+        if (touchActive) return
+        if (!animated || !CapsuleAnimator.ENABLED || hiding || p.y == target) {
             panelAnimator?.cancel()
             panelAnimator = null
+            traceY("避让吸附", p.y, target)
             p.y = target
             runCatching { wm.updateViewLayout(c, p) }
             onEnd?.invoke()
             return
         }
         panelAnimator?.cancel()
+        traceY("避让动画", p.y, target)
         panelAnimator = CapsuleAnimator.shiftY(
             view = c,
             p = p,
@@ -190,7 +249,9 @@ class InboxPanelView(private val context: Context, private val systemWindow: Boo
     fun showApps(
         groups: List<IslandInbox.AppGroupInfo>,
         onPick: (IslandInbox.AppGroupInfo) -> Unit,
-        onSwipeDelete: (IslandInbox.AppGroupInfo) -> Unit = {}
+        onSwipeDelete: (IslandInbox.AppGroupInfo) -> Unit = {},
+        /** 一键清空：下划超过 72dp 或长按任意一条时回调（数据由调用方清） */
+        onClearAll: (() -> Unit)? = null
     ) {
         if (groups.isEmpty()) {
             hide()
@@ -202,11 +263,11 @@ class InboxPanelView(private val context: Context, private val systemWindow: Boo
         // 面板已经在显示、而且就是应用层：原地更新，不整列换掉。
         // 以前每次刷新都新建整列再交叉淡出，看起来像「旧胶囊先右出、再在下方新增一条」。
         if (root != null && column != null && columnLayer == "应用层") {
-            updateAppRowsInPlace(ordered, onPick, onSwipeDelete)
+            updateAppRowsInPlace(ordered, onPick, onSwipeDelete, onClearAll)
             return
         }
         val col = column()
-        for (group in ordered) col.addView(appRowView(col, group, onPick, onSwipeDelete))
+        for (group in ordered) col.addView(appRowView(col, group, onPick, onSwipeDelete, onClearAll))
         appRowKeys = ordered.map { "${it.pkg}|${it.user}" }.toMutableList()
         columnLayer = "应用层"
         present(col)
@@ -217,7 +278,8 @@ class InboxPanelView(private val context: Context, private val systemWindow: Boo
     private fun updateAppRowsInPlace(
         ordered: List<IslandInbox.AppGroupInfo>,
         onPick: (IslandInbox.AppGroupInfo) -> Unit,
-        onSwipeDelete: (IslandInbox.AppGroupInfo) -> Unit
+        onSwipeDelete: (IslandInbox.AppGroupInfo) -> Unit,
+        onClearAll: (() -> Unit)?
     ) {
         val col = column ?: return
         val oldRows = (0 until col.childCount).map { col.getChildAt(it) }
@@ -237,7 +299,7 @@ class InboxPanelView(private val context: Context, private val systemWindow: Boo
                 pill(KIND_APP, darker = group.contacts <= 1)
             }
             fillAppRow(row, group)
-            attachPillGestures(col, row, onTap = { onPick(group) }, onSwipeDelete = { onSwipeDelete(group); true })
+            attachPillGestures(col, row, onTap = { onPick(group) }, onSwipeDelete = { onSwipeDelete(group); true }, onClearAll = onClearAll)
             col.addView(row)
         }
         appRowKeys = newKeys
@@ -306,11 +368,12 @@ class InboxPanelView(private val context: Context, private val systemWindow: Boo
         col: LinearLayout,
         group: IslandInbox.AppGroupInfo,
         onPick: (IslandInbox.AppGroupInfo) -> Unit,
-        onSwipeDelete: (IslandInbox.AppGroupInfo) -> Unit
+        onSwipeDelete: (IslandInbox.AppGroupInfo) -> Unit,
+        onClearAll: (() -> Unit)?
     ): LinearLayout {
         val row = pill(KIND_APP, darker = group.contacts <= 1)
         fillAppRow(row, group)
-        attachPillGestures(col, row, onTap = { onPick(group) }, onSwipeDelete = { onSwipeDelete(group); true })
+        attachPillGestures(col, row, onTap = { onPick(group) }, onSwipeDelete = { onSwipeDelete(group); true }, onClearAll = onClearAll)
         return row
     }
 
@@ -331,13 +394,10 @@ class InboxPanelView(private val context: Context, private val systemWindow: Boo
         texts.addView(titleText(appLabel(group.pkg) + if (group.user != 0) " · 分身" else "", bold = true))
         texts.addView(subText(group.lastText))
         row.addView(texts)
-        // 数字是「展开后有几个联系人胶囊」，不是消息条数
+        // 数字是「展开后有几个联系人胶囊」，不是消息条数；右侧不再画 ›
         val count = countText("×${group.contacts.coerceAtLeast(1)}")
-        val chev = chevronText()
         count.visibility = if (single) View.GONE else View.VISIBLE
-        chev.visibility = if (single) View.GONE else View.VISIBLE
         row.addView(count)
-        row.addView(chev)
     }
 
     /** 第二层：某个应用下的联系人胶囊（姓名 + 条数 + 最后一条内容） */
@@ -346,7 +406,8 @@ class InboxPanelView(private val context: Context, private val systemWindow: Boo
         user: Int = 0,
         conversations: List<IslandInbox.IslandConversation>,
         onPick: (IslandInbox.IslandConversation) -> Unit,
-        onSwipeDelete: (IslandInbox.IslandConversation) -> Unit = {}
+        onSwipeDelete: (IslandInbox.IslandConversation) -> Unit = {},
+        onClearAll: (() -> Unit)? = null
     ) {
         if (conversations.isEmpty()) {
             hide()
@@ -357,11 +418,11 @@ class InboxPanelView(private val context: Context, private val systemWindow: Boo
         // 联系人层已经在显示：原地更新这一行（数字+1、换成最新一条），
         // 不新建整列，避免「旧胶囊先右出、新胶囊在下面新增」的错觉。
         if (root != null && column != null && columnLayer == "联系人层") {
-            updateContactRowsInPlace(pkg, user, ordered, onPick, onSwipeDelete)
+            updateContactRowsInPlace(pkg, user, ordered, onPick, onSwipeDelete, onClearAll)
             return
         }
         val col = column()
-        for (conv in ordered) col.addView(contactRowView(col, pkg, user, conv, onPick, onSwipeDelete))
+        for (conv in ordered) col.addView(contactRowView(col, pkg, user, conv, onPick, onSwipeDelete, onClearAll))
         contactRowKeys = ordered.map { "${it.pkg}|${it.user}|${it.contact}" }.toMutableList()
         columnLayer = "联系人层"
         present(col)
@@ -373,7 +434,8 @@ class InboxPanelView(private val context: Context, private val systemWindow: Boo
         user: Int,
         ordered: List<IslandInbox.IslandConversation>,
         onPick: (IslandInbox.IslandConversation) -> Unit,
-        onSwipeDelete: (IslandInbox.IslandConversation) -> Unit
+        onSwipeDelete: (IslandInbox.IslandConversation) -> Unit,
+        onClearAll: (() -> Unit)?
     ) {
         val col = column ?: return
         val oldRows = (0 until col.childCount).map { col.getChildAt(it) }
@@ -391,7 +453,7 @@ class InboxPanelView(private val context: Context, private val systemWindow: Boo
                 pill(KIND_CONTACT)
             }
             fillContactRow(row, pkg, user, conv)
-            attachPillGestures(col, row, onTap = { hide(); onPick(conv) }, onSwipeDelete = { onSwipeDelete(conv); true })
+            attachPillGestures(col, row, onTap = { hide(); onPick(conv) }, onSwipeDelete = { onSwipeDelete(conv); true }, onClearAll = onClearAll)
             col.addView(row)
         }
         contactRowKeys = newKeys
@@ -404,11 +466,12 @@ class InboxPanelView(private val context: Context, private val systemWindow: Boo
         user: Int,
         conv: IslandInbox.IslandConversation,
         onPick: (IslandInbox.IslandConversation) -> Unit,
-        onSwipeDelete: (IslandInbox.IslandConversation) -> Unit
+        onSwipeDelete: (IslandInbox.IslandConversation) -> Unit,
+        onClearAll: (() -> Unit)?
     ): LinearLayout {
         val row = pill(KIND_CONTACT)
         fillContactRow(row, pkg, user, conv)
-        attachPillGestures(col, row, onTap = { hide(); onPick(conv) }, onSwipeDelete = { onSwipeDelete(conv); true })
+        attachPillGestures(col, row, onTap = { hide(); onPick(conv) }, onSwipeDelete = { onSwipeDelete(conv); true }, onClearAll = onClearAll)
         return row
     }
 
@@ -653,13 +716,6 @@ class InboxPanelView(private val context: Context, private val systemWindow: Boo
         setPadding(dp(4), 0, dp(4), 0)
     }
 
-    private fun chevronText(): TextView = TextView(context).apply {
-        text = "›"
-        setTextColor(Color.parseColor("#B35AC8FA"))
-        textSize = 14f
-        setPadding(dp(4), 0, 0, 0)
-    }
-
     private fun twoLineTexts(
         title: String,
         subtitle: String,
@@ -699,15 +755,21 @@ class InboxPanelView(private val context: Context, private val systemWindow: Boo
 
     /** 面板已经在显示：只换内容，不重建窗口（否则一帧内两窗并存会叠在一起） */
     private fun present(newColumn: LinearLayout) {
-        if (touchActive) {
+        // 撤回胶囊已经被换掉（点了撤回 / 来了新消息），保护期必须同时失效，
+        // 否则后面整组到点想收，会被这里的保护挡回去，面板就再也不收了
+        undoGuardUntil = 0L
+        // 碎纸进行中：新列先挂起，等碎完、撤回胶囊挂上之后再按需换层
+        if (touchActive || clearPending || shredding) {
+            undoMode = false
             pendingColumn = newColumn
             pendingLayerLabel = layerLabel
             IslandTapDiag.recordEvent(
                 context, "DEFER", "小胶囊面板", "InboxPanelView",
-                "手指按住胶囊，暂不换列 层=$layerLabel 行=${newColumn.childCount}"
+                "碎纸/按住中，暂不换列 层=$layerLabel 行=${newColumn.childCount}"
             )
             return
         }
+        undoMode = false
         val wasShowing = root != null
         if (!wasShowing || lastLoggedLayer != layerLabel) {
             IslandTapDiag.recordEvent(
@@ -743,7 +805,12 @@ class InboxPanelView(private val context: Context, private val systemWindow: Boo
         newColumn.alpha = 0f
         r.addView(newColumn, lp)
         column = newColumn
-        params?.let { runCatching { wm.updateViewLayout(r, it) } }
+        params?.let {
+            // 撤回行在屏幕正中，换回正常层时必须归位到面板顶，
+            // 否则恢复出来的小胶囊整列停在屏幕中间（1.03.34 里没有这段偏移）
+            if (!shredding) it.y = panelY()
+            runCatching { wm.updateViewLayout(r, it) }
+        }
 
         if (!CapsuleAnimator.ENABLED) {
             // 动画关闭：新列直接可见，旧列直接摘掉，不留交叉淡变
@@ -778,6 +845,7 @@ class InboxPanelView(private val context: Context, private val systemWindow: Boo
 
     private fun attach(newColumn: LinearLayout) {
         cancelHideAnimation()
+        detachShredOverlay()
         // hide(animate=false) 在 root 为空时会把 sharedTimer 清成 false；
         // 先记住，attach 完成后恢复，否则首帧面板会退回自己的 5 秒计时，
         // 和大胶囊不在同一个 CapsuleCountdown 组里。
@@ -892,6 +960,19 @@ class InboxPanelView(private val context: Context, private val systemWindow: Boo
         )
     }
 
+    /** 撤回恢复后：把共享计时当成全新一次露面，清掉旧 session/硬顶，重新数满整段 */
+    fun restartSharedTimerFresh() {
+        if (!isShowing()) return
+        sharedTimer = true
+        autoHideRunnable?.let { handler.removeCallbacks(it) }
+        autoHideRunnable = null
+        CapsuleCountdown.showPanelFresh(
+            this,
+            { hide("计时") },
+            IslandPrefs.load(context).mediaCollapseMs
+        )
+    }
+
     private fun resetAutoHide() {
         // B：整组已经由 CapsuleCountdown 管，面板不再自己排 5 秒
         if (sharedTimer) {
@@ -916,6 +997,22 @@ class InboxPanelView(private val context: Context, private val systemWindow: Boo
      */
     fun hide(animate: Boolean, reason: String = if (animate) "手动" else "换层") {
         if (hiding) return
+        // 碎纸进行中：整组到点也不许收，否则窗户被摘掉、碎片跟着一起没了
+        if (shredding) {
+            IslandTapDiag.recordEvent(context, "SKIP", "小胶囊面板", "InboxPanel", "碎纸中挡住收起 原因=$reason")
+            return
+        }
+        // 撤回胶囊在屏的 5 秒里，别被整组倒计时/宿主中继顺手收掉（用户自己关的不挡）
+        if (undoGuardUntil > 0L &&
+            android.os.SystemClock.uptimeMillis() < undoGuardUntil &&
+            reason != "撤回超时" && reason != "手动" && reason != "清空"
+        ) {
+            IslandTapDiag.recordEvent(context, "SKIP", "撤回胶囊", "InboxPanel", "挡住收起 原因=$reason")
+            // 防护期一过自动补收：万一换层没走到 present，也不会一直挂在屏上
+            val wait = (undoGuardUntil - android.os.SystemClock.uptimeMillis()).coerceAtLeast(120L)
+            handler.postDelayed({ if (root != null && !hiding) hide(animate, reason) }, wait + 60L)
+            return
+        }
         CapsuleCountdown.hidePanel(this)
         autoHideRunnable?.let { handler.removeCallbacks(it) }
         autoHideRunnable = null
@@ -936,7 +1033,7 @@ class InboxPanelView(private val context: Context, private val systemWindow: Boo
             "原因=$reason 层=$layerLabel"
         )
         hiding = true
-        if (!animate || root == null) {
+        if (!animate || root == null || fadeOnlyOut) {
             hideNow()
             return
         }
@@ -949,6 +1046,7 @@ class InboxPanelView(private val context: Context, private val systemWindow: Boo
         hideAnimator = null
         // 先清 hiding 再 cancel：ValueAnimator.cancel 也会回调 onAnimationEnd
         hiding = false
+        fadeOnlyOut = false
         groupAnimator?.cancel()
         groupAnimator = null
         column?.let { col ->
@@ -962,6 +1060,7 @@ class InboxPanelView(private val context: Context, private val systemWindow: Boo
     }
 
     private fun hideNow() {
+        detachShredOverlay()
         runCatching { LiveReserve.unobserve(reserveHook) }
         runCatching { ConfigWatch.unobserve(reserveHook) }
         // 被 cancelHideAnimation() 取消的淡出不能顺手把面板摘掉
@@ -1007,6 +1106,8 @@ class InboxPanelView(private val context: Context, private val systemWindow: Boo
         hiding = false
         pausedByTouch = false
         touchActive = false
+        fadeOnlyOut = false
+        clearPending = false
         pendingColumn = null
         pendingLayerLabel = ""
         if (failed > 0) {
@@ -1156,17 +1257,25 @@ class InboxPanelView(private val context: Context, private val systemWindow: Boo
         col: LinearLayout,
         pill: View,
         onTap: () -> Unit,
-        onSwipeDelete: (() -> Boolean)? = null
+        onSwipeDelete: (() -> Boolean)? = null,
+        onClearAll: (() -> Unit)? = null,
+        /** false：这一行钉在原地，上划/下划都不许带走窗口（撤回胶囊用） */
+        movable: Boolean = true
     ) {
         val slop = ViewConfiguration.get(context).scaledTouchSlop
+        val clearAll = onClearAll
         // 和播放胶囊共用同一个「上滑回缩 / 左右滑」开关
         val swipeEnabled = IslandPrefs.load(context).mediaSwipe
         var downX = 0f
         var downY = 0f
         var moved = false
+
         var horizontal = false
         var vertical = false
-        pill.setOnTouchListener { v, event ->
+        var longFired = false
+        var clearArmed = false
+        var longPress: Runnable? = null
+        pill.setOnTouchListener touch@{ v, event ->
             val p = params
             val r = root
             when (event.actionMasked) {
@@ -1181,6 +1290,27 @@ class InboxPanelView(private val context: Context, private val systemWindow: Boo
                     moved = false
                     horizontal = false
                     vertical = false
+                    longFired = false
+                    clearArmed = false
+                    clearPending = false
+                    longPress?.let { handler.removeCallbacks(it) }
+                    longPress = null
+                    // 长按 480ms = 一键清空（不用先划、也不怕误触：按住不动才算）
+                    if (clearAll != null) {
+                        val lp = Runnable {
+                            if (moved) return@Runnable
+                            longFired = true
+                            // 长按这条路径同样锁定窗位：从这一刻起不让换列/避让动 y
+                            clearPending = true
+                            v.performHapticFeedback(android.view.HapticFeedbackConstants.LONG_PRESS)
+                            IslandTapDiag.recordEvent(
+                                context, "CLICK", "长按清空", "InboxPanel", "层=$layerLabel"
+                            )
+                            clearAllWithShred(clearAll)
+                        }
+                        longPress = lp
+                        handler.postDelayed(lp, 480L)
+                    }
                     panelDragStartY = p?.y ?: 0
                     // 和音乐岛一样：按住任意一条胶囊都暂停整组，松手从零重数
                     if (sharedTimer && root != null) {
@@ -1208,9 +1338,11 @@ class InboxPanelView(private val context: Context, private val systemWindow: Boo
                     // 纵向门槛 2dp：快速一划也能马上进入跟手态，不会「还没跟上就已经消失」
                     if (!moved && (abs(dx) > slop || abs(dy) > dp(2).toFloat())) {
                         moved = true
+                        longPress?.let { handler.removeCallbacks(it) }
+                        longPress = null
                         if (swipeEnabled) {
                             horizontal = abs(dx) > abs(dy)
-                            vertical = !horizontal
+                            vertical = movable && !horizontal
                         }
                     }
                     if (moved && horizontal) {
@@ -1221,9 +1353,38 @@ class InboxPanelView(private val context: Context, private val systemWindow: Boo
                     } else if (moved && vertical && p != null && r != null) {
                         // 下划加阻尼，上划完整跟手；淡出比例和位移一起走，和大胶囊一致
                         val eff = if (dy > 0f) dy * 0.7f else dy
-                        p.y = (panelDragStartY + eff).toInt()
+                        val nextY = (panelDragStartY + eff).toInt()
+                        if (abs(nextY - p.y) > dp(40)) traceY("手势跟手", p.y, nextY)
+                        p.y = nextY
                         val up = if (dy < 0f) dy else 0f
-                        r.alpha = 1f - (-up / dp(VERTICAL_FADE_DP).toFloat()).coerceIn(0f, 1f) * 0.9f
+                        r.alpha = if (dy > 0f) {
+                            // 下划是「扔掉」方向：跟着淡一点，过了 72dp 给一次震动再松手就清空
+                            val f = (dy / clearDownPx().toFloat()).coerceIn(0f, 1f)
+                            if (f >= 1f && !clearArmed && clearAll != null) {
+                                clearArmed = true
+                                // 过阈值这一刻就锁定：之后任何换列/避让/回弹都不许把窗从手指位置挪走
+                                clearPending = true
+                                v.performHapticFeedback(android.view.HapticFeedbackConstants.LONG_PRESS)
+                                val rows = column?.childCount ?: 0
+                                runCatching {
+                                    android.widget.Toast.makeText(
+                                        context, "松手清空 $rows 条消息",
+                                        android.widget.Toast.LENGTH_SHORT
+                                    ).show()
+                                }
+                                IslandTapDiag.recordEvent(
+                                    context, "CLICK", "下划到位", "InboxPanel",
+                                    "行=$rows 阈值=${clearDownPx()}"
+                                )
+                            } else if (f < 0.8f && clearArmed) {
+                                // 又划回去了：下一次过线重新提示，同时解除锁定
+                                clearArmed = false
+                                clearPending = false
+                            }
+                            1f - f * 0.35f
+                        } else {
+                            1f - (-up / dp(VERTICAL_FADE_DP).toFloat()).coerceIn(0f, 1f) * 0.9f
+                        }
                         runCatching { wm.updateViewLayout(r, p) }
                     }
                     true
@@ -1233,6 +1394,16 @@ class InboxPanelView(private val context: Context, private val systemWindow: Boo
                     val dy = event.rawY - downY
                     val cancel = event.actionMasked == MotionEvent.ACTION_CANCEL
                     touchActive = false
+                    longPress?.let { handler.removeCallbacks(it) }
+                    longPress = null
+                    // 碎纸已启动：窗已经被撑成满屏、旧列已摘，
+                    // 这时任何回弹/点击处理都会把满屏窗拖走，碎片跟着整体位移
+                    if (shredding) return@touch true
+                    if (longFired) {
+                        longFired = false
+                        // 长按已经触发清空，别再当点击/划走处理
+                        return@touch true
+                    }
                     IslandTapDiag.recordEvent(
                         context, "TOUCH", "小胶囊面板", "InboxPanelView",
                         "UP cancel=$cancel moved=$moved 层=$layerLabel"
@@ -1280,13 +1451,34 @@ class InboxPanelView(private val context: Context, private val systemWindow: Boo
                             context,
                             "收纳条 dy=${dy.toInt()} 阈值=${need.toInt()} ${if (cancel) "CANCEL" else "UP"}"
                         )
-                        if (!cancel && -dy >= need) fadePanelUp { hide() } else springPanelBack()
+                        if (!cancel && clearAll != null && dy >= clearDownPx().toFloat()) {
+                            IslandTapDiag.recordEvent(
+                                context, "CLICK", "下划清空", "InboxPanel",
+                                "dy=${dy.toInt()} 层=$layerLabel"
+                            )
+                            // 出派发再碎：摘列/改窗口几何会让系统立刻补一个 CANCEL，
+                            // 在派发中改 View 树正是那个补发事件的来源
+                            clearPending = true
+                            val fire = clearAll
+                            handler.post { clearAllWithShred(fire) }
+                        } else if (!cancel && -dy >= need) {
+                            // 上划只做淡出 + 轻微上移，收尾直接摘窗，不再补右出
+                            fadeOnlyOut = true
+                            fadePanelUp { hide("上划淡出") }
+                        } else springPanelBack()
                     } else {
                         v.translationX = 0f
                         v.alpha = 1f
                     }
-                    if (root != null) resetAutoHide()
-                    applyPendingColumn()
+                    if (!clearPending && root != null) resetAutoHide()
+                    if (!clearPending) applyPendingColumn()
+                    // 按住期间避让链被 touchActive 挡住没挪面板；松手后补一次位，
+                    // 避免大胶囊/实况高度在这期间变过、面板停在旧 y 上。
+                    // clearPending：这一次松手是要清空，窗顶必须留在手指拖到的位置，
+                    // 先补位会把窗拉回面板顶，碎片再从这个已回弹的位置开始。
+                    if (root != null && !clearPending && !shredding && !hiding && !undoMode) {
+                        reposition(animated = true)
+                    }
                     true
                 }
                 else -> false
@@ -1312,6 +1504,9 @@ class InboxPanelView(private val context: Context, private val systemWindow: Boo
     private fun springPanelBackTo(targetY: Int, durationMs: Long = CapsuleSwipe.H_SPRING_MS) {
         val r = root ?: return
         val p = params ?: return
+        // 碎纸期间窗顶必须钉在屏幕原点（碎片按屏幕坐标摆放），回弹会把整窗拖走
+        if (shredding) return
+        traceY("回弹", p.y, targetY)
         panelAnimator?.cancel()
         if (!CapsuleAnimator.ENABLED) {
             p.y = targetY
@@ -1338,7 +1533,7 @@ class InboxPanelView(private val context: Context, private val systemWindow: Boo
     fun applyGroupDrag(offsetPx: Int) {
         val r = root ?: return
         val p = params ?: return
-        if (touchActive || hiding) return
+        if (touchActive || hiding || shredding) return
         if (!groupDragActive) {
             groupDragActive = true
             groupDragStartY = p.y
@@ -1346,6 +1541,7 @@ class InboxPanelView(private val context: Context, private val systemWindow: Boo
             panelAnimator?.cancel()
             panelAnimator = null
         }
+        traceY("整组联动", p.y, groupDragStartY + offsetPx)
         p.y = groupDragStartY + offsetPx
         runCatching { wm.updateViewLayout(r, p) }
     }
@@ -1359,7 +1555,7 @@ class InboxPanelView(private val context: Context, private val systemWindow: Boo
     fun releaseGroupDrag() {
         if (!groupDragActive) return
         groupDragActive = false
-        val target = panelY()
+        val target = if (undoMode) undoY() else panelY()
         val p = params
         if (p != null && abs(target - groupDragStartY) > dp(2)) {
             // 布局已经变了：按新的让位目标走，不要在旧位置停一下
@@ -1370,6 +1566,347 @@ class InboxPanelView(private val context: Context, private val systemWindow: Boo
     }
 
     /** 过阈值：从当前位置再往上浮 28dp 并淡出，结束后收起面板 */
+    /**
+     * 下划清空的阈值：72dp。
+     * 必须严格大于回弹/收起阈值（上划收起 ≈ 44dp），并且松手时先判删除再判回弹，
+     * 否则会「先把面板弹回原位，才开始碎纸」。
+     */
+    private fun clearDownPx(): Int = dp(72)
+
+    /**
+     * 清掉上一轮碎纸残留：重复碎纸 / 面板重建 / 收起时都要先清干净。
+     * 碎片现在画在面板窗里（不再另开覆盖层窗口），所以这里就是「清子 View + 还原窗口」。
+     */
+    private fun detachShredOverlay() {
+        shredFinishRunnable?.let { handler.removeCallbacks(it) }; shredFinishRunnable = null
+        shredHandOffRunnable?.let { handler.removeCallbacks(it) }; shredHandOffRunnable = null
+        shredAnimators.forEach { runCatching { it.cancel() } }
+        shredAnimators.clear()
+        root?.let { r ->
+            if (shredWindowExpanded) runCatching { r.removeAllViews() }
+        }
+        restorePanelWindowGeometry()
+    }
+
+    /** 碎纸期间面板窗被临时撑成满屏：还原成正常的面板窗（贴着大胶囊下方） */
+    private fun restorePanelWindowGeometry() {
+        if (!shredWindowExpanded) return
+        shredWindowExpanded = false
+        val r = root ?: return
+        val p = params ?: return
+        p.x = 0
+        p.width = context.resources.displayMetrics.widthPixels
+        p.height = WindowManager.LayoutParams.WRAP_CONTENT
+        p.flags = p.flags and WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE.inv()
+        // 碎纸期间窗顶没动过，这里也不再改 y：改 y 就是那一下「上弹」的来源。
+        // 需要回位时由调用方（finishShred 的 reposition / showUndo）单独走动画。
+        IslandTapDiag.recordEvent(
+            context, "Y", "碎纸还原", "InboxPanel",
+            "窗y=${p.y} 保持 高→WRAP"
+        )
+        runCatching { wm.updateViewLayout(r, p) }
+    }
+
+    /**
+     * 清空入口（下划过 72dp / 长按）：先把整列切成碎片往下掉，掉完再删数据，
+     * 删完由服务层把「撤回」胶囊挂到这扇窗上。
+     */
+    private fun clearAllWithShred(clear: () -> Unit) {
+        if (shredding) return
+        val r = root
+        val col = column
+        if (r == null || col == null || col.childCount == 0) {
+            clearPending = false
+            runCatching { clear() }
+            return
+        }
+        shredding = true
+        autoHideRunnable?.let { handler.removeCallbacks(it) }
+        autoHideRunnable = null
+        pendingColumn = null
+        pendingLayerLabel = ""
+        CapsuleCountdown.hidePanel(this)
+        shredColumn(clear)
+    }
+
+    /**
+     * 碎纸：每行按 16dp 竖条切片（6–12 片），片与片错开 8ms、行与行再 26ms，
+     * 加速下落＋轻微横漂＋旋转，后半程淡掉，整列像被撕碎后被风吹散。
+     *
+     * 碎片直接画在面板窗里：把窗口临时撑成满屏、挪到屏幕原点（碎片坐标就是行的屏幕坐标），
+     * 期间把窗口设成不可触摸，不挡前台操作。这样收尾只要清子 View，
+     * 不会再出现「独立覆盖层窗口摘不掉、最后一帧冻在别人 App 上」的残留。
+     */
+    private fun shredColumn(clear: () -> Unit) {
+        val r = root ?: return
+        val p = params ?: return
+        val col = column ?: return
+        // 整组计时可能正好在这一刻到点，面板正在「右出」：
+        // 不撤销的话碎纸会演在一扇正在被摘掉的窗里，撤回胶囊也跟着一起没了。
+        cancelHideAnimation()
+        enterAnimator?.cancel(); enterAnimator = null
+        contentAnimator?.cancel(); contentAnimator = null
+        panelAnimator?.cancel(); panelAnimator = null
+        hideAnimator?.cancel(); hideAnimator = null
+        detachShredOverlay()
+        val rows = (0 until col.childCount).map { col.getChildAt(it) }
+        // 碎片首帧要继承松手那一刻的真实透明度：下划越接近阈值，根视图越淡，
+        // 不能碎纸前先把 alpha 拉回 1，否则第一片会比原胶囊亮一截。
+        val startAlpha = (r.alpha.coerceIn(0f, 1f) * p.alpha.coerceIn(0f, 1f)
+            * rows.fold(1f) { acc, v -> acc * v.alpha.coerceIn(0f, 1f) }).coerceIn(0f, 1f)
+        r.alpha = 1f
+        p.alpha = 1f
+        rows.forEach {
+            it.alpha = 1f
+            it.translationX = 0f
+            it.translationY = 0f
+            it.rotation = 0f
+        }
+        // 松手这一刻每行在屏幕上的真实位置：直接问 View 要，不自己算 p.y + top
+        val snaps = rows.map { row ->
+            val loc = IntArray(2)
+            runCatching { row.getLocationOnScreen(loc) }
+            Triple(row, rowBitmap(row), loc)
+        }
+        val originY = snaps.firstOrNull()?.third?.get(1) ?: p.y
+        val rowPos = snaps.mapIndexed { i, snap ->
+            "r$i:y=${snap.third[1]},h=${snap.first.height}"
+        }.joinToString(" ")
+        IslandTapDiag.recordEvent(
+            context, "CLICK", "碎纸清空", "InboxPanel",
+            "行=${rows.size} 层=$layerLabel 窗y=${p.y} 原点y=$originY $rowPos"
+        )
+
+        // 先把旧列从窗里摘掉：必须在改窗口几何之前做完。
+        // 否则窗口坐标归零、旧列还挂在窗里，它会先跟着跳回窗顶——
+        // 松手后看到的「先上弹一下、再碎」就是这一帧。
+        runCatching { r.removeAllViews() }
+        column = null
+        columnLayer = ""
+        appRowKeys.clear()
+        contactRowKeys.clear()
+
+        // 窗口临时撑成满屏、对齐屏幕原点：碎片按屏幕坐标摆放就不会错位，
+        // 也不会因为「窗口比屏幕矮一截」被 ROM 夹回去。
+        // 只往下长高，窗顶一动不动：位置和尺寸同时变，ROM 会让内容先按新高度重排、
+        // 再按新位置落位，中间那一帧就是「下沉一格再上弹」。
+        val dm = context.resources.displayMetrics
+        val baseY = p.y
+        p.width = dm.widthPixels
+        p.x = 0
+        p.height = (dm.heightPixels - baseY).coerceIn(1, dm.heightPixels)
+        p.flags = p.flags or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
+        shredWindowExpanded = true
+        IslandTapDiag.recordEvent(
+            context, "Y", "碎纸扩窗", "InboxPanel",
+            "窗y=$baseY 保持 高→${p.height} 首行=${snaps.firstOrNull()?.third?.get(1)}"
+        )
+        if (!runCatching { wm.updateViewLayout(r, p) }.isSuccess) {
+            // 撑不起来：不做假动画，直接删数据挂撤回胶囊
+            restorePanelWindowGeometry()
+            shredding = false
+            clearPending = false
+            runCatching { clear() }
+            return
+        }
+
+        var handedOff = false
+        shredAnimators.clear()
+        val handoff: () -> Unit = {
+            if (!handedOff) {
+                handedOff = true
+                // 只在这里启动一次；兜底回调若晚到，不能二次 start 把已跑的进度打回起点
+                shredAnimators.forEach { runCatching { it.start() } }
+            }
+        }
+
+        var total = 0L
+        val durBase = 620L
+        snaps.forEachIndexed { rowIndex, snap ->
+            val bmp = snap.second
+            val rowLoc = snap.third
+            if (bmp == null) return@forEachIndexed
+            val strips = (bmp.width / dp(16)).coerceIn(6, 12)
+            val stripW = kotlin.math.ceil(bmp.width / strips.toFloat()).toInt()
+            for (i in 0 until strips) {
+                val left = i * stripW
+                val w = kotlin.math.min(stripW, bmp.width - left)
+                if (w <= 0) continue
+                val piece = runCatching {
+                    val sub = android.graphics.Bitmap.createBitmap(bmp, left, 0, w, bmp.height)
+                    sub.copy(android.graphics.Bitmap.Config.ARGB_8888, false)
+                }.getOrNull() ?: continue
+                val iv = ImageView(context).apply {
+                    setImageBitmap(piece)
+                    scaleType = ImageView.ScaleType.FIT_XY
+                    pivotX = w / 2f
+                    pivotY = bmp.height / 2f
+                    isClickable = false
+                    isFocusable = false
+                    // 首帧透明度和松手时的原胶囊一致，之后再在这个基础上淡出
+                    alpha = startAlpha
+                }
+                r.addView(iv, FrameLayout.LayoutParams(w, bmp.height).apply {
+                    // 窗口顶还在 baseY，碎片用屏幕坐标减掉它换算成窗内坐标
+                    leftMargin = rowLoc[0] + left
+                    topMargin = rowLoc[1] - baseY
+                })
+                val seed = rowIndex * 131 + i * 17
+                val delay = rowIndex * 26L + i * 8L
+                val dur = durBase + (seed % 180).toLong()
+                val drop = dp(170 + seed % 130)
+                val drift = if (seed % 2 == 0) dp(10 + seed % 22) else -dp(10 + seed % 22)
+                val rot = if (seed % 3 == 0) 18f + (seed % 12) else -(12f + (seed % 14))
+                val animator = android.animation.ValueAnimator.ofFloat(0f, 1f).apply {
+                    startDelay = delay
+                    duration = dur
+                    interpolator = android.view.animation.AccelerateInterpolator(1.25f)
+                    addUpdateListener { a ->
+                        val f = a.animatedValue as Float
+                        iv.translationY = drop * f
+                        iv.translationX = drift * f
+                        iv.rotation = rot * f
+                        // 前 62% 保持原透明度，之后一路淡掉
+                        val fade = ((0.62f - f) / 0.34f).coerceIn(0f, 1f)
+                        iv.alpha = startAlpha * fade
+                    }
+                }
+                shredAnimators.add(animator)
+                total = maxOf(total, delay + dur)
+            }
+            runCatching { bmp.recycle() }
+        }
+
+        // 面板窗真正画出来的第一帧：同帧撤掉旧列并启动碎片，视觉上「原胶囊 → 碎片」无缝
+        val vto = r.viewTreeObserver
+        vto.addOnPreDrawListener(object : android.view.ViewTreeObserver.OnPreDrawListener {
+            override fun onPreDraw(): Boolean {
+                runCatching { vto.removeOnPreDrawListener(this) }
+                handoff()
+                return true
+            }
+        })
+        // 兜底：某种 ROM 上首帧回调没来，120ms 后照常交接
+        shredHandOffRunnable = Runnable { handoff() }
+        handler.postDelayed(shredHandOffRunnable!!, 120L)
+
+        // 收尾再留 60ms 余量，保证最后一片的淡出真的走完
+        shredFinishRunnable = Runnable { finishShred(clear) }
+        handler.postDelayed(shredFinishRunnable!!, total + 60L)
+    }
+
+    /** 碎纸收尾：停碎片、清子 View、还原窗口几何、恢复面板，再删数据挂撤回胶囊 */
+    private fun finishShred(clear: () -> Unit) {
+        shredFinishRunnable = null
+        shredHandOffRunnable = null
+        shredAnimators.forEach { runCatching { it.cancel() } }
+        shredAnimators.clear()
+        root?.let { r ->
+            // 碎片是这扇窗的子 View，清掉就一定没有残留
+            runCatching { r.removeAllViews() }
+            r.alpha = 1f
+        }
+        params?.alpha = 1f
+        restorePanelWindowGeometry()
+        column = null
+        columnLayer = ""
+        appRowKeys.clear()
+        contactRowKeys.clear()
+        shredding = false
+        // 碎纸结束，解除手势锁定：撤回行定位、恢复后的换列/让位都要能正常改 y
+        clearPending = false
+        runCatching { clear() }
+        if (!undoMode && root != null) reposition(animated = false)
+        val waits = pendingYieldOnEnd.toList()
+        pendingYieldOnEnd.clear()
+        waits.forEach { runCatching { it() } }
+    }
+
+    private fun rowBitmap(row: View): android.graphics.Bitmap? {
+        if (row.width <= 0 || row.height <= 0) return null
+        return runCatching {
+            val bmp = android.graphics.Bitmap.createBitmap(
+                row.width, row.height, android.graphics.Bitmap.Config.ARGB_8888
+            )
+            row.draw(android.graphics.Canvas(bmp))
+            bmp
+        }.getOrNull()
+    }
+
+    /**
+     * 清空后的撤回胶囊：直接占用原窗口，只剩一行，
+     * 5 秒内点一下把消息塞回去，超时或划走就不再打扰。
+     */
+    fun showUndo(count: Int, onUndo: () -> Unit, layer: Int = 1) {
+        cancelHideAnimation()
+        layerLabel = "撤回"
+        val col = column()
+        // 配色跟被清掉的那一层走：应用层蓝、联系人层红，不能一律画成应用胶囊
+        val kind = if (layer == 2) KIND_CONTACT else KIND_APP
+        val row = pill(kind)
+        val texts = textColumn()
+        texts.addView(titleText("已清空 $count 条消息", bold = false))
+        texts.addView(subText("点这里撤回"))
+        row.addView(texts)
+        attachPillGestures(
+            col, row,
+            onTap = { detachShredOverlay(); onUndo() },
+            onSwipeDelete = null,
+            onClearAll = null,
+            movable = false
+        )
+        col.addView(row)
+        // 下划过程中根视图被减淡过（越接近阈值越淡），撤回这一行必须回到满不透明，
+        // 否则看起来就跟别的胶囊不是一个颜色
+        root?.alpha = 1f
+        params?.alpha = 1f
+        if (root == null) {
+            attach(col)
+        } else {
+            replaceColumn(col)
+        }
+        // 必须在换列之后置位：replaceColumn/attach 都会把槽位标记清掉，
+        // 之前漏了这一步，撤回行实际落在第 1 槽（窗口顶），不是第 6 槽
+        undoMode = true
+        // 撤回行只跑自己的 5 秒计时：把面板从整组倒计时里摘干净，
+        // 旧闸门/硬顶到点也不能再 closeVisible 兜底收它或通知宿主一起收。
+        CapsuleCountdown.detachPanelForUndo(this)
+        sharedTimer = false
+        autoHideRunnable?.let { handler.removeCallbacks(it) }
+        autoHideRunnable = null
+        shownAt = android.os.SystemClock.uptimeMillis()
+        val guardMs = 5000L
+        // 固定贴屏幕正中：清几条、面板原来在哪都不影响它的位置
+        params?.let { p ->
+            p.y = undoY()
+            root?.let { runCatching { wm.updateViewLayout(it, p) } }
+        }
+        undoGuardUntil = android.os.SystemClock.uptimeMillis() + guardMs + 800L
+        autoHideRunnable?.let { handler.removeCallbacks(it) }
+        autoHideRunnable = Runnable { hide("撤回超时") }
+        handler.postDelayed(autoHideRunnable!!, guardMs)
+        IslandTapDiag.recordEvent(context, "SHOW", "撤回胶囊", "InboxPanel", "条数=$count")
+    }
+
+    /** 碎纸之后整扇窗直接换内容：旧列已经碎掉，不能再走交叉淡变 */
+    private fun replaceColumn(newColumn: LinearLayout) {
+        undoGuardUntil = 0L
+        undoMode = false
+        val r = root ?: return
+        runCatching { r.removeAllViews() }
+        r.addView(newColumn, FrameLayout.LayoutParams(
+            capsuleWidth(),
+            FrameLayout.LayoutParams.WRAP_CONTENT,
+            Gravity.CENTER_HORIZONTAL
+        ))
+        newColumn.alpha = 1f
+        column = newColumn
+        columnLayer = layerLabel
+        appRowKeys.clear()
+        contactRowKeys.clear()
+        params?.let { runCatching { wm.updateViewLayout(r, it) } }
+    }
+
     private fun fadePanelUp(onEnd: () -> Unit) {
         val r = root ?: return
         val p = params ?: return
