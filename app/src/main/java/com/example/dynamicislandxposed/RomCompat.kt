@@ -36,15 +36,45 @@ object RomCompat {
             (brand.equals("HUAWEI", true) && (emui?.length ?: 0) > 0)
     }
 
+    /**
+     * Flyme 版本号（如 `12.6`、`Flyme 10.5.0`）。
+     *
+     * 参考 [AviumTool-R.I.P-] 的做法：它按 Flyme 10 / 11 / 12 分支去挑 SystemUI 的 hook 目标类，
+     * 因为同一个功能类在版本之间会换实现。这里先把「我到底在哪个 Flyme 上」判定出来，
+     * 后面真要做「按版本换 hook 目标」时才有依据；同时也进诊断，报问题能一眼看出设备底子。
+     */
+    val flymeVersion: String? by lazy {
+        (prop("ro.build.flyme.version")
+            ?: prop("ro.flyme.version")
+            ?: prop("ro.build.version.flyme")
+            ?: prop("ro.meizu.build.flyme"))
+            ?.let { Regex("(\\d+(?:\\.\\d+){0,3})").find(it)?.groupValues?.get(1) }
+    }
+
+    /** 主版本号（10 / 11 / 12），拿不到就 null */
+    val flymeMajor: Int? by lazy {
+        flymeVersion?.substringBefore('.')?.toIntOrNull()
+    }
+
+    /** 是不是魅族 Flyme 底：版本属性、厂商属性、显示串任一命中 */
+    val isFlyme: Boolean by lazy {
+        flymeVersion != null ||
+            (Build.BRAND ?: "").equals("Meizu", true) ||
+            (Build.MANUFACTURER ?: "").equals("Meizu", true) ||
+            (Build.DISPLAY ?: "").contains("Flyme", true)
+    }
+
     /** 诊断用的一行机型描述 */
     val platformLabel: String by lazy {
         val h = prop("hw_sc.build.platform.version") ?: prop("ro.build.harmony.version")
         val e = prop("ro.build.version.emui")
         val brand = (Build.BRAND ?: "") + " " + (Build.MODEL ?: "")
+        val flyme = flymeVersion?.let { "Flyme $it" }
         when {
             h != null && e != null -> "HarmonyOS $h（$e）· $brand"
             h != null -> "HarmonyOS $h · $brand"
             e != null -> "$e（EMUI 底）· $brand"
+            flyme != null -> "$flyme · $brand · Android ${Build.VERSION.RELEASE}"
             else -> "$brand · ${Build.DISPLAY ?: ""}"
         }
     }

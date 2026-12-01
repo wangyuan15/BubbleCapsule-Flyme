@@ -5,6 +5,7 @@ import android.app.PendingIntent
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import android.graphics.Bitmap
 import android.content.IntentFilter
 import android.graphics.Canvas
 import android.os.Build
@@ -324,6 +325,8 @@ class DynamicIslandHook {
                     if (view != null && ctx != null && !StatusBarIsland.isAttachedTo(view)) {
                         if (StatusBarIsland.attach(view)) {
                             IslandSystemUiHost.bindStatusBarIsland(ctx)
+                            // 横屏游戏守护：注入成功后开始轮询（每 900ms 一次）
+                            runCatching { StatusBarIsland.startGameGuard(ctx) }
                         }
                     }
                 }
@@ -395,8 +398,31 @@ class DynamicIslandHook {
             ),
             animationsEnabled = intent.getBooleanExtra(
                 IslandBridge.EXTRA_ANIMATIONS_ENABLED, base.animationsEnabled
+            ),
+            messageDwellMs = intent.getLongExtra(
+                IslandBridge.EXTRA_MESSAGE_DWELL_MS, base.messageDwellMs
+            ),
+            mediaCollapseMs = intent.getLongExtra(
+                IslandBridge.EXTRA_MEDIA_COLLAPSE_MS, base.mediaCollapseMs
             )
-        )
+        ).also {
+            // 封面是 App 进程 MediaIslandView 拿到的，宿主进程读不到那份单例，
+            // 只能由这条广播带过来；带的是 null 就清掉上一张，别留旧图
+            val art = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                intent.getParcelableExtra(IslandBridge.EXTRA_ALBUM_ART, Bitmap::class.java)
+            } else {
+                @Suppress("DEPRECATION")
+                intent.getParcelableExtra(IslandBridge.EXTRA_ALBUM_ART) as? Bitmap
+            }
+            // 只有带封面字段的这条广播才更新；ACTION_HOST_FLOWER 不带封面，
+            // 空 extra 会把上一张刚推来的封面清掉 —— 那就不能用 null 兜底清
+            if (intent.hasExtra(IslandBridge.EXTRA_ALBUM_ART)) {
+                NowArt.set(art)
+                // 花是常驻视图：封面晚到（或换歌）必须补一次重绘，否则还画着紫色占位
+                handler.post { runCatching { StatusBarIsland.refreshArt() } }
+                log("album art in: ${art?.width}x${art?.height}")
+            }
+        }
 
     private fun readPendingIntent(intent: Intent): PendingIntent? =
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
@@ -663,6 +689,15 @@ class DynamicIslandHook {
                                 IslandBridge.CAPSULE_EVENT_COLLAPSE -> CapsuleCountdown.remoteCollapse()
                             }
                         }
+                        IslandBridge.ACTION_SPECTRUM_RESTART -> {
+                            val c = ctx ?: appContext ?: Hooks.currentApplication() ?: return
+                            handler.post {
+                                runCatching {
+                                    SpectrumTap.stop()
+                                    SpectrumTap.start(c)
+                                }
+                            }
+                        }
                         IslandBridge.ACTION_CALL_SPEAKER -> {
                             // 系统上下文里才调得动 AudioSystem.setForceUse：这里跑的是
                             // system_server / SystemUI，通话路由能真被改掉
@@ -684,6 +719,18 @@ class DynamicIslandHook {
                         }
                         IslandBridge.ACTION_CONFIG -> {
                             config = readSnapshot(intent, config)
+                            // 白名单要跟着配置一起下发：宿主进程读不到 App 的 SharedPreferences
+                            runCatching {
+                                GameGuard.setEnabled(
+                                    intent.getBooleanExtra(IslandBridge.EXTRA_GAME_HIDE, true)
+                                )
+                                GameGuard.setVideoEnabled(
+                                    intent.getBooleanExtra(IslandBridge.EXTRA_VIDEO_HIDE, true)
+                                )
+                                GameGuard.setWhitelist(
+                                    intent.getStringArrayExtra(IslandBridge.EXTRA_GAME_WHITELIST)?.toList()
+                                )
+                            }
                             val pkgs = intent.getStringArrayExtra(IslandBridge.EXTRA_TOP_PKGS)?.toList().orEmpty()
                             handler.post { IslandSystemUiHost.updateConfig(config, pkgs) }
                             log("config updated: $config")
@@ -820,6 +867,7 @@ class DynamicIslandHook {
                 addAction(IslandBridge.ACTION_CAPSULE_TIMER)
                 addAction(IslandBridge.ACTION_CALL_SPEAKER)
                 addAction(IslandBridge.ACTION_MEDIA_LAYOUT)
+                addAction(IslandBridge.ACTION_SPECTRUM_RESTART)
             }
             runCatching {
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {

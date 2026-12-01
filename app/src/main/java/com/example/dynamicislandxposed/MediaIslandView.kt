@@ -24,6 +24,7 @@ import android.os.Looper
 import android.view.Gravity
 import android.view.MotionEvent
 import android.view.View
+import android.view.ViewTreeObserver
 import android.view.WindowManager
 import android.widget.FrameLayout
 import android.widget.ImageView
@@ -64,6 +65,8 @@ class MediaIslandView(private val context: Context) {
         private const val H_DISMISS_DP = CapsuleSwipe.H_DISMISS_DP
         /** 窗口上下留白：飞出/跟手位移不被窗口 surface 边界裁住 */
         private const val SLACK_DP = 40
+        /** 窗口比胶囊每边多出来的余量：留给描边/磨砂/果冻，余量越小死区越小 */
+        private const val WIN_PAD_DP = 12
         private const val ART_DP = 32
         private const val BTN_DP = 26
         private const val MAX_CAPSULE_DP = 320
@@ -359,11 +362,21 @@ class MediaIslandView(private val context: Context) {
     private fun layoutY(yDp: Int): Int = safeY(IslandLayout.yDp(context, yDp))
     private fun layoutX(xDp: Int): Int = dp(IslandLayout.xDp(context, xDp))
 
+
     private fun screenW(): Int = context.resources.displayMetrics.widthPixels
+
+    /**
+     * 窗口宽度 = 胶囊宽度 + 两侧各 12dp，**不再铺满屏宽**。
+     *
+     * 以前铺满屏宽是为了让行从侧面飞入不被 surface 裁掉，代价是整条横带都吃触摸：
+     * 横屏游戏里胶囊两侧点不动下面的按钮（用户反复反馈的那块死区），
+     * 指望 `setTouchableRegion` / 内部 insets 把可点区域收回来，实测都不进输入路由。
+     * 现在窗口本身就窄，两侧根本不属于这扇窗 —— 触摸天然透给下面，
+     * 行飞入时被窗口左/右边缘裁一刀，观感就是「从胶囊边缘滑进来」，不影响结果。
+     * 宽度只跟设置里的胶囊宽度走，不随消息条数/文字长度变，所以不会有改窗宽导致的抖动。
+     */
+    private fun windowWidth(snap: IslandPrefs.Snapshot): Int = targetWidth(snap) + dp(WIN_PAD_DP)
     private fun slackPx(): Int = dp(SLACK_DP)
-    /** 窗口顶边 = 胶囊顶边 - 上留白，给上飞/下跟手留出不被裁的余量 */
-    /** 落位 y：设置的 y + 实况占位（状态栏那条实况胶囊会把我们的胶囊压住，整体往下让） */
-    private fun restY(yDp: Int): Int = layoutY(yDp) - slackPx() + LiveReserve.px(context)
 
     /** 可见胶囊宽度收在内层 stack 上；窗口本身铺满屏宽，行横向飞出不被 surface 裁住 */
     private fun applyStackWidth(snap: IslandPrefs.Snapshot) {
@@ -371,6 +384,18 @@ class MediaIslandView(private val context: Context) {
         val lp = st.layoutParams as? FrameLayout.LayoutParams ?: return
         lp.width = targetWidth(snap)
         st.layoutParams = lp
+    }
+
+    /** 落位 y：设置的 y + 实况占位（状态栏那条实况胶囊会把我们的胶囊压住，整体往下让） */
+    private fun restY(yDp: Int): Int {
+        // 横屏：只有消息行时整窗要让开状态栏那条带子（唱片胶囊在那）；
+        // 有音乐行时窗口顶在 0，音乐行占状态栏位置、消息行自然排在它下面，不会叠。
+        val base = if (IslandLayout.isLandscape(context) && !musicRowVisible()) {
+            IslandLayout.capsuleYDp(context, yDp)
+        } else {
+            layoutY(yDp)
+        }
+        return base - slackPx() + LiveReserve.px(context)
     }
 
     fun show(
@@ -509,6 +534,8 @@ class MediaIslandView(private val context: Context) {
         closing = false
         // 只有消息的窗口要先恢复音乐行；音乐行在时保持不变。高度由 syncWindowHeight 统一算。
         musicBlock?.visibility = View.VISIBLE
+        // App 进程也试一次：宿主没权限时，这里还能兜一手（多半也起不来，失败只写状态）
+        runCatching { SpectrumTap.start(context) }
         // 已经收成花朵时不自动展开，只在用户点花朵时才弹出。
         // 但收在花里时也必须先把内容填好：番茄畅听这类通知 extras 为空，
         // 等用户点花再走 undock/showFromSession 时如果只看缓存通知，就会展开成“黑壳”。
@@ -738,6 +765,12 @@ class MediaIslandView(private val context: Context) {
             target.setImageBitmap(bitmap)
             target.visibility = View.VISIBLE
             artKey = key
+            // 花要拿同一张封面：播放器收起成花后，胶囊左侧那一格就是这张图
+            NowArt.set(bitmap)
+            // 封面换了：宿主进程那朵花也得跟着换一份缩略图过去
+            runCatching {
+                IslandBridge.updateConfig(context, IslandPrefs.load(context))
+            }
         } else if (allowIcon) {
             runCatching { context.packageManager.getApplicationIcon(pkg) }.getOrNull()?.let {
                 target.setImageDrawable(it)
@@ -913,6 +946,7 @@ class MediaIslandView(private val context: Context) {
         buttonRow = null
         progressBar = null
         artKey = null
+        NowArt.clear()
         messageRow = null
         messageIcon = null
         messageTitle = null
@@ -958,7 +992,7 @@ class MediaIslandView(private val context: Context) {
         if (docked) return
         p.x = layoutX(snapshot.xDp)
         p.y = restY(snapshot.yDp)
-        p.width = screenW()
+        p.width = windowWidth(snapshot)
         applyStackWidth(snapshot)
         runCatching { wm.updateViewLayout(view, p) }
         android.util.Log.d("DynamicIsland", "media capsule moved to y=${snapshot.yDp}")
@@ -1757,17 +1791,37 @@ class MediaIslandView(private val context: Context) {
     }
 
     /** 音乐岛窗口内的第二行：新消息大胶囊。和音乐共用 root/stack，但保留独立的点击目标 */
+    /**
+     * 大胶囊 / 消息行的底色。
+     * 开了「胶囊磨砂」且拿到背景快照时，用形状裁切的磨砂背景（只糊胶囊内部）；
+     * 否则退回原来那块 #F20A0A0C 纯色。
+     */
+    private fun applyCapsuleBackground(view: View, radiusPx: Float) {
+        if (!GlassStyle.enabled(context)) {
+            view.background = GradientDrawable().apply {
+                setColor(Color.parseColor(CAPSULE_BG))
+                cornerRadius = radiusPx
+                setStroke(dp(1), Color.parseColor(CAPSULE_STROKE))
+            }
+            return
+        }
+        // 快照没就绪时 GlassPillDrawable 自己画纯色兜底，就绪后自动换成磨砂；
+        // 之前在这里判断"快照就绪"才挂，冷启动那一刻会就地固化成纯黑，再也回不来。
+        view.background = GlassPillDrawable(
+            host = view,
+            fallbackColor = Color.parseColor(CAPSULE_BG),
+            tintColor = Color.parseColor("#A60A0A0C"),
+            strokeColor = Color.parseColor(CAPSULE_STROKE),
+            strokeWidth = dp(1)
+        )
+    }
+
     private fun buildMessageRow(): LinearLayout {
         val row = LinearLayout(context).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
             // 和音乐岛同一套内边距：左侧图/封面对齐，右侧留一个轻量箭头
             setPadding(dp(10), dp(7), dp(6), dp(7))
-            background = GradientDrawable().apply {
-                setColor(Color.parseColor(CAPSULE_BG))
-                cornerRadius = dp(HEIGHT_DP) / 2f
-                setStroke(dp(1), Color.parseColor(CAPSULE_STROKE))
-            }
             clipToOutline = true
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
@@ -1778,6 +1832,7 @@ class MediaIslandView(private val context: Context) {
             // 消息胶囊就既不能滑动，也只能靠它自己的 OnClick 抢事件。
             isClickable = false
         }
+        applyCapsuleBackground(row, dp(HEIGHT_DP) / 2f)
 
         val icon = ImageView(context).apply {
             layoutParams = LinearLayout.LayoutParams(dp(32), dp(32)).apply { rightMargin = dp(10) }
@@ -1833,12 +1888,14 @@ class MediaIslandView(private val context: Context) {
         snapshot: IslandPrefs.Snapshot = IslandPrefs.load(context),
         onEntered: (() -> Unit)? = null
     ): Boolean {
+        // 横屏游戏里不开面板（宿主广播过来的状态，App 自己拿不到前台包名）
+        if (GameGuard.isSuppressed()) return false
         if (root != null) {
             params?.let { p ->
                 if (!docked) {
                     p.x = layoutX(snapshot.xDp)
                     p.y = restY(snapshot.yDp)
-                    p.width = screenW()
+                    p.width = windowWidth(lastSnapshot)
                     applyStackWidth(snapshot)
                     runCatching { wm.updateViewLayout(root, p) }
                 }
@@ -1991,14 +2048,10 @@ class MediaIslandView(private val context: Context) {
                 LinearLayout.LayoutParams.MATCH_PARENT,
                 dp(HEIGHT_DP)
             )
-            background = GradientDrawable().apply {
-                setColor(Color.parseColor(CAPSULE_BG))
-                cornerRadius = dp(HEIGHT_DP) / 2f
-                setStroke(dp(1), Color.parseColor(CAPSULE_STROKE))
-            }
             clipToOutline = true
             elevation = dp(22).toFloat()
         }
+        applyCapsuleBackground(musicBlock, dp(HEIGHT_DP) / 2f)
         musicBlock.addView(inner, FrameLayout.LayoutParams(
             FrameLayout.LayoutParams.MATCH_PARENT,
             FrameLayout.LayoutParams.MATCH_PARENT
@@ -2046,8 +2099,9 @@ class MediaIslandView(private val context: Context) {
             Gravity.CENTER_HORIZONTAL
         ).apply { topMargin = slackPx() })
 
+
         val p = WindowManager.LayoutParams(
-            screenW(),
+            windowWidth(snapshot),
             dp(HEIGHT_DP) + 2 * slackPx(),
             WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
             WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
@@ -2072,6 +2126,8 @@ class MediaIslandView(private val context: Context) {
 
         val ok = runCatching { wm.addView(container, p) }.isSuccess
         if (!ok) return false
+        // 磨砂要一张"不带自己"的背景快照：面板一露头就补拍，晚了会把自己拍进去
+        if (GlassStyle.enabled(context)) runCatching { GlassSnapshot.ensureFresh(context) }
         ConfigWatch.observe(context, configHook)
         closing = false
         DockBus.mediaExpanded = true
@@ -2116,7 +2172,31 @@ class MediaIslandView(private val context: Context) {
         docked = false
         // 展开（点花 / 新消息 / 手动拉出）：把上次收起的下载行按留存内容挂回来
         restoreDownloadIfPending()
-        startEnterAnimation(container, p, inner, snapshot, onEntered)
+
+        // 先渲染再弹出：磨砂快照还没到手时，先把窗口藏住，等快照就绪再播入场动画；
+        // 超过 READY_WAIT_MS 仍没就绪（root 截屏慢 / 不可用）就直接纯色兜底弹出，不堵队列。
+        val holdGlass = GlassStyle.enabled(context) &&
+            !GlassSnapshot.unavailable && !GlassSnapshot.ready()
+        if (holdGlass) container.visibility = View.INVISIBLE
+
+        var revealed = false
+        var timeout: Runnable? = null
+        var reveal: Runnable? = null
+        timeout = Runnable { reveal?.run() }
+        reveal = Runnable {
+            if (revealed) return@Runnable
+            revealed = true
+            runCatching { handler.removeCallbacks(timeout) }
+            container.visibility = View.VISIBLE
+            startEnterAnimation(container, p, inner, snapshot, onEntered)
+        }
+
+        if (holdGlass) {
+            GlassSnapshot.onReady { reveal?.let { handler.post(it) } }
+            handler.postDelayed(timeout!!, GlassStyle.READY_WAIT_MS)
+        } else {
+            reveal!!.run()
+        }
         return true
     }
 
@@ -2493,7 +2573,7 @@ class MediaIslandView(private val context: Context) {
                 runCatching { wm.updateViewLayout(view, p) }
             }
         } else {
-            p.width = screenW()
+            p.width = windowWidth(lastSnapshot)
             p.height = dp(HEIGHT_DP) + 2 * slackPx()
             p.x = layoutX(lastSnapshot.xDp)
             p.y = restY(lastSnapshot.yDp)
@@ -2526,7 +2606,7 @@ class MediaIslandView(private val context: Context) {
             p = p,
             fromW = fromW,
             fromH = fromH,
-            toW = if (narrow) targetWidth else screenW(),
+            toW = if (narrow) targetWidth else windowWidth(lastSnapshot),
             toH = toH,
             fromX = fromX,
             toX = targetX,
@@ -2677,9 +2757,9 @@ class MediaIslandView(private val context: Context) {
                     true
                 }
                 MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
-                    // 手离开：不管有没有进入滑动态，都要解除整组暂停并重数；
+                    // 手离开：不管有没有进入滑动态、窗口还在不在，都要解除整组暂停并重数；
                     // 之前滑走分支漏了这一步，paused 会一直留在 true，之后音乐岛再也不自动收
-                    if (root != null && !docked) capsuleTouchUp()
+                    capsuleTouchUp()
                     val row = gestureRow
                     val onMessage = tapOnMessage
                     val cancel = event.actionMasked == MotionEvent.ACTION_CANCEL
@@ -3108,6 +3188,7 @@ class MediaIslandView(private val context: Context) {
                     // 只把窗口收掉，不清会话：再播放时轮询/通知能立刻把它放回来
                     hide()
                     DockBus.musicLive = false
+                    NowArt.clear()
                     DockBus.setBadge(IslandInbox.size)
                     if (IslandInbox.size == 0) DockBus.remove()
                     onDismissed?.invoke()

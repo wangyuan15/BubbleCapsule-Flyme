@@ -2,6 +2,7 @@ package com.example.dynamicislandxposed
 
 import android.content.Context
 import android.content.Intent
+import android.graphics.Bitmap
 
 /**
  * App 进程 ↔ SystemUI 进程之间的协议。
@@ -39,7 +40,13 @@ object IslandBridge {
     const val ACTION_PONG = "com.example.dynamicislandxposed.PONG_HOST"
 
     /** App → SystemUI：音乐岛展开/收起，宿主消息胶囊要跟着让位 */
+    /** 让宿主重建频谱采集（授权改完要重新绑一次才吃到新权限） */
+    const val ACTION_SPECTRUM_RESTART = "com.example.dynamicislandxposed.SPECTRUM_RESTART"
     const val ACTION_MEDIA_LAYOUT = "com.example.dynamicislandxposed.MEDIA_LAYOUT"
+
+    /** 宿主判定「横屏游戏，隐藏整套胶囊」时通知 App 进程一起收 */
+    const val ACTION_GAME_SUPPRESS = "com.example.dynamicislandxposed.GAME_SUPPRESS"
+    const val EXTRA_GAME_SUPPRESS = "on"
     const val EXTRA_MEDIA_EXPANDED = "extra_media_expanded"
 
     /** SystemUI → App：通知堆叠探测结果（单独一条，不挤在宿主自检里） */
@@ -91,6 +98,12 @@ object IslandBridge {
     const val EXTRA_BLOCKED_LIST = "extra_blocked_list"
     const val EXTRA_HANDLE_ONGOING = "extra_handle_ongoing"
 
+    /** 横屏游戏白名单：包名或前缀，宿主据此把没写游戏标记的渠道包也当游戏 */
+    const val EXTRA_GAME_WHITELIST = "extra_game_whitelist"
+    /** 横屏游戏守护总开关（宿主读不到 App 的 prefs，只能靠广播带） */
+    const val EXTRA_GAME_HIDE = "extra_game_hide"
+    /** 横屏看视频是否也隐藏 */
+    const val EXTRA_VIDEO_HIDE = "extra_video_hide"
     const val EXTRA_DOCK_DP = "extra_dock_dp"
     const val EXTRA_DOCK_X_DP = "extra_dock_x_dp"
     const val EXTRA_TOP_PKGS = "top_pkgs"
@@ -110,6 +123,12 @@ object IslandBridge {
     const val EXTRA_FLOWER_CUTOUT = "extra_flower_cutout"
     /** 胶囊动画总开关 */
     const val EXTRA_ANIMATIONS_ENABLED = "extra_animations_enabled"
+
+    /** 显示时长：消息停留 / 音乐回缩，宿主按同一份数，避免两边收得不一样快 */
+    const val EXTRA_MESSAGE_DWELL_MS = "extra_message_dwell_ms"
+    const val EXTRA_MEDIA_COLLAPSE_MS = "extra_media_collapse_ms"
+    /** 唱片胶囊左格用的专辑封面缩略图（跨进程，限小尺寸） */
+    const val EXTRA_ALBUM_ART = "extra_album_art"
 
     const val EXTRA_TITLE = "extra_title"
     const val EXTRA_TEXT = "extra_text"
@@ -263,6 +282,11 @@ object IslandBridge {
             putExtra(EXTRA_DOCK_X_DP, snap.dockXDp)
             putExtra(EXTRA_DOCK_Y_DP, snap.dockYDp)
             putExtra(EXTRA_TOP_PKGS, IslandInbox.groups().take(6).map { it.pkg }.toTypedArray())
+            // 每次请宿主开花都重新带一份封面：只在 applyArt 变化时推一次的话，
+            // 那次推送要是赶上宿主还没注册接收器（刚重启 SystemUI），后面就再也没机会补了。
+            // 没封面时不要 putExtra(null)：那会把宿主手里上一张好图清成占位
+            val artNow = runCatching { scaleArt(NowArt.bitmap) }.getOrNull()
+            if (artNow != null) putExtra(EXTRA_ALBUM_ART, artNow)
         }
         runCatching { context.sendBroadcast(intent) }
     }
@@ -304,7 +328,16 @@ object IslandBridge {
                 putExtra(EXTRA_DOCK_Y_DP, snapshot.dockYDp)
                 putExtra(EXTRA_FLOWER_CUTOUT, snapshot.flowerInCutout)
                 putExtra(EXTRA_ANIMATIONS_ENABLED, snapshot.animationsEnabled)
+                putExtra(EXTRA_MESSAGE_DWELL_MS, snapshot.messageDwellMs)
+                putExtra(EXTRA_MEDIA_COLLAPSE_MS, snapshot.mediaCollapseMs)
+                putExtra(EXTRA_GAME_HIDE, IslandPrefs.gameHideEnabled(context))
+                putExtra(EXTRA_VIDEO_HIDE, IslandPrefs.videoHideEnabled(context))
+                putExtra(
+                    EXTRA_GAME_WHITELIST,
+                    IslandPrefs.gameWhitelistAll(context).toTypedArray()
+                )
                 putExtra(EXTRA_TOP_PKGS, IslandInbox.groups().take(6).map { it.pkg }.toTypedArray())
+                putExtra(EXTRA_ALBUM_ART, scaleArt(NowArt.bitmap))
             }
         )
     }
@@ -319,6 +352,24 @@ object IslandBridge {
             context,
             Intent(ACTION_CLEAR_INBOX).apply { setPackage(MODULE_PACKAGE) }
         )
+    }
+
+    /** 横屏游戏守护：宿主判定变化时通知 App，让 App 窗口（大面板）一起收 */
+    fun notifyGameSuppress(context: Context, on: Boolean) {
+        runCatching {
+            broadcast(
+                context,
+                Intent(ACTION_GAME_SUPPRESS).apply {
+                    putExtra(EXTRA_GAME_SUPPRESS, on)
+                    setPackage(context.packageName)
+                }
+            )
+        }
+    }
+
+    /** 让 SystemUI 里的采集实例重建一次（权限变更后需要重新打开才有数据） */
+    fun restartSpectrum(context: Context) {
+        broadcast(context, Intent(ACTION_SPECTRUM_RESTART).apply { setPackage("com.android.systemui") })
     }
 
     fun requestConfig(context: Context) {
@@ -344,6 +395,8 @@ object IslandBridge {
                 putExtra(EXTRA_DOCK_Y_DP, snapshot.dockYDp)
                 putExtra(EXTRA_FLOWER_CUTOUT, snapshot.flowerInCutout)
                 putExtra(EXTRA_ANIMATIONS_ENABLED, snapshot.animationsEnabled)
+                putExtra(EXTRA_MESSAGE_DWELL_MS, snapshot.messageDwellMs)
+                putExtra(EXTRA_MEDIA_COLLAPSE_MS, snapshot.mediaCollapseMs)
                 putExtra(EXTRA_TOP_PKGS, IslandInbox.groups().take(6).map { it.pkg }.toTypedArray())
             }
         )
@@ -375,6 +428,8 @@ object IslandBridge {
                 putExtra(EXTRA_DOCK_Y_DP, snapshot.dockYDp)
                 putExtra(EXTRA_FLOWER_CUTOUT, snapshot.flowerInCutout)
                 putExtra(EXTRA_ANIMATIONS_ENABLED, snapshot.animationsEnabled)
+                putExtra(EXTRA_MESSAGE_DWELL_MS, snapshot.messageDwellMs)
+                putExtra(EXTRA_MEDIA_COLLAPSE_MS, snapshot.mediaCollapseMs)
                 putExtra(EXTRA_TOP_PKGS, IslandInbox.groups().take(6).map { it.pkg }.toTypedArray())
             }
         )
@@ -476,5 +531,27 @@ object IslandBridge {
     private fun broadcast(context: Context, intent: Intent) {
         intent.addFlags(0x01000000) // FLAG_RECEIVER_INCLUDE_BACKGROUND（@hide 常量）
         runCatching { context.sendBroadcast(intent) }
+    }
+
+    /**
+     * 跨进程只能带小图，而且必须是「软件位图」。
+     *
+     * 之前只做了缩放：缩放比 1 就直接把原图塞进 Intent。听书类 App 的封面常是
+     * ImageDecoder 解出来的 HARDWARE Bitmap —— 这种位图写不进 Parcel（会抛
+     * "Cannot transfer hardware bitmap"），整条 CONFIG 广播就地失败。表现出来就是
+     * 位置/形态都同步了，只有封面一直是占位色块。
+     */
+    private fun scaleArt(src: Bitmap?): Bitmap? {
+        if (src == null) return null
+        val soft = if (src.config == Bitmap.Config.HARDWARE) {
+            runCatching { src.copy(Bitmap.Config.ARGB_8888, false) }.getOrNull() ?: return null
+        } else {
+            src
+        }
+        val max = 160f
+        val scale = minOf(1f, max / maxOf(soft.width, soft.height).toFloat())
+        val w = (soft.width * scale).toInt().coerceAtLeast(1)
+        val h = (soft.height * scale).toInt().coerceAtLeast(1)
+        return runCatching { Bitmap.createScaledBitmap(soft, w, h, true) }.getOrNull()
     }
 }

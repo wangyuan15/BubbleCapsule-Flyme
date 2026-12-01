@@ -12,61 +12,139 @@ import java.util.WeakHashMap
 /**
  * 让窗口的「可点区域」跟着真正画出来的形状走，而不是整块矩形窗口。
  *
- * 学 `sisjxj/FlymeIsland` 的 `CameraIslandLayout#updateInputRegion()`：
- * 用公开 API `View#getRootSurfaceControl()` 拿到 `AttachedSurfaceControl`，
- * 再 `setTouchableRegion(Region)`。这样：
- * - 窗口矩形里没画东西的透明区域不再吃掉下面 App 的点击；
- * - 胶囊/面板滑出屏幕、alpha=0 之后立刻变成「不可点」，不会再留一块看不见却抢点击的残影。
+ * 大胶囊窗口铺满屏宽（行从侧面飞入不被 surface 裁），但铺满等于整条横带都吃触摸：
+ * 胶囊两侧的透明区点不动下面的游戏/应用。这里两条路一起上：
  *
- * 只做区域裁剪，不动窗口数量与层级，所以对现有动画与排序没有影响。
+ * ① 输入层的区域（真正决定触摸路由的）：`ViewTreeObserver#OnComputeInternalInsetsListener`
+ *    + `TOUCHABLE_INSETS_REGION`。`InternalInsetsInfo` 在 AOSP 里是 @hide，只能反射挂；
+ *    ViewRootImpl 每帧把它塞进 AttachInfo，relayout 时交给 WMS 变成 InputWindowHandle
+ *    的 touchableRegion。**只做 ② 不顶用**：`AttachedSurfaceControl#setTouchableRegion`
+ *    改的是 surface，输入系统不认，dev-25 实测横屏游戏里两侧照样点不动。
+ * ② surface 层的区域（渲染/命中一致性）：公开 API `rootSurfaceControl.setTouchableRegion`。
+ *
+ * 都不动窗口尺寸，所以不会把「新消息弹出抖一下」带回来。
  */
 object IslandTouchRegion {
 
     private const val TAG = "DynamicIsland"
+    private const val TOUCHABLE_INSETS_REGION = 3
+
     private val lastApplied = WeakHashMap<View, Region>()
+    private val insetsHooked = WeakHashMap<View, Boolean>()
+
+    /** 诊断：insets(次数) / surface / 无 */
+    @Volatile
+    var mode: String = "无"
+        private set
+    private var insetsHits = 0
 
     fun attach(root: View) {
+        attachSurface(root)
+        attachInsets(root)
+        root.post { refresh(root) }
+    }
+
+    // ------------------------------------------------------------------ ① 输入层
+
+    private fun attachInsets(root: View) {
+        if (Build.VERSION.SDK_INT < 30) return
+        if (insetsHooked[root] == true) return
+        val ok = runCatching {
+            val cls = Class.forName("android.view.ViewTreeObserver\$OnComputeInternalInsetsListener")
+            val proxy = java.lang.reflect.Proxy.newProxyInstance(cls.classLoader, arrayOf(cls)) { _, m, args ->
+                if (m != null && m.name == "onComputeInternalInsets" && !args.isNullOrEmpty()) {
+                    runCatching { fillInsets(root, args[0]) }
+                }
+                null
+            }
+            val vto = root.viewTreeObserver
+            vto.javaClass.getMethod("addOnComputeInternalInsetsListener", cls).invoke(vto, proxy)
+            true
+        }.getOrDefault(false)
+        if (ok) {
+            insetsHooked[root] = true
+            mode = "insets(0)"
+            // 挂上之后要一次 relayout，新的 touchableInsets 才会交给 WMS
+            root.post { runCatching { root.requestLayout() } }
+            Log.d(TAG, "touch region: insets listener hooked")
+        } else {
+            Log.w(TAG, "touch region: insets listener not available")
+        }
+    }
+
+    /** 回调里按当前形状写 touchableRegion（坐标就是窗口坐标，root 贴在窗口 0,0） */
+    private fun fillInsets(root: View, info: Any) {
+        val cls = info.javaClass
+        cls.getMethod("setTouchableInsets", Int::class.javaPrimitiveType)
+            .invoke(info, TOUCHABLE_INSETS_REGION)
+        val region = cls.getMethod("getTouchableRegion").invoke(info) as? Region ?: return
+        region.set(computeRegion(root))
+        insetsHits++
+        mode = "insets($insetsHits)"
+    }
+
+    // ------------------------------------------------------------------ ② surface 层
+
+    private fun attachSurface(root: View) {
         if (Build.VERSION.SDK_INT < 33) return
-        root.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ -> refresh(root) }
+        root.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ -> refreshSurface(root) }
         runCatching {
             root.viewTreeObserver.addOnPreDrawListener(object : ViewTreeObserver.OnPreDrawListener {
                 override fun onPreDraw(): Boolean {
-                    refresh(root)
+                    refreshSurface(root)
                     return true
                 }
             })
         }
-        root.post { refresh(root) }
     }
 
-    fun refresh(root: View) {
+    private fun refreshSurface(root: View) {
         if (Build.VERSION.SDK_INT < 33) return
         val w = root.width
         val h = root.height
         if (w <= 0 || h <= 0) return
 
-        val region = Region()
-        if (root.visibility == View.VISIBLE && root.alpha > 0f) {
-            val union = Rect()
-            if (collect(root, union)) {
-                val pad = (root.resources.displayMetrics.density * 2).toInt()
-                union.inset(-pad, -pad)
-                union.intersect(0, 0, w, h)
-                region.set(union)
-            } else {
-                region.set(0, 0, w, h)
-            }
-            // 安全阀：内容还没量好时算出空区域/极窄区域，会把整个窗口变成不可点，
-            // 表现就是「胶囊看得到但点了没反应」。这种时候宁可整窗可点。
-            val area = region.bounds.width().toLong() * region.bounds.height()
-            if (area < w.toLong() * h / 10) region.set(0, 0, w, h)
-        }
-        // 空 Region = 这一帧完全不可点：正好对应「已经收回/滑走」的状态
+        val region = computeRegion(root)
         val previous = lastApplied[root]
         if (previous != null && previous == region) return
         val surface = runCatching { root.rootSurfaceControl }.getOrNull() ?: return
         val ok = runCatching { surface.setTouchableRegion(Region(region)) }.isSuccess
         if (ok) lastApplied[root] = region else Log.d(TAG, "setTouchableRegion failed")
+    }
+
+    fun refresh(root: View) {
+        refreshSurface(root)
+        runCatching { root.requestLayout() }
+    }
+
+    // ------------------------------------------------------------------ 形状
+
+    /**
+     * 真正画着东西的区域（窗口坐标）。窗口隐藏/全透明 = 空区域（这一帧完全不可点，
+     * 正好对应「已经收回/滑走」）。
+     */
+    private fun computeRegion(root: View): Region {
+        val w = root.width
+        val h = root.height
+        val region = Region()
+        if (w <= 0 || h <= 0) return region
+        if (root.visibility != View.VISIBLE || root.alpha <= 0f) return region
+
+        val union = Rect()
+        if (!collect(root, union)) {
+            // 安全阀：一个可见子 View 都算不出来时，宁可整窗可点，
+            // 否则表现是「胶囊看得到但点了没反应」。
+            region.set(0, 0, w, h)
+            return region
+        }
+        val pad = (root.resources.displayMetrics.density * 2).toInt()
+        union.inset(-pad, -pad)
+        union.intersect(0, 0, w, h)
+        region.set(union)
+        // 算出来极窄也退回整窗：内容还没量好时不至于整窗变死区
+        val area = region.bounds.width().toLong() * region.bounds.height()
+        if (area < w.toLong() * h / 10) region.set(0, 0, w, h)
+        return region
     }
 
     private fun collect(root: View, out: Rect): Boolean {

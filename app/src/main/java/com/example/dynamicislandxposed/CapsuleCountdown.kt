@@ -25,13 +25,40 @@ internal object CapsuleCountdown {
     private var musicAction: (() -> Unit)? = null
     private var durationMs = CapsuleSwipe.AUTO_COLLAPSE_MS
     private var paused = false
+    /** 按住那一刻的 uptime：用来识别「漏了 UP 的暂停」，超时自动解除 */
+    private var pausedAt = 0L
+
+    /** 最近一次「暂停超时被自动解除」的时刻（诊断用；0 = 没发生过） */
+    @Volatile
+    var lastStuckPauseAt = 0L
+        private set
+
+    fun isPaused(): Boolean = paused
     /** 最后一次「内容更新」的时刻：新消息入场/换字、新面板弹出都算 */
     private var lastContentAt = 0L
-    /** 整组首次出现的时刻：只用于硬顶，防止刷屏把整组无限续命 */
+    /**
+     * 本轮停留的起点：**每来一条新消息都重置**。
+     * 以前这里只在整组第一次出现时记一次，6 秒硬顶一到，不管新消息刚露头多久都直接收 ——
+     * 真机时间线上「56.135 新消息 ×4 入场、57.722 就被收走」只露了 1.6 秒，就是这么来的。
+     */
     private var groupStartAt = 0L
+    /**
+     * 整组真正诞生的时刻：跨多条新消息也不重置，只给硬顶兜底一个绝对上限，
+     * 防止一个应用狂刷通知把整组无限续命。
+     */
+    private var groupBornAt = 0L
+    /** 下一次到点的 uptime（诊断用；0 = 没排计时） */
+    @Volatile
+    private var nextFireAt = 0L
 
     /** 内容刚刷新后至少完整露面的时长：防止「刚换字就被同一把闸门收走」 */
     private const val MIN_DWELL_MS = 1200L
+
+    /** 按住超过这么久还没收到 UP，就当这条暂停是漏掉的 */
+    private const val STALE_PAUSE_MS = 12_000L
+
+    /** 整组绝对上限：连续来多少条消息，从诞生算起最多留这么久 */
+    private const val ABSOLUTE_GROUP_CAP_MS = 20_000L
 
     /**
      * 最近一次到点是不是撞在绝对上限上。
@@ -41,9 +68,13 @@ internal object CapsuleCountdown {
     var lastFireAtHardCap = false
         private set
 
-    /** 整组的绝对上限：max(2×停留时长, 6s)。到点必收，不再被新内容往后推 */
-    private fun hardCapMs(): Long =
-        groupStartAt + maxOf(durationMs.coerceIn(1000L, 10_000L) * 2, 6000L)
+    /** 整组的绝对上限：本轮起点 + max(2×停留时长, 6s)，再受整组诞生 + 20s 兜底约束 */
+    private fun hardCapMs(): Long {
+        val d = durationMs.coerceIn(1000L, 10_000L)
+        val episode = groupStartAt + maxOf(d * 2, 6000L)
+        val absolute = if (groupBornAt > 0L) groupBornAt + ABSOLUTE_GROUP_CAP_MS else Long.MAX_VALUE
+        return minOf(episode, absolute)
+    }
     // 点花那一下建立的「整组统一截止时间」：消息和音乐不管谁先建窗，
     // 只要在这次点花后的短窗口内出现，都排到同一个 uptime 上。
     private var sessionDeadlineMs = 0L
@@ -82,9 +113,19 @@ internal object CapsuleCountdown {
         messageOwner = owner
         durationMs = duration
         // 新到的消息必须从「它自己出现」开始数满整段；
+        // 同时把本轮的硬顶起点也挪到这一刻，否则老起点 + 6s 会把它刚露头就收走。
         // 只有点花那一瞬间弹出的首条，才允许沿用 tapAt 的整组 deadline。
         markContent()
+        beginEpisode()
         restartAt(0L, useSession)
+    }
+
+    /** 新一轮内容（新消息 / 新面板）开始：硬顶从这一刻重新算，整组诞生时刻保留给绝对上限 */
+    private fun beginEpisode() {
+        val now = SystemClock.uptimeMillis()
+        if (groupBornAt == 0L) groupBornAt = now
+        groupStartAt = now
+        lastFireAtHardCap = false
     }
 
     /** 音乐岛开始显示：注册它的回缩动作，并重置整组 */
@@ -104,6 +145,9 @@ internal object CapsuleCountdown {
         // 新消息那边已经用 restartAt(0,false) 把整组重置过一次了。
         if (!had) {
             markContent()
+            // 全新弹出一块面板：和一条新消息同级，给它完整的停留预算，
+            // 否则在整组快结束时点开花，面板只剩零点几秒就被收走。
+            beginEpisode()
             restart()
         }
     }
@@ -184,6 +228,7 @@ internal object CapsuleCountdown {
     /** 手指按到任意胶囊：整组暂停 */
     fun touchDown() {
         paused = true
+        pausedAt = SystemClock.uptimeMillis()
         // 手指按住后以松手时刻为准，点花那次 session 截止时间作废
         sessionDeadlineMs = 0L
         sessionValidUntil = 0L
@@ -194,6 +239,7 @@ internal object CapsuleCountdown {
     fun touchUp() {
         if (!paused) return
         paused = false
+        pausedAt = 0L
         restart()
     }
 
@@ -219,6 +265,7 @@ internal object CapsuleCountdown {
         sessionValidUntil = 0L
         paused = false
         groupStartAt = 0L
+        groupBornAt = 0L
         lastContentAt = 0L
         pa?.invoke()
         m?.invoke()
@@ -229,6 +276,7 @@ internal object CapsuleCountdown {
     /** 另一个进程的手指按住胶囊：本进程也暂停 */
     fun remoteTouchDown() {
         paused = true
+        pausedAt = SystemClock.uptimeMillis()
         cancelTimer()
     }
 
@@ -237,6 +285,7 @@ internal object CapsuleCountdown {
         if (!paused) return
         durationMs = duration
         paused = false
+        pausedAt = 0L
         restartAt(deadlineMs)
     }
 
@@ -251,7 +300,24 @@ internal object CapsuleCountdown {
      */
     private fun restartAt(deadlineMs: Long, useSession: Boolean = true) {
         cancelTimer()
-        if (paused) return
+        if (paused) {
+            // 兜底自愈：某条触摸链路漏了 UP（花朵态点开、碎纸/长按分支提前 return 都出现过），
+            // paused 就会一直挂在 true，之后所有胶囊都不再自动回缩。
+            // 手指不可能按着一颗胶囊超过十几秒，超过 12s 一律当作已经松手。
+            val now0 = SystemClock.uptimeMillis()
+            if (pausedAt > 0L && now0 - pausedAt > STALE_PAUSE_MS) {
+                val held = now0 - pausedAt
+                paused = false
+                pausedAt = 0L
+                lastStuckPauseAt = now0
+                android.util.Log.d(
+                    "DynamicIsland",
+                    "stale pause cleared after ${held}ms, capsule timer resumed"
+                )
+            } else {
+                return
+            }
+        }
         if (messageAction == null && musicAction == null && panelAction == null) return
         val r = Runnable { fire() }
         runnable = r
@@ -261,17 +327,36 @@ internal object CapsuleCountdown {
             groupStartAt = now
             lastFireAtHardCap = false
         }
+        if (groupBornAt == 0L) groupBornAt = now
         var targetDeadline = when {
             deadlineMs > 0L -> deadlineMs
             useSession && sessionDeadlineMs > 0L && now <= sessionValidUntil -> sessionDeadlineMs
             else -> now + duration
         }
-        // 硬顶：整组最长 max(2×duration, 6s)。刷屏时「最后一次更新 + N 秒」会被无限续命，
-        // 这里把 deadline 钉在硬顶上，到点必收。
+        // 硬顶：本轮起点 + max(2×duration, 6s)，整组诞生再兜 20s。
+        // 新消息会把本轮起点重置，所以「新消息入场 1.6 秒就被老硬顶收走」不会再出现。
         val cap = hardCapMs()
         if (targetDeadline > cap) targetDeadline = cap
         if (targetDeadline < now) targetDeadline = now
+        nextFireAt = targetDeadline
         handler.postAtTime(r, targetDeadline)
+    }
+
+    /** 诊断：计时剩下的时间、本轮起点距今、硬顶还剩多久 */
+    /** 本进程这一组胶囊现在到底有没有排上到点动作 */
+    fun isPending(): Boolean = nextFireAt > 0L
+
+    fun diagText(): String {
+        val now = SystemClock.uptimeMillis()
+        val left = if (nextFireAt > 0L && nextFireAt > now) (nextFireAt - now) / 1000f else -1f
+        val episode = if (groupStartAt > 0L) (now - groupStartAt) / 1000f else -1f
+        val capLeft = if (groupStartAt > 0L) (hardCapMs() - now) / 1000f else -1f
+        val pos = when {
+            nextFireAt > 0L -> "到点还剩 ${"%.1f".format(left)}s" +
+                "（本轮已 ${"%.1f".format(episode)}s，硬顶还剩 ${"%.1f".format(capLeft)}s）"
+            else -> "没排计时"
+        }
+        return (if (paused) "已暂停（按住中）" else "运行中") + " ｜ " + pos
     }
 
     fun cancelAll() {
@@ -281,7 +366,9 @@ internal object CapsuleCountdown {
         panelOwner = null
         musicAction = null
         paused = false
+        pausedAt = 0L
         groupStartAt = 0L
+        groupBornAt = 0L
         lastContentAt = 0L
         cancelTimer()
     }
@@ -318,7 +405,9 @@ internal object CapsuleCountdown {
         panelAction = null
         panelOwner = null
         groupStartAt = 0L
+        groupBornAt = 0L
         lastContentAt = 0L
+        nextFireAt = 0L
         pa?.invoke()
         m?.invoke()
         mu?.invoke()
@@ -330,5 +419,6 @@ internal object CapsuleCountdown {
     private fun cancelTimer() {
         runnable?.let { handler.removeCallbacks(it) }
         runnable = null
+        nextFireAt = 0L
     }
 }

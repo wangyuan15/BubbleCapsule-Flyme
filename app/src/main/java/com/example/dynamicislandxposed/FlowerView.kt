@@ -39,12 +39,64 @@ class FlowerView(context: Context) : View(context) {
     /** 播放器还「收在这朵花里」并且真的在放：false 时不出唱片盘（暂停/停止就不该挂一朵唱片） */
     private var mediaActive = true
 
+    /**
+     * 形态：true 画 96dp 的唱片胶囊，false 画原来的圆形花。
+     * 以前形态直接等于 mediaActive，一个开关管两件事 —— 只要两处调用里有一处漏了
+     * 或者宿主还跑着旧代码，屏幕上就会出现「圆盘 + 角标数字 + 唱片」这种旧样式。
+     * 现在分开：形态只认这个值，调用方必须显式给。
+     */
+    private var pillMode = false
+
     fun setMediaActive(active: Boolean) {
         if (mediaActive == active) return
         mediaActive = active
         invalidate()
     }
+
+    fun setPill(on: Boolean) {
+        if (pillMode == on) return
+        pillMode = on
+        // 从圆变胶囊：还是那条「从中间往两边展开」；变回圆就立刻停掉
+        if (on) playReveal() else revealAnim?.cancel()
+        invalidate()
+    }
+
+    // 胶囊从中间往两边长出来：都没必要再开一个宽窗动画，直接按中心横向缩放
+    private var revealScale = 1f
+    private var revealAnim: android.animation.ValueAnimator? = null
+
+    private fun playReveal() {
+        revealAnim?.cancel()
+        val a = android.animation.ValueAnimator.ofFloat(0.18f, 1f).apply {
+            duration = 240L
+            interpolator = android.view.animation.DecelerateInterpolator()
+            addUpdateListener {
+                revealScale = it.animatedValue as Float
+                invalidate()
+            }
+        }
+        revealAnim = a
+        a.start()
+    }
     private val artPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
+
+    // ---------------------------------------------------------------- 唱片胶囊
+    // 播放器收进花里、又没有未读消息时，花是「一条胶囊」：
+    // 左专辑封面 · 中唱片盘（沿用上面那套唱片画法）· 右音频跳动条。
+    // 有消息就还是原来的圆形花（图标环 + 角标），所以这里只处理 badge=0 的那一种。
+
+    private var barsPhase = 0f
+
+    /** 诊断用：当前画的是不是胶囊形态（只认 setPill，未读与播放状态都不直接参与） */
+    val isPill: Boolean get() = pillMode
+
+    private val pillFill = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
+    private val pillRim = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE }
+    private val coverRing = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE }
+    private val barPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
+    private val coverRect = RectF()
+    private val pillRect = RectF()
+    private val coverClip = Path()
 
     private var badge = 0
     private var icons: List<Drawable> = emptyList()
@@ -64,6 +116,8 @@ class FlowerView(context: Context) : View(context) {
                 // 7.2s 一圈，方向相反；两者不是整数倍，避免每圈固定咬合
                 discAngle = (discAngle - dt * 360f / 7200f + 360f) % 360f
                 iconAngle = (iconAngle + dt * 360f / 9500f) % 360f
+                // 音频条：1.35s 一个来回，四根错相位，看着像音量在跳
+                barsPhase += dt * 0.0047f
             }
             lastFrameAt = now
             invalidate()
@@ -119,6 +173,11 @@ class FlowerView(context: Context) : View(context) {
 
     override fun onDraw(canvas: Canvas) {
         super.onDraw(canvas)
+        // 胶囊形态：窗口本身已经是「3.2×高」的长条，圆形的中心/半径公式在这里不成立，先分流
+        if (pillMode) {
+            drawPill(canvas)
+            return
+        }
         val cx = width / 2f
         val cy = height / 2f
         // 盘面已透明，画布可以吃满：0.98 让图标环贴到最外缘
@@ -160,6 +219,151 @@ class FlowerView(context: Context) : View(context) {
         }
     }
 
+    /**
+     * 胶囊形态：黑底长条 + 左封面 + 中唱盘 + 右音频条。
+     * 宽度由调用方按 [pillWidthPx] 给（默认 3.2×高），这里只按实际宽高算比例。
+     */
+    private fun drawPill(canvas: Canvas) {
+        val w = width.toFloat()
+        val h = height.toFloat()
+        if (w <= 0f || h <= 0f) return
+        canvas.save()
+        // 入场：以胶囊中心为原点横向展开，视觉上就是「从中间往二边摊开」
+        if (revealScale < 0.999f) {
+            canvas.scale(revealScale, 1f, w / 2f, h / 2f)
+        }
+        val cy = h / 2f
+        val cx = w / 2f
+        // 唱盘半径与圆形应用盘对齐：应用盘是「直径 = 0.98 × 花直径」，胶囊高度又正好等于花直径，
+        // 所以这里取 0.49×高 才能同大（此前 0.45 只有应用盘的 92%，看着小一圈）
+        val discR = h * 0.49f
+
+        // ① 底：黑胶囊 + 一圈极淡的描边，贴在壁纸上才有边界
+        pillFill.color = Color.parseColor("#0A0A0C")
+        pillRect.set(0f, 0f, w, h)
+        canvas.drawRoundRect(pillRect, h / 2f, h / 2f, pillFill)
+        pillRim.strokeWidth = (h * 0.014f).coerceAtLeast(1f)
+        pillRim.color = Color.parseColor("#1FFFFFFF")
+        pillRect.set(
+            pillRim.strokeWidth / 2f, pillRim.strokeWidth / 2f,
+            w - pillRim.strokeWidth / 2f, h - pillRim.strokeWidth / 2f
+        )
+        canvas.drawRoundRect(pillRect, h / 2f, h / 2f, pillRim)
+
+        // ② 左右两个等宽槽位：封面和音量条都各自居中，唱盘正好在胶囊正中
+        val slot = ((w - discR * 2f) / 2f).coerceAtLeast(h * 0.20f)
+        // 封面圆：0.60→0.68×高（30dp 带子里约 20.4dp 直径），上下各留 4.8dp，不上探到胶囊边
+        val coverSize = minOf(h * 0.68f, slot * 0.90f)
+        val coverCx = slot / 2f
+        drawCover(canvas, coverCx, cy, coverSize)
+        drawBars(canvas, w - slot / 2f, cy, h)
+
+        // ③ 中：唱片盘，改用胶囊同款材质（同一块近黑 + 同一道淡白细边），
+        //    唱片纹路只留很淡的一层当质感，不再是「贴上去的一块独立圆片」
+        // ③ 中：唱片盘，沿用圆形花那套画法（纹槽 + 反光 + 中心孔），只是半径缩到 0.42×高
+        // 胶囊里不显示未读数字：临时把角标按 0 画，盘心干净
+        val savedBadge = badge
+        badge = 0
+        drawRecord(canvas, cx, cy, discR)
+        badge = savedBadge
+
+        // ④ 应用图标绕着唱盘转。
+        // 尺寸不再跟着唱盘半径走（那样会比圆形应用盘小一圈），而是直接取圆形应用盘上的绝对值：
+        // 盘半径 = 花直径/2×0.98，图标 = 0.34R（只有一个时 0.56R）。这样两边图标像素完全一致。
+        if (icons.isNotEmpty()) {
+            drawIconRing(canvas, cx, cy, discR, iconAngle, forcedIconSize = iconSizeOfCircleFlower())
+        }
+        canvas.restore()
+    }
+
+
+    /**
+     * 圆形应用盘上那圈图标的绝对像素尺寸，供胶囊形态对齐。
+     *
+     * 胶囊高度本身就等于收起的圆形花直径，所以直接按本视图高度算半径，不再去读模块偏好
+     * （宿主进程里读不到模块的 SharedPreferences，会退成默认 26dp，算出来的图标偏小）。
+     * 系数固定 0.40R，跟图标个数无关：以前单个给 0.50R，结果 1 个和 2 个图标大小不一样。
+     */
+    private fun iconSizeOfCircleFlower(): Int {
+        val r = height / 2f * 0.98f
+        // 0.40R 一刀切：1 个 / 2 个 / 更多个都是同一尺寸。
+        // 以前单个给 0.50R「别缩成小点」，结果 1 个图标和 2 个图标大小对不上，
+        // 图标个数一变就能看出跳档；用户要求统一到两个图标时的大小。
+        val factor = 0.40f
+        return (r * factor).toInt().coerceAtLeast(1)
+    }
+
+    /** 左格：专辑封面，圆形裁切 + 细描边；拿不到封面就画一块渐变占位 */
+    private fun drawCover(canvas: Canvas, cx: Float, cy: Float, size: Float) {
+        if (size <= 1f) return
+        val r = size / 2f
+        coverRect.set(cx - r, cy - r, cx + r, cy + r)
+        val art = NowArt.bitmap
+        canvas.save()
+        coverClip.reset()
+        coverClip.addCircle(cx, cy, r, Path.Direction.CW)
+        canvas.clipPath(coverClip)
+        if (art != null) {
+            canvas.drawBitmap(art, null, coverRect, artPaint)
+        } else {
+            val ph = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                shader = RadialGradient(
+                    cx - r * 0.35f, cy - r * 0.4f, r * 1.8f,
+                    intArrayOf(Color.parseColor("#8FD7FF"), Color.parseColor("#7C5CFF"), Color.parseColor("#2B1E4A")),
+                    floatArrayOf(0f, 0.55f, 1f),
+                    Shader.TileMode.CLAMP
+                )
+            }
+            canvas.drawCircle(cx, cy, r, ph)
+        }
+        canvas.restore()
+        coverRing.strokeWidth = (size * 0.05f).coerceAtLeast(1.2f)
+        coverRing.color = Color.parseColor("#40FFFFFF")
+        canvas.drawCircle(cx, cy, r - coverRing.strokeWidth / 2f, coverRing)
+    }
+
+    /**
+     * 右格：5 根竖条，按频段能量上下跳；暂停时（mediaActive=false）根本不会走这条分支。
+     *
+     * 视觉口径（dev-4）：柱身收细到约 2.2dp，缝留得比柱宽一点，整体只占槽位的 0.7；
+     * 颜色统一走银灰，靠一道自上而下的明暗渐变做出金属反光，不再按频段上色。
+     */
+    private fun drawBars(canvas: Canvas, cx: Float, cy: Float, h: Float) {
+        val count = SpectrumTap.BANDS
+        val base = cy + h * 0.20f
+        val span = h * 0.40f
+        val live = SpectrumTap.running
+        // 细柱：宽度按高度取比例，缝略大于柱，5 根居中放在槽位里
+        val barW = (h * 0.075f).coerceAtLeast(1.4f)
+        val gap = (h * 0.080f).coerceAtLeast(1.4f)
+        val total = barW * count + gap * (count - 1)
+        // 银灰竖向渐变：顶部亮、底部压暗，柱身像一根拉丝金属丝
+        barPaint.shader = LinearGradient(
+            0f, base - span, 0f, base,
+            intArrayOf(
+                Color.parseColor("#F2F4F7"),
+                Color.parseColor("#C8CDD4"),
+                Color.parseColor("#98A0AA")
+            ),
+            floatArrayOf(0f, 0.55f, 1f),
+            Shader.TileMode.CLAMP
+        )
+        var x = cx - total / 2f
+        for (i in 0 until count) {
+            val v = if (live) SpectrumTap.levels[i]
+            else 0.62f + 0.38f * kotlin.math.sin(barsPhase + i * 1.7f)
+            val hgt = (span * v).coerceAtLeast(barW)
+            barPaint.alpha = if (live) 245 else 200
+            canvas.drawRoundRect(
+                RectF(x, base - hgt, x + barW, base),
+                barW / 2f, barW / 2f, barPaint
+            )
+            x += barW + gap
+        }
+        barPaint.alpha = 255
+        barPaint.shader = null
+    }
+
     /** 唱片：整圆铺满盘面，逆时针；角标由 onDraw 统一画在中心 */
     private fun drawRecord(canvas: Canvas, cx: Float, cy: Float, radius: Float) {
         canvas.save()
@@ -181,18 +385,22 @@ class FlowerView(context: Context) : View(context) {
         canvas.drawCircle(cx, cy, radius - rim.strokeWidth / 2f, rim)
     }
 
-    private fun drawIconRing(canvas: Canvas, cx: Float, cy: Float, radius: Float, angle: Float) {
+    private fun drawIconRing(
+        canvas: Canvas,
+        cx: Float,
+        cy: Float,
+        radius: Float,
+        angle: Float,
+        forcedIconSize: Int = 0
+    ) {
         val count = icons.size
-        // 图标贴着「外盘内壁」排：环半径 = R − 图标半径，圆环外缘正好压在盘沿上。
-        // 尺寸也放大（0.38R → 0.50R）：盘面透明后不需要留底盘边距，图标能占满一圈。
-        val hasRecord = mediaActive
-        val iconSize = (radius * when {
-            count <= 1 -> 0.56f          // 只有一个：直接放到中间偏外，别缩成小点
-            hasRecord -> 0.34f           // 叠在唱片上：略收，避免挡住唱片纹路
-            else -> 0.50f
-        }).toInt()
-        val ring = if (hasRecord) radius - iconSize / 2f - radius * 0.04f
-        else radius - iconSize / 2f
+        // 图标贴着「外盘内壁」排：环半径 = R − 图标半径 − 12% 图标尺寸，外缘压在盘沿上。
+        // 应用盘和唱片盘同一条系数，且**不随图标个数变**：1 个、2 个、更多个一律 0.40R。
+        val iconSize = if (forcedIconSize > 0) forcedIconSize else (radius * 0.40f).toInt()
+        // 旋转半径统一口径：图标外缘离盘沿固定为图标尺寸的 12%，
+        // 圆形应用盘和胶囊唱盘用同一条公式，换形态时图标不会忽远忽近
+        val edgeGap = iconSize * 0.12f
+        val ring = radius - iconSize / 2f - edgeGap
         for (i in 0 until count) {
             val itemAngle = angle + i * 360f / count
             val rad = Math.toRadians(itemAngle.toDouble())
@@ -302,5 +510,14 @@ class FlowerView(context: Context) : View(context) {
             canvas.drawOval(rect, petalPaint)
             canvas.restore()
         }
+    }
+
+    companion object {
+        /** 胶囊宽高比：96dp / 30dp = 3.2 */
+        private const val PILL_RATIO = 3.2f
+
+        /** 窗口宽度：胶囊形态按 3.2×高，圆形花就是高本身 */
+        fun widthPxFor(heightPx: Int, pill: Boolean): Int =
+            if (pill && heightPx > 0) (heightPx * PILL_RATIO).toInt() else heightPx
     }
 }

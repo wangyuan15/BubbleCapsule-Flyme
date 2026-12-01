@@ -75,7 +75,7 @@ object IslandSystemUiHost {
             IslandBridge.openInbox(
                 appCtx,
                 android.os.SystemClock.uptimeMillis(),
-                lastSnapshot.mediaCollapseMs
+                lastSnapshot.messageDwellMs
             )
         }
         StatusBarIsland.onCapsuleTap = { onBigCapsuleTap(appCtx) }
@@ -157,7 +157,7 @@ object IslandSystemUiHost {
             IslandBridge.openInbox(
                 appCtx,
                 android.os.SystemClock.uptimeMillis(),
-                lastSnapshot.mediaCollapseMs
+                lastSnapshot.messageDwellMs
             )
         }
         view.onCapsuleTap = { onBigCapsuleTap(appCtx) }
@@ -203,7 +203,10 @@ object IslandSystemUiHost {
         (if (configReceived) "配置=已同步 ${lastSnapshot.dockXDp},${lastSnapshot.dockYDp} ${lastSnapshot.dockDp}dp"
         else "配置=默认（还没收到 App 的 CONFIG）") +
             "｜图标=${island?.flowerIconCount() ?: 0}个/包名=${lastIconPkgs.size}个｜" +
-            StatusBarIsland.styleDiag() + "｜" + flowerLast
+            StatusBarIsland.styleDiag() + "｜" + NowArt.diag() +
+            "｜岛计时=" + CapsuleCountdown.diagText() +
+            "｜" + SpectrumTap.diag() + "｜窗体模糊=" + WindowBlur.report +
+            "｜游戏守护=" + GameGuard.diag() + "｜触摸区=" + IslandTouchRegion.mode + "｜" + flowerLast
 
     /** IslandView 的花被点到了（用来区分“没点到花”还是“点到了但面板没开”） */
     fun noteStatusBarFlowerTap() {
@@ -334,6 +337,9 @@ object IslandSystemUiHost {
         mediaLive: Boolean = false
     ) {
         if (badge >= 0) lastBadge = badge
+        // 音乐在播就有音柱要看：在宿主进程（system uid）里试着绑全局输出，
+        // 起不来只写诊断，FlowerView 会自己退回节拍动画
+        if (mediaLive) runCatching { SpectrumTap.start(ctx) }
         // 这两个是两回事：mediaDocked 只影响点击行为；mediaLive 决定花上有没有唱片层
         if (StatusBarIsland.isReady) StatusBarIsland.setMediaDocked(mediaDocked)
         // badge 清空就顺手把图标环清空：不然盘上会挂着上一轮的应用图标
@@ -373,7 +379,7 @@ object IslandSystemUiHost {
             IslandBridge.openInbox(
                 ctx,
                 android.os.SystemClock.uptimeMillis(),
-                lastSnapshot.mediaCollapseMs
+                lastSnapshot.messageDwellMs
             )
         }
         // 注入状态栏就绪时，花只由注入层画：宿主这扇窗口在状态栏下面，

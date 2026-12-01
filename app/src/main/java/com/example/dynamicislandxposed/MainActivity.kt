@@ -2,6 +2,7 @@ package com.example.dynamicislandxposed
 
 import android.content.Context
 import android.content.Intent
+import android.content.pm.ApplicationInfo
 import android.content.pm.PackageManager
 import android.graphics.Color
 import android.graphics.drawable.ColorDrawable
@@ -62,6 +63,12 @@ class MainActivity : AppCompatActivity() {
 
     override fun onResume() {
         super.onResume()
+        // 装完新包不等于宿主换了脑子：SystemUI 里的那份 dex 要重启才重载。
+        // 不查这一步，用户看到的就是「改了没用」——花还是旧样式、限位也不生效。
+        android.os.Handler(android.os.Looper.getMainLooper())
+            .postDelayed({ warnIfHostStale() }, 900L)
+        android.os.Handler(android.os.Looper.getMainLooper())
+            .postDelayed({ maybeFixSpectrumGrant() }, 1400L)
         // 从位置页返回时，宿主的预览胶囊可能还压在花上（它不认 App 的 previewVisible）。
         // 回到设置页一律只收预览，真实消息和未读花不动。
         IslandBridge.hidePreview(this)
@@ -70,6 +77,65 @@ class MainActivity : AppCompatActivity() {
                 action = IslandOverlayService.ACTION_HIDE_PREVIEW
             })
         }
+    }
+
+    /**
+     * Visualizer 绑全局输出能成功、但每一帧 FFT 都是 0 —— 这是 audioserver 在按
+     * RECORD_AUDIO 的 appop 决定「喂不喂数据」。SystemUI 没有这条运行时权限，
+     * 会话能开、数据被静音。这里用 root 给它补上，再让宿主重建采集实例。
+     */
+    private fun maybeFixSpectrumGrant() {
+        if (isFinishing || isDestroyed) return
+        val diag = getSharedPreferences(IslandPrefs.PREFS_NAME, MODE_PRIVATE)
+            .getString(IslandPrefs.KEY_HOST_DIAG, null).orEmpty()
+        if (!diag.contains("静音=是")) return
+        val prefs = getSharedPreferences(prefsName, Context.MODE_PRIVATE)
+        val mine = BuildConfig.VERSION_CODE
+        if (prefs.getInt("spectrum_grant_v", 0) >= mine) return
+        prefs.edit().putInt("spectrum_grant_v", mine).apply()
+        Thread {
+            val r = RootShell.run(
+                "pm grant com.android.systemui android.permission.RECORD_AUDIO 2>&1\n" +
+                    "appops set com.android.systemui RECORD_AUDIO allow 2>&1\n" +
+                    "echo __GRANT_DONE",
+                25_000L
+            )
+            IslandTapDiag.record(this@MainActivity, "频谱授权 ${RootShell.summarize(r)}")
+            // 权限改完，旧的 Visualizer 还按老权限在跑：让宿主重建一份
+            IslandBridge.restartSpectrum(this@MainActivity)
+        }.start()
+    }
+
+    /** 宿主（SystemUI）还在跑旧代码时明确提示：旧版画的是圆盘+数字，不认新口径 */
+    private fun warnIfHostStale() {
+        if (isFinishing || isDestroyed) return
+        runCatching { IslandBridge.pingHost(this) }
+        val diag = getSharedPreferences(IslandPrefs.PREFS_NAME, MODE_PRIVATE)
+            .getString(IslandPrefs.KEY_HOST_DIAG, null).orEmpty()
+        val hostCode = Regex("代码=(\\d+)").find(diag)?.groupValues?.get(1)?.toIntOrNull() ?: return
+        val hostName = Regex("代码=\\d+\\(([^)]+)\\)").find(diag)?.groupValues?.get(1).orEmpty()
+        val mine = runCatching {
+            @Suppress("DEPRECATION")
+            packageManager.getPackageInfo(packageName, 0).versionCode
+        }.getOrDefault(0)
+        if (mine <= 0 || hostCode >= mine) return
+        val prefs = getSharedPreferences(prefsName, Context.MODE_PRIVATE)
+        if (prefs.getInt("stale_host_prompted", 0) >= mine) return
+        prefs.edit().putInt("stale_host_prompted", mine).apply()
+        val dialog = androidx.appcompat.app.AlertDialog.Builder(this)
+            .setTitle("状态栏里的模块还是旧版")
+            .setMessage(
+                "App 已是 ${BuildConfig.VERSION_NAME}（代码 $mine），但跑在系统界面里的那份还是 " +
+                    "${hostName.ifEmpty { hostCode.toString() }}（代码 $hostCode）。\n\n" +
+                    "所以花还是旧样式（圆形 + 数字角标），这次的胶囊、封面、±15dp 限位都没生效。\n\n" +
+                    "点下面「重启系统界面」；如果重启完诊断里显示的代码号还是旧的，" +
+                    "就去 Flyme Mod / LSPosed 把「气泡胶囊」关掉再打开，然后重启作用域。"
+            )
+            .setPositiveButton("重启系统界面") { _, _ -> doRestartScope() }
+            .setNegativeButton("稍后", null)
+            .create()
+        Ui.round(dialog)
+        dialog.show()
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -435,6 +501,8 @@ class MainActivity : AppCompatActivity() {
             addView(divider())
             addView(categoryRow("🛡", "系统与权限") { showSystem() })
             addView(divider())
+            addView(categoryRow("🎮", "游戏白名单") { showGameWhitelistPage() })
+            addView(divider())
             addView(categoryRow("🩺", "诊断与工具") { showTools() })
         })
 
@@ -547,6 +615,29 @@ class MainActivity : AppCompatActivity() {
                 )
             )
         })
+
+        addView(sectionTitle("胶囊磨砂"))
+        val blurRadius = Ui.SliderRow(
+            this@MainActivity, "模糊半径",
+            GlassStyle.MAX_RADIUS_DP,
+            GlassStyle.radiusDp(this@MainActivity)
+        ) { v -> if (v <= 0) "关闭" else "${v}dp" }
+        blurRadius.onValueChanged = { v ->
+            sp.edit().putInt(GlassStyle.KEY_RADIUS_DP, v).apply()
+        }
+        addView(card {
+            addView(
+                settingRow(
+                    "🫧", "胶囊磨砂（形状模糊）",
+                    "模糊只画在胶囊形状内（需要 root 截屏背景）",
+                    sw(GlassStyle.KEY_ENABLED, false) { on ->
+                        if (on) GlassSnapshot.ensureFresh(this@MainActivity, force = true)
+                    }, null
+                )
+            )
+            addView(divider())
+            addView(blurRadius)
+        })
     }
 
     private fun showMedia() = openPage("音乐与播放") {
@@ -581,6 +672,14 @@ class MainActivity : AppCompatActivity() {
                     sw(IslandPrefs.KEY_MEDIA_HOST_PANEL, false), null
                 )
             )
+            addView(divider())
+            addView(
+                settingRow(
+                    "💿", "预览唱片胶囊",
+                    "按当前「花朵大小」画一遍，4 秒后自己收",
+                    null
+                ) { DockBus.previewPill(this@MainActivity) }
+            )
         })
     }
 
@@ -604,6 +703,27 @@ class MainActivity : AppCompatActivity() {
             addView(settingRow("📞", "通话胶囊", null, callSwitch, null))
         })
         addView(sectionTitle("通知处理"))
+        val dwellSec = sp.getInt(IslandPrefs.KEY_MESSAGE_DWELL_S, IslandPrefs.DEFAULT_MESSAGE_DWELL_S)
+            .coerceIn(1, 20)
+        val dwellRow = Ui.SliderRow(
+            this@MainActivity, "消息停留", 19, dwellSec - 1
+        ) { v -> "${v + 1} 秒" }
+        dwellRow.onValueChanged = { v ->
+            sp.edit().putInt(IslandPrefs.KEY_MESSAGE_DWELL_S, v + 1).apply()
+            // 立刻把新时长推给已在屏上的胶囊/宿主，不用等下一次弹出
+            IslandBridge.updateConfig(this@MainActivity, IslandPrefs.load(this@MainActivity))
+        }
+        addView(card {
+            addView(
+                settingRow(
+                    "⏳", "消息停留时长",
+                    "消息胶囊和收纳面板自己数多久，和音乐回缩分开",
+                    null, null
+                )
+            )
+            addView(divider())
+            addView(dwellRow)
+        })
         addView(card {
             addView(
                 settingRow(
@@ -619,6 +739,375 @@ class MainActivity : AppCompatActivity() {
                 )
             )
         })
+        addView(sectionTitle("游戏与视频"))
+        addView(card {
+            addView(
+                settingRow(
+                    "🎮", "游戏里隐藏整套",
+                    "前台是游戏时（横屏竖屏都算），花、小胶囊、大面板都不出现",
+                    sw(IslandPrefs.KEY_HIDE_GAME, true) {
+                        IslandBridge.updateConfig(this@MainActivity, IslandPrefs.load(this@MainActivity))
+                    },
+                    null
+                )
+            )
+            addView(divider())
+            addView(
+                settingRow(
+                    "🎬", "横屏看视频也隐藏",
+                    "全屏看剧/看番时整套不出现，退出播放自动回来",
+                    sw(IslandPrefs.KEY_HIDE_VIDEO, true) {
+                        IslandBridge.updateConfig(this@MainActivity, IslandPrefs.load(this@MainActivity))
+                    },
+                    null
+                )
+            )
+            addView(divider())
+            addView(
+                settingRow(
+                    "📋", "游戏白名单",
+                    "已提到首页；点这里也能直达勾选",
+                    null
+                ) { showGameWhitelistPage() }
+            )
+        })
+    }
+
+    /**
+     * 游戏白名单：包名精确匹配，或以 `.` / `*` 结尾按前缀匹配。
+     * 渠道包（`com.xxx.cn` / `com.xxx.aligames`）用前缀一条就能兜住。
+     */
+    private fun launchClassOf(pkg: String): String? = runCatching {
+        packageManager.getLaunchIntentForPackage(pkg)?.component?.className
+    }.getOrNull()
+
+    private class GameAppRow(
+        val label: String,
+        val pkg: String,
+        val icon: Drawable?,
+        val system: Boolean,
+        /** 系统判据（分类/名单/引擎），null = 系统没认出来 */
+        val autoSource: String?,
+        var manual: Boolean,
+        var excluded: Boolean
+    ) {
+        val checked: Boolean get() = (autoSource != null || manual) && !excluded
+    }
+
+    /**
+     * 游戏白名单页（一级菜单进）：系统匹配勾选 + 人工勾选，默认只列用户应用。
+     *
+     * 列表用普通 LinearLayout 直出，不再用 RecyclerView —— 这一页一百多行，
+     * 嵌在 ScrollView 里的 RecyclerView 量高/回收出过「白框不画行」的毛病，
+     * 直接铺行反而稳，滚动照样交给外层 ScrollView。
+     */
+    private fun showGameWhitelistPage() = openPage("游戏白名单") {
+        val showSystemKey = "game_whitelist_show_system"
+        var showSystem = sp.getBoolean(showSystemKey, false)
+        var keyword = ""
+        val rows = ArrayList<GameAppRow>()
+        val counter = TextView(this@MainActivity).apply {
+            textSize = 12f
+            setTextColor(0xFF8A8F98.toInt())
+            setPadding(dp(6), dp(2), 0, dp(6))
+        }
+        val search = EditText(this@MainActivity).apply {
+            hint = "搜索应用名或包名…"
+            setSingleLine(true)
+            textSize = 14f
+            setTextColor(TEXT_MAIN)
+            setHintTextColor(0xFF9AA0AE.toInt())
+            setPadding(dp(14), dp(10), dp(14), dp(10))
+            background = GradientDrawable().apply {
+                setColor(0xFFFFFFFF.toInt())
+                cornerRadius = dp(14).toFloat()
+                setStroke(dp(1), 0xFFE6E9F2.toInt())
+            }
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { bottomMargin = dp(8) }
+        }
+        val box = LinearLayout(this@MainActivity).apply {
+            orientation = LinearLayout.VERTICAL
+            background = GradientDrawable().apply {
+                setColor(0xFFFFFFFF.toInt())
+                cornerRadius = dp(18).toFloat()
+            }
+            clipToOutline = true
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+            )
+        }
+        fun visible(): List<GameAppRow> = rows.filter { row ->
+            (showSystem || !row.system) &&
+                (keyword.isBlank() ||
+                    row.label.lowercase(Locale.getDefault()).contains(keyword) ||
+                    row.pkg.lowercase(Locale.getDefault()).contains(keyword))
+        }
+        fun render() {
+            box.removeAllViews()
+            val shown = visible()
+            if (shown.isEmpty()) {
+                box.addView(TextView(this@MainActivity).apply {
+                    text = if (rows.isEmpty()) "正在读取应用列表…" else "没有匹配的应用"
+                    textSize = 13f
+                    setTextColor(0xFF9AA0AE.toInt())
+                    setPadding(dp(16), dp(22), dp(16), dp(22))
+                })
+            }
+            shown.forEachIndexed { index, row ->
+                if (index > 0) box.addView(divider())
+                box.addView(
+                    gameRowView(row) { r, checked ->
+                        applyGameRowToggle(r, checked)
+                        // 勾选框自己在处理点击，先把这一帧放过去再重建列表
+                        box.post { render() }
+                    }
+                )
+            }
+            val matched = rows.count { it.autoSource != null && !it.excluded }
+            val manual = rows.count { it.manual }
+            val excluded = rows.count { it.excluded }
+            counter.text = "系统匹配 $matched 个 ｜ 人工勾选 $manual 个 ｜ 已排除 $excluded 个 ｜ " +
+                "当前列表 ${shown.size} 个"
+        }
+        val systemSwitch = Switch(this@MainActivity).apply {
+            isChecked = showSystem
+            setOnCheckedChangeListener { _, checked ->
+                showSystem = checked
+                sp.edit().putBoolean(showSystemKey, checked).apply()
+                render()
+            }
+        }
+        addView(card {
+            addView(
+                settingRow(
+                    "🗂", "显示系统程序",
+                    "默认只列用户应用，系统组件不参与游戏判定",
+                    systemSwitch, null
+                )
+            )
+        })
+        addView(counter)
+        addView(search)
+        addView(box)
+        addView(sectionTitle("手动规则"))
+        addView(card {
+            addView(
+                settingRow(
+                    "✏️", "按包名 / 前缀添加",
+                    "渠道包（.cn / .aligames / .huawei）用前缀一条就能兜住",
+                    chevron()
+                ) { showGameWhitelist() }
+            )
+        })
+        search.addTextChangedListener(object : TextWatcher {
+            override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
+            override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {
+                keyword = s?.toString().orEmpty().trim().lowercase(Locale.getDefault())
+                render()
+            }
+            override fun afterTextChanged(s: Editable?) {}
+        })
+        render()
+
+        Thread {
+            val pm = packageManager
+            @Suppress("DEPRECATION")
+            val apps = pm.getInstalledApplications(0)
+            val manualSet = IslandPrefs.gameWhitelist(this@MainActivity).toSet()
+            val excludedSet = IslandPrefs.gameExcluded(this@MainActivity).toSet()
+            val loaded = ArrayList<GameAppRow>()
+            for (info in apps) {
+                if (info.packageName == packageName) continue
+                val label = runCatching { info.loadLabel(pm)?.toString()?.trim().orEmpty() }
+                    .getOrDefault("")
+                if (label.isEmpty()) continue
+                val cls = launchClassOf(info.packageName)
+                val autoV = GameGuard.auto(this@MainActivity, info.packageName, cls)
+                val system = (info.flags and (ApplicationInfo.FLAG_SYSTEM or
+                    ApplicationInfo.FLAG_UPDATED_SYSTEM_APP)) != 0
+                loaded.add(
+                    GameAppRow(
+                        label = label,
+                        pkg = info.packageName,
+                        icon = runCatching { info.loadIcon(pm) }.getOrNull(),
+                        system = system,
+                        autoSource = if (autoV.game) autoV.source else null,
+                        manual = manualSet.contains(info.packageName),
+                        excluded = excludedSet.contains(info.packageName)
+                    )
+                )
+            }
+            loaded.sortWith(compareBy({ it.system }, { it.label.lowercase(Locale.getDefault()) }))
+            runOnUiThread {
+                rows.clear()
+                rows.addAll(loaded)
+                render()
+            }
+        }.start()
+    }
+
+    /** 勾 / 取消勾：写白名单或排除表，再推给宿主 */
+    private fun applyGameRowToggle(row: GameAppRow, checked: Boolean) {
+        val manualList = IslandPrefs.gameWhitelist(this).toMutableList()
+        val excludedList = IslandPrefs.gameExcluded(this).toMutableList()
+        if (checked) {
+            if (row.pkg in excludedList) excludedList.remove(row.pkg)
+            // 系统已经认出来的不用再塞进白名单；只有系统没认出来才需要人工兜
+            if (row.autoSource == null && row.pkg !in manualList) manualList.add(row.pkg)
+            row.manual = row.autoSource == null
+            row.excluded = false
+        } else {
+            if (row.pkg in manualList) manualList.remove(row.pkg)
+            if (row.autoSource != null && row.pkg !in excludedList) excludedList.add(row.pkg)
+            row.manual = false
+            row.excluded = row.autoSource != null
+        }
+        IslandPrefs.setGameWhitelist(this, manualList)
+        IslandPrefs.setGameExcluded(this, excludedList)
+        applyGameWhitelist()
+    }
+
+    /** 白名单一行：图标 + 名称/判据 + 勾选框 */
+    private fun gameRowView(row: GameAppRow, onToggle: (GameAppRow, Boolean) -> Unit): LinearLayout {
+        val line = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(14), dp(9), dp(10), dp(9))
+        }
+        line.addView(ImageView(this).apply {
+            setImageDrawable(row.icon)
+            layoutParams = LinearLayout.LayoutParams(dp(38), dp(38))
+        })
+        val texts = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(12), 0, dp(6), 0)
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        texts.addView(TextView(this).apply {
+            text = row.label
+            textSize = 15f
+            setTextColor(0xFF17181C.toInt())
+            maxLines = 1
+        })
+        val why = when {
+            row.excluded -> "已排除（不隐藏）"
+            row.autoSource != null -> "系统匹配 · ${row.autoSource}"
+            row.manual -> "人工勾选"
+            else -> "未匹配"
+        }
+        texts.addView(TextView(this).apply {
+            text = (if (row.system) "系统 · " else "") + why + " · " + row.pkg
+            textSize = 11.5f
+            setTextColor(0xFF8A8F98.toInt())
+            setPadding(0, dp(2), 0, 0)
+            maxLines = 1
+        })
+        line.addView(texts)
+        val check = CheckBox(this).apply {
+            isChecked = row.checked
+            setOnCheckedChangeListener { _, checked -> onToggle(row, checked) }
+        }
+        line.addView(check)
+        line.setOnClickListener { check.toggle() }
+        return line
+    }
+
+    private fun showGameWhitelist() {
+        val container = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(20), dp(10), dp(20), dp(4))
+        }
+        val scroll = ScrollView(this).apply {
+            addView(container)
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(300)
+            )
+        }
+        val input = EditText(this).apply {
+            hint = "包名或前缀，如 com.lingxigames.zszs"
+            setSingleLine()
+            textSize = 14f
+        }
+        fun render() {
+            container.removeAllViews()
+            IslandPrefs.BUILTIN_GAME_WHITELIST.forEach { rule ->
+                container.addView(TextView(this).apply {
+                    text = "内置 · $rule（前缀，含渠道包）"
+                    textSize = 13f
+                    setTextColor(0xFF8A8F98.toInt())
+                    setPadding(0, dp(6), 0, dp(6))
+                })
+            }
+            val custom = IslandPrefs.gameWhitelist(this)
+            if (custom.isEmpty()) {
+                container.addView(TextView(this).apply {
+                    text = "还没有自定义条目"
+                    textSize = 13f
+                    setTextColor(0xFFB0B4BB.toInt())
+                    setPadding(0, dp(6), 0, dp(6))
+                })
+            }
+            custom.forEach { rule ->
+                container.addView(LinearLayout(this).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.CENTER_VERTICAL
+                    setPadding(0, dp(4), 0, dp(4))
+                    addView(TextView(this@MainActivity).apply {
+                        text = rule
+                        textSize = 15f
+                        setTextColor(0xFF17181C.toInt())
+                    }, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+                    addView(TextView(this@MainActivity).apply {
+                        text = "删除"
+                        textSize = 14f
+                        setTextColor(0xFFE5484D.toInt())
+                        setPadding(dp(10), dp(6), 0, dp(6))
+                        setOnClickListener {
+                            IslandPrefs.setGameWhitelist(
+                                this@MainActivity,
+                                IslandPrefs.gameWhitelist(this@MainActivity) - rule
+                            )
+                            applyGameWhitelist()
+                            render()
+                        }
+                    })
+                })
+            }
+        }
+        render()
+        val body = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            addView(scroll)
+            addView(input)
+        }
+        val dialog = androidx.appcompat.app.AlertDialog.Builder(this)
+            .setTitle("游戏白名单")
+            .setView(body)
+            .setPositiveButton("添加") { _, _ ->
+                val v = input.text.toString().trim().lowercase()
+                if (v.isNotEmpty()) {
+                    IslandPrefs.setGameWhitelist(
+                        this,
+                        IslandPrefs.gameWhitelist(this) + v
+                    )
+                    applyGameWhitelist()
+                    Toast.makeText(this, "已加入：$v", Toast.LENGTH_SHORT).show()
+                    sp.edit().putBoolean(IslandPrefs.KEY_HIDE_GAME, true).apply()
+                }
+            }
+            .setNegativeButton("关闭", null)
+            .create()
+        Ui.round(dialog)
+        dialog.show()
+    }
+
+    /** 白名单改完立刻同步：App 自己的那份 + 宿主那份（宿主只认广播） */
+    private fun applyGameWhitelist() {
+        val all = IslandPrefs.gameWhitelistAll(this)
+        GameGuard.setWhitelist(all)
+        IslandBridge.updateConfig(this, IslandPrefs.load(this))
     }
 
     private fun showNav() = openPage("导航与实况") {
@@ -1194,11 +1683,29 @@ class MainActivity : AppCompatActivity() {
             appendLine("高德转向图标探测：${AmapIconProbe.diagText(this@MainActivity)}")
             appendLine(
                 "实况让位：状态栏实况 ${LiveReserve.rows} 条 ｜ 每条 ${IslandPrefs.liveAvoidDp(this@MainActivity)}dp" +
-                    " ｜ 当前下移 ${(LiveReserve.px(this@MainActivity) / resources.displayMetrics.density).toInt()}dp"
+                    " ｜ 胶囊下移 ${(LiveReserve.px(this@MainActivity) / resources.displayMetrics.density).toInt()}dp" +
+                    " ｜ 花不吃让位"
+            )
+            val flowerSnap = IslandPrefs.load(this@MainActivity)
+            val flowerVisual = (flowerSnap.dockDp.coerceIn(14, 72) * resources.displayMetrics.density).toInt()
+            appendLine(
+                "计时闸门：" + CapsuleCountdown.diagText() +
+                    if (CapsuleCountdown.lastStuckPauseAt > 0L) " ｜ 最近发生过暂停泄漏，已自动解除" else ""
+            )
+            appendLine(
+                "花落位：dockYDp=${flowerSnap.dockYDp}dp ｜ 直径 ${flowerSnap.dockDp}dp" +
+                    " ｜ 理论花顶 y=${FlowerSlot.topPx(this@MainActivity, flowerSnap, flowerVisual)}px" +
+                    " ｜ 本地花窗=${if (DockBus.isShowing()) "开" else "关"}" +
+                    " ｜ 岛窗实参=${IslandView.liveGeometry()}" +
+                    " ｜ 本地花窗实参=${DockBus.liveGeometry()}"
             )
             appendLine("设备系统：${RomCompat.platformLabel}" +
                 if (RomCompat.isHarmonyOS) " ｜ 已自动关闭：${RomCompat.disabledFeatures.joinToString("、")}"
                 else "")
+            appendLine("胶囊磨砂：${GlassStyle.describe(this@MainActivity)}")
+            appendLine("窗体模糊：${WindowBlur.report}")
+            appendLine("游戏/视频守护（App 侧，判定在宿主那行）：${GameGuard.diag()}")
+            appendLine("Flyme 版本判定：${RomCompat.flymeVersion ?: "未识别"}（Flyme=${RomCompat.isFlyme}，主版本=${RomCompat.flymeMajor ?: "-"}）")
             appendLine("SystemUI 宿主：${hostDiag ?: "无自检信息（还没收到宿主应答）"}")
             // 宿主还跑着上一版代码时，看着像"改了没用"，其实根本没加载新代码
             val hostCode = Regex("代码=(\\d+)").find(hostDiag.orEmpty())
@@ -1405,4 +1912,5 @@ class MainActivity : AppCompatActivity() {
 
         override fun getItemCount(): Int = items.size
     }
+
 }

@@ -165,7 +165,7 @@ class InboxPanelView(private val context: Context, private val systemWindow: Boo
         val offset = if (big > 0) big + 8 else 0
         // 横屏时贴状态栏顶边（竖屏的 y 微调没有参照物）
         // 再加实况占位：状态栏那条实况胶囊不吃 window inset，只能自己让
-        return dp(IslandLayout.yDp(context, snap.yDp) + offset) + LiveReserve.px(context)
+        return dp(IslandLayout.capsuleYDp(context, snap.yDp) + offset) + LiveReserve.px(context)
     }
 
     /**
@@ -387,7 +387,7 @@ class InboxPanelView(private val context: Context, private val systemWindow: Boo
         // removeAllViews 会把 pill() 里加的左侧色条一起删掉，这里补回来，
         // 否则刷新/原地更新一次之后蓝色竖条就没了。
         row.addView(strip(APP_STRIP))
-        row.background = pillBackground(KIND_APP, darker = single)
+        applyPillBackground(row, KIND_APP, darker = single)
         val icon = iconView(group.pkg).apply { layoutParams = LinearLayout.LayoutParams(dp(22), dp(22)) }
         row.addView(icon)
         val texts = textColumn()
@@ -486,7 +486,7 @@ class InboxPanelView(private val context: Context, private val systemWindow: Boo
         }
         row.removeAllViews()
         row.addView(strip(CONTACT_STRIP))
-        row.background = pillBackground(KIND_CONTACT)
+        applyPillBackground(row, KIND_CONTACT)
         row.addView(avatarView(name, conv))
         val texts = textColumn()
         texts.addView(titleText(name, bold = false))
@@ -545,13 +545,13 @@ class InboxPanelView(private val context: Context, private val systemWindow: Boo
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
             setPadding(dp(12), dp(8), dp(10), dp(8))
-            background = pillBackground(KIND_APP)
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, dp(CAPSULE_H)
             ).apply { bottomMargin = dp(GAP) }
             isClickable = true
             setOnClickListener { hide(); onClearAll() }
         }
+        applyPillBackground(header, KIND_APP)
         header.addView(TextView(context).apply {
             text = "$title · ${messages.size} 条"
             setTextColor(Color.WHITE)
@@ -605,18 +605,38 @@ class InboxPanelView(private val context: Context, private val systemWindow: Boo
         clipToPadding = false
     }
 
-    private fun pillBackground(kind: Int, darker: Boolean = false): GradientDrawable = GradientDrawable().apply {
+    private fun pillBackground(kind: Int, darker: Boolean = false): android.graphics.drawable.Drawable = GradientDrawable().apply {
         val base = if (kind == KIND_APP) (if (darker) APP_BG_DARK else APP_BG) else CONTACT_BG
         setColor(Color.parseColor(base))
         cornerRadius = dp(CAPSULE_H / 2).toFloat()
         setStroke(dp(1), Color.parseColor(if (kind == KIND_APP) APP_STROKE else CONTACT_STROKE))
     }
 
+    /**
+     * 胶囊底色：开了「胶囊磨砂」且已经拿到背景快照时，换成形状裁切的磨砂背景；
+     * 否则还是原来那块纯色。磨砂层的着色保留层级蓝 / 红，只是把不透明度压下来。
+     */
+    private fun applyPillBackground(view: android.view.View, kind: Int, darker: Boolean = false) {
+        if (!GlassStyle.enabled(context)) {
+            view.background = pillBackground(kind, darker)
+            return
+        }
+        val solid = if (kind == KIND_APP) (if (darker) APP_BG_DARK else APP_BG) else CONTACT_BG
+        val tint = if (kind == KIND_APP) "A6121A27" else "A6221622"
+        view.background = GlassPillDrawable(
+            host = view,
+            fallbackColor = Color.parseColor(solid),
+            tintColor = Color.parseColor("#" + tint),
+            strokeColor = Color.parseColor(if (kind == KIND_APP) APP_STROKE else CONTACT_STROKE),
+            strokeWidth = dp(1)
+        )
+    }
+
     private fun pill(kind: Int, darker: Boolean = false): LinearLayout = LinearLayout(context).apply {
         orientation = LinearLayout.HORIZONTAL
         gravity = Gravity.CENTER_VERTICAL
         setPadding(dp(10), 0, dp(14), 0)
-        background = pillBackground(kind, darker)
+        applyPillBackground(this, kind, darker)
         addView(strip(if (kind == KIND_APP) APP_STRIP else CONTACT_STRIP))
         layoutParams = LinearLayout.LayoutParams(
             LinearLayout.LayoutParams.MATCH_PARENT, dp(CAPSULE_H)
@@ -956,7 +976,7 @@ class InboxPanelView(private val context: Context, private val systemWindow: Boo
         CapsuleCountdown.showPanel(
             this,
             { hide("计时") },
-            IslandPrefs.load(context).mediaCollapseMs
+            IslandPrefs.load(context).messageDwellMs
         )
     }
 
@@ -969,7 +989,7 @@ class InboxPanelView(private val context: Context, private val systemWindow: Boo
         CapsuleCountdown.showPanelFresh(
             this,
             { hide("计时") },
-            IslandPrefs.load(context).mediaCollapseMs
+            IslandPrefs.load(context).messageDwellMs
         )
     }
 
@@ -1102,6 +1122,8 @@ class InboxPanelView(private val context: Context, private val systemWindow: Boo
         DockBus.smallPanelShowing = false
         DockBus.panelGroupDrag = null
         DockBus.panelGroupRelease = null
+        // 面板收起：花朵态旧窗回到固定落位（防止它停在让位时挪过去的半空）
+        DockBus.onPanelClosed?.invoke()
         groupDragActive = false
         hiding = false
         pausedByTouch = false
@@ -1113,6 +1135,8 @@ class InboxPanelView(private val context: Context, private val systemWindow: Boo
         if (failed > 0) {
             IslandTapDiag.record(context, "面板收起 remove 失败=$failed")
         }
+        // 我们的窗口已经摘掉了，这时候截屏才不会把胶囊自己拍进快照里
+        if (GlassStyle.enabled(context)) GlassSnapshot.refreshAfterHide(context)
     }
 
     /** 面板展开：所有小胶囊从上到下依次左入；大胶囊在上面就先走，这里晚 90ms 起跑 */
@@ -1320,7 +1344,7 @@ class InboxPanelView(private val context: Context, private val systemWindow: Boo
                         IslandBridge.capsuleTimer(
                             context,
                             IslandBridge.CAPSULE_EVENT_DOWN,
-                            IslandPrefs.load(context).mediaCollapseMs,
+                            IslandPrefs.load(context).messageDwellMs,
                             true
                         )
                     }
@@ -1394,6 +1418,20 @@ class InboxPanelView(private val context: Context, private val systemWindow: Boo
                     val dy = event.rawY - downY
                     val cancel = event.actionMasked == MotionEvent.ACTION_CANCEL
                     touchActive = false
+                    // 解暂停必须放在所有 return 之前：碎纸、长按清空这两条分支都是直接 return，
+                    // 放在后面就会留下 paused=true，整组从此不再自动回缩。
+                    if (pausedByTouch) {
+                        pausedByTouch = false
+                        CapsuleCountdown.touchUp()
+                        val d = IslandPrefs.load(context).messageDwellMs
+                        IslandBridge.capsuleTimer(
+                            context,
+                            IslandBridge.CAPSULE_EVENT_UP,
+                            d,
+                            true,
+                            CapsuleCountdown.deadlineFor(d)
+                        )
+                    }
                     longPress?.let { handler.removeCallbacks(it) }
                     longPress = null
                     // 碎纸已启动：窗已经被撑成满屏、旧列已摘，
@@ -1408,18 +1446,6 @@ class InboxPanelView(private val context: Context, private val systemWindow: Boo
                         context, "TOUCH", "小胶囊面板", "InboxPanelView",
                         "UP cancel=$cancel moved=$moved 层=$layerLabel"
                     )
-                    if (pausedByTouch) {
-                        pausedByTouch = false
-                        CapsuleCountdown.touchUp()
-                        val d = IslandPrefs.load(context).mediaCollapseMs
-                        IslandBridge.capsuleTimer(
-                            context,
-                            IslandBridge.CAPSULE_EVENT_UP,
-                            d,
-                            true,
-                            CapsuleCountdown.deadlineFor(d)
-                        )
-                    }
                     if (!moved && !cancel) {
                         // 用户点的是当前这一条：丢掉等会儿要换的新列，交给 onTap 决定下一层。
                         // onTap 会换列/关窗，不能在 ACTION_UP 的派发过程中直接改 View 树，

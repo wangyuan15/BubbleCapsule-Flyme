@@ -118,6 +118,10 @@ class IslandOverlayService : Service() {
             IslandBridge.mediaLayout(this, DockBus.mediaExpanded)
         }
 
+        DockBus.onPanelClosed = {
+            if (::island.isInitialized) island.repositionForReserve()
+        }
+
         island.onFlowerTap = { openPanelFromFlower() }
         island.onCapsuleTap = { onBigCapsuleTap() }
         island.onFlowerSwipe = {
@@ -546,14 +550,17 @@ class IslandOverlayService : Service() {
 
     /** 把消息胶囊摆到收纳面板底边之下；面板刚显示时高度还没量出来，推迟一帧再校正 */
     private fun placeCapsuleBelowPanel() {
+        // 已经收成花的旧窗不动：花走固定落位（FlowerSlot），让位只属于展开的消息胶囊。
+        if (island.isFlowerMode()) return
         val gap = (8 * resources.displayMetrics.density).toInt()
-        val apply: () -> Unit = {
-            panel?.bottomPx()?.let { island.placeAtY(it + gap) }
-            Unit
+        fun applyNow() {
+            if (island.isFlowerMode()) return
+            val below = panel?.bottomPx() ?: return
+            island.placeAtY(below + gap)
         }
-        apply()
-        handler.postDelayed(apply, 60L)
-        handler.postDelayed(apply, 200L)
+        applyNow()
+        handler.postDelayed(::applyNow, 60L)
+        handler.postDelayed(::applyNow, 200L)
     }
 
     /**
@@ -571,10 +578,10 @@ class IslandOverlayService : Service() {
         val count = IslandInbox.countFor(message.pkg, message.user)
         val hadWindow = bigPanel.hasWindow()
         val ok = if (hadWindow) {
-            bigPanel.showMessage(message, count, { onBigCapsuleTap() }, snapshot.mediaCollapseMs)
+            bigPanel.showMessage(message, count, { onBigCapsuleTap() }, snapshot.messageDwellMs)
         } else {
             bigPanel.showMessageOnly(
-                message, count, { onBigCapsuleTap() }, snapshot.mediaCollapseMs,
+                message, count, { onBigCapsuleTap() }, snapshot.messageDwellMs,
                 snapshot, onEntered
             )
         }
@@ -744,6 +751,8 @@ class IslandOverlayService : Service() {
                     dockDp = intent.getIntExtra(EXTRA_DOCK_DP, prefs.dockDp),
                     dockXDp = intent.getIntExtra(EXTRA_DOCK_X_DP, prefs.dockXDp),
                     dockYDp = intent.getIntExtra(EXTRA_DOCK_Y_DP, prefs.dockYDp),
+                    messageDwellMs = prefs.messageDwellMs,
+                    mediaCollapseMs = prefs.mediaCollapseMs,
                     animationsEnabled = prefs.animationsEnabled
                 )
                 val pending = readPendingIntent(intent)
@@ -966,6 +975,18 @@ class IslandOverlayService : Service() {
                     DockBus.setBadge(0)
                     island.dismissQuietly()
                     IslandTapDiag.record(this@IslandOverlayService, "收到宿主滑删，已清空收纳")
+                } else if (action == IslandBridge.ACTION_GAME_SUPPRESS) {
+                    // 宿主判定横屏游戏：App 这边的大面板、花、收纳面板一起收，
+                    // App 进程自己拿不到前台包名，只能听宿主的
+                    val on = intent.getBooleanExtra(IslandBridge.EXTRA_GAME_SUPPRESS, false)
+                    GameGuard.setExternal(on)
+                    IslandTapDiag.record(this@IslandOverlayService, if (on) "横屏游戏：整套收起" else "退出横屏游戏：恢复")
+                    if (on) {
+                        runCatching { island.hide() }
+                        panel?.let { runCatching { it.hide("横屏游戏") } }
+                        runCatching { BigCapsulePanelHost.peek()?.hide() }
+                        controlPanel?.let { runCatching { it.hide() } }
+                    }
                 } else if (action == IslandBridge.ACTION_REQUEST_CONFIG) {
                     // 宿主刚起来、手里没有配置：把当前位置/尺寸补给它，花才不会按默认值画
                     IslandBridge.updateConfig(this@IslandOverlayService, IslandPrefs.load(this@IslandOverlayService))
@@ -1006,6 +1027,7 @@ class IslandOverlayService : Service() {
             addAction(IslandBridge.ACTION_HOST_FLOWER_STATE)
             addAction(IslandBridge.ACTION_REQUEST_CONFIG)
             addAction(IslandBridge.ACTION_CLEAR_INBOX)
+            addAction(IslandBridge.ACTION_GAME_SUPPRESS)
         }
         runCatching {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {

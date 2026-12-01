@@ -64,6 +64,8 @@ class IslandView(
 
     /** 窗口自己已经缩成顶部那朵花（单窗口方案），此时不再另开小花窗口 */
     private var flowerMode = false
+    private var configReceiver: android.content.BroadcastReceiver? = null
+    private var configCtx: Context? = null
 
     /** 花朵被点击（由服务决定展示哪一条） */
     var onFlowerTap: (() -> Unit)? = null
@@ -146,6 +148,13 @@ class IslandView(
             if (liveWindows > 0) liveWindows--
         }
 
+        /** 供诊断页读在屏实例的真实几何（同进程）；无实例时返回无窗 */
+        @Volatile
+        private var instanceRef: java.lang.ref.WeakReference<IslandView>? = null
+
+        fun liveGeometry(): String =
+            instanceRef?.get()?.takeIf { it.wmParams != null }?.liveGeometry() ?: "无窗"
+
         private const val HOLD_MS = CapsuleSwipe.AUTO_COLLAPSE_MS
         private const val LINGER_MS = 900L
 
@@ -206,7 +215,7 @@ class IslandView(
      */
     private fun safeY(requestedDp: Int): Int = dp(requestedDp.coerceIn(-60, 400))
     /** 竖屏按设置微调；横屏一律贴状态栏顶边、水平居中 */
-    private fun layoutY(yDp: Int): Int = safeY(IslandLayout.yDp(context, yDp))
+    private fun layoutY(yDp: Int): Int = safeY(IslandLayout.capsuleYDp(context, yDp))
     private fun layoutX(xDp: Int): Int = dp(IslandLayout.xDp(context, xDp))
 
     private fun log(message: String) {
@@ -239,6 +248,11 @@ class IslandView(
         // 位置页预览不能把正在显示的真实消息顶掉
         if (preview && isExpanded && !isPreview) return true
 
+        // 听书/音乐类 App 的通知会按进度每秒刷新一次，走的都是 show()。
+        // 以前这里无条件重排计时，一条通知就把回缩往后推一轮 —— 于是永远收不掉。
+        // 只有「这次是新出现的面板」或「上一轮计时已经没了」才允许重排。
+        val refreshingSamePanel = islandView != null && isExpanded && lastPkg == pkg
+
         hideRunnable?.let { handler.removeCallbacks(it) }
         fadeAnimator?.cancel()
         fadeAnimator = null
@@ -252,6 +266,7 @@ class IslandView(
         DockBus.remove()
 
         if (islandView == null && !createIslandView()) return false
+        ensureConfigReceiver()
         val view = islandView ?: return false
         view.visibility = View.VISIBLE
         val params = wmParams ?: return false
@@ -315,7 +330,7 @@ class IslandView(
             "pkg=$pkg title=${title.take(16)} preview=$preview y=${params.y}"
         )
         if (!preview) {
-            scheduleHide()
+            if (!refreshingSamePanel || !CapsuleCountdown.isPending()) scheduleHide()
         } else {
             // 预览也不能赖着不走：10 秒自己收，免得一直压着花
             handler.removeCallbacks(previewHideRunnable)
@@ -342,10 +357,29 @@ class IslandView(
 
     /** 面板开着时把消息胶囊摆到指定屏幕 Y（面板底边之下），不按默认位置走 */
     fun placeAtY(yPx: Int) {
+        // 花朵态有自己的固定落位（FlowerSlot）：面板让位不能把花拽到面板底边之下，
+        // 否则面板一关花就停在半空，看起来就是「花的位置一直在变」。
+        if (flowerMode || docked) {
+            IslandTapDiag.record(context, "让位落位被花态挡回 y=$yPx 花不动")
+            repositionForReserve()
+            return
+        }
         val params = wmParams ?: return
         val view = islandView ?: return
         params.y = yPx
         runCatching { wm.updateViewLayout(view, params) }
+    }
+
+    /** 诊断用：本窗当前真实几何（y/x 与形态），对照 FlowerSlot 算出来的理论落点 */
+    fun liveGeometry(): String {
+        val p = wmParams ?: return "无窗"
+        val mode = when { flowerMode -> "花"; docked -> "dock"; else -> "胶囊" }
+        val shape = when {
+            flowerView == null -> "无花视图"
+            flowerView?.isPill == true -> "胶囊${flowerView?.width}x${flowerView?.height}"
+            else -> "圆${flowerView?.width}x${flowerView?.height}"
+        }
+        return "y=${p.y} x=${p.x} 窗=${p.width}x${p.height} $mode $shape"
     }
 
     /** 队列变了之后让花朵重算图标环（不清空，能拿到几个画几个） */
@@ -459,6 +493,7 @@ class IslandView(
             return true
         }
         if (islandView == null && !createIslandView()) return false
+        ensureConfigReceiver()
         val params = wmParams ?: return false
         return enterFlowerMode(params)
     }
@@ -494,7 +529,39 @@ class IslandView(
         collapseAnimator?.cancel()
         swipeAnimator?.cancel()
         fadeAnimator?.cancel()
+        configReceiver?.let { r -> runCatching { configCtx?.unregisterReceiver(r) } }
+        configReceiver = null
+        configCtx = null
+        DockBus.onMusicLiveChanged = null
         cleanupView()
+    }
+
+    /**
+     * 设置改了（位置页松手会广播 ACTION_CONFIG）就地跟上：
+     * 以前 App 进程这扇窗口收不到（只有 SystemUI 宿主会 updateDock），
+     * 花就一直停在旧位置，下一朵新开的却在设置的位置 —— 看着就是「花在乱跑」。
+     */
+    private fun ensureConfigReceiver() {
+        if (systemWindow || configReceiver != null) return
+        val r = object : android.content.BroadcastReceiver() {
+            override fun onReceive(c: Context?, intent: Intent?) {
+                if (intent?.action != IslandBridge.ACTION_CONFIG) return
+                lastConfig = IslandPrefs.load(context)
+                if (flowerMode) enterFlowerMode(wmParams ?: return)
+                repositionForReserve()
+            }
+        }
+        val appCtx = context.applicationContext ?: context
+        runCatching {
+            val filter = android.content.IntentFilter(IslandBridge.ACTION_CONFIG)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                appCtx.registerReceiver(r, filter, Context.RECEIVER_EXPORTED)
+            } else {
+                appCtx.registerReceiver(r, filter)
+            }
+            configReceiver = r
+            configCtx = appCtx
+        }
     }
 
     // ---------------------------------------------------------------- 显示 / 展开
@@ -503,16 +570,20 @@ class IslandView(
         hideRunnable?.let { handler.removeCallbacks(it) }
         hideRunnable = null
         if (heldDown) return
+        // 面板此刻装的是播放器就按「音乐回缩」，否则按「消息停留」：
+        // 以前一律用消息停留，音乐胶囊收起时长跟设置里那根滑杆对不上
+        val musicPanel = DockBus.musicLive || DockBus.mediaDocked
+        val dwell = if (musicPanel) lastConfig.mediaCollapseMs else lastConfig.messageDwellMs
         // 和音乐岛共用同一个截止时间：任一边重新显示都重置整组
-        CapsuleCountdown.showMessage(this, { hide() }, lastConfig.mediaCollapseMs)
+        CapsuleCountdown.showMessage(this, { hide() }, dwell)
         // 消息胶囊在 SystemUI、音乐岛在 App：把重置广播过去，两边用同一个 deadline
         if (systemWindow) {
             IslandBridge.capsuleTimer(
                 context,
                 IslandBridge.CAPSULE_EVENT_SHOW,
-                lastConfig.mediaCollapseMs,
+                lastConfig.messageDwellMs,
                 false,
-                CapsuleCountdown.deadlineFor(lastConfig.mediaCollapseMs)
+                CapsuleCountdown.deadlineFor(lastConfig.messageDwellMs)
             )
         }
     }
@@ -575,25 +646,28 @@ class IslandView(
 
     // ---------------------------------------------------------------- 回收成圆圈
 
-    /** 实况胶囊出现/消失：小胶囊和花都要跟着整体挪，不然会被状态栏那条实况压住 */
+    /** 实况/转屏/设置变化：胶囊整体挪；花只跟转屏和设置（不吃实况让位） */
     private val reserveHook: () -> Unit = { repositionForReserve() }
     private val configHook: () -> Unit = { repositionForReserve() }
 
-    private fun repositionForReserve() {
+    /** 面板收起 / 配置变化后把在屏窗口拉回自己的落位（花走 FlowerSlot，胶囊走基准 y） */
+    fun repositionForReserve() {
         val p = wmParams ?: return
         val view = islandView ?: return
         if (docked || isCollapsing) return
         val reserve = LiveReserve.px(context)
+        var targetX = p.x
         val target = if (flowerMode) {
             val snap = if (systemWindow) lastConfig else IslandPrefs.load(context)
-            val hole = if (snap.flowerInCutout) CutoutHole.of(context) else null
+            // 花的落位和 DockBus/预览走同一个 FlowerSlot：不吃实况让位
             val visual = dp(snap.dockDp.coerceIn(14, 72))
-            if (hole != null) hole.centerY - visual / 2 + dp(snap.dockYDp) + reserve
-            else layoutY(snap.dockYDp.coerceIn(-120, 300)) + reserve
+            targetX = FlowerSlot.xOffsetPx(context, snap)
+            FlowerSlot.topPx(context, snap, visual)
         } else {
             (layoutY(lastConfig.yDp) + if (DockBus.mediaExpanded) dp(MEDIA_GAP_DP) else 0) + reserve
         }
-        if (p.y == target) return
+        if (p.y == target && p.x == targetX) return
+        p.x = targetX
         stackAnimator?.cancel()
         stackAnimator = CapsuleAnimator.shiftY(
             view = view,
@@ -746,44 +820,45 @@ class IslandView(
         val snap = if (systemWindow) lastConfig else IslandPrefs.load(context)
         // 贴挖孔：按 DisplayCutout 的矩形居中、按孔宽缩放，底板给纯黑，
         // 视觉上和摄像头的黑色玻璃连成一片，就像状态栏自带的一颗小圆
-        val hole = if (snap.flowerInCutout) CutoutHole.of(context) else null
+        val hole = if (snap.flowerInCutout && !IslandLayout.isLandscape(context)) {
+            CutoutHole.of(context)
+        } else null
         // 直径永远等于滑杆数值：挖孔只负责「定心」，不再参与尺寸计算。
         // （之前在 SystemUI 里 CutoutHole 可能取不到，取不到就回落成固定 26dp，
         //   于是滑杆调到 60 看着还是原来那么大。）
         val visual = dp(snap.dockDp.coerceIn(14, 72))
         // 触摸尺寸：窗口至少 48dp，视觉圆仍按 dockDp 画，点得中但不显得更大
         val touch = maxOf(visual, dp(48))
+        // 播放中且没有未读消息：花是「左封面 · 中唱盘 · 右音频条」的胶囊，宽度 3.2×高
+        val pill = DockBus.musicLive
+        val visualW = FlowerView.widthPxFor(visual, pill)
         val extra = dp(FLOWER_EXTRA_BELOW_DP)
-        params.width = touch
+        params.width = maxOf(visualW, touch)
         params.height = touch + extra
         params.gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
-        if (hole != null) {
-            // 窗口是 TOP|CENTER_HORIZONTAL：x 相对屏幕中线，y 是窗口顶边（＝花顶边）
-            params.x = hole.centerX - context.resources.displayMetrics.widthPixels / 2 + dp(snap.dockXDp)
-            params.y = hole.centerY - visual / 2 + dp(snap.dockYDp) + LiveReserve.px(context)
-        } else {
-            // 位置要和「位置调整」页的预览完全一致：x 相对屏幕中线，y 是花朵顶边到屏幕顶
-            params.x = layoutX(snap.dockXDp.coerceIn(-300, 300))
-            params.y = layoutY(snap.dockYDp.coerceIn(-120, 300)) + LiveReserve.px(context)
-        }
+        // 位置统一走 FlowerSlot：贴孔/不贴孔、横竖屏一套口径，也不再叠「实况让位」
+        // —— 实况条数一变就把花往下推 78dp×N，那正是「花的位置一直乱跑」
+        params.x = FlowerSlot.xOffsetPx(context, snap)
+        params.y = FlowerSlot.topPx(context, snap, visual)
         // 圆角只作用于底板那一层，窗口本身透明
         setIslandPlate(visible = false)
         view.setPadding(0, 0, 0, 0)
         appIconView?.visibility = View.GONE
         textContainerView?.visibility = View.GONE
         styleFlowerPlate(inCutout = hole != null)
-        val plateSize = if (hole != null) visual + dp(2) else visual
+        val plateW = if (hole != null) visualW + dp(2) else visualW
         flowerPlate?.layoutParams =
-            FrameLayout.LayoutParams(plateSize, plateSize, Gravity.TOP or Gravity.CENTER_HORIZONTAL)
+            FrameLayout.LayoutParams(plateW, visual, Gravity.TOP or Gravity.CENTER_HORIZONTAL)
         flowerPlate?.visibility = View.VISIBLE
         flower.layoutParams =
-            FrameLayout.LayoutParams(visual, visual, Gravity.TOP or Gravity.CENTER_HORIZONTAL)
+            FrameLayout.LayoutParams(visualW, visual, Gravity.TOP or Gravity.CENTER_HORIZONTAL)
         // 透明热区铺满整窗：点击区域按可见子 View 并集计算，不铺这层只有小圆可点
         flowerHitPad?.visibility = View.VISIBLE
         flower.setBadge(badgeCount)
         // 播放器真的在放才画唱片盘：暂停、停止时这里给 false，花心就不会再挂一张唱片
         // 唱片层看「音乐是否在播」，不是「是否已经收进花」
         flower.setMediaActive(DockBus.musicLive)
+        flower.setPill(DockBus.musicLive)
         // 应用图标环绕要画回来：有哪几个应用的消息一眼能看出来；
         // 宿主进程里包名对不上时拿不到图标，就退回花瓣
         flower.setAppIcons(flowerAppIcons())
@@ -797,6 +872,9 @@ class IslandView(
         flowerMode = true
         docked = false
         isExpanded = false
+        if (!systemWindow) {
+            IslandTapDiag.record(context, "花窗落位(岛窗) y=${params.y} x=${params.x} 实况=忽略")
+        }
         // 花已经在这扇窗口里：把 DockBus 自己的小花窗口收掉，避免双花
         DockBus.islandOwnsFlower = true
         DockBus.removeOwnWindow()
@@ -993,10 +1071,12 @@ class IslandView(
         stackAnimator?.cancel()
         val view = islandView ?: return
         if (runCatching { wm.removeView(view) }.isSuccess) {
+            WindowBlur.clear(view)
             onWindowRemoved()
             if (systemWindow) runCatching { IslandSystemUiHost.ackNow(context) }
         }
         islandView = null
+        instanceRef = null
         appIconView = null
         titleView = null
         contentView = null
@@ -1123,6 +1203,11 @@ class IslandView(
         }
         val params = addedParams ?: return false
         onWindowAdded()
+        // 系统级背景模糊：只在独立悬浮窗上能开；注入状态栏的子视图没有自己的 SurfaceControl
+        if (GlassStyle.enabled(context)) {
+            val r = (GlassStyle.radiusDp(context) * context.resources.displayMetrics.density).toInt()
+            WindowBlur.apply(container, r)
+        }
         if (systemWindow) runCatching { IslandSystemUiHost.ackNow(context) }
 
         attachSwipeHandler(container, params)
@@ -1132,8 +1217,13 @@ class IslandView(
         IslandTouchRegion.attach(container)
         // 让 DockBus（音乐胶囊收花）也复用这扇窗口当花
         DockBus.islandFlowerShow = { badge -> showFlower(badge, DockBus.mediaDocked) }
+        // play/pause 会让花在圆形和胶囊之间换形态：这扇窗口归它画时，重进一次花态重算宽度
+        DockBus.onMusicLiveChanged = {
+            if (flowerMode) wmParams?.let { p -> enterFlowerMode(p) }
+        }
 
         islandView = container
+        instanceRef = java.lang.ref.WeakReference(this)
         flowerHitPad = hitPad
         flowerView = flower
         flowerPlate = plate
@@ -1295,7 +1385,10 @@ class IslandView(
                         } else if (event.actionMasked == MotionEvent.ACTION_UP) {
                             v.performClick()
                         }
+                        // 花朵态这条分支以前直接 return，压根没解暂停：点一下花，整组倒计时
+                        // 就永久停在 paused，之后和它一起弹出来的面板/音乐岛再也不会自动回缩。
                         heldDown = false
+                        capsuleTouchUp()
                         return@setOnTouchListener true
                     }
                     if (isSwiping) {

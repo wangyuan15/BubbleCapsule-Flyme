@@ -279,6 +279,10 @@ class IslandNotificationListener : NotificationListenerService() {
         connected = false
         polling = false
         pollHandler.removeCallbacks(pollRunnable)
+        // 断开时把会话回调一并解绑：以前只停轮询，控制器回调还挂着，
+        // 断开期间收到一条 onPlaybackStateChanged 就会照旧去建窗/刷新，
+        // 表现就是「胶囊盒已经没了，过一会儿又在别处冒出来一朵」。
+        unwatchAll()
         record("监听器已断开")
         super.onListenerDisconnected()
     }
@@ -286,13 +290,8 @@ class IslandNotificationListener : NotificationListenerService() {
     override fun onDestroy() {
         configReceiver?.let { runCatching { unregisterReceiver(it) } }
         configReceiver = null
-        sessionWatcher?.let { w ->
-            runCatching {
-                (getSystemService(Context.MEDIA_SESSION_SERVICE) as MediaSessionManager)
-                    .removeOnActiveSessionsChangedListener(w)
-            }
-        }
-        sessionWatcher = null
+        unregisterSessionWatcher()
+        unwatchAll()
         AmapLinkNav.onUpdate = null
         AmapLinkNav.stop()
         LiveNavCapsule.clear(this)
@@ -396,6 +395,9 @@ class IslandNotificationListener : NotificationListenerService() {
     private var mediaPkgs: Set<String> = emptySet()
     private var mediaCheckedAt = 0L
 
+    /** 包名 → 上次记过的实况描述；用来给实况诊断去重（导航类每秒都在更新） */
+    private val liveSeen = HashMap<String, String>()
+
     /**
      * 用 MediaSessionManager 的活跃会话判断这个包是不是在放歌。
      * 比只看通知模板可靠：Meizu 音乐等不写 MediaStyle 模板的播放器也能认出来；
@@ -405,6 +407,8 @@ class IslandNotificationListener : NotificationListenerService() {
     private var sessionWatcher: MediaSessionManager.OnActiveSessionsChangedListener? = null
 
     private fun registerSessionWatcher() {
+        // 重复注册会让同一份会话变化回调两遍，进而重复建窗/重复弹胶囊
+        if (sessionWatcher != null) return
         runCatching {
             val mgr = getSystemService(Context.MEDIA_SESSION_SERVICE) as MediaSessionManager
             val comp = ComponentName(this, IslandNotificationListener::class.java)
@@ -415,6 +419,15 @@ class IslandNotificationListener : NotificationListenerService() {
             mgr.addOnActiveSessionsChangedListener(watcher, comp, null)
             runCatching { mgr.getActiveSessions(comp) }.getOrNull()?.let { handleActiveSessions(it) }
         }.onFailure { Log.d(TAG, "session watcher failed: ${it.message}") }
+    }
+
+    private fun unregisterSessionWatcher() {
+        val w = sessionWatcher ?: return
+        sessionWatcher = null
+        runCatching {
+            (getSystemService(Context.MEDIA_SESSION_SERVICE) as MediaSessionManager)
+                .removeOnActiveSessionsChangedListener(w)
+        }
     }
 
     private fun restoreMediaIfPlaying(allowPaused: Boolean = false): Boolean {
@@ -520,6 +533,13 @@ class IslandNotificationListener : NotificationListenerService() {
     private val watched = HashMap<String, Pair<MediaController, MediaController.Callback>>()
 
     private fun watchControllers(controllers: List<MediaController>) {
+        // 先把已经不在活跃列表里的控制器摘掉：会话销毁后旧回调仍会来，
+        // 而它们握着的 MediaController 已经失效，刷新出来的是一份陈旧状态。
+        val alive = controllers.map { it.packageName }.toHashSet()
+        val stale = watched.keys.filter { it !in alive }
+        for (pkg in stale) {
+            watched.remove(pkg)?.let { runCatching { it.first.unregisterCallback(it.second) } }
+        }
         for (c in controllers) {
             if (c.packageName == packageName) continue
             val old = watched[c.packageName]
@@ -549,10 +569,26 @@ class IslandNotificationListener : NotificationListenerService() {
                     lastTrackKey = key
                     pollHandler.post { refreshFromSessions() }
                 }
+
+                override fun onSessionDestroyed() {
+                    // 会话已经销毁：这个回调对象留着只会继续吐旧状态。
+                    // 参考 StatusBarLyricExt 的做法，销毁即解绑，并由活跃列表重算一次。
+                    watched.remove(c.packageName)
+                    runCatching { c.unregisterCallback(this) }
+                    pollHandler.post { refreshFromSessions() }
+                }
             }
             runCatching { c.registerCallback(cb, pollHandler) }
             watched[c.packageName] = c to cb
         }
+    }
+
+    /** 解绑全部会话回调（监听器断开 / 服务销毁时调用） */
+    private fun unwatchAll() {
+        for (pair in watched.values) {
+            runCatching { pair.first.unregisterCallback(pair.second) }
+        }
+        watched.clear()
     }
 
     private fun refreshFromSessions() {
@@ -593,6 +629,8 @@ class IslandNotificationListener : NotificationListenerService() {
                 val playing = sessions.firstOrNull { it.packageName != packageName && isPlaying(it) }
                 val wasLive = DockBus.musicLive
                 DockBus.musicLive = playing != null
+                // 没在放就把封面清掉：不然暂停后圆形花里还挂着一张旧专辑图
+                if (playing == null) NowArt.clear()
                 if (wasLive != DockBus.musicLive && IslandPrefs.hostInjected(this@IslandNotificationListener)) {
                     // 播放/暂停切换：唱片层要在/不要立刻通知宿主，不能等 2 分钟心跳
                     if (DockBus.musicLive || IslandInbox.size > 0) {
@@ -652,6 +690,9 @@ class IslandNotificationListener : NotificationListenerService() {
         val pkg = sbn.packageName ?: return
         if (pkg == packageName || pkg == "android" || pkg == "com.android.systemui") return
 
+        // 胶囊磨砂：趁面板还没弹出来先抓一张背景快照（面板弹出来后再抓会把自己拍进去）
+        if (GlassStyle.enabled(this)) runCatching { GlassSnapshot.ensureFresh(this) }
+
         if (pkg in IslandPrefs.blockedPackages(this)) {
             record("$pkg 在黑名单，忽略")
             Log.d(TAG, "blocked: $pkg")
@@ -660,6 +701,15 @@ class IslandNotificationListener : NotificationListenerService() {
 
         // 电话/微信语音视频通话：不看成白名单，单独走通话胶囊（接听/挂断直接发原通知的 Action）
         val callNotification = sbn.notification
+        // Flyme 原生实况：把 extras 原文记一笔（同一包同一形态只记一次）。
+        // 让位高度算错、胶囊被实况压住时，诊断里能直接看到是哪条实况、什么胶囊类型。
+        runCatching {
+            val d = FlymeLive.describe(callNotification)
+            if (d != null && d != liveSeen[pkg]) {
+                liveSeen[pkg] = d
+                record("$pkg 实况：$d")
+            }
+        }
         // 电话类通知先记一笔原文，方便「胶囊没出来」时直接看诊断里电话到底发了什么
         if (callNotification != null && pkg in setOf(
                 "com.android.dialer", "com.android.incallui", "com.meizu.phone",

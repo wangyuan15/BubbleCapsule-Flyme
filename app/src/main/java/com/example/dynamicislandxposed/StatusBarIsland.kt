@@ -49,6 +49,14 @@ object StatusBarIsland {
     private var textView: TextView? = null
     private var flower: FlowerView? = null
     private var flowerHit: FrameLayout? = null
+
+    // 状态栏窗口只有一条 30dp 的带子，胶囊（96×30dp）必然超出这条带子，
+    // 画在状态栏视图里会被窗口边界裁掉 —— 这就是「预览能看见、真机没有」的原因。
+    // 所以花改成自己开一扇 2024 的透明窗（和触碰板同一层），画在里面，点击也在这扇窗里接。
+    private var outBox: FrameLayout? = null
+    private var outFlower: FlowerView? = null
+    private var outWm: WindowManager? = null
+    private var outParams: WindowManager.LayoutParams? = null
     private var attachedFull = false
     private var background: GradientDrawable? = null
 
@@ -89,6 +97,29 @@ object StatusBarIsland {
     fun touchDiag(): String = lastTouch
 
     private val handler = Handler(Looper.getMainLooper())
+
+    /** 游戏守护：前台是游戏时整套花/胶囊都不画 */
+    @Volatile
+    private var gameHidden = false
+    private var gameLoop: Runnable? = null
+
+    /** 由宿主在注入成功后拉起：每 900ms 判一次「横屏 + 前台是游戏」 */
+    fun startGameGuard(ctx: Context) {
+        if (gameLoop != null) return
+        val r = object : Runnable {
+            override fun run() {
+                val hide = GameGuard.evaluate(ctx)
+                if (hide != gameHidden) {
+                    gameHidden = hide
+                    if (hide) hideAll() else showFlowerIfNeeded()
+                    IslandBridge.notifyGameSuppress(ctx, hide)
+                }
+                handler.postDelayed(this, 900L)
+            }
+        }
+        gameLoop = r
+        handler.postDelayed(r, 900L)
+    }
     private var hideRunnable: Runnable? = null
     /** 当前这条胶囊是不是位置页的预览（预览不可点，也不能一直压着花） */
     private var previewShowing = false
@@ -103,7 +134,15 @@ object StatusBarIsland {
     private var lastSizePx = 0
     /** 花顶边到状态栏视图顶部的距离：三处花统一按「花顶边」算，不再按热区边算 */
     private var flowerTopPx = 0f
-    fun sizeDiag(): String = "${lastSizePx}px"
+    /** 注入层最近一次真正生效的竖向几何：诊断用，核对 ±15dp 限位有没有落到窗上 */
+    @Volatile
+    private var injectDiag = "注入偏移=无"
+    fun sizeDiag(): String {
+        val fl = outFlower ?: flower ?: return "${lastSizePx}px 无视图"
+        return "${lastSizePx}px 实宽=${fl.width} 形=${if (fl.isPill) "胶囊" else "圆"}" +
+            "｜窗=${if (outBox?.visibility == View.VISIBLE) "独立" else "无"}" +
+            "｜$injectDiag"
+    }
     /** 播放器收进花里（badge 可能是 0）：此时这朵花也要画，花心是唱片 */
     @Volatile
     private var mediaDocked = false
@@ -285,6 +324,8 @@ object StatusBarIsland {
         snapshot: IslandPrefs.Snapshot
     ): Boolean {
         val pill = capsule ?: return false
+        // 横屏游戏里一律不显示，连预览也不放
+        if (gameHidden || GameGuard.isSuppressed()) return false
         // 位置页预览不能把正在显示的真实消息顶掉：预览只是调位置用的，
         // 真消息在时保持真消息，避免一进位置页消息就消失。
         if (preview && expanded && !previewShowing) {
@@ -352,8 +393,8 @@ object StatusBarIsland {
             handler.removeCallbacks(previewHideRunnable)
             // 注入兜底也接共享计时：主消息胶囊和它在同一个 SystemUI 进程，
             // 同时把 SHOW 广播给 App，让音乐岛用同一个 deadline。
-            // 时长必须取设置里的「自动回缩延时」，不能写死 3 秒，否则会把整组拖早收。
-            val holdMs = IslandPrefs.load(ctx).mediaCollapseMs
+            // 时长取设置里的「消息停留」，不能写死 3 秒，否则会把整组拖早收。
+            val holdMs = IslandPrefs.load(ctx).messageDwellMs
             CapsuleCountdown.showMessage(this, { collapseToFlower() }, holdMs)
             IslandBridge.capsuleTimer(
                 ctx,
@@ -379,7 +420,8 @@ object StatusBarIsland {
     var disabled: Boolean = false
 
     /** 注入层那朵花现在是不是画着（诊断用：确认双花到底哪一朵是注入层） */
-    val flowerVisible: Boolean get() = flowerHit?.visibility == View.VISIBLE
+    val flowerVisible: Boolean
+        get() = outBox?.visibility == View.VISIBLE || flowerHit?.visibility == View.VISIBLE
 
     /** 诊断：花现在是什么样式、音乐在不在 */
     fun styleDiag(): String {
@@ -408,6 +450,12 @@ object StatusBarIsland {
         lp.topMargin = (flowerBottom + dp(ctx, 8) + if (expandedNow) dp(ctx, 68) else 0).toInt()
         pill.layoutParams = lp
         pill.requestLayout()
+    }
+
+    /** 封面从 App 进程补过来了：花是常驻视图，不主动重绘的话画面还停在旧的占位色块 */
+    fun refreshArt() {
+        outFlower?.invalidate()
+        flower?.invalidate()
     }
 
     fun setMediaLive(live: Boolean) {
@@ -450,9 +498,18 @@ object StatusBarIsland {
     /** badge 有值就把花朵摆出来，位置跟着「位置调整」里的花朵偏移走，允许负值挪到状态栏上面 */
     private fun showFlowerIfNeeded() {
         val box = flowerHit ?: return
+        if (gameHidden || GameGuard.isSuppressed()) {
+            box.visibility = View.GONE
+            flower?.stopSpin()
+            removeOverlayFlower()
+            removeTouchPad()
+            removeCutoutPad()
+            return
+        }
         if (disabled) {
             box.visibility = View.GONE
             flower?.stopSpin()
+            removeOverlayFlower()
             removeTouchPad()
             removeCutoutPad()
             return
@@ -462,6 +519,7 @@ object StatusBarIsland {
         if (badge <= 0 && !mediaLive) {
             box.visibility = View.GONE
             flower?.stopSpin()
+            removeOverlayFlower()
             removeTouchPad()
             removeCutoutPad()
             return
@@ -481,40 +539,47 @@ object StatusBarIsland {
         // 触摸热区至少 48dp，但花必须在热区正中：之前按 sizePx/2 算热区顶边，
         // 热区大于花时整朵花会被往下推 (48dp−直径)/2 —— 这就是「直径一变、花心也跟着跑」。
         val touchPx = maxOf(sizePx, dp(ctx, 48))
-        box.layoutParams = FrameLayout.LayoutParams(touchPx, touchPx, Gravity.TOP or Gravity.CENTER_HORIZONTAL)
-        flower?.layoutParams = FrameLayout.LayoutParams(sizePx, sizePx, Gravity.CENTER)
+        // 播放中且没有未读：胶囊形态，宽度 3.2×高（96dp @30dp）
+        val pill = mediaLive
+        val flowerW = FlowerView.widthPxFor(sizePx, pill)
+        val boxW = maxOf(flowerW, touchPx)
+        box.layoutParams = FrameLayout.LayoutParams(boxW, touchPx, Gravity.TOP or Gravity.CENTER_HORIZONTAL)
+        flower?.layoutParams = FrameLayout.LayoutParams(flowerW, sizePx, Gravity.CENTER)
         // 黑底必须画在「花」这一层，尺寸＝直径；以前画在触摸热区上（至少 48dp），
         // 于是 14dp 的花也套着 48dp 的黑圆，看上去和 72dp 差不多大。
         box.background = null
         // 透明盘：图标直接浮在状态栏上
         flower?.background = null
-        box.visibility = View.VISIBLE
+        // 状态栏视图只留作定位参照，真正画花的是下面这扇独立窗
+        box.visibility = View.GONE
+        flower?.stopSpin()
         val pm = ctx.packageManager
         // 只认 App 广播里带下来的包名：宿主进程自己的 IslandInbox 是落盘旧快照，
         // 队列清空后它还在，会把应用图标留在盘上
         val icons = IslandSystemUiHost.lastIconPkgs.take(6).mapNotNull { pkg ->
             runCatching { pm.getApplicationIcon(pkg) }.getOrNull()
         }
-        flower?.setAppIcons(icons)
         val inset = (touchPx - sizePx) / 2f
+        // 注入状态栏时花只能待在状态栏那条带子里：垂直偏移限制在 ±15dp，
+        // 再大就跑到状态栏外面去了（以前 dockYDp=39 直接把花顶到带子下面，看不见）
+        val offY = dp(ctx, snapshot.dockYDp.coerceIn(-15, 15))
+        val bandH = (parent?.parent as? View)?.height?.takeIf { it in 1 until dp(ctx, 120) }
+            ?: dp(ctx, 30)
         if (hole != null) {
             box.translationX = (hole.centerX - ctx.resources.displayMetrics.widthPixels / 2 +
                 dp(ctx, snapshot.dockXDp)).toFloat()
             // 热区中心对准孔心 → 花心恒定，与直径无关
-            box.translationY = (hole.centerY - touchPx / 2f + dp(ctx, snapshot.dockYDp)).toFloat()
+            box.translationY = (hole.centerY - touchPx / 2f + offY).toFloat()
         } else {
             box.translationX = dp(ctx, snapshot.dockXDp).toFloat()
-            // 统一口径：dockYDp 指「花顶边」。热区比花大时要把热区整体上提 inset，
-            // 否则 26dp 的花会被热区推低约 11dp（这就是自绘花和注入花对不上的原因）。
-            box.translationY = dp(ctx, snapshot.dockYDp) - inset
+            // 竖向以状态栏那条带子为中心，±15dp 是在带子里的可动范围
+            box.translationY = ((bandH - touchPx) / 2f + offY).toFloat()
         }
+        injectDiag = "注入偏移=${snapshot.dockYDp.coerceIn(-15, 15)}dp(限±15)" +
+            " 带高=${bandH}px 热区顶=${box.translationY.toInt()}px" +
+            " 花心y=${(box.translationY + touchPx / 2f).toInt()}px" +
+            " 直径=${sizePx}px 宽=${flowerW}px"
         flowerTopPx = box.translationY + inset
-        flower?.setBadge(badge)
-        // 只有「没有消息、播放器收在这里」时才是唱片；有消息就是图标环/花瓣，不能画成唱片
-        // 唱片层看「音乐是否在播」，与消息条数无关：
-        // 有消息 + 在播时是唱片上叠图标环，没消息 + 在播时是纯唱片
-        flower?.setMediaActive(mediaLive)
-        flower?.startSpin()
         // 状态栏窗口只有 84px 高：花的下半截画得出来，却收不到触摸。
         // 这里补一扇和花等大的透明触摸窗（2038），专收「状态栏窗口之外」那半截。
         val host = parent?.parent as? View
@@ -522,9 +587,10 @@ object StatusBarIsland {
         val bandBottom = (host?.height ?: 0).takeIf { it > 0 } ?: dp(ctx, 30)
         val flowerBottom = box.translationY + touchPx
         val screenW = ctx.resources.displayMetrics.widthPixels
-        val padLeft = ((screenW - touchPx) / 2f + box.translationX).toInt()
-        val needPad = bandBottom > 0 && flowerBottom > bandBottom + dp(ctx, 2)
-        syncTouchPad(ctx, touchPx, padLeft, box.translationY.toInt(), needPad)
+        val padLeft = ((screenW - boxW) / 2f + box.translationX).toInt()
+        // 独立花窗自己就是触摸目标（2024，和原来的触碰板同层），不用再补一扇透明触碰板
+        removeTouchPad()
+        syncOverlayFlower(ctx, boxW, touchPx, padLeft, box.translationY.toInt(), flowerW, sizePx, icons)
         // 挖孔那一块归屏幕装饰窗管：把同样大小的一块透明可点 View 放到它最上层，
         // 不然点在盘面上（挖孔里）会被装饰窗吃掉。
         syncCutoutPad(touchPx, padLeft, box.translationY.toInt())
@@ -556,12 +622,14 @@ object StatusBarIsland {
         badge = 0
         flower?.stopSpin()
         flowerHit?.visibility = View.GONE
+        removeOverlayFlower()
         removeTouchPad()
         removeCutoutPad()
     }
 
     fun destroy() {
         hide()
+        removeOverlayFlower()
         removeTouchPad()
         removeCutoutPad()
         parent?.let { p -> runCatching { (p.parent as? ViewGroup)?.removeView(p) } }
@@ -794,11 +862,145 @@ object StatusBarIsland {
     }
 
     /**
+     * 独立花窗：状态栏那条 30dp 的带子装不下 96×30dp 的胶囊，画在状态栏视图里会被
+     * 窗口边界裁掉（预览能看见、真机什么都没有就是这个原因）。
+     * 这里给花单开一扇 2024 的透明窗：位置用绝对坐标，画和点都在同一扇窗里，
+     * 顺带把以前那扇「只收触摸」的触碰板也替掉了。
+     */
+    private fun syncOverlayFlower(
+        ctx: Context,
+        boxW: Int,
+        boxH: Int,
+        left: Int,
+        top: Int,
+        flowerW: Int,
+        flowerH: Int,
+        icons: List<android.graphics.drawable.Drawable>
+    ) {
+        val wm = ctx.getSystemService(Context.WINDOW_SERVICE) as? WindowManager ?: return
+        if (outBox == null) {
+            val fl = FlowerView(ctx).apply {
+                layoutParams = FrameLayout.LayoutParams(flowerW, flowerH, Gravity.CENTER)
+            }
+            var downX = 0f
+            var downY = 0f
+            var downAt = 0L
+            val holder = FrameLayout(ctx).apply {
+                background = null
+                clipChildren = false
+                isClickable = true
+                addView(fl)
+                setOnTouchListener { view, event ->
+                    noteTouch("胶囊花", event)
+                    when (event.actionMasked) {
+                        MotionEvent.ACTION_DOWN -> {
+                            downX = event.rawX
+                            downY = event.rawY
+                            downAt = android.os.SystemClock.elapsedRealtime()
+                            true
+                        }
+                        MotionEvent.ACTION_UP -> {
+                            val dx = abs(event.rawX - downX)
+                            val dy = abs(event.rawY - downY)
+                            val dt = android.os.SystemClock.elapsedRealtime() - downAt
+                            if (dx < dp(ctx, 12) && dy < dp(ctx, 12) && dt < 450L) view.performClick()
+                            true
+                        }
+                        MotionEvent.ACTION_CANCEL -> true
+                        else -> true
+                    }
+                }
+                setOnClickListener {
+                    Log.d(TAG, "overlay flower tapped, badge=$badge")
+                    onFlowerTap?.invoke()
+                }
+            }
+            val p = WindowManager.LayoutParams(
+                boxW,
+                boxH,
+                2024,
+                WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                    WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
+                    WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS or
+                    WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL,
+                android.graphics.PixelFormat.TRANSLUCENT
+            ).apply {
+                gravity = Gravity.TOP or Gravity.START
+                x = left
+                y = top
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                    runCatching { fitInsetsTypes = 0; fitInsetsSides = 0 }
+                }
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                    layoutInDisplayCutoutMode =
+                        WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
+                }
+            }
+            var used = 0
+            for (type in intArrayOf(
+                2024, // NAVIGATION_BAR_PANEL：和触碰板同层，压得住状态栏
+                2026, // DISPLAY_OVERLAY
+                WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
+            )) {
+                p.type = type
+                val ok = runCatching { wm.addView(holder, p) }.onFailure {
+                    Log.d(TAG, "overlay flower type=$type rejected: ${it.message}")
+                }.isSuccess
+                if (ok) {
+                    used = type
+                    break
+                }
+                runCatching { wm.removeViewImmediate(holder) }
+            }
+            if (used == 0) {
+                Log.d(TAG, "overlay flower add failed")
+                return
+            }
+            outBox = holder
+            outFlower = fl
+            outWm = wm
+            outParams = p
+            Log.d(TAG, "overlay flower added type=$used ${boxW}x$boxH at $left,$top")
+        } else {
+            val holder = outBox ?: return
+            val p = outParams ?: return
+            if (p.width != boxW || p.height != boxH || p.x != left || p.y != top) {
+                p.width = boxW
+                p.height = boxH
+                p.x = left
+                p.y = top
+                runCatching { wm.updateViewLayout(holder, p) }
+            }
+        }
+        // 广播没把封面送到（刚重启 SystemUI / 大图被 Binder 拒）就在这里自己捞一张
+        if (mediaLive && NowArt.bitmap == null) runCatching { NowArt.pullFromSystem(ctx) }
+        val fl = outFlower ?: return
+        fl.layoutParams = FrameLayout.LayoutParams(flowerW, flowerH, Gravity.CENTER)
+        fl.setBadge(badge)
+        fl.setMediaActive(mediaLive)
+        fl.setPill(mediaLive)
+        fl.setAppIcons(icons)
+        fl.visibility = View.VISIBLE
+        fl.startSpin()
+        outBox?.visibility = View.VISIBLE
+    }
+
+    private fun removeOverlayFlower() {
+        val box = outBox ?: return
+        outFlower?.stopSpin()
+        runCatching { outWm?.removeViewImmediate(box) }
+        outBox = null
+        outFlower = null
+        outParams = null
+        outWm = null
+    }
+
+    /**
      * 状态栏窗口只有 84px 高，花的下半截在这里是「画得出来、收不到触摸」。
      * 补一扇和花等大的透明 2038 窗，只负责把那一截的点击转回 onFlowerTap。
      * 触摸区做成圆形，方形窗口四角的透明区域不会抢下面 App 的点击。
      */
-    private fun syncTouchPad(ctx: Context, sizePx: Int, left: Int, top: Int, need: Boolean) {
+    private fun syncTouchPad(ctx: Context, widthPx: Int, heightPx: Int, left: Int, top: Int, need: Boolean) {
         if (!need) {
             removeTouchPad()
             return
@@ -842,7 +1044,7 @@ object StatusBarIsland {
                 }
             }
             val p = WindowManager.LayoutParams(
-                sizePx, sizePx,
+                widthPx, heightPx,
                 2024, // TYPE_NAVIGATION_BAR_PANEL（@hide）
                 WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
                     WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
@@ -888,19 +1090,19 @@ object StatusBarIsland {
             touchPadWm = wm
             touchPadParams = p
             touchPadType = used
-            Log.d(TAG, "touch pad added type=$used size=$sizePx at $left,$top")
+            Log.d(TAG, "touch pad added type=$used size=${widthPx}x$heightPx at $left,$top")
         } else {
             val p = touchPadParams ?: return
-            if (p.width != sizePx || p.height != sizePx || p.x != left || p.y != top) {
-                p.width = sizePx
-                p.height = sizePx
+            if (p.width != widthPx || p.height != heightPx || p.x != left || p.y != top) {
+                p.width = widthPx
+                p.height = heightPx
                 p.x = left
                 p.y = top
                 runCatching { wm.updateViewLayout(v, p) }
             }
         }
         val pad = v
-        pad.post { applyCircleRegion(pad, sizePx) }
+        pad.post { applyCircleRegion(pad, heightPx) }
     }
 
     private fun applyCircleRegion(v: View, sizePx: Int) {

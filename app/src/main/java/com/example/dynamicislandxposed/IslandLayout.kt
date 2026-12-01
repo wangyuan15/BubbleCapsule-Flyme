@@ -28,6 +28,26 @@ object IslandLayout {
     /** 横屏时忽略竖屏的 Y 微调，直接贴顶边（状态栏那条） */
     fun yDp(context: Context, configured: Int): Int = if (isLandscape(context)) 0 else configured
 
+    /** 状态栏高度（dp），读不到按 28dp */
+    fun statusBarDp(context: Context): Int {
+        val px = runCatching {
+            val id = context.resources.getIdentifier("status_bar_height", "dimen", "android")
+            if (id > 0) context.resources.getDimensionPixelSize(id) else 0
+        }.getOrDefault(0)
+        return if (px > 0) (px / context.resources.displayMetrics.density).toInt() else 28
+    }
+
+    /** 唱片胶囊那条带子：30dp 胶囊 + 4dp 缝，消息胶囊必须让开这么多 */
+    private const val MUSIC_BAND_DP = 34
+
+    /**
+     * 消息胶囊的横屏落位：不再贴 y = 0。
+     * 横屏时状态栏默认不显示，唱片胶囊占着那条带子，消息大胶囊要空开一条状态栏的高度，
+     * 落在那条带子下面 —— 既不会盖住唱片盘，也不会顶到画面最上沿。
+     */
+    fun capsuleYDp(context: Context, configured: Int): Int =
+        if (isLandscape(context)) maxOf(statusBarDp(context), MUSIC_BAND_DP) else configured
+
     /** 横屏时忽略竖屏的 X 微调，回到屏幕正中间 */
     fun xDp(context: Context, configured: Int): Int = if (isLandscape(context)) 0 else configured
 }

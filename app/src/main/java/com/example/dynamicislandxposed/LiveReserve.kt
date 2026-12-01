@@ -22,8 +22,6 @@ import java.util.concurrent.CopyOnWriteArrayList
 object LiveReserve {
 
     private const val TAG = "DynamicIsland"
-    private const val KEY_CAPSULE_STATUS = "notification.live.capsuleStatus"
-    private const val KEY_LIVE_BUNDLE = "notification.live.capsule"
 
     /** 当前实况条数（0 = 没有实况，按用户设置的原位落） */
     @Volatile
@@ -67,14 +65,16 @@ object LiveReserve {
         notifyChanged()
     }
 
-    private fun isLiveCapsule(n: Notification?): Boolean {
-        val ex = n?.extras ?: return false
-        val capsule = ex.getBundle(KEY_LIVE_BUNDLE)
-        if (capsule != null) {
-            // 只有 capsuleStatus == 1 才是「真的画在状态栏上」的胶囊
-            return capsule.getInt(KEY_CAPSULE_STATUS, 0) == 1
+    fun isLiveCapsule(n: Notification?): Boolean =
+        FlymeLive.parse(n)?.drawn == true
+
+    /** 诊断：把当前占位的实况逐条列出来，方便对上「到底是谁在挤位置」 */
+    fun describe(context: Context, active: Array<StatusBarNotification>?): String {
+        val list = active.orEmpty()
+        val items = list.mapNotNull { sbn ->
+            FlymeLive.describe(sbn.notification)?.let { "${sbn.packageName}：$it" }
         }
-        // 少数应用只打 is_live 不带 capsule 子 Bundle：这种 Flyme 不画胶囊，不算
-        return false
+        if (items.isEmpty()) return "无实况通知"
+        return items.joinToString("\n")
     }
 }

@@ -28,6 +28,63 @@ object IslandPrefs {
 
     const val KEY_PACKAGES = "allowed_packages"
 
+    /** 横屏游戏守护总开关：横屏 + 前台是游戏时整套不显示 */
+    const val KEY_HIDE_GAME = "hide_game_landscape"
+
+    /** 游戏白名单（自定义）：包名，或以 `.` / `*` 结尾的前缀，用来兜住不写游戏标记的渠道包 */
+    const val KEY_GAME_WHITELIST = "game_whitelist"
+
+    /** 横屏看视频时整套不显示（全域全屏观剧，胶囊会压在画面上） */
+    const val KEY_HIDE_VIDEO = "hide_video_landscape"
+
+    /** 游戏排除表：系统识别成游戏、但用户手动划掉的包（勾选框取消勾选即写入） */
+    const val KEY_GAME_EXCLUDE = "game_exclude"
+
+    /** 内置白名单：宗师之上（灵犀）各渠道包共用 `com.lingxigames.zszs` 前缀 */
+    val BUILTIN_GAME_WHITELIST = listOf("com.lingxigames.zszs")
+
+    fun gameHideEnabled(context: Context): Boolean =
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .getBoolean(KEY_HIDE_GAME, true)
+
+    fun videoHideEnabled(context: Context): Boolean =
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .getBoolean(KEY_HIDE_VIDEO, true)
+
+    fun gameWhitelist(context: Context): List<String> =
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .getStringSet(KEY_GAME_WHITELIST, null)
+            ?.filter { it.isNotBlank() }
+            ?.sorted()
+            ?: emptyList()
+
+    fun gameExcluded(context: Context): List<String> =
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .getStringSet(KEY_GAME_EXCLUDE, null)
+            ?.filter { it.isNotBlank() }
+            ?.sorted()
+            ?: emptyList()
+
+    fun setGameExcluded(context: Context, list: Collection<String>) {
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).edit()
+            .putStringSet(KEY_GAME_EXCLUDE, list.filter { it.isNotBlank() }.toSet())
+            .apply()
+    }
+
+    /**
+     * 内置 + 自定义就是发给宿主的那一份；排除项前面加 `!` 拼在同一条广播里，
+     * 省得为它们再开一个 extra（宿主要能区分「勾上」和「划掉」）。
+     */
+    fun gameWhitelistAll(context: Context): List<String> =
+        (BUILTIN_GAME_WHITELIST + gameWhitelist(context)).distinct() +
+            gameExcluded(context).map { "!$it" }
+
+    fun setGameWhitelist(context: Context, list: Collection<String>) {
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).edit()
+            .putStringSet(KEY_GAME_WHITELIST, list.filter { it.isNotBlank() }.toSet())
+            .apply()
+    }
+
     /** 黑名单包名集合：完全不接管（不弹气泡、不进收纳） */
     const val KEY_BLOCKED = "blocked_packages"
 
@@ -86,6 +143,9 @@ object IslandPrefs {
 
     /** 播放胶囊：自动回缩延时（秒，1~10） */
     const val KEY_MEDIA_COLLAPSE_S = "media_collapse_s"
+    /** 消息胶囊：停留时长（秒，1~20），和音乐回缩分开算 */
+    const val KEY_MESSAGE_DWELL_S = "message_dwell_s"
+    const val DEFAULT_MESSAGE_DWELL_S = 5
 
     /** 播放胶囊：上滑回缩 / 左右滑关闭 */
     const val KEY_MEDIA_SWIPE = "media_swipe"
@@ -130,6 +190,8 @@ object IslandPrefs {
         val dockYDp: Int = DEFAULT_DOCK_Y_DP,
         val mediaAutoPop: Boolean = true,
         val mediaCollapseMs: Long = 3000L,
+        /** 消息（大胶囊里的消息行 / 收纳面板）停留时长，和音乐回缩分开 */
+        val messageDwellMs: Long = DEFAULT_MESSAGE_DWELL_S * 1000L,
         val mediaSwipe: Boolean = true,
         val flowerInCutout: Boolean = false,
         val animationsEnabled: Boolean = true,
@@ -189,6 +251,8 @@ object IslandPrefs {
             dockYDp = sp.getInt(KEY_DOCK_Y_DP, DEFAULT_DOCK_Y_DP).coerceIn(-120, 300),
             mediaAutoPop = sp.getBoolean(KEY_MEDIA_AUTO_POP, true),
             mediaCollapseMs = sp.getInt(KEY_MEDIA_COLLAPSE_S, 3).coerceIn(1, 10) * 1000L,
+            messageDwellMs = sp.getInt(KEY_MESSAGE_DWELL_S, DEFAULT_MESSAGE_DWELL_S)
+                .coerceIn(1, 20) * 1000L,
             mediaSwipe = sp.getBoolean(KEY_MEDIA_SWIPE, true),
             flowerInCutout = sp.getBoolean(KEY_FLOWER_CUTOUT, false),
             animationsEnabled = sp.getBoolean(KEY_ANIMATIONS_ENABLED, true),
