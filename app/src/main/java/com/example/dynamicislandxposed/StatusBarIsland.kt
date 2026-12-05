@@ -101,6 +101,12 @@ object StatusBarIsland {
     /** 游戏守护：前台是游戏时整套花/胶囊都不画 */
     @Volatile
     private var gameHidden = false
+
+    /** 上一次广播出去的「是不是视频场景」 */
+    private var lastVideoFlag = false
+
+    /** 上一次广播抑制状态的时间：隐藏期间当心跳补发，App 半路起来也能对上口径 */
+    private var lastSuppressAt = 0L
     private var gameLoop: Runnable? = null
 
     /** 由宿主在注入成功后拉起：每 900ms 判一次「横屏 + 前台是游戏」 */
@@ -109,10 +115,17 @@ object StatusBarIsland {
         val r = object : Runnable {
             override fun run() {
                 val hide = GameGuard.evaluate(ctx)
-                if (hide != gameHidden) {
+                val video = hide && GameGuard.isVideoScene()
+                val now = android.os.SystemClock.elapsedRealtime()
+                // App 进程可能在视频中途才起来（收不到那次「进入」广播），隐藏期间每 10s 补发一次；
+                // 视频 ↔ 游戏切换时 hide 不变，但 App 侧要知道改用哪种口径（30% 透明 / 不弹）
+                val beat = hide && now - lastSuppressAt > 10000L
+                if (hide != gameHidden || (hide && video != lastVideoFlag) || beat) {
                     gameHidden = hide
+                    lastVideoFlag = video
+                    lastSuppressAt = now
                     if (hide) hideAll() else showFlowerIfNeeded()
-                    IslandBridge.notifyGameSuppress(ctx, hide)
+                    IslandBridge.notifyGameSuppress(ctx, hide, video)
                 }
                 handler.postDelayed(this, 900L)
             }
@@ -217,8 +230,10 @@ object StatusBarIsland {
 
         val pill = FrameLayout(ctx).apply {
             visibility = View.GONE
+            // 底色跟磨砂设置走（浓度/明度/底色），不再写死 95% 黑：注入兜底这条窗挂不
+            // 上自己的模糊，画一整块黑板在浅色背景上最扎眼；深色档仍会自动回白字。
             background = GradientDrawable().apply {
-                setColor(Color.parseColor("#F20A0A0C"))
+                setColor(GlassStyle.solidTint(ctx))
                 cornerRadius = dp(ctx, EXPANDED_HEIGHT_DP) / 2f
                 setStroke(dp(ctx, 1), Color.parseColor("#26FFFFFF"))
             }.also { background = it }
@@ -279,6 +294,7 @@ object StatusBarIsland {
 
         pill.addView(icon)
         pill.addView(textColumn)
+        GlassStyle.applyTextContrast(pill)
         container.addView(pill)
         container.addView(flowerBox)
 
@@ -530,70 +546,40 @@ object StatusBarIsland {
                 IslandPrefs.DEFAULT_Y_DP, IslandPrefs.DEFAULT_X_DP, IslandPrefs.DEFAULT_WIDTH_PERCENT
             )
         )
-        // 贴挖孔：花按孔宽缩放、居中到孔心，底板纯黑，和摄像头玻璃连成一片
-        val hole = if (snapshot.flowerInCutout) CutoutHole.of(ctx) else null
-        // 直径严格等于配置值：挖孔只用来定心。之前「孔宽 + 偏差」在拿不到 CutoutHole 时会
-        // 回落到固定 DOCK_DP=26dp，滑杆怎么拉都不变大
-        val sizePx = dp(ctx, snapshot.dockDp.coerceIn(14, 72))
-        lastSizePx = sizePx
-        // 触摸热区至少 48dp，但花必须在热区正中：之前按 sizePx/2 算热区顶边，
-        // 热区大于花时整朵花会被往下推 (48dp−直径)/2 —— 这就是「直径一变、花心也跟着跑」。
-        val touchPx = maxOf(sizePx, dp(ctx, 48))
-        // 播放中且没有未读：胶囊形态，宽度 3.2×高（96dp @30dp）
+        // 几何统一走 FlowerSlot：热区至少 48dp、窗口＝热区、花在窗口居中，
+        // 贴孔时花心严格对孔心。App 本地窗、App 岛窗、这里、位置页预览四处同一套。
         val pill = mediaLive
-        val flowerW = FlowerView.widthPxFor(sizePx, pill)
-        val boxW = maxOf(flowerW, touchPx)
+        val sizePx = FlowerSlot.sizePx(ctx, snapshot)
+        lastSizePx = sizePx
+        val touchPx = FlowerSlot.touchPx(ctx, snapshot)
+        val flowerW = FlowerSlot.visualWidthPx(ctx, snapshot, pill)
+        val g = FlowerSlot.box(ctx, snapshot, pill)
+        val boxW = g.w
         box.layoutParams = FrameLayout.LayoutParams(boxW, touchPx, Gravity.TOP or Gravity.CENTER_HORIZONTAL)
         flower?.layoutParams = FrameLayout.LayoutParams(flowerW, sizePx, Gravity.CENTER)
-        // 黑底必须画在「花」这一层，尺寸＝直径；以前画在触摸热区上（至少 48dp），
-        // 于是 14dp 的花也套着 48dp 的黑圆，看上去和 72dp 差不多大。
-        box.background = null
         // 透明盘：图标直接浮在状态栏上
+        box.background = null
         flower?.background = null
-        // 状态栏视图只留作定位参照，真正画花的是下面这扇独立窗
+        // 状态栏视图只留作定位参照，真正画花的是下面那扇独立窗
         box.visibility = View.GONE
         flower?.stopSpin()
-        val pm = ctx.packageManager
-        // 只认 App 广播里带下来的包名：宿主进程自己的 IslandInbox 是落盘旧快照，
-        // 队列清空后它还在，会把应用图标留在盘上
-        val icons = IslandSystemUiHost.lastIconPkgs.take(6).mapNotNull { pkg ->
-            runCatching { pm.getApplicationIcon(pkg) }.getOrNull()
-        }
+        // 图标环只认 App 随广播带下来的图标本体：两个盘逐个像素同源；
+        // 老广播没带图时再退回按包名自查（FlowerIcons 里补默认图标，不会少位）
+        val icons = IslandSystemUiHost.iconDrawables(ctx)
         val inset = (touchPx - sizePx) / 2f
-        // 注入状态栏时花只能待在状态栏那条带子里：垂直偏移限制在 ±15dp，
-        // 再大就跑到状态栏外面去了（以前 dockYDp=39 直接把花顶到带子下面，看不见）
-        val offY = dp(ctx, snapshot.dockYDp.coerceIn(-15, 15))
-        val bandH = (parent?.parent as? View)?.height?.takeIf { it in 1 until dp(ctx, 120) }
-            ?: dp(ctx, 30)
-        if (hole != null) {
-            box.translationX = (hole.centerX - ctx.resources.displayMetrics.widthPixels / 2 +
-                dp(ctx, snapshot.dockXDp)).toFloat()
-            // 热区中心对准孔心 → 花心恒定，与直径无关
-            box.translationY = (hole.centerY - touchPx / 2f + offY).toFloat()
-        } else {
-            box.translationX = dp(ctx, snapshot.dockXDp).toFloat()
-            // 竖向以状态栏那条带子为中心，±15dp 是在带子里的可动范围
-            box.translationY = ((bandH - touchPx) / 2f + offY).toFloat()
-        }
-        injectDiag = "注入偏移=${snapshot.dockYDp.coerceIn(-15, 15)}dp(限±15)" +
-            " 带高=${bandH}px 热区顶=${box.translationY.toInt()}px" +
-            " 花心y=${(box.translationY + touchPx / 2f).toInt()}px" +
-            " 直径=${sizePx}px 宽=${flowerW}px"
-        flowerTopPx = box.translationY + inset
-        // 状态栏窗口只有 84px 高：花的下半截画得出来，却收不到触摸。
-        // 这里补一扇和花等大的透明触摸窗（2038），专收「状态栏窗口之外」那半截。
-        val host = parent?.parent as? View
-        // 首次显示时宿主可能还没量过高度；状态栏就是一条 30dp 的带子，用这个兜底
-        val bandBottom = (host?.height ?: 0).takeIf { it > 0 } ?: dp(ctx, 30)
-        val flowerBottom = box.translationY + touchPx
         val screenW = ctx.resources.displayMetrics.widthPixels
-        val padLeft = ((screenW - boxW) / 2f + box.translationX).toInt()
-        // 独立花窗自己就是触摸目标（2024，和原来的触碰板同层），不用再补一扇透明触碰板
+        box.translationX = g.xOffset(screenW).toFloat()
+        box.translationY = g.top.toFloat()
+        val bandH = FlowerSlot.bandPx(ctx)
+        injectDiag = "注入偏移=${snapshot.dockYDp.coerceIn(-FlowerSlot.OFFSET_Y_DP, FlowerSlot.OFFSET_Y_DP)}dp" +
+            "(限±${FlowerSlot.OFFSET_Y_DP}) 带高=${bandH}px 热区顶=${g.top}px" +
+            " 花心y=${g.top + touchPx / 2}px 直径=${sizePx}px 宽=${flowerW}px"
+        flowerTopPx = g.top + inset
         removeTouchPad()
-        syncOverlayFlower(ctx, boxW, touchPx, padLeft, box.translationY.toInt(), flowerW, sizePx, icons)
+        syncOverlayFlower(ctx, boxW, touchPx, g.left, g.top, flowerW, sizePx, icons)
         // 挖孔那一块归屏幕装饰窗管：把同样大小的一块透明可点 View 放到它最上层，
         // 不然点在盘面上（挖孔里）会被装饰窗吃掉。
-        syncCutoutPad(touchPx, padLeft, box.translationY.toInt())
+        syncCutoutPad(touchPx, g.left, g.top)
     }
 
     /** 只收胶囊，花朵（未读角标）保留 —— 通知被别的逻辑 hide 一下不会把花闪没 */
@@ -678,12 +664,14 @@ object StatusBarIsland {
                     true
                 }
                 MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
-                    CapsuleCountdown.touchUp()
+                    val d = IslandPrefs.load(v.context).mediaCollapseMs
+                    CapsuleCountdown.touchUp(d)
                     IslandBridge.capsuleTimer(
                         v.context,
                         IslandBridge.CAPSULE_EVENT_UP,
-                        IslandPrefs.load(v.context).mediaCollapseMs,
-                        false
+                        d,
+                        false,
+                        CapsuleCountdown.deadlineFor(d)
                     )
                     if (swiping) {
                         swiping = false
@@ -972,8 +960,9 @@ object StatusBarIsland {
                 runCatching { wm.updateViewLayout(holder, p) }
             }
         }
-        // 广播没把封面送到（刚重启 SystemUI / 大图被 Binder 拒）就在这里自己捞一张
-        if (mediaLive && NowArt.bitmap == null) runCatching { NowArt.pullFromSystem(ctx) }
+        // 广播没把封面送到（刚重启 SystemUI / 大图被 Binder 拒）就在这里自己捞一张；
+        // 旧图超过 2 分钟也重捞一次，避免花上挂着上一首的封面
+        if (mediaLive && NowArt.stale(120_000L)) runCatching { NowArt.pullFromSystem(ctx) }
         val fl = outFlower ?: return
         fl.layoutParams = FrameLayout.LayoutParams(flowerW, flowerH, Gravity.CENTER)
         fl.setBadge(badge)

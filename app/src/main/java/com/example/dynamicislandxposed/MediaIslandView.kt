@@ -1,5 +1,6 @@
 package com.example.dynamicislandxposed
 
+import android.app.Dialog
 import android.app.Notification
 import android.app.PendingIntent
 import android.content.Context
@@ -9,6 +10,8 @@ import android.graphics.Color
 import android.graphics.Paint
 import android.graphics.Path
 import android.graphics.PixelFormat
+import android.graphics.Rect
+import android.graphics.drawable.ColorDrawable
 import android.graphics.drawable.GradientDrawable
 import android.media.MediaMetadata
 import android.media.session.MediaController
@@ -25,7 +28,10 @@ import android.view.Gravity
 import android.view.MotionEvent
 import android.view.View
 import android.view.ViewTreeObserver
+import android.view.Window
 import android.view.WindowManager
+import java.util.concurrent.Executor
+import java.util.function.Consumer
 import android.widget.FrameLayout
 import android.widget.ImageView
 import android.widget.LinearLayout
@@ -46,32 +52,41 @@ class MediaIslandView(private val context: Context) {
 
     companion object {
         private const val TAG = "DynamicIsland"
-        private const val HEIGHT_DP = 58
+        const val HEIGHT_DP = 58
         private const val DOCK_DP = 26
         /** 音乐岛和新消息大胶囊共用同一套外壳，避免两行看起来像两个年代的控件 */
         private const val CAPSULE_BG = "#F20A0A0C"
         private const val CAPSULE_STROKE = "#26FFFFFF"
         private const val CAPSULE_TITLE_SP = 15f
         private const val CAPSULE_SUB_SP = 11.5f
-        /** 上划拖到多少 dp 完全透明 */
-        private const val VERTICAL_FADE_DP = CapsuleSwipe.VERTICAL_FADE_DP
-        /** 上划消失门槛 = 淡出距离的 40%（≈44dp），和大胶囊同一口径 */
-        private const val UP_DISMISS_RATIO = CapsuleSwipe.UP_DISMISS_RATIO
-        /** 下划阻尼：和小面板同一套 0.7，只回弹不划走 */
-        private const val PANEL_DOWN_DAMP = 0.7f
-        /** 横向跟手淡出参照距离（dp），和小面板共用同一来源 */
-        private const val H_FOLLOW_FADE_DP = CapsuleSwipe.H_FOLLOW_FADE_DP
-        /** 横向划走临界点（dp），和小面板共用同一来源 */
-        private const val H_DISMISS_DP = CapsuleSwipe.H_DISMISS_DP
-        /** 窗口上下留白：飞出/跟手位移不被窗口 surface 边界裁住 */
-        private const val SLACK_DP = 40
-        /** 窗口比胶囊每边多出来的余量：留给描边/磨砂/果冻，余量越小死区越小 */
-        private const val WIN_PAD_DP = 12
+        // 新消息大胶囊行：字号比音乐行大一档（音乐行仍沿用上面两个常量）
+        private const val MSG_TITLE_SP = 16f
+        private const val MSG_SUB_SP = 12.5f
+        // 手势门槛 / 淡出 / 阻尼统一走 CapsuleSwipe，不再在这里留别名
+        /**
+         * 窗口上下留白。dev-42 起置 0：Dialog 承载时模糊轮廓贴着窗表面走，
+         * 留白会被一起糊进去，顶出一块比胶囊大一圈的磨砂盘。表面收成胶囊轮廓后，
+         * 飞出/跟手位移可能被边缘裁一刀（已接受的观感）。
+         */
+        private const val SLACK_DP = 0
+        /** 窗口比胶囊每边多出来的余量。dev-42 起置 0：同上，模糊只糊胶囊本体；
+         *  两侧触摸命中由 IslandTouchRegion 按形状单独收，不靠窗尺寸留死区。 */
+        private const val WIN_PAD_DP = 0
+
+        /** 横屏视频场景里新消息胶囊的整窗不透明度：能看见内容，又不至于糊住画面 */
+        private const val VIDEO_ALPHA = 0.30f
+        /** 消息独立窗上滑收起后，主窗吞掉新手势的时长：窗在手指未离屏时被撤，
+         *  系统会把余下的手势重新分发成主窗的 DOWN（会连带把音乐岛一起上滑带走） */
+        private const val SPLIT_SWIPE_GUARD_MS = 600L
         private const val ART_DP = 32
         private const val BTN_DP = 26
         private const val MAX_CAPSULE_DP = 320
-        /** 音乐岛和新消息同窗时，两条之间的间距 */
-        private const val MESSAGE_GAP_DP = 6
+        /** 同一扇窗里两行之间的缝：1dp，让多行连成一条长胶囊，而不是各自分开的小胶囊 */
+        private const val MESSAGE_GAP_DP = 1
+        /** 逐行区域模糊时行与行的缝：6dp，各自成一枚胶囊；连成一条时是 1dp */
+        private const val ROW_GAP_REGION_DP = 6
+        /** 区域重算节奏：窗刚建、行在动、动画收尾都靠它追 */
+        private const val REGION_PUMP_MS = 400L
 
         /** 手势命中的附加行：0=普通（音乐/消息），1=通话，2=下载 */
         private const val EXTRA_NONE = 0
@@ -114,10 +129,563 @@ class MediaIslandView(private val context: Context) {
 
     private val wm = context.getSystemService(Context.WINDOW_SERVICE) as WindowManager
     private val handler = Handler(Looper.getMainLooper())
+    private val mainExecutor = Executor { handler.post(it) }
+
+    /** 跨窗模糊运行时开关监听；attach 时注册，detach 时反注册 */
+    private var crossBlurListener: Consumer<Boolean>? = null
+
+    /**
+     * 本扇窗的模糊半径是否真的设上去了。
+     *
+     * 只看 `show()` **之后**那次：`show()` 之前 ViewRootImpl 还没建，Flyme 上
+     * `setBackgroundBlurRadius` 必定抛 NPE，那是正常现象，不能算失败——上一版把它
+     * 当成致命失败，导致诊断里同时出现"NPE"和"nativeBlur=true"，自相矛盾。
+     */
+    private var radiusOk = false
 
     private var root: FrameLayout? = null
     private var row: LinearLayout? = null
     private var params: WindowManager.LayoutParams? = null
+    /** 这扇窗「正常」时的透明度（横屏视频 0.3，其余 1）；行划走后要照这个复位 */
+    private var windowBaseAlpha = 1f
+    private var dialog: Dialog? = null
+
+    /**
+     * 把容器挂到一扇 Dialog 窗上。
+     *
+     * dev-55 起材质回到**窗口级系统模糊**（dev-53 路线）：整扇窗只铺一层玻璃，
+     * 系统按窗背景 Drawable 的 outline（圆角）裁模糊区域，行 View 不再各画一块。
+     * Dialog 的 x / alpha / 让位控制继续沿用。
+     */
+    private fun attachWindow(content: View, p: WindowManager.LayoutParams): Boolean {
+        GlassStyle.attachFail = ""
+        // 两个半径解耦：
+        //  · 圆角固定按行高一半（真胶囊），不跟滑杆走，滑杆调到 5dp 也不会变成方角；
+        //  · 模糊强度才用滑杆值。
+        val density = context.resources.displayMetrics.density
+        val blurPx = GlassStyle.radiusDp(context) * density
+        val cornerPx = dp(HEIGHT_DP) / 2f
+        val glassOn = GlassStyle.enabled(context)
+
+        // 先问系统：跨窗模糊当前是否启用。省电模式 / 多媒体隧道 / ROM 关闭时为 false，
+        // 这种情况下半径设得再大底层也不会真糊——不能再把 nativeBlur 置成 true 去误导材质分层。
+        val crossBlur = runCatching {
+            Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && wm.isCrossWindowBlurEnabled()
+        }.getOrElse { false }
+        GlassStyle.crossBlurEnabled = crossBlur
+
+        var radiusFailed = false
+        var preFail = false
+        val d = runCatching {
+            val dlg = Dialog(context, R.style.CapsuleDialog)
+            val w = dlg.window ?: return@runCatching null
+            w.setType(p.type)
+            w.addFlags(p.flags)
+            w.clearFlags(WindowManager.LayoutParams.FLAG_DIM_BEHIND)
+            w.setDimAmount(0f)
+            w.setGravity(Gravity.TOP or Gravity.CENTER_HORIZONTAL)
+            val realBlur = glassOn && crossBlur
+            // 窗背景就是这枚胶囊：形状（圆角 outline）+ 32% 薄着色 + 高光/颗粒/描边。
+            // 模糊交给系统算，且只糊这一扇窗 → 模糊区域和胶囊形状一一对应。
+            // 真模糊不通时窗背景也走快照取样兜底，避免行透明、窗只剩一层薄黑板。
+            w.setBackgroundDrawable(
+                if (glassOn) GlassStyle.windowPill(content, cornerPx, blurBacked = realBlur, trackSnapshot = !realBlur)
+                else ColorDrawable(Color.TRANSPARENT)
+            )
+            if (realBlur && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                // show() 之前 ViewRootImpl 还没建：这里抛 NPE 是**预期**的，只在诊断里记一笔，不算失败
+                runCatching { w.setBackgroundBlurRadius(blurPx.toInt()) }
+                    .onFailure { preFail = true }
+            }
+            dlg.setContentView(content)
+            w.attributes = p
+            dlg.show()
+            // 窗在 show() 之前 session/SurfaceControl 还没就绪，模糊半径在 show 后再设一次，
+            // 修真机 setBackgroundBlurRadius 抛 NullPointerException（未出帧）。这一次才是判定依据。
+            if (realBlur && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                runCatching { w.setBackgroundBlurRadius(blurPx.toInt()) }
+                    .onFailure {
+                        GlassStyle.attachFail =
+                            "模糊半径设置失败(show后): ${it.javaClass.simpleName}: ${it.message?.take(60)}"
+                        radiusFailed = true
+                    }
+            } else {
+                radiusFailed = true
+            }
+            dlg
+        }.getOrElse { t ->
+            GlassStyle.attachFail = "${t.javaClass.simpleName}: ${t.message?.take(80) ?: "无消息"}"
+            null
+        }
+        if (d != null) {
+            dialog = d
+            radiusOk = !radiusFailed
+            // 真模糊：开关开 + 系统跨窗模糊启用 + show 后半径设成功 + 实测没判死
+            GlassStyle.nativeBlur = glassOn && crossBlur && radiusOk && BlurProbe.state != BlurProbe.BROKEN
+            if (preFail && GlassStyle.attachFail.isBlank()) {
+                GlassStyle.attachFail = "show 前设半径跳过（预期，show 后已重设）"
+            }
+            // 半径没设上 / 实测判死时窗背景也要回退到快照取样口径，别只剩一层薄黑板
+            runCatching { d.window?.setBackgroundDrawable(windowBackgroundDrawable(content, cornerPx)) }
+            registerCrossBlurListener()
+            // 结论还没落定时做一次像素实测：设了半径到底糊没糊，量梯度比。
+            // 重测口径：state=UNKNOWN（设置页点过「重测公开 API」）时即使半径没设上也要跑，
+            // 否则永远拿不到「这扇窗到底有没有资格吃系统模糊」的窗口属性。
+            if (GlassStyle.nativeBlur || BlurProbe.state == BlurProbe.UNKNOWN) {
+                BlurProbe.ensure(
+                    context, d.window, content, blurPx.toInt(),
+                    force = BlurProbe.state == BlurProbe.UNKNOWN
+                ) { works ->
+                    if (!works && dialog === d) {
+                        GlassStyle.nativeBlur = false
+                        radiusOk = false
+                        refreshMaterials()
+                    } else if (works && dialog === d) {
+                        GlassStyle.nativeBlur = true
+                        refreshMaterials()
+                    }
+                }
+            }
+            return true
+        }
+        if (GlassStyle.attachFail.isEmpty()) GlassStyle.attachFail = "window 为 null"
+        GlassStyle.nativeBlur = false
+        radiusOk = false
+        return false
+    }
+
+    /** 注册跨窗模糊运行时开关监听；注册前先清掉旧的，避免重复挂 */
+    private fun registerCrossBlurListener() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) return
+        unregisterCrossBlurListener()
+        val listener = Consumer<Boolean> { enabled -> onCrossBlurChanged(enabled) }
+        crossBlurListener = listener
+        runCatching { wm.addCrossWindowBlurEnabledListener(mainExecutor, listener) }
+    }
+
+    private fun unregisterCrossBlurListener() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) return
+        crossBlurListener?.let { runCatching { wm.removeCrossWindowBlurEnabledListener(it) } }
+        crossBlurListener = null
+    }
+
+    /**
+     * 运行时跨窗模糊被开 / 关（省电模式、视频隧道、ROM 动态关闭等）：
+     * 在屏时就地在「系统真模糊」和「行快照兜底」之间切换，别等下次重建窗。
+     */
+    private fun onCrossBlurChanged(enabled: Boolean) {
+        GlassStyle.crossBlurEnabled = enabled
+        if (dialog == null) return
+        // 只重算，不能无条件置 true：半径没设上 / 实测判死时，系统开关打开也不代表我们这扇窗真糊了。
+        // 上一版这里直接 `nativeBlur = wantReal`，把刚判出来的失败又盖回去了。
+        val wantReal = GlassStyle.enabled(context) && enabled && radiusOk &&
+            BlurProbe.state != BlurProbe.BROKEN
+        if (wantReal == GlassStyle.nativeBlur) return
+        GlassStyle.nativeBlur = wantReal
+        refreshMaterials()
+        if (wantReal) {
+            // 系统真模糊接手，不再需要自拍快照
+            GlassSnapshot.stopLive()
+        } else {
+            // 真模糊掉了：补一张不带自己的快照，在屏期间恢复 live 补拍
+            GlassSnapshot.ensureFresh(context, force = true)
+            GlassSnapshot.startLive(context)
+        }
+    }
+
+    /** 只读探测用：当前挂着的内容视图和 Dialog 窗（BlurSweep 取 ViewRootImpl / SC） */
+    fun sweepRoot(): View? = root
+    fun sweepWindow(): Window? = dialog?.window
+
+    /** 诊断：承载方式 + 窗矩形 + 可见行的实际上下沿，用来核对模糊盘有没有贴住胶囊 */
+    fun windowDiag(): String {
+        val p = params ?: return "无窗口"
+        val rows = visibleRowList()
+        if (rows.isEmpty()) return "承载=${if (dialog != null) "Dialog" else "悬浮窗"} 窗=${p.width}×${p.height} 无行"
+        val loc = IntArray(2)
+        rows.first().getLocationOnScreen(loc)
+        val top = loc[1]
+        rows.last().getLocationOnScreen(loc)
+        val bottom = loc[1] + rows.last().height
+        return "承载=${if (dialog != null) "Dialog" else "悬浮窗"} 窗=(${p.x},${p.y}) ${p.width}×${p.height}" +
+            " 行窗=${if (msgWin != null) "消息单独一扇" else "单窗"}" +
+            " 行=$top..$bottom(${rows.size}行) 区域=${RowBlurRegions.lastResult} 失败={${GlassStyle.attachFail}}"
+    }
+
+    /** 两种承载路径统一收口：Dialog 改 attributes，悬浮窗走 updateViewLayout */
+    private fun relayout(view: View?, p: WindowManager.LayoutParams, followSplit: Boolean = true) {
+        val d = dialog
+        if (d != null) {
+            runCatching { d.window?.attributes = p }
+        } else if (view != null) {
+            runCatching { wm.updateViewLayout(view, p) }
+        }
+        // 主窗一动，各拆窗跟着走：按堆叠顺序重算 y；上滑收音乐时不跟：
+        // 拆窗不该被音乐的上浮拖拽一起带走（dev-63）。
+        if (followSplit) {
+            splitSlots.forEach { slot ->
+                val row = slot.row ?: return@forEach
+                slot.win?.moveTo(splitYFor(row))
+            }
+        }
+        // 窗体平移不会重绘 View 内容，自绘玻璃的取样位置就会停在旧坐标：
+        // 让每行都重画一次，玻璃才是「透过它看当前背景」，而不是背景跟着板一起爬。
+        invalidateRowGlass()
+    }
+
+    /** 窗口级位移后强制各行重新采样一次背景（行自身的 translation 动画会自己 invalidate） */
+    private fun invalidateRowGlass() {
+        callRow?.invalidate()
+        musicBlock?.invalidate()
+        downloadRow?.invalidate()
+        messageRow?.invalidate()
+        navRow?.invalidate()
+    }
+
+    /**
+     * 消息行单独一扇窗：只有音乐行和消息行并存时才拆。
+     *
+     * dev-55 材质回到窗口级系统模糊后，必须重新拆：系统模糊只能糊整扇窗的矩形表面，
+     * 两行挤在同一扇窗里，背景会连成一块长板、行与行之间没有缝。拆成两扇窗，各自一枚胶囊。
+     */
+    /**
+     * 消息行是否要拆到自己那扇小窗里。
+     *
+     * 必须拆：系统的窗级模糊只能把「这一扇窗」整块裁成一个形状，一扇窗里放两行时
+     * 模糊区域就是一整条罩住两枚胶囊的光板（dev-61 真机截图里那个「椭圆窗口」）。
+     * 一行一窗才能保证每扇窗的模糊恰好等于一枚胶囊。
+     * 颜色不一致是另一回事：行自己还挂着一层快照玻璃（42% 黑）+ 窗玻璃（32% 黑）
+     * 叠了两层，dev-62 起进窗时强制清掉行背景。
+     */
+    /**
+     * 一行一窗的拆窗槽位。除主窗里那一行之外，其余在屏的附加行（通话 / 下载 / 消息）
+     * 各自独占一扇 CapsuleRowWindow，入场 / 跟手 / 退场 / 材质都复用大胶囊同一套口径。
+     */
+    private inner class SplitSlot(
+        val label: String,
+        val rowRef: () -> View?,
+        val isShowing: () -> Boolean,
+        val onTap: () -> Unit,
+        val onSwipeUp: (() -> Unit)?,
+        val onSwipeHorizontal: (() -> Unit)?,
+        val buttonHit: ((Float, Float) -> Boolean)?
+    ) {
+        var win: CapsuleRowWindow? = null
+        val row: View? get() = rowRef()
+    }
+
+    /**
+     * 独立窗行被划走：先让窗自己跑退场（上滑=28dp 上浮淡出，横滑=飞出屏右缘），
+     * 动画期间把行标记成 leaving，避免 reconcile 把它又当在屏行重新挂回来；
+     * 跑完才真正删数据 / 收行。以前这里是「松手即摘窗」，画面上就是一帧硬切。
+     */
+    private fun leaveSplitRow(
+        row: View?,
+        win: CapsuleRowWindow?,
+        up: Boolean,
+        then: () -> Unit
+    ) {
+        if (row != null && win != null) leavingRows.add(row)
+        val done = {
+            row?.let { leavingRows.remove(it) }
+            then()
+        }
+        when {
+            win == null -> done()
+            up -> win.fadeUpOut { done() }
+            else -> win.swipeOut { done() }
+        }
+    }
+
+    private fun splitWinOf(row: View?): CapsuleRowWindow? =
+        splitSlots.firstOrNull { it.row != null && it.row === row }?.win
+
+    private val splitSlots: List<SplitSlot> by lazy {
+        listOf(
+            // 音乐岛也可以拆窗：通话在屏时它要让出第一行（通话 > 音乐 > 下载 / 消息）
+            SplitSlot(
+                "音乐行独立窗", { musicBlock }, { musicRowVisible() },
+                {},
+                {
+                    markSplitGuard()
+                    // 已在独立窗里：整窗上浮淡出再收，和主窗那条上滑同一个手感
+                    leaveSplitRow(musicBlock, splitWinOf(musicBlock), up = true) {
+                        hideMusicOnly("上滑", manual = true)
+                    }
+                },
+                {
+                    markSplitGuard()
+                    leaveSplitRow(musicBlock, splitWinOf(musicBlock), up = false) {
+                        hideMusicOnly("横滑", manual = true)
+                    }
+                },
+                { x, y -> hitsButton(x, y) }
+            ),
+            SplitSlot(
+                "通话行独立窗", { callRow }, { callShowing },
+                { callOpenAction?.invoke() },
+                // 通话上滑不划走（误上滑=误挂断），保持主窗旧口径：上滑只回弹
+                null,
+                {
+                    markSplitGuard()
+                    leaveSplitRow(callRow, splitWinOf(callRow), up = false) {
+                        callEndAction?.invoke()
+                        hideCall("横滑挂断")
+                    }
+                },
+                { x, y -> (callRow as? CallCapsuleRow)?.hasButtonAt(x, y) == true }
+            ),
+            SplitSlot(
+                "下载行独立窗", { downloadRow }, { downloadShowing },
+                { downloadOpenAction?.invoke() },
+                {
+                    markSplitGuard()
+                    leaveSplitRow(downloadRow, splitWinOf(downloadRow), up = true) {
+                        hideDownload("上滑收起", keep = true)
+                    }
+                },
+                {
+                    markSplitGuard()
+                    leaveSplitRow(downloadRow, splitWinOf(downloadRow), up = false) {
+                        downloadCancelAction?.invoke()
+                        hideDownload("横滑取消")
+                    }
+                },
+                null
+            ),
+            SplitSlot(
+                "消息行独立窗", { messageRow }, { messageShowing },
+                { messageTap?.invoke() },
+                {
+                    markSplitGuard()
+                    leaveSplitRow(messageRow, splitWinOf(messageRow), up = true) {
+                        hideMessage("上滑")
+                    }
+                },
+                {
+                    markSplitGuard()
+                    leaveSplitRow(messageRow, splitWinOf(messageRow), up = false) {
+                        hideMessage("横滑")
+                    }
+                },
+                null
+            )
+        )
+    }
+
+    private val messageSlot: SplitSlot get() = splitSlots.first { it.rowRef() === messageRow }
+    private var msgWin: CapsuleRowWindow?
+        get() = messageSlot.win
+        set(value) { messageSlot.win = value }
+    private val splitWins: List<CapsuleRowWindow> get() = splitSlots.mapNotNull { it.win }
+
+    /**
+     * 正在退场（已飞走 / 正在淡出）的行。布尔量（callShowing / downloadShowing）要到
+     * 退场回调才置 false，那 230ms 里这行其实已经不在屏上了；如果它还被当成「主行」，
+     * 消息就会被排到第二行，第一行留下一条空槽 —— 就是「上划音乐后空开一个位置」。
+     */
+    private val leavingRows = java.util.Collections.newSetFromMap(
+        java.util.WeakHashMap<View, Boolean>()
+    )
+
+    private fun isLeaving(row: View?): Boolean {
+        row ?: return true
+        if (leavingRows.contains(row)) return true
+        if (extraOutAnimators.containsKey(row)) return true
+        // 已经画不出来的行也不能占槽
+        return row.visibility == View.GONE
+    }
+
+    /** 参与布局的行顺序（通话 → 音乐 → 下载 → 消息），排除正在退场的行 */
+    private fun layoutRows(): List<View> = panelRows().filter { !isLeaving(it) }
+
+    /**
+     * 主窗里那一行。优先级：**通话 > 音乐 > 下载 / 消息**（下载与消息并列，按定义顺序）。
+     * 只认「真的还在屏上」的行 —— 正在退场的一律跳过；其余行全部拆到自己的窗。
+     */
+    private fun mainRow(): View? {
+        fun pick(row: View?, showing: Boolean): View? =
+            row?.takeIf { showing && !isLeaving(it) }
+        return pick(callRow, callShowing)
+            ?: pick(musicBlock, musicRowVisible())
+            ?: pick(downloadRow, downloadShowing)
+            ?: pick(messageRow, messageShowing)
+    }
+
+    private fun markSplitGuard() {
+        // 先记时刻：拆窗马上会被撤掉，同一根手指的剩余事件会被系统重新分发成主窗的
+        // DOWN，把主胶囊也划走；这段时间内主窗新手势一律吞掉。
+        splitSwipeGuardAt = SystemClock.uptimeMillis()
+    }
+
+    /** 拆窗行在主窗下方的堆叠 y：主行占第 0 槽，其余行按面板顺序排在后面累计行高 + 行距。 */
+    private fun splitYFor(row: View): Int {
+        val p = params ?: return 0
+        val rows = layoutRows()
+        val main = mainRow() ?: rows.firstOrNull()
+        val rest = rows.filter { it !== main }
+        // 第 0 槽归主行。判断「主窗里有没有内容」只看有没有主行，
+        // 不能看 visibleRowList() —— reconcile 是逐个槽位处理的，处理到一半时
+        // 主行可能还在窗里没回栈，那一瞬间会把拆窗行算到第 0 槽，和主行叠在一起。
+        val index = if (main === row) 0 else {
+            rest.indexOf(row).coerceAtLeast(0) + if (main != null) 1 else 0
+        }
+        return p.y + index * dp(HEIGHT_DP + gapDp())
+    }
+
+    /** 把槽位行挂进它自己的窗（已经是独立窗就只调位置） */
+    private fun attachSlot(slot: SplitSlot) {
+        if (!slot.isShowing()) return
+        val row = slot.row ?: return
+        val p = params ?: return
+        val y = splitYFor(row)
+        val win = slot.win ?: CapsuleRowWindow(context).also { slot.win = it }
+        if (win.hasRow()) {
+            // 已有窗只是换位置（音乐让位 / 消息上移）：走补位动画，别瞬移
+            win.moveToAnimated(y)
+            win.setAlpha(p.alpha)
+            return
+        }
+        val ok = win.show(
+            row = row,
+            p = p,
+            y = y,
+            onTap = slot.onTap,
+            onSwipeUp = slot.onSwipeUp,
+            onSwipeHorizontal = slot.onSwipeHorizontal,
+            buttonHit = slot.buttonHit,
+            // API 大胶囊拆出的行窗也归同一个 CapsuleCountdown：
+            // 按住这里的消息/音乐/通话行，主窗和宿主都一起暂停。
+            onTouchDown = { capsuleTouchDown() },
+            onTouchUp = { capsuleTouchUp() }
+        )
+        if (!ok) {
+            slot.win = null
+            return
+        }
+        // 新建的独立窗也要有入场：主窗里新增一行走 rowEnter（左入 260ms），
+        // 独立窗以前 show 完就硬出现，新消息只有一半的入场感。
+        // 整块胶囊正在入场（整窗从屏左飞入）时不重播，免得两种位移叠在一起。
+        if (!DockBus.bigCapsuleEntering) win.enterIn()
+        IslandTapDiag.recordEvent(
+            context, "SPLIT", slot.label, "MediaIslandView",
+            "y=$y 宽=${p.width} 行高=${HEIGHT_DP}dp"
+        )
+    }
+
+    /** 拆掉的窗收回来时把行还回 stack，下次复用 */
+    private fun detachSlot(slot: SplitSlot, returnToStack: Boolean) {
+        val win = slot.win ?: return
+        slot.win = null
+        win.dismiss()
+        val row = slot.row ?: return
+        val parentBefore = row.parent
+        if (returnToStack && row.parent == null) {
+            row.layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                dp(HEIGHT_DP)
+            ).apply { topMargin = dp(gapDp()) }
+            val at = stack?.indexOfChild(navRow ?: row) ?: -1
+            if (at >= 0) stack?.addView(row, at) else stack?.addView(row)
+            resetRow(row)
+            // 收主窗回栈时该行还在，必须回可见；只有该行自己被收才置 GONE。
+            row.visibility = if (slot.isShowing()) View.VISIBLE else View.GONE
+            IslandTapDiag.recordEvent(
+                context, "STACK", slot.label, "MediaIslandView",
+                "回主窗 可见=${row.visibility == View.VISIBLE} 栈内=${stack?.childCount} " +
+                    "显隐=${visibleRowList().size}"
+            )
+        } else if (returnToStack) {
+            // 回栈失败 = 消息/通话行留在已销毁的窗里，视觉上整行消失 → 主窗留一个空位
+            IslandTapDiag.recordEvent(
+                context, "STACK", slot.label, "MediaIslandView",
+                "回栈失败 parent=${parentBefore?.javaClass?.simpleName}"
+            )
+        }
+        // 行回到主窗后材质要按主窗重新判一次：窗玻璃在时行必须透明，
+        // 否则行还留着独立窗那一层，收回去又变成「一层叠一层」的深色。
+        refreshRowMaterials()
+    }
+
+    /**
+     * 音乐 / 通话 / 下载 / 消息可见性变化后对齐拆窗状态：
+     * 主窗只留一行，其余在屏行各自拆进自己那扇窗；主 occupant 让位时再回栈。
+     */
+    private fun reconcileSplitSlots() {
+        var main = mainRow()
+        // 兜底：主窗必须有一行占位。若没有任何「还在屏上」的行被选成主行，
+        // 但拆窗里还有行，就把第一枚收回主窗 —— 否则主窗留一条 58dp 空壳，
+        // 那一行孤零零挂在第二行，就是用户看到的「上划后空开一个位置」。
+        if (main == null) main = layoutRows().firstOrNull()
+        val occupant = main
+        splitSlots.forEach { slot ->
+            val row = slot.row
+            // 正在退场的行：窗和行都别动，让它自己的退场动画跑完；
+            // 这里硬收会把淡出中的行又拉回可见，或者让它凭空消失。
+            if (row != null && isLeaving(row)) return@forEach
+            val should = slot.isShowing() && row != null && row !== occupant
+            if (should) attachSlot(slot) else detachSlot(slot, returnToStack = true)
+        }
+    }
+
+    /** 行布局稳定前的重算节奏：窗刚建、行在动、动画收尾都靠这个追 */
+    private val regionPump = object : Runnable {
+        override fun run() {
+            pumpRowRegions()
+            if (dialog != null) root?.postDelayed(this, REGION_PUMP_MS)
+        }
+    }
+
+    private fun startRegionPump() {
+        stopRegionPump()
+        root?.postDelayed(regionPump, REGION_PUMP_MS)
+    }
+
+    private fun stopRegionPump() {
+        root?.removeCallbacks(regionPump)
+    }
+
+    /** 区域下发失败过一次就退回整窗模糊，别让胶囊变成一块没磨砂的黑板 */
+    private var regionFailed = false
+
+    /** 把当前可见行各自糊成一枚胶囊；关掉开关就什么都不做（走整窗模糊那条路） */
+    private fun pumpRowRegions() {
+        val d = dialog ?: return
+        // App 进程反射被隐藏 API 拦死，拿不到 SurfaceControl，区域方案在这里不可用：
+        // 逐行胶囊改走「一行一窗」那条路（CapsuleRowWindow），这里永久停用。
+        if (true) return
+        if (!GlassStyle.rowRegions(context) || regionFailed) return
+        val rows = visibleRowList()
+        if (rows.isEmpty()) return
+        val result = RowBlurRegions.apply(d.window, rows)
+        if (result.startsWith("失败")) {
+            regionFailed = true
+            runCatching {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                    d.window?.setBackgroundBlurRadius(
+                        (GlassStyle.radiusDp(context) * context.resources.displayMetrics.density).toInt()
+                    )
+                }
+            }
+            IslandTapDiag.recordEvent(
+                context, "GLASS", "逐行区域失败，退回整窗", "MediaIslandView", result
+            )
+        }
+    }
+
+    private fun detachWindow(view: View) {
+        val d = dialog
+        stopRegionPump()
+        splitSlots.forEach { detachSlot(it, returnToStack = false) }
+        // 材质回到系统模糊后不再需要背景快照：不重拍、不补拍（省一次 screencap）
+        GlassSnapshot.stopLive()
+        unregisterCrossBlurListener()
+        regionFailed = false
+        dialog = null
+        GlassStyle.nativeBlur = false
+        if (d != null) runCatching { d.dismiss() }
+        else runCatching { wm.removeViewImmediate(view) }
+    }
 
     /** 实况让位的纵向动画：和 resize 动画分开，免得互相 cancel */
     private var reflowAnimator: android.animation.ValueAnimator? = null
@@ -130,13 +698,20 @@ class MediaIslandView(private val context: Context) {
 
     init {
         LiveReserve.observe(liveReserveHook)
+        // 小面板落位要实时底边：窗口只在改高时刷新 bigPanelBottomPx，
+        // 被让位/下滑/拆窗那一帧是旧值，面板就会压上大胶囊。
+        // 同进程可能不止一扇 MediaIslandView（岛本体 + 大胶囊面板），取最大底边。
+        val prev = DockBus.liveBigBottomPx
+        DockBus.liveBigBottomPx = {
+            val mine = runCatching { visibleBottomPx() }.getOrDefault(0)
+            maxOf(mine, runCatching { prev() }.getOrDefault(0))
+        }
     }
     private var background: GradientDrawable? = null
     private var artView: ImageView? = null
     private var titleScroll: ScrollingText? = null
     private var subScroll: ScrollingText? = null
     private var buttonRow: LinearLayout? = null
-    private var flower: FlowerView? = null
     private var progressBar: android.widget.SeekBar? = null
 
     /** 音乐岛窗口里的第二条：新消息大胶囊。和音乐共用 root/stack，不再另开窗口 */
@@ -148,6 +723,14 @@ class MediaIslandView(private val context: Context) {
     private var messageSub: TextView? = null
     private var messageCount: TextView? = null
     private var messageShowing = false
+
+    /**
+     * 拆窗行被上滑/横滑收掉的时刻。窗在手指还没离屏时被撤掉，系统会把余下的手势
+     * 重新分发给下面的主窗（一个新的 DOWN），表现就是「上滑拆窗胶囊，主胶囊也被一起带走」。
+     * 这段时间内主窗收到的新手势一律吞掉。
+     */
+    @Volatile private var splitSwipeGuardAt = 0L
+    private var swallowGesture = false
 
     // 附加行（不计入收纳小胶囊）：下载任务、通话、导航。回缩策略见 residencyRules 表
     private var callRow: CallCapsuleRow? = null
@@ -193,6 +776,8 @@ class MediaIslandView(private val context: Context) {
     private val reflowAnimators = HashMap<View, android.animation.ValueAnimator>()
     /** 面板变矮时窗口高度自己也是一条动画：底边和行的上滑同步 */
     private var heightAnimator: android.animation.ValueAnimator? = null
+    /** 计时自愈的节流：最后检查时刻 */
+    private var lastCountdownCheckAt = 0L
     /**
      * 各行自动回缩策略统一登记在这张表里，不再在 scheduleAutoCollapse / collapse 里各写一遍：
      *
@@ -222,6 +807,12 @@ class MediaIslandView(private val context: Context) {
         residencyRules().any { it.showing && it.persistentAlone }
 
     private fun blocksAutoCollapse(): Boolean = persistentRowPresent()
+
+    /**
+     * 给整组计时兜底（CapsuleCountdown.closeVisible）用的公开闸门：
+     * 通话这类常驻行还在时，到点只能收各自的行，绝不能整块撤窗把通话一起收掉。
+     */
+    fun holdsAutoCollapse(): Boolean = blocksAutoCollapse()
 
     /** 当前挡住回缩的行名（写进诊断日志） */
     private fun blockingLabels(): String =
@@ -756,7 +1347,12 @@ class MediaIslandView(private val context: Context) {
     }
 
     /** 只在封面真的换了才重设；allowIcon=false 时宁可留空也不换成应用图标 */
-    private fun applyArt(bitmap: android.graphics.Bitmap?, pkg: String, allowIcon: Boolean) {
+    private fun applyArt(
+        bitmap: android.graphics.Bitmap?,
+        pkg: String,
+        allowIcon: Boolean,
+        source: String = "session"
+    ) {
         val key = if (bitmap != null) "b${System.identityHashCode(bitmap)}:${bitmap.width}x${bitmap.height}"
         else "i:$pkg"
         if (key == artKey) return
@@ -767,6 +1363,10 @@ class MediaIslandView(private val context: Context) {
             artKey = key
             // 花要拿同一张封面：播放器收起成花后，胶囊左侧那一格就是这张图
             NowArt.set(bitmap)
+            IslandTapDiag.recordEvent(
+                context, "ART", "大胶囊面板", "MediaIslandView",
+                "封面来源=$source 尺寸=${bitmap.width}x${bitmap.height} pkg=$pkg"
+            )
             // 封面换了：宿主进程那朵花也得跟着换一份缩略图过去
             runCatching {
                 IslandBridge.updateConfig(context, IslandPrefs.load(context))
@@ -776,6 +1376,10 @@ class MediaIslandView(private val context: Context) {
                 target.setImageDrawable(it)
                 target.visibility = View.VISIBLE
                 artKey = key
+                IslandTapDiag.recordEvent(
+                    context, "ART", "大胶囊面板", "MediaIslandView",
+                    "封面来源=icon（会话/通知/缓存都空） pkg=$pkg"
+                )
             }
         }
     }
@@ -789,13 +1393,69 @@ class MediaIslandView(private val context: Context) {
         }.getOrNull()
     }
 
-    private fun sessionArt(): android.graphics.Bitmap? = runCatching {
-        val meta = controller?.metadata ?: return@runCatching null
-        meta.getBitmap(MediaMetadata.METADATA_KEY_ALBUM_ART)
-            ?: meta.getBitmap(MediaMetadata.METADATA_KEY_ART)
-            ?: decodeArtUri(meta.getString(MediaMetadata.METADATA_KEY_ALBUM_ART_URI))
-            ?: decodeArtUri(meta.getString(MediaMetadata.METADATA_KEY_ART_URI))
+    private fun artFrom(meta: MediaMetadata?): android.graphics.Bitmap? = runCatching {
+        meta?.getBitmap(MediaMetadata.METADATA_KEY_ALBUM_ART)
+            ?: meta?.getBitmap(MediaMetadata.METADATA_KEY_ART)
+            ?: decodeArtUri(meta?.getString(MediaMetadata.METADATA_KEY_ALBUM_ART_URI))
+            ?: decodeArtUri(meta?.getString(MediaMetadata.METADATA_KEY_ART_URI))
     }.getOrNull()
+
+    private fun sessionArt(): android.graphics.Bitmap? = artFrom(controller?.metadata)
+
+    /**
+     * 音乐行「不许空着」：番茄畅听这类通知 extras 常年为空，会话 metadata 在切歌瞬间也可能空，
+     * 两路都空时行里就只剩一块黑壳（用户说的「音乐岛没有显示内容」）。
+     * 这里兜一手：标题空就写应用名，副标题空就写包名，封面空就退回应用图标。
+     */
+    private fun ensureRowHasContent(pkg: String, title: String, sub: String) {
+        if (titleScroll?.currentText().isNullOrBlank() && title.isBlank()) {
+            val label = runCatching {
+                val pm = context.packageManager
+                pm.getApplicationLabel(pm.getApplicationInfo(pkg, 0)).toString()
+            }.getOrNull().orEmpty().ifBlank { pkg }
+            titleScroll?.setContent(label)
+        }
+        if (subScroll?.currentText().isNullOrBlank() && sub.isBlank()) {
+            subScroll?.setContent(pkg)
+        }
+        if (artView?.drawable == null) {
+            runCatching { context.packageManager.getApplicationIcon(pkg) }.getOrNull()?.let {
+                artView?.setImageDrawable(it)
+            }
+        }
+        if (buttonRow?.childCount == 0) {
+            runCatching { buttonsFrom(lastNotification) }
+                .onFailure { android.util.Log.d("DynamicIsland", "fallback buttons failed: ${it.message}") }
+        }
+    }
+
+    /** 诊断：音乐行到底有没有内容 / 窗口落在哪 */
+    fun contentDiag(): String {
+        val t = titleScroll?.currentText().orEmpty()
+        val sb = subScroll?.currentText().orEmpty()
+        val p = params
+        return "音乐行=${if (musicRowVisible()) "在" else "无"}" +
+            " ｜字=${t.length}/${sb.length}" +
+            " ｜封面=${if (artView?.drawable != null) "有" else "无"}" +
+            " ｜键=${buttonRow?.childCount ?: 0}" +
+            " ｜窗=${p?.width ?: 0}x${p?.height ?: 0}@${p?.x ?: 0},${p?.y ?: 0}" +
+            " a=${p?.alpha ?: -1f}" +
+            " ｜视频=${if (GameGuard.isVideoScene()) "是" else "否"}"
+    }
+
+    /** 诊断：两扇大胶囊窗各自挂了哪一层背景，核对有没有行快照玻璃残留在某一扇上 */
+    fun materialDiag(): String {
+        fun bgName(v: View?): String {
+            val b = v?.background ?: return "null"
+            val cls = b.javaClass.simpleName
+            val tag = (b as? GlassPillDrawable)?.let { if (it.blurBacked) "live" else "snap" } ?: ""
+            return if (tag.isEmpty()) cls else "$cls/$tag"
+        }
+        val mainBg = dialog?.window?.decorView?.background?.javaClass?.simpleName ?: "无"
+        return "主窗背景=$mainBg ｜音乐行=${bgName(musicBlock)} 消息行=${bgName(messageRow)}" +
+            " ｜nativeBlur=${GlassStyle.nativeBlur} crossBlur=${GlassStyle.crossBlurEnabled} 半径=${GlassStyle.radiusDp(context)}dp" +
+            " ｜${msgWin?.diag().orEmpty()}"
+    }
 
     private fun render(notification: Notification, pkg: String) {
         val extras = notification.extras ?: return
@@ -807,7 +1467,15 @@ class MediaIslandView(private val context: Context) {
         val notifArt = extras.getParcelable(Notification.EXTRA_LARGE_ICON) as? android.graphics.Bitmap
             ?: extras.getParcelable(Notification.EXTRA_PICTURE) as? android.graphics.Bitmap
         // 通知里的 largeIcon 常常就是应用图标，会话里的才是真正的专辑封面 → 会话优先
-        applyArt(sessionArt() ?: notifArt, pkg, allowIcon = true)
+        // 三路兜底：会话封面 → 通知 largeIcon → 进程内缓存的 NowArt（宿主里那份也一样）
+        val sessArt = sessionArt()
+        val artSource = when {
+            sessArt != null -> "session"
+            notifArt != null -> "notif"
+            NowArt.bitmap != null -> "nowart"
+            else -> "icon"
+        }
+        applyArt(sessArt ?: notifArt ?: NowArt.bitmap, pkg, allowIcon = true, source = artSource)
 
         val metaTitle = runCatching {
             controller?.metadata?.getString(MediaMetadata.METADATA_KEY_TITLE).orEmpty()
@@ -816,6 +1484,7 @@ class MediaIslandView(private val context: Context) {
         else if (metaTitle.isNotBlank()) titleScroll?.setContent(metaTitle)
         val subText = lyric.ifBlank { artist }
         if (subText.isNotBlank()) subScroll?.setContent(subText)
+        ensureRowHasContent(pkg, title.ifBlank { metaTitle }, subText)
 
         // 控制器的 token 没变就不要重绑：一重绑状态会短暂回到 NONE，按钮图标就会跟着来回跳
         if (controller?.packageName != pkg || controller == null) {
@@ -837,7 +1506,14 @@ class MediaIslandView(private val context: Context) {
      * 消息行自动升到第一行，面板高度从 122 回到 58，小面板跟着上移。
      */
     private fun hideMusicOnly(reason: String = "音乐结束", manual: Boolean = false) {
+        // 幂等：拆窗上滑是「先播完淡出再回调收行」，期间可能被别处再叫一次
+        if (!musicRowVisible()) return
+        // 本轮手动结束：作废点花那次的整组截止时间，别让旧 deadline 给音乐续命/提前收
+        CapsuleCountdown.clearSession()
         if (manual) musicRowHiddenByUser = true
+        // 音乐可能已经拆到自己的窗里（通话占着第一行时）：这时主窗的几何/透明度
+        // 从来没被它带动过，收它只需要摘窗，别再拿主窗 params 做一遍上浮还原。
+        val musicInSplitWindow = splitSlots.any { it.row != null && it.row === musicBlock && it.win != null }
         CapsuleCountdown.hideMusic()
         DockBus.musicLive = sessionStatePlaying()
         stopTick()
@@ -846,20 +1522,77 @@ class MediaIslandView(private val context: Context) {
         DockBus.mediaDocked = false
         resetRow(musicBlock)
         val removedTop = musicBlock?.top ?: 0
-        val before = topsBeforeHidden(musicBlock)
+        val before = topsBeforeHidden(musicBlock).toMutableMap()
+        // 拆窗行还在各自独立窗里时不计入主窗可见行：补记它原来的槽位，
+        // 收完音乐回栈后补位动画才知道要上滑多少，别在第一行位置留一条空槽。
+        val wasSplit = splitWins.isNotEmpty()
+        if (wasSplit) {
+            splitSlots.forEach { slot ->
+                slot.row?.let { before[it] = dp(HEIGHT_DP + gapDp()) }
+            }
+        }
         musicBlock?.visibility = View.GONE
         IslandTapDiag.recordEvent(context, "HIDE", "音乐行", "MediaIslandView", "原因=$reason 消息=${messageShowing}")
-        // 音乐行走了但消息也没有：整扇窗必须撤掉，不能留下 58dp 空壳
-        if (!messageShowing) {
+        // 音乐行走了但整块再没有别的行：整扇窗必须撤掉，不能留下 58dp 空壳。
+        // 判的是整块面板（含拆到独立窗的行），不能只判消息 —— 否则音乐一收就把通话/下载一起带走。
+        if (panelRows().isEmpty()) {
             hide(keepMessage = false)
             return
         }
+        // 上滑收音乐时，窗是跟着音乐行一起上浮 + 淡到 0 的（rowWindowSync 整窗跟手）。
+        // 消息要留下补位，所以必须把窗的位置和透明度拉回静止态 —— 否则消息行回到
+        // 第一行时窗还是「被带走」的样子，内容看不见，只剩一条空槽。
+        // 音乐本身在拆窗时不用管主窗：它自己的窗被摘掉，主窗一直是干净的。
+        if (!musicInSplitWindow) params?.let { p ->
+            val snap = lastSnapshot
+            p.x = layoutX(snap.xDp)
+            p.y = restY(snap.yDp)
+            // 直接用最终透明度。以前这里拆窗情形先置 0f 再淡入 140ms，
+            // 和 190ms 的窗高收缩叠在一起，观感就是「音乐一走，整块跟着没了一下」。
+            p.alpha = windowBaseAlpha
+            root?.alpha = 1f
+            root?.let { runCatching { relayout(it, p, followSplit = false) } }
+        }
         afterExtraRowChanged(shrink = true)
-        animateRowReflow(before, removedTop)
+        // 接手的那一行是从下面补上来的：统一走补位位移，别让主行硬跳一行。
+        if (!musicInSplitWindow) animateRowReflow(before, removedTop)
+        // 兜底：收缩动画若被下一次刷新打断，下一帧把窗高强制落到目标值，
+        // 别在音乐行位置留下一条空槽
+        root?.post { syncWindowHeight(animated = false) }
         callback?.let { cb -> runCatching { controller?.unregisterCallback(cb) } }
         callback = null
         controller = null
-        flower?.stopSpin()
+    }
+
+    /** 只动窗口透明度（不动行）：拆窗消息回栈后用它把整扇窗快速淡回来 */
+    private var windowAlphaAnimator: android.animation.ValueAnimator? = null
+
+    private fun fadeWindowAlpha(to: Float, durationMs: Long) {
+        val p = params ?: return
+        val v = root ?: return
+        windowAlphaAnimator?.cancel()
+        if (!CapsuleAnimator.ENABLED) {
+            p.alpha = to
+            runCatching { relayout(v, p, followSplit = false) }
+            return
+        }
+        val from = p.alpha
+        windowAlphaAnimator = android.animation.ValueAnimator.ofFloat(from, to).apply {
+            duration = durationMs
+            interpolator = android.view.animation.DecelerateInterpolator(1.5f)
+            addUpdateListener { a ->
+                p.alpha = a.animatedValue as Float
+                runCatching { relayout(v, p, followSplit = false) }
+            }
+            addListener(object : android.animation.AnimatorListenerAdapter() {
+                override fun onAnimationEnd(animation: android.animation.Animator) {
+                    windowAlphaAnimator = null
+                    p.alpha = to
+                    runCatching { relayout(v, p, followSplit = false) }
+                }
+            })
+        }
+        windowAlphaAnimator?.start()
     }
 
     fun hide(keepMessage: Boolean) {
@@ -906,6 +1639,17 @@ class MediaIslandView(private val context: Context) {
         reflowAnimators.clear()
         heightAnimator?.cancel()
         heightAnimator = null
+        // 拆出去的各扇独立窗必须先撤：整块面板收掉时它们不属于主窗，hide 里以前从不碰它，
+        // 结果窗留在屏上变成一枚不再更新的空壳胶囊（就是「收完留一个空位」）。
+        splitSlots.forEach { slot ->
+            if (slot.win != null) {
+                IslandTapDiag.recordEvent(
+                    context, "HIDE", slot.label, "MediaIslandView",
+                    "随大胶囊面板整块撤窗，不留空壳"
+                )
+                detachSlot(slot, returnToStack = false)
+            }
+        }
         navShowing = false
         navKey = null
         resetRow(navRow)
@@ -927,18 +1671,17 @@ class MediaIslandView(private val context: Context) {
         cancelAutoCollapse()
         DockBus.mediaExpanded = false
         DockBus.bigPanelHeightDp = 0
+        DockBus.bigPanelBottomPx = 0
         // 播放器一旦离开花朵（收起后展开、播放结束、通知被撤），花就不能再以「音乐停靠」为由赖着
         DockBus.mediaDocked = false
         animator?.cancel()
         callback?.let { cb -> runCatching { controller?.unregisterCallback(cb) } }
         callback = null
         controller = null
-        flower?.stopSpin()
         val view = root ?: return
-        runCatching { wm.removeViewImmediate(view) }
+        detachWindow(view)
         root = null
         row = null
-        flower = null
         params = null
         artView = null
         titleScroll = null
@@ -958,6 +1701,9 @@ class MediaIslandView(private val context: Context) {
         downloadRow = null
         navRow = null
         docked = false
+        // 窗口已经撤掉，正好补一张「不带自己」的背景：下次弹胶囊用的是干净快照，
+        // 不会把上一次的胶囊残影糊进磨砂里
+        GlassStyle.nativeBlur = false
         // 必须等 root/字段都清完再通知：否则小面板判高度会以为大胶囊还在，反而多让 58dp
         DockBus.onMediaLayoutChanged?.invoke()
     }
@@ -994,29 +1740,33 @@ class MediaIslandView(private val context: Context) {
         p.y = restY(snapshot.yDp)
         p.width = windowWidth(snapshot)
         applyStackWidth(snapshot)
-        runCatching { wm.updateViewLayout(view, p) }
+        runCatching { relayout(view, p) }
         android.util.Log.d("DynamicIsland", "media capsule moved to y=${snapshot.yDp}")
     }
 
     /** 大胶囊面板是否真的在屏幕上（收花/收进根窗口不算） */
     fun hasWindow(): Boolean = root != null && !docked
 
-    /** 当前真正在显示的行，顺序就是 stack 里的顺序：通话 → 音乐 → 下载 → 消息（导航不自绘） */
+    /** 当前主窗 stack 里真正在显示的行（拆进独立窗的行不计入主窗），顺序：通话 → 音乐 → 下载 → 消息 */
     private fun visibleRowList(): List<View> {
         val list = ArrayList<View>(4)
         callRow?.takeIf { callShowing }?.let { list.add(it) }
         musicBlock?.takeIf { it.visibility == View.VISIBLE }?.let { list.add(it) }
         downloadRow?.takeIf { downloadShowing }?.let { list.add(it) }
         messageRow?.takeIf { messageShowing }?.let { list.add(it) }
-        // 导航行不再自绘：高德导航信息走 Flyme 实况通知（LiveNavCapsule），
-        // 所以这里刻意不把 navRow 计入可见行，堆高/错峰/回缩都不会再受它影响。
-        return list
+        // 已拆进独立窗的行不占主窗高度，否则主窗会多算一条 58dp，底部留空槽。
+        val splitRows = splitSlots.mapNotNull { if (it.win != null) it.row else null }.toSet()
+        return list.filter { it !in splitRows }
     }
 
-    /** n 行 = n×58dp + (n-1)×6dp 间距 */
+    /** 行尾缝：区域模糊时各行分开（6dp），整窗连续时缩到 1dp 连成一条长胶囊 */
+    private fun gapDp(): Int =
+        if (GlassStyle.rowRegions(context)) ROW_GAP_REGION_DP else MESSAGE_GAP_DP
+
+    /** n 行 = n×58dp + (n-1)×行尾缝 */
     private fun stackHeightDp(): Int {
         val n = visibleRowList().size
-        return if (n == 0) 0 else n * HEIGHT_DP + (n - 1) * MESSAGE_GAP_DP
+        return if (n == 0) 0 else n * HEIGHT_DP + (n - 1) * gapDp()
     }
 
     /** 间距只加在「不是第一行」的行上：中间那行被收掉后，后面的行自动贴上去 */
@@ -1024,7 +1774,7 @@ class MediaIslandView(private val context: Context) {
         val rows = visibleRowList()
         rows.forEachIndexed { i, v ->
             val lp = v.layoutParams as? LinearLayout.LayoutParams ?: return@forEachIndexed
-            val want = if (i == 0) 0 else dp(MESSAGE_GAP_DP)
+            val want = if (i == 0) 0 else dp(gapDp())
             if (lp.topMargin != want) {
                 lp.topMargin = want
                 v.requestLayout()
@@ -1039,7 +1789,17 @@ class MediaIslandView(private val context: Context) {
         if (!hasWindow() || docked) return 0
         val current = DockBus.bigPanelHeightDp
         if (current > 0) return current
-        return stackHeightDp()
+        // 兜底也必须按整块算：拆到独立窗的消息行不在 stackHeightDp 里
+        return panelHeightDp()
+    }
+
+    /** 整块大胶囊（含拆窗行）在屏幕上的实际底边；宿主里小面板靠它让位 */
+    fun visibleBottomPx(): Int {
+        val p = params ?: return 0
+        if (!hasWindow() || docked) return 0
+        // 必须按整块面板算：拆到独立窗的消息行不占主窗 stack 高度，
+        // 只算 stackHeightDp 会把底边报短，小面板正好压在那条消息行上。
+        return p.y + dp(panelHeightDp())
     }
 
     private fun musicRowVisible(): Boolean = musicBlock?.visibility == View.VISIBLE
@@ -1086,6 +1846,9 @@ class MediaIslandView(private val context: Context) {
         runCatching {
             context.packageManager.getApplicationIcon(message.pkg)
         }.getOrNull()?.let { messageIcon?.setImageDrawable(it) }
+        // 先落窗、再跑入场：行要在自己的窗里左入，窗体才会跟着一起动；
+        // 反过来的话动画刚起跑行就被搬进另一扇窗，动画直接断掉。
+        reconcileSplitSlots()
         // 面板里已有内容时，这一行按「新增」口径从左侧切入
         if (hadContent && rowWasHidden) animateMessageRowIn()
         // 消息出现后，音乐侧不再自己先到点；整组统一由消息的 5s 计时触发整块收。
@@ -1178,7 +1941,6 @@ class MediaIslandView(private val context: Context) {
                 docked = false
                 collapsed = false
                 DockBus.mediaDocked = false
-                flower?.visibility = View.GONE
             }
             if (!ensureWindow(snapshot, onEntered)) return false
             // 没有音乐就不要留一条空黑条
@@ -1229,6 +1991,7 @@ class MediaIslandView(private val context: Context) {
             downloadShowing = true
             resetRow(rowView)
             rowView.visibility = View.VISIBLE
+            reconcileSplitSlots()
             animateExtraRowIn(rowView)
         }
         downloadOpenAction = onOpen
@@ -1303,7 +2066,8 @@ class MediaIslandView(private val context: Context) {
             downloadKey = null
             DockBus.downloadExpanded = false
             row?.let { resetRow(it); it.visibility = View.GONE }
-            if (visibleRowList().isEmpty()) {
+            slotFor(row)?.let { detachSlot(it, returnToStack = false) }
+            if (panelRows().isEmpty()) {
                 hide(keepMessage = false)
             } else {
                 // 补位动画跑完再收窗口高度，避免下面的行被窗口底边裁掉
@@ -1385,6 +2149,7 @@ class MediaIslandView(private val context: Context) {
             callShowing = true
             resetRow(rowView)
             rowView.visibility = View.VISIBLE
+            reconcileSplitSlots()
             animateExtraRowIn(rowView)
         }
         // 第一次进来就接通（例如从花展开时已经在通话）：计时从此刻起，别用 0 当起点算出天文数字
@@ -1458,6 +2223,9 @@ class MediaIslandView(private val context: Context) {
         )
     }
 
+    private fun slotFor(row: View?): SplitSlot? =
+        splitSlots.firstOrNull { it.row === row }
+
     fun hideCall(reason: String = "结束") {
         if (!callShowing) return
         IslandTapDiag.recordEvent(context, "HIDE", "通话行", "MediaIslandView", "原因=$reason")
@@ -1474,11 +2242,16 @@ class MediaIslandView(private val context: Context) {
             callStartedAt = 0L
             DockBus.callExpanded = false
             row?.let { resetRow(it); it.visibility = View.GONE }
-            if (visibleRowList().isEmpty()) {
+            // 拆窗状态下整扇独立窗随右出一起撤掉，别留一枚不更新的空壳
+            slotFor(row)?.let { detachSlot(it, returnToStack = false) }
+            if (panelRows().isEmpty()) {
                 hide(keepMessage = false)
             } else {
                 afterExtraRowChanged(shrink = true)
                 animateRowReflow(before, removedTop)
+                // 通话一走，常驻闸门就解除了：音乐岛若还在屏（多半是来电暂停后的暂停态），
+                // 得重新排一轮回缩。挂断后播放器自动恢复时 PLAYING 回调会再排一次，幂等。
+                if (musicRowVisible()) scheduleAutoCollapse()
             }
         }
     }
@@ -1498,7 +2271,8 @@ class MediaIslandView(private val context: Context) {
         extraOutAnimators.remove(row)?.cancel()
         var fired = false
         val anim = CapsuleAnimator.rowsOutRight(
-            listOf(row), baseDelayMs = 0L, toX = screenW().toFloat()
+            listOf(row), baseDelayMs = 0L, toX = screenW().toFloat(),
+            syncOf = { rowWindowSync(row) }
         ) {
             extraOutAnimators.remove(row)
             if (!fired) { fired = true; done() }
@@ -1545,7 +2319,10 @@ class MediaIslandView(private val context: Context) {
             return
         }
         // 起跑点 = 自身宽度再往外 16dp，和小面板 animateRowsInFromLeft 同一口径
-        musicRowAnimator = CapsuleAnimator.rowEnter(rowView, dp(CapsuleSwipe.ENTER_FROM_GAP_DP).toFloat()) {
+        musicRowAnimator = CapsuleAnimator.rowEnter(
+            rowView, dp(CapsuleSwipe.ENTER_FROM_GAP_DP).toFloat(),
+            sync = rowWindowSync(rowView)
+        ) {
             musicRowAnimator = null
         }
         musicRowAnimator?.start()
@@ -1605,6 +2382,17 @@ class MediaIslandView(private val context: Context) {
         rowExitAnimator = null
         exitAnimator?.cancel()
         exitAnimator = null
+        // 独占窗的行退场时是「整扇窗一起飞」：取消动画只停了插值，
+        // 窗还停在屏外的 x、alpha 也已经被压到 0，必须拉回静止位，
+        // 否则撤销后救回来的岛在屏外/全透明，看着就是「没救回来」。
+        params?.let { p ->
+            p.x = layoutX(lastSnapshot.xDp)
+            p.y = restY(lastSnapshot.yDp)
+            p.alpha = windowBaseAlpha
+            root?.let { runCatching { relayout(it, p) } }
+        }
+        // 各拆窗行也可能已经在自己的窗里飞出去一半
+        splitSlots.forEach { it.win?.cancelExit() }
         closing = false
         collapsed = false
         manuallyCollapsed = false
@@ -1636,7 +2424,10 @@ class MediaIslandView(private val context: Context) {
             return
         }
         // 与大胶囊音乐行同一条入场曲线、同一个起跑点
-        messageRowAnimator = CapsuleAnimator.rowEnter(rowView, dp(CapsuleSwipe.ENTER_FROM_GAP_DP).toFloat()) {
+        messageRowAnimator = CapsuleAnimator.rowEnter(
+            rowView, dp(CapsuleSwipe.ENTER_FROM_GAP_DP).toFloat(),
+            sync = rowWindowSync(rowView)
+        ) {
             messageRowAnimator = null
         }
         messageRowAnimator?.start()
@@ -1664,6 +2455,8 @@ class MediaIslandView(private val context: Context) {
      */
     fun hideMessage(reason: String = "手动") {
         if (!messageShowing) return
+        // 作废点花那次的整组截止时间：否则旧 deadline 还没到，消息一收、音乐被它提前带走
+        CapsuleCountdown.clearSession()
         if (reason == "超时") {
             // 通话/下载是常驻行：它们还在时不能整块收，只把消息行自己收掉
             if (blocksAutoCollapse()) {
@@ -1673,7 +2466,7 @@ class MediaIslandView(private val context: Context) {
                 )
             } else {
                 // 122dp / 58dp 都一次回到 0，音乐一起收进花里
-                collapse()
+                collapse(auto = true)
                 return
             }
         }
@@ -1684,20 +2477,24 @@ class MediaIslandView(private val context: Context) {
         )
         val removedTop = messageRow?.top ?: 0
         val before = topsBeforeHidden(messageRow)
+        detachSlot(messageSlot, returnToStack = true)
         messageShowing = false
         tapOnMessage = false
         messageTap = null
         resetRow(messageRow)
         messageRow?.visibility = View.GONE
         CapsuleCountdown.hideMessage(this)
-        // 没有音乐时，大胶囊面板只剩一条空壳；直接撤窗，让下方小面板回到基准位
-        if (!musicRowVisible()) {
+        // 没有音乐：只剩空壳才撤窗。通话/下载这类行还在时绝不能整块撤
+        //（以前这里只判「有没有音乐」，音乐一收就把通话一起带走）。
+        if (!musicRowVisible() && panelRows().isEmpty()) {
             hide(keepMessage = false)
             return
         }
         afterExtraRowChanged(shrink = true)
         DockBus.mediaMessageExpanded = false
         animateRowReflow(before, removedTop)
+        // 兜底：收缩动画被打断时把窗高强制落位，别留消息行那条空槽
+        root?.post { syncWindowHeight(animated = false) }
         // 手动删掉消息后音乐不能永久停在 58dp：重新给音乐排一轮回缩
         scheduleAutoCollapse()
     }
@@ -1712,13 +2509,47 @@ class MediaIslandView(private val context: Context) {
      * 走同一条 190ms 曲线，边动边收，行不会先跑到窗口外面被裁一条直边。
      * 变高（新增行）永远瞬时——那时不存在越界问题。
      */
+    /** 面板真正占屏的行（含拆到独立窗的消息行）：上报给小面板的让位高度必须按它算 */
+    private fun panelRows(): List<View> {
+        val list = ArrayList<View>(5)
+        callRow?.takeIf { callShowing }?.let { list.add(it) }
+        musicBlock?.takeIf { it.visibility == View.VISIBLE }?.let { list.add(it) }
+        downloadRow?.takeIf { downloadShowing }?.let { list.add(it) }
+        messageRow?.takeIf { messageShowing }?.let { list.add(it) }
+        return list
+    }
+
+    /** 整块面板的可见高度（dp）：消息行拆到独立窗时也要算进去，否则小面板会压上来 */
+    private fun panelHeightDp(): Int {
+        val n = panelRows().size
+        return if (n == 0) 0 else n * HEIGHT_DP + (n - 1) * gapDp()
+    }
+
     private fun syncWindowHeight(animated: Boolean = false) {
         val music = musicRowVisible()
-        // 行数不再只有 1/2：音乐 + 消息 + 下载 + 通话都可能同时存在
-        val targetDp = stackHeightDp().coerceAtLeast(if (music || messageShowing) HEIGHT_DP else 0)
+        // 先把拆窗状态对齐，再算高度，避免「先算高度、后减行」导致少报一行。
+        reconcileSplitSlots()
+        // 窗高：有行拆到独立窗时主窗只留自己那一行；让位高度按整块面板算。
+        val fullDp = stackHeightDp().coerceAtLeast(if (music || messageShowing) HEIGHT_DP else 0)
+        // 主窗里一行都没剩下时不要留 58dp 的空壳：空壳会正好落在拆窗行的上方，
+        // 就是用户看到的「空开一个位置」。
+        val targetDp = if (splitWins.isNotEmpty()) {
+            if (visibleRowList().isEmpty()) 0 else HEIGHT_DP
+        } else fullDp
+        IslandTapDiag.recordEvent(
+            context, "HEIGHT", "大胶囊面板", "MediaIslandView",
+            "目标=${targetDp}dp 主窗行=${visibleRowList().size} 拆窗=${splitWins.size}"
+        )
         val target = dp(targetDp) + 2 * slackPx()
         applyRowGaps()
-        DockBus.bigPanelHeightDp = targetDp
+        // 关键：这个值是给下面小胶囊面板让位用的，必须包含拆出去的消息行，
+        // 否则音乐 + 消息时只上报 58dp，小面板会顶上来压住消息胶囊。
+        DockBus.bigPanelHeightDp = panelHeightDp().coerceAtLeast(
+            if (music || messageShowing) HEIGHT_DP else 0
+        )
+        // 拆窗后主窗只剩一行，但整块面板还占 fullDp：底边按整块算，小面板才不会压在消息行上
+        // （fullDp 是主窗高度，不能拿它当整块底边；拆出去的消息行也要算进去）
+        DockBus.bigPanelBottomPx = (params?.y ?: 0) + dp(panelHeightDp())
         // 只有音乐行在时才算「音乐展开」；纯消息面板不要再让旧宿主消息按 68dp 让位
         DockBus.mediaExpanded = music
         val p = params ?: return
@@ -1727,7 +2558,7 @@ class MediaIslandView(private val context: Context) {
             heightAnimator?.cancel()
             heightAnimator = null
             p.height = target
-            root?.let { runCatching { wm.updateViewLayout(it, p) } }
+            root?.let { runCatching { relayout(it, p) } }
             return
         }
         // 变矮：从当前高度平滑收到目标高度，曲线/时长和 shrinkY 让位、补位位移一致
@@ -1739,13 +2570,13 @@ class MediaIslandView(private val context: Context) {
             addUpdateListener { a ->
                 val f = (a.animatedValue as Float).coerceIn(0f, 1f)
                 p.height = (from + (target - from) * f).toInt().coerceAtLeast(dp(1))
-                root?.let { runCatching { wm.updateViewLayout(it, p) } }
+                root?.let { runCatching { relayout(it, p) } }
             }
             addListener(object : android.animation.AnimatorListenerAdapter() {
                 override fun onAnimationEnd(animation: android.animation.Animator) {
                     heightAnimator = null
                     p.height = target
-                    root?.let { runCatching { wm.updateViewLayout(it, p) } }
+                    root?.let { runCatching { relayout(it, p) } }
                 }
             })
         }
@@ -1771,7 +2602,13 @@ class MediaIslandView(private val context: Context) {
         // 播放器「先撤通知再发通知」刷新时，下一次 show() 就把它当成全新会话重建胶囊 ——
         // 3s 计时刚收掉，0.2s 后又被自己的刷新弹回来，就是那个无限自弹循环。
         dismissedPkg = pkg
-        hide(keepMessage = false)
+        // 只收音乐这一行，绝不整块撤：来电时音乐被系统暂停、播放器又撤一次通知，
+        // 这里以前 hide(keepMessage=false) 会把通话胶囊和消息一起带走。
+        if (musicRowVisible()) {
+            hideMusicOnly("通知被撤")
+        } else if (panelRows().isEmpty()) {
+            hide(keepMessage = false)
+        }
         DockBus.mediaTap = null
         DockBus.setBadge(IslandInbox.size)
         if (IslandInbox.size == 0) DockBus.remove()
@@ -1796,24 +2633,82 @@ class MediaIslandView(private val context: Context) {
      * 开了「胶囊磨砂」且拿到背景快照时，用形状裁切的磨砂背景（只糊胶囊内部）；
      * 否则退回原来那块 #F20A0A0C 纯色。
      */
+    /**
+     * 行的底色：不画。
+     *
+     * 磨砂材质已经由整扇窗的背景承担（[attachWindow] / 快照兜底），行再画一块就成了
+     * 「一大块板上又贴一排小胶囊」，颜色叠两遍，行边界也会跟着尺寸变。
+     */
+    /**
+     * 行级材质。
+     *
+     * dev-55：材质交回窗口（系统模糊）承担，行这里**保持透明**——
+     * 窗已经整块糊好了，行再铺一层底色就会「窗一块、行一块」叠成两层，看着发灰。
+     * 只有窗口建不起来、拿不到系统模糊时（[GlassStyle.nativeBlur] 为 false），
+     * 才退回行级自绘兜底，别让胶囊变成全透明。
+     */
     private fun applyCapsuleBackground(view: View, radiusPx: Float) {
-        if (!GlassStyle.enabled(context)) {
-            view.background = GradientDrawable().apply {
-                setColor(Color.parseColor(CAPSULE_BG))
-                cornerRadius = radiusPx
-                setStroke(dp(1), Color.parseColor(CAPSULE_STROKE))
-            }
-            return
+        if (GlassStyle.nativeBlur) {
+            // 一窗一行：窗玻璃已经把这枚胶囊整块糊好并着好色了，行再挂一层就是
+            // 快照玻璃(42% 黑) 叠 窗玻璃(32% 黑)，两枚胶囊深浅必然对不上。
+            view.background = null
+        } else {
+            GlassStyle.applyPillBackground(view, radiusPx, blurBacked = false)
         }
-        // 快照没就绪时 GlassPillDrawable 自己画纯色兜底，就绪后自动换成磨砂；
-        // 之前在这里判断"快照就绪"才挂，冷启动那一刻会就地固化成纯黑，再也回不来。
-        view.background = GlassPillDrawable(
-            host = view,
-            fallbackColor = Color.parseColor(CAPSULE_BG),
-            tintColor = Color.parseColor("#A60A0A0C"),
-            strokeColor = Color.parseColor(CAPSULE_STROKE),
-            strokeWidth = dp(1)
+        GlassStyle.applyTextContrast(view)
+    }
+
+    /** 窗口材质确定后，把各行的背景按同一个判定重刷一遍（窗糊则行透明，反之走兜底） */
+    private fun refreshRowMaterials() {
+        val r = dp(HEIGHT_DP) / 2f
+        arrayOf(musicBlock, messageRow, callRow, downloadRow, navRow).forEach { v ->
+            if (v != null) applyCapsuleBackground(v, r)
+        }
+        // 音乐行标题/副标题是 ScrollingText 自绘，不走 TextView，得单独改色；
+        // 否则选白底时只有消息行变黑字，音乐行还是白字压白底，整条看不见。
+        titleScroll?.let {
+            it.textColorInt = GlassStyle.textColor(context)
+            it.invalidate()
+        }
+        subScroll?.let {
+            it.textColorInt = GlassStyle.subTextColor(context)
+            it.invalidate()
+        }
+        val light = GlassStyle.light(context)
+        val ink = if (light) Color.parseColor("#E6141416") else Color.WHITE
+        buttonRow?.let { row ->
+            for (i in 0 until row.childCount) {
+                val b = row.getChildAt(i)
+                if (b is MediaIconButton) {
+                    b.setInk(ink)
+                    (b.background as? GradientDrawable)?.setColor(
+                        if (light) Color.parseColor("#14000000") else Color.parseColor("#14FFFFFF")
+                    )
+                }
+            }
+        }
+    }
+
+    /** 主窗背景 Drawable：真模糊走薄着色（不叠快照），否则走快照取样兜底 */
+    private fun windowBackgroundDrawable(host: View, r: Float): android.graphics.drawable.Drawable {
+        if (!GlassStyle.enabled(context)) return ColorDrawable(Color.TRANSPARENT)
+        return GlassStyle.windowPill(
+            host, r,
+            blurBacked = GlassStyle.nativeBlur,
+            trackSnapshot = !GlassStyle.nativeBlur
         )
+    }
+
+    /** 设置里改了亮度/磨砂：在屏面板的行背景 + 主窗背景 + 消息独立窗背景按新值重刷一遍 */
+    fun refreshMaterials() {
+        refreshRowMaterials()
+        val r = dp(HEIGHT_DP) / 2f
+        root?.let { host ->
+            runCatching {
+                dialog?.window?.setBackgroundDrawable(windowBackgroundDrawable(host, r))
+            }
+        }
+        splitSlots.forEach { it.win?.refreshBackground() }
     }
 
     private fun buildMessageRow(): LinearLayout {
@@ -1826,7 +2721,7 @@ class MediaIslandView(private val context: Context) {
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
                 dp(HEIGHT_DP)
-            ).apply { topMargin = dp(MESSAGE_GAP_DP) }
+            ).apply { topMargin = dp(gapDp()) }
             visibility = View.GONE
             // 点击统一交给外层 container 做命中判断；否则子 View 会吃掉手势，
             // 消息胶囊就既不能滑动，也只能靠它自己的 OnClick 抢事件。
@@ -1850,14 +2745,14 @@ class MediaIslandView(private val context: Context) {
         }
         val msgTitle = TextView(context).apply {
             setTextColor(Color.WHITE)
-            textSize = CAPSULE_TITLE_SP
+            textSize = MSG_TITLE_SP
             setTypeface(typeface, android.graphics.Typeface.BOLD)
             maxLines = 1
             ellipsize = TextUtils.TruncateAt.END
         }
         val msgSub = TextView(context).apply {
             setTextColor(Color.parseColor("#B3FFFFFF"))
-            textSize = CAPSULE_SUB_SP
+            textSize = MSG_SUB_SP
             maxLines = 1
             ellipsize = TextUtils.TruncateAt.END
             setPadding(0, dp(2), 0, 0)
@@ -1867,7 +2762,7 @@ class MediaIslandView(private val context: Context) {
 
         val count = TextView(context).apply {
             setTextColor(Color.parseColor("#C3D0DF"))
-            textSize = 11f
+            textSize = 12f
             setPadding(dp(4), 0, dp(3), 0)
             // 大胶囊不是队列，只展示最新一条；不再显示 ×N
             visibility = View.GONE
@@ -1888,8 +2783,10 @@ class MediaIslandView(private val context: Context) {
         snapshot: IslandPrefs.Snapshot = IslandPrefs.load(context),
         onEntered: (() -> Unit)? = null
     ): Boolean {
-        // 横屏游戏里不开面板（宿主广播过来的状态，App 自己拿不到前台包名）
-        if (GameGuard.isSuppressed()) return false
+        // 横屏游戏里不开面板（宿主广播过来的状态，App 自己拿不到前台包名）；
+        // 横屏视频例外：照弹，但整窗降到 30% 透明度，别挡画面
+        val dim = sceneDim()
+        if (GameGuard.isSuppressed() && !dim) return false
         if (root != null) {
             params?.let { p ->
                 if (!docked) {
@@ -1897,7 +2794,8 @@ class MediaIslandView(private val context: Context) {
                     p.y = restY(snapshot.yDp)
                     p.width = windowWidth(lastSnapshot)
                     applyStackWidth(snapshot)
-                    runCatching { wm.updateViewLayout(root, p) }
+                    p.alpha = if (dim) VIDEO_ALPHA else 1f
+                    runCatching { relayout(root, p) }
                 }
             }
             return true
@@ -1966,11 +2864,6 @@ class MediaIslandView(private val context: Context) {
         inner.addView(art)
         inner.addView(textColumn)
         inner.addView(rowButtons)
-
-        val dockFlower = FlowerView(context).apply {
-            layoutParams = FrameLayout.LayoutParams(dp(DOCK_DP), dp(DOCK_DP), Gravity.CENTER)
-            visibility = View.GONE
-        }
 
         val seek = android.widget.SeekBar(context).apply {
             layoutParams = FrameLayout.LayoutParams(
@@ -2057,7 +2950,6 @@ class MediaIslandView(private val context: Context) {
             FrameLayout.LayoutParams.MATCH_PARENT
         ))
         musicBlock.addView(seek)
-        musicBlock.addView(dockFlower)
 
         val msgRow = buildMessageRow()
         val rootStack = LinearLayout(context).apply {
@@ -2071,17 +2963,17 @@ class MediaIslandView(private val context: Context) {
         }
         val nvRow = NavCapsuleRow(context).apply {
             layoutParams = (layoutParams as LinearLayout.LayoutParams).apply {
-                topMargin = dp(MESSAGE_GAP_DP)
+                topMargin = dp(gapDp())
             }
         }
         val dlRow = DownloadCapsuleRow(context).apply {
             layoutParams = (layoutParams as LinearLayout.LayoutParams).apply {
-                topMargin = dp(MESSAGE_GAP_DP)
+                topMargin = dp(gapDp())
             }
         }
         val cRow = CallCapsuleRow(context).apply {
             layoutParams = (layoutParams as LinearLayout.LayoutParams).apply {
-                topMargin = dp(MESSAGE_GAP_DP)
+                topMargin = dp(gapDp())
             }
         }
         // 竖排顺序：通话行（最高优先级）→ 音乐岛 → 下载行 → 消息行 → 导航行
@@ -2090,6 +2982,10 @@ class MediaIslandView(private val context: Context) {
         rootStack.addView(dlRow)
         rootStack.addView(msgRow)
         rootStack.addView(nvRow)
+        // 附加行也各挂一块自绘玻璃：它们和音乐/消息行同在一扇窗里，材质必须一致
+        applyCapsuleBackground(cRow, dp(HEIGHT_DP) / 2f)
+        applyCapsuleBackground(dlRow, dp(HEIGHT_DP) / 2f)
+        applyCapsuleBackground(nvRow, dp(HEIGHT_DP) / 2f)
         callRow = cRow
         downloadRow = dlRow
         navRow = nvRow
@@ -2111,6 +3007,8 @@ class MediaIslandView(private val context: Context) {
             PixelFormat.TRANSLUCENT
         ).apply {
             gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
+            // 横屏视频：整窗 30% 透明，弹出来也不挡画面；游戏里根本走不到这里
+            alpha = if (dim) VIDEO_ALPHA else 1f
             // 子弹入场：窗口先建在屏幕左侧外，避免第一帧在目标位闪一下
             val targetX = layoutX(snapshot.xDp)
             x = if (CapsuleAnimator.ENABLED) {
@@ -2123,11 +3021,27 @@ class MediaIslandView(private val context: Context) {
                 runCatching { fitInsetsTypes = 0; fitInsetsSides = 0 }
             }
         }
+        windowBaseAlpha = p.alpha
 
-        val ok = runCatching { wm.addView(container, p) }.isSuccess
-        if (!ok) return false
-        // 磨砂要一张"不带自己"的背景快照：面板一露头就补拍，晚了会把自己拍进去
-        if (GlassStyle.enabled(context)) runCatching { GlassSnapshot.ensureFresh(context) }
+        // 承载：Dialog 窗。材质在每一行自己身上（View 自绘磨砂），窗口保持透明
+        val attached = attachWindow(container, p)
+
+        var ok = attached
+        if (!ok) {
+            // 退回原生悬浮窗：承载容器同样透明，磨砂在每一行自己身上
+            container.background = null
+            ok = runCatching { wm.addView(container, p) }.isSuccess
+            if (!ok) return false
+        }
+        // 材质分支如实记录：系统真模糊 / 行级快照兜底，别再写死一句旧文案
+        if (GlassStyle.enabled(context)) {
+            IslandTapDiag.recordEvent(
+                context, "GLASS", "胶囊磨砂", "MediaIslandView",
+                if (GlassStyle.nativeBlur) "窗级系统真模糊，行透明；实测=${BlurProbe.label()}"
+                else "View 自绘快照兜底，每行一枚；快照=${if (GlassSnapshot.ready()) "就绪" else "待抓"}" +
+                    "；实测=${BlurProbe.label()}"
+            )
+        }
         ConfigWatch.observe(context, configHook)
         closing = false
         DockBus.mediaExpanded = true
@@ -2156,12 +3070,16 @@ class MediaIslandView(private val context: Context) {
         DockBus.mediaDocked = false
         startTick()
         root = container
+        // 材质回到系统模糊：模糊由窗口现算，跟画面同步，不需要在屏补拍快照
+        GlassSnapshot.stopLive()
+        // 行到这行才挂齐：材质各行自绘，不再需要量行高下发圆角区域；
+        // 起一次泵只为兼容旧的诊断节奏（内部已是空转）
+        startRegionPump()
         IslandTouchRegion.attach(container)
         stack = rootStack
         this.musicBlock = musicBlock
         messageRow = msgRow
         row = inner
-        flower = dockFlower
         params = p
         background = musicBlock.background as? GradientDrawable
         progressBar = seek
@@ -2170,33 +3088,15 @@ class MediaIslandView(private val context: Context) {
         subScroll = sub
         buttonRow = rowButtons
         docked = false
+        // 注意顺序：titleScroll/subScroll/buttonRow/flower 都是这之后才赋值的，
+        // 材质刷新必须放在它们之后，否则首次构建时这三项还是 null，白底不会换深字，
+        // 只有等下一次 ACTION_CONFIG 广播才会补——看起来就像「音乐行没修好」。
+        refreshRowMaterials()
         // 展开（点花 / 新消息 / 手动拉出）：把上次收起的下载行按留存内容挂回来
         restoreDownloadIfPending()
 
-        // 先渲染再弹出：磨砂快照还没到手时，先把窗口藏住，等快照就绪再播入场动画；
-        // 超过 READY_WAIT_MS 仍没就绪（root 截屏慢 / 不可用）就直接纯色兜底弹出，不堵队列。
-        val holdGlass = GlassStyle.enabled(context) &&
-            !GlassSnapshot.unavailable && !GlassSnapshot.ready()
-        if (holdGlass) container.visibility = View.INVISIBLE
-
-        var revealed = false
-        var timeout: Runnable? = null
-        var reveal: Runnable? = null
-        timeout = Runnable { reveal?.run() }
-        reveal = Runnable {
-            if (revealed) return@Runnable
-            revealed = true
-            runCatching { handler.removeCallbacks(timeout) }
-            container.visibility = View.VISIBLE
-            startEnterAnimation(container, p, inner, snapshot, onEntered)
-        }
-
-        if (holdGlass) {
-            GlassSnapshot.onReady { reveal?.let { handler.post(it) } }
-            handler.postDelayed(timeout!!, GlassStyle.READY_WAIT_MS)
-        } else {
-            reveal!!.run()
-        }
+        // 不再等快照：真模糊是系统现算的，跟画面同步；兜底路径直接纯色，也没有可等的东西
+        startEnterAnimation(container, p, inner, snapshot, onEntered)
         return true
     }
 
@@ -2223,7 +3123,7 @@ class MediaIslandView(private val context: Context) {
         if (CapsuleAnimator.ENABLED) {
             p.x = fromX
             view.alpha = 0f
-            runCatching { wm.updateViewLayout(view, p) }
+            runCatching { relayout(view, p) }
         }
         val start: () -> Unit = {
             if (root !== view || view.parent == null) {
@@ -2237,7 +3137,7 @@ class MediaIslandView(private val context: Context) {
                     p = p,
                     fromX = fromX,
                     toX = targetX,
-                    onFrame = { runCatching { wm.updateViewLayout(view, p) } },
+                    onFrame = { runCatching { relayout(view, p) } },
                     onEnd = {
                         content.scaleX = 1f
                         content.scaleY = 1f
@@ -2270,6 +3170,9 @@ class MediaIslandView(private val context: Context) {
         start()
     }
 
+    /** 是否真的有被压住、等让位放行的大胶囊入场 */
+    fun hasPendingEnter(): Boolean = pendingEnterStart != null
+
     /** 让位动画结束（或超时兜底）：放行被压住的大胶囊入场 */
     fun startDeferredEnter() {
         val s = pendingEnterStart
@@ -2291,12 +3194,26 @@ class MediaIslandView(private val context: Context) {
     }
 
     /** 没人放行也不能让大胶囊一直停在屏外 */
-    private val enterWatchdog = Runnable {
-        IslandTapDiag.recordEvent(
-            context, "ENTER", "大胶囊面板", "MediaIslandView",
-            "让位放行超时，兜底起跑"
-        )
-        startDeferredEnter()
+    private val enterWatchdog: Runnable = object : Runnable {
+        override fun run() {
+            // 小面板还按着/还在下移：不能先起跑，否则大胶囊会压在小面板上。
+            // 面板松手/回弹结束会通过 DockBus.onSmallPanelIdle 再放行。
+            if (DockBus.holdPanelYield && DockBus.smallPanelShowing) {
+                IslandTapDiag.recordEvent(
+                    context, "ENTER", "大胶囊面板", "MediaIslandView",
+                    "让位未完成，watchdog 顺延"
+                )
+                handler.postDelayed(this, 200L)
+                return
+            }
+            // 小面板已经收了：让位锁随之释放，别让大胶囊一直停在屏外
+            if (!DockBus.smallPanelShowing) DockBus.holdPanelYield = false
+            IslandTapDiag.recordEvent(
+                context, "ENTER", "大胶囊面板", "MediaIslandView",
+                "让位放行超时，兜底起跑"
+            )
+            startDeferredEnter()
+        }
     }
 
     /** 退场：向右飞出屏幕，同时 1→0.7→0.16→0 淡出 */
@@ -2317,16 +3234,63 @@ class MediaIslandView(private val context: Context) {
             p = p,
             fromX = fromX,
             toX = toX,
-            onFrame = { runCatching { wm.updateViewLayout(view, p) } },
+            onFrame = { runCatching { relayout(view, p) } },
             onEnd = onEnd
         )
+        exitAnimator?.start()
+    }
+
+    /**
+     * 整块原地淡出：窗和内容一起 alpha 走到 0，**不做横向飞出**。
+     * 只用于手动上滑 / 横滑收起；自动回缩与点主体跳应用走逐行右出（[exitRowsThenFinish]）。
+     *
+     * dev-55：只动**窗口** alpha 这一层。以前同时写 view.alpha 和 p.alpha，
+     * 两个 alpha 相乘 → 前段掉得快、后段拖尾，Flyme 上还会因为窗口每帧重设属性而抖，
+     * 观感就是「淡出一直闪」。系统模糊本身跟随窗口 alpha，一层淡就够。
+     */
+    private fun fadeOutPanel(view: View, p: WindowManager.LayoutParams, onEnd: () -> Unit) {
+        exitAnimator?.cancel()
+        if (view.parent == null) {
+            onEnd()
+            return
+        }
+        // 在屏补拍到此为止：淡出过程中再换背景快照，玻璃会一跳一跳
+        GlassSnapshot.stopLive()
+        // 独立窗行的玻璃不在主窗里：主窗淡出时必须一起淡，否则就是
+        // 「主胶囊没了、下面几枚还亮着，最后一并摘掉」——手动收起最明显的顿点。
+        splitWins.forEach { it.fadeOutWithPanel() }
+        // 不去动 view.alpha：手势里它可能已经被压到某个值，强行拉回 1 会先亮一下再淡，
+        // 那一下就是「闪」。只走窗口这一层，两层相乘的总透明度仍然连续降到 0。
+        val fromA = p.alpha.coerceIn(0f, 1f)
+        // 行级淡出已经把窗 alpha 带到 0：主窗没得淡了，但如果还有独立窗行在屏上，
+        // 不能立刻摘——让它们把这 230ms 淡完再收，否则就是「主行淡没了、余下几枚瞬删」。
+        if (fromA <= 0.01f && splitWins.isEmpty()) {
+            onEnd()
+            return
+        }
+        exitAnimator = android.animation.ValueAnimator.ofFloat(fromA, 0f).apply {
+            duration = CapsuleSwipe.COLLAPSE_MS
+            interpolator = android.view.animation.AccelerateInterpolator(1.4f)
+            addUpdateListener { a ->
+                p.alpha = (a.animatedValue as Float).coerceIn(0f, 1f)
+                runCatching { relayout(view, p) }
+            }
+            addListener(object : android.animation.AnimatorListenerAdapter() {
+                override fun onAnimationEnd(animation: android.animation.Animator) {
+                    exitAnimator = null
+                    p.alpha = 0f
+                    runCatching { relayout(view, p) }
+                    onEnd()
+                }
+            })
+        }
         exitAnimator?.start()
     }
 
     // ---------------------------------------------------------------- 收起 / 展开
 
     /** 点播放器 → 收进顶部中间的共用花朵 */
-    fun collapse() {
+    fun collapse(auto: Boolean = false) {
         cancelAutoCollapse()
         cancelMessageTimer()
         // 计时器偶尔会在窗口已经撤掉之后才到点；没有窗口时只清计时，不再制造幽灵 HIDE。
@@ -2482,12 +3446,13 @@ class MediaIslandView(private val context: Context) {
             jumpExit = false
             val only = if (messageShowing) messageRow else (musicBlock ?: visibleRowList().firstOrNull())
             exitRowsThenFinish(p2, tail, single = only)
-        } else if (visibleRowList().isNotEmpty()) {
-            // 只要还有行就走和小面板同一条「自上而下 70ms 错峰右出」。
-            // 以前只有「音乐+消息都在」才走，只剩音乐、或音乐+下载时会退回整窗淡出。
+        } else if (auto) {
+            // 自动回缩（定时到点 / 消息超时整块收）：按自上而下顺序逐行右出级联退场，
+            // 再摘窗收花；不走「先原地淡出再右飞」的两段式。
             exitRowsThenFinish(p2, tail)
         } else {
-            fadeOutCapsule(view, p2, tail)
+            // 手动上滑 / 横滑收起：原地淡出，不做横向飞出。
+            fadeOutPanel(view, p2, tail)
         }
     }
 
@@ -2515,24 +3480,39 @@ class MediaIslandView(private val context: Context) {
         onEnd: () -> Unit,
         single: View? = null
     ) {
-        if (!CapsuleAnimator.ENABLED) {
-            onEnd()
-            return
-        }
         val toX = context.resources.displayMetrics.widthPixels.toFloat()
         rowExitAnimator?.cancel()
-        // 退场一律由「此刻可见的行」驱动：以前写死 listOf(music, msg)，
-        // 后来加的下载/通话/导航行永远不在退场序列里，只能被 hide() 里 resetRow + GONE 抹掉。
-        val rows = if (single != null) listOf(single) else visibleRowList()
-        if (rows.isEmpty()) {
+        // 拆窗行在各自独立窗里：主窗行走 rowsOutRight，独立窗走自己的 exitRight，
+        // 两边并行退场，都结束后再摘窗收花。
+        val activeSplit = splitSlots.filter { slot ->
+            slot.win != null && slot.row != null && (single == null || single === slot.row)
+        }
+        val splitRows = activeSplit.mapNotNull { it.row }.toSet()
+        val rowsAll = if (single != null) listOf(single) else visibleRowList()
+        val mainRows = rowsAll.filter { it !in splitRows }
+        var pending = if (mainRows.isNotEmpty()) 1 else 0
+        pending += activeSplit.size
+        if (pending == 0) {
             onEnd()
             return
         }
-        rowExitAnimator = CapsuleAnimator.rowsOutRight(rows, baseDelayMs = 0L, toX = toX) {
-            rowExitAnimator = null
-            onEnd()
+        val done = { if (--pending == 0) onEnd() }
+        // 行独占主窗时，位移/透明度整份交给窗体一起走（syncOf），
+        // 否则只有行内容往右飞，窗那层胶囊壳还钉在原位 —— 就是「壳后于消息」那一帧。
+        val syncs = mainRows.associateWith { rowWindowSync(it) }
+        if (mainRows.isNotEmpty()) {
+            rowExitAnimator = CapsuleAnimator.rowsOutRight(
+                mainRows, baseDelayMs = 0L, toX = toX, syncOf = { syncs[it] }
+            ) {
+                rowExitAnimator = null
+                done()
+            }
+            rowExitAnimator?.start()
         }
-        rowExitAnimator?.start()
+        // 各拆窗行排在主窗各行之后飞（每行 70ms 错峰），保持「主岛先出、附加行后出」
+        activeSplit.forEachIndexed { idx, slot ->
+            slot.win?.exitRight(done, delayMs = (mainRows.size + idx) * CapsuleSwipe.CASCADE_STAGGER_MS)
+        }
     }
 
     private fun undock(animate: Boolean) {
@@ -2546,8 +3526,6 @@ class MediaIslandView(private val context: Context) {
         // 从花朵里展开：花只留给消息，没消息就撤
         DockBus.mediaDocked = false
         DockBus.setBadge(IslandInbox.size)
-        flower?.stopSpin()
-        flower?.visibility = View.GONE
         row?.visibility = View.VISIBLE
         artView?.visibility = View.VISIBLE
         docked = false
@@ -2570,7 +3548,7 @@ class MediaIslandView(private val context: Context) {
             applyStackWidth(lastSnapshot)
             animateWindow(p, view, targetWidth(lastSnapshot), restY(lastSnapshot.yDp), layoutX(lastSnapshot.xDp)) {
                 p.x = layoutX(lastSnapshot.xDp)
-                runCatching { wm.updateViewLayout(view, p) }
+                runCatching { relayout(view, p) }
             }
         } else {
             p.width = windowWidth(lastSnapshot)
@@ -2578,7 +3556,7 @@ class MediaIslandView(private val context: Context) {
             p.x = layoutX(lastSnapshot.xDp)
             p.y = restY(lastSnapshot.yDp)
             applyStackWidth(lastSnapshot)
-            runCatching { wm.updateViewLayout(view, p) }
+            runCatching { relayout(view, p) }
         }
         scheduleAutoCollapse()
     }
@@ -2612,7 +3590,7 @@ class MediaIslandView(private val context: Context) {
             toX = targetX,
             fromY = fromY,
             toY = targetY,
-            onFrame = { runCatching { wm.updateViewLayout(view, p) } },
+            onFrame = { runCatching { relayout(view, p) } },
             onEnd = onEnd
         )
         animator?.start()
@@ -2650,18 +3628,96 @@ class MediaIslandView(private val context: Context) {
             rawY >= loc[1] && rawY <= loc[1] + h
     }
 
+    /**
+     * 这一行是否独占主窗（独占时横滑 / 上滑要连窗体一起跟手，否则只平移行内容会留下空背景板）。
+     * 消息行在自己的 [CapsuleRowWindow] 里，不走这里。
+     */
+    private fun rowOwnsWindow(row: View?): Boolean {
+        row ?: return false
+        val mainRows = visibleRowList()
+        return mainRows.size == 1 && mainRows[0] === row
+    }
+
+    /** 这一行是否已经拆进自己的独立窗（不占主窗手势/窗体） */
+    private fun isSplitRow(row: View?): Boolean =
+        splitSlots.any { it.row === row && it.win != null }
+
+    /**
+     * 行级动画的窗体同步：独占窗的行把每帧位移 / 透明度推给所属窗体；
+     * 共用主窗的行返回 null，窗体不能跟着某一行飞。
+     *
+     * 注意这里是**二选一**：位移要么给窗、要么给 View。以前两处都写，
+     * 窗移到 base+tx、行在窗里又偏 tx，实际是两倍位移；自绘材质挂在行上之后，
+     * 「窗带着行整体走」才是一次干净的位移，行自己的 translation 必须归零。
+     */
+    private fun rowWindowSync(row: View?): CapsuleAnimator.RowWindowSync? {
+        row ?: return null
+        val p = params ?: return null
+        val splitWin = splitSlots.firstOrNull { it.row === row }?.win
+        if (splitWin != null) {
+            return CapsuleAnimator.RowWindowSync { tx, ty, a ->
+                row.translationX = 0f
+                row.translationY = 0f
+                row.alpha = 1f
+                root?.alpha = 1f
+                splitWin.follow(tx, ty, a)
+            }
+        }
+        if (rowOwnsWindow(row)) {
+            val baseX = p.x
+            val baseY = p.y
+            return CapsuleAnimator.RowWindowSync { tx, ty, a ->
+                row.translationX = 0f
+                row.translationY = 0f
+                row.alpha = 1f
+                // 跟手阶段根 View 的 alpha 被压低过；同步一旦接管，透明度只由窗口承担，
+                // 否则 View 和窗口两层各压一次，第一帧会先暗一截
+                root?.alpha = 1f
+                p.x = (baseX + tx).toInt()
+                p.y = (baseY + ty).toInt()
+                // 窗自身的静止透明度（横屏视频 30%）要乘进来：直接写 a 会让暗窗在动画第一帧跳亮
+                p.alpha = (windowBaseAlpha * a).coerceIn(0f, 1f)
+                // 音乐行离场动画：消息独立窗不跟着音乐一起上浮淡出
+                root?.let { runCatching { relayout(it, p, followSplit = false) } }
+            }
+        }
+        return null
+    }
+
     private fun attachSwipeDismiss(container: View, p: WindowManager.LayoutParams) {
+        val density = context.resources.displayMetrics.density
         val touchSlop = android.view.ViewConfiguration.get(context).scaledTouchSlop
-        var downRawX = 0f
-        var downRawY = 0f
+        // 横/竖、是否越过 slop、过没过门槛统一走大胶囊状态机；宿主只保留行归属和业务回调
+        val gesture = BigCapsuleGesture(density, touchSlop * 0.5f)
         var gestureRow: View? = null
         var extraTap = EXTRA_NONE
-        var moved = false
-        var horizontal = false
-        var vertical = false
         var dragStartY = 0
+        var dragStartX = 0
+        var windowFollow = false
+        var windowSpringing = false
+        var dismissed = false
 
         container.setOnTouchListener { v, event ->
+            // 消息独立窗刚被上滑收掉：同一根手指的剩余事件会被系统重新分发到这里，
+            // 变成一个全新的 DOWN。不吞掉就会「顺手把音乐岛也上滑带走」。
+            if (swallowGesture) {
+                if (event.actionMasked == MotionEvent.ACTION_UP ||
+                    event.actionMasked == MotionEvent.ACTION_CANCEL
+                ) {
+                    swallowGesture = false
+                }
+                return@setOnTouchListener true
+            }
+            if (event.actionMasked == MotionEvent.ACTION_DOWN &&
+                SystemClock.uptimeMillis() - splitSwipeGuardAt < SPLIT_SWIPE_GUARD_MS
+            ) {
+                swallowGesture = true
+                IslandTapDiag.recordEvent(
+                    context, "GUARD", "大胶囊面板", "MediaIslandView",
+                    "消息窗上滑后的幽灵手势已吞掉 ${SystemClock.uptimeMillis() - splitSwipeGuardAt}ms"
+                )
+                return@setOnTouchListener true
+            }
             val swipeEnabled = lastSnapshot.mediaSwipe
             when (event.actionMasked) {
                 MotionEvent.ACTION_DOWN -> {
@@ -2703,54 +3759,71 @@ class MediaIslandView(private val context: Context) {
                     row.alpha = 1f
                     row.translationX = 0f
                     row.translationY = 0f
-                    downRawX = event.rawX
-                    downRawY = event.rawY
+                    gesture.down(event)
                     gestureActive = true
                     dragStartY = p.y
+                    dragStartX = p.x
+                    windowFollow = rowOwnsWindow(row)
+                    windowSpringing = false
+                    dismissed = false
                     // 按住任意胶囊都让整组暂停：消息胶囊也不能先收
                     capsuleTouchDown()
-                    moved = false
-                    horizontal = false
-                    vertical = false
                     DockBus.panelGroupDrag?.invoke(0)
+                    IslandTapDiag.recordEvent(
+                        context, "TOUCH", "大胶囊面板", "MediaIslandView",
+                        "DOWN row=${gestureRow?.javaClass?.simpleName} msg=$tapOnMessage winFollow=$windowFollow"
+                    )
                     true
                 }
                 MotionEvent.ACTION_MOVE -> {
                     val row = gestureRow ?: return@setOnTouchListener true
-                    val dx = event.rawX - downRawX
-                    val dy = event.rawY - downRawY
-                    val slop = touchSlop * 0.5f
-                    if (!moved && (abs(dx) > slop || abs(dy) > slop)) {
-                        moved = true
-                        horizontal = abs(dx) > abs(dy)
-                        vertical = !horizontal
+                    val dx = gesture.dx(event)
+                    val dy = gesture.dy(event)
+                    if (gesture.move(event)) {
                         animator?.cancel()
+                    } else {
+                        return@setOnTouchListener true
                     }
-                    if (moved && horizontal) {
-                        // 横向：行跟手平移，淡出口径和小面板一致（160dp 参照、最多淡 0.5）
-                        row.translationX = dx
-                        row.alpha = 1f - (abs(dx) / dp(H_FOLLOW_FADE_DP)).coerceIn(0f, 1f) * 0.5f
-                    } else if (moved && vertical) {
+                    if (gesture.horizontal) {
+                        // 横向：独占窗体时连窗一起跟手（背景板不会留在原地）；否则只平移行内容。
+                        // 淡出口径和小面板一致（160dp 参照、最多淡 0.5）。
+                        if (windowFollow) {
+                            p.x = (dragStartX + dx).toInt()
+                            root?.translationX = 0f
+                            root?.alpha = CapsuleSwipe.horizontalAlpha(density, dx)
+                            runCatching { relayout(v, p) }
+                        } else {
+                            row.translationX = dx
+                            row.alpha = CapsuleSwipe.horizontalAlpha(density, dx)
+                        }
+                    } else if (gesture.vertical) {
                         if (dy < 0f) {
-                            // 上滑：只让被按住的那一行自己跟手（新消息大胶囊和音乐岛各管各的），
+                            // 上滑：独占窗体时连窗一起上浮；否则只让被按住的那一行自己跟手，
                             // 窗口不动，另一行完全不受影响。动画口径同小面板的 fadePanelUp。
-                            if (p.y != dragStartY) {
-                                p.y = dragStartY
-                                root?.alpha = 1f
-                                runCatching { wm.updateViewLayout(v, p) }
-                                DockBus.panelGroupRelease?.invoke()
-                            } else if (DockBus.panelGroupDrag != null) {
-                                // 只是把面板的基础位置记下来（偏移 0），松手时按新目标收尾
-                                DockBus.panelGroupDrag?.invoke(0)
+                            if (windowFollow) {
+                                p.y = (dragStartY + dy).toInt()
+                                root?.translationY = 0f
+                                root?.alpha = CapsuleSwipe.upAlpha(density, dy)
+                                // 上滑音乐岛时消息独立窗原地不动，不被一起带上浮
+                                runCatching { relayout(v, p, followSplit = false) }
+                            } else {
+                                if (p.y != dragStartY) {
+                                    p.y = dragStartY
+                                    root?.alpha = 1f
+                                    runCatching { relayout(v, p) }
+                                    DockBus.panelGroupRelease?.invoke()
+                                } else if (DockBus.panelGroupDrag != null) {
+                                    // 只是把面板的基础位置记下来（偏移 0），松手时按新目标收尾
+                                    DockBus.panelGroupDrag?.invoke(0)
+                                }
+                                row.translationY = dy
+                                row.alpha = CapsuleSwipe.upAlpha(density, dy)
                             }
-                            row.translationY = dy
-                            row.alpha = 1f -
-                                (-dy / dp(VERTICAL_FADE_DP).toFloat()).coerceIn(0f, 1f) * 0.9f
                         } else {
                             // 下划：拖整扇窗口（和小面板同一套），0.7 阻尼；
                             // 同时把偏移同步给在屏的小面板，大小胶囊一起下移。
-                            p.y = (dragStartY + dy * PANEL_DOWN_DAMP).toInt()
-                            runCatching { wm.updateViewLayout(v, p) }
+                            p.y = (dragStartY + CapsuleSwipe.downOffset(dy)).toInt()
+                            runCatching { relayout(v, p) }
                             DockBus.panelGroupDrag?.invoke(p.y - dragStartY)
                         }
                     }
@@ -2760,21 +3833,25 @@ class MediaIslandView(private val context: Context) {
                     // 手离开：不管有没有进入滑动态、窗口还在不在，都要解除整组暂停并重数；
                     // 之前滑走分支漏了这一步，paused 会一直留在 true，之后音乐岛再也不自动收
                     capsuleTouchUp()
+                    IslandTapDiag.recordEvent(
+                        context, "TOUCH", "大胶囊面板", "MediaIslandView",
+                        "UP row=${gestureRow?.javaClass?.simpleName} moved=${gesture.moved} cancel=${event.actionMasked == MotionEvent.ACTION_CANCEL}"
+                    )
                     val row = gestureRow
                     val onMessage = tapOnMessage
                     val cancel = event.actionMasked == MotionEvent.ACTION_CANCEL
-                    if (moved) {
-                        moved = false
-                        val dx = event.rawX - downRawX
-                        val dy = event.rawY - downRawY
+                    if (gesture.moved) {
+                        val dx = gesture.dx(event)
+                        val dy = gesture.dy(event)
                         if (!swipeEnabled || row == null) {
                             springRowBack(row)
                             springWindowBack(p, v, dragStartY)
-                        } else if (horizontal && extraTap != EXTRA_NONE) {
+                        } else if (gesture.horizontal && extraTap != EXTRA_NONE) {
                             // 下载行 / 通话行：和其它行同一套横滑口径，过 96dp 从当前位置继续飞出，
                             // 动画结束再改业务（挂断 / 取消下载）
                             val dir = if (dx > 0f) 1 else -1
-                            if (abs(dx) >= dp(H_DISMISS_DP)) {
+                            if (gesture.horizontalReached(event)) {
+                                dismissed = true
                                 flyRowOutScreen(row, dir) {
                                     when (extraTap) {
                                         EXTRA_CALL -> {
@@ -2789,11 +3866,18 @@ class MediaIslandView(private val context: Context) {
                                     }
                                 }
                             } else {
-                                springRowBackX(row)
+                                // 没到临界点：横向回弹。窗跟过手就整窗平滑回去，
+                                // 只动行会让窗停在半路（行在窗内归零、窗还在偏移位）
+                                if (windowFollow && !(isSplitRow(row))) {
+                                    springWindowFollowBack(p, v, dragStartX, dragStartY)
+                                    windowSpringing = true
+                                } else {
+                                    springRowBackX(row)
+                                }
                             }
                             extraTap = EXTRA_NONE
-                        } else if (horizontal) {
-                            if (abs(dx) >= dp(H_DISMISS_DP)) {
+                        } else if (gesture.horizontal) {
+                            if (gesture.horizontalReached(event)) {
                                 val dir = if (dx > 0f) 1 else -1
                                 if (!(onMessage && messageShowing)) {
                                     // 音乐行横滑 = 暂停并只收音乐行；先改状态再让它飞出去，
@@ -2803,6 +3887,7 @@ class MediaIslandView(private val context: Context) {
                                     runCatching { controller?.transportControls?.pause() }
                                 }
                                 // 横向飞出整屏 + 淡出，口径同小面板 swipeOutPill
+                                dismissed = true
                                 flyRowOutScreen(row, dir) {
                                     if (onMessage && messageShowing) {
                                         // 消息行横滑 = 只删当前这条；音乐行原地保留并重新计时
@@ -2814,24 +3899,31 @@ class MediaIslandView(private val context: Context) {
                                     }
                                 }
                             } else {
-                                // 没到临界点：横向回弹（透明度一起补回 1）
-                                springRowBackX(row)
+                                // 没到临界点：横向回弹（跟过手的整窗回，别把窗留在半路）
+                                if (windowFollow && !(isSplitRow(row))) {
+                                    springWindowFollowBack(p, v, dragStartX, dragStartY)
+                                    windowSpringing = true
+                                } else {
+                                    springRowBackX(row)
+                                }
                             }
                         } else if (dy < 0f && extraTap == EXTRA_DOWNLOAD) {
                             // 下载行上滑：过阈值上浮淡出收起，没过阈值平滑回位；
-                            // 动画口径和音乐/消息行的上滑完全一致（fadeUpRow + 28dp）
-                            val needDl = dp(VERTICAL_FADE_DP).toFloat() * UP_DISMISS_RATIO
-                            if (!cancel && -dy >= needDl) {
+                            // 动画口径和音乐/消息行的上滑完全一致（fadeUpRow + 统一门槛）
+                            if (!cancel && gesture.upReached(event)) {
                                 if (p.y != dragStartY) {
                                     p.y = dragStartY
                                     root?.alpha = 1f
-                                    runCatching { wm.updateViewLayout(v, p) }
+                                    runCatching { relayout(v, p) }
                                 }
                                 rowFlyAnimator?.cancel()
+                                dismissed = true
+                                leavingRows.add(row)
                                 rowFlyAnimator = CapsuleAnimator.fadeUpRow(
                                     row, dp(28).toFloat()
                                 ) {
                                     rowFlyAnimator = null
+                                    leavingRows.remove(row)
                                     hideDownload("上滑收起", keep = true)
                                 }
                                 rowFlyAnimator?.start()
@@ -2845,37 +3937,59 @@ class MediaIslandView(private val context: Context) {
                         } else if (dy < 0f) {
                             // 上滑：两行各自划走。动画同小面板 fadePanelUp（再上浮 28dp + 淡出），
                             // 但没有回弹——过阈值就走，不过阈值直接归位。
-                            val need = dp(VERTICAL_FADE_DP).toFloat() * UP_DISMISS_RATIO
-                            if (!cancel && -dy >= need) {
-                                // 窗口若被先前的下划抬起过，先落回起点，行再单独上浮
-                                if (p.y != dragStartY) {
+                            if (!cancel && gesture.upReached(event)) {
+                                // 窗正跟着手指上移时**绝对不能拉回起点**：
+                                // 手指把窗推上去、松手瞬间瞬移回原位、再重新上浮一遍，
+                                // 观感就是「二次上划」。跟手时就从当前位置接着上浮。
+                                if (!windowFollow && p.y != dragStartY) {
                                     p.y = dragStartY
                                     root?.alpha = 1f
-                                    runCatching { wm.updateViewLayout(v, p) }
+                                    runCatching { relayout(v, p) }
                                 }
+                                // 起点透明度取屏幕上的真实值：跟手时根 alpha 已被压低，
+                                // 从 1 重新起淡会先亮一下
+                                val fromA = if (windowFollow) (root?.alpha ?: 1f) else row.alpha
                                 rowFlyAnimator?.cancel()
+                                dismissed = true
+                                leavingRows.add(row)
                                 rowFlyAnimator = CapsuleAnimator.fadeUpRow(
-                                    row, dp(28).toFloat()
+                                    row, dp(28).toFloat(), fromAlpha = fromA, sync = rowWindowSync(row)
                                 ) {
                                     rowFlyAnimator = null
+                                    leavingRows.remove(row)
                                     if (onMessage && messageShowing) {
                                         hideMessage("上滑")
                                     } else if (messageShowing) {
                                         hideMusicOnly("上滑", manual = true)
                                     } else {
+                                        // 这一行就是整窗：上浮淡出已经把内容带没了，
+                                        // 窗 alpha 先归零，collapse 里就不会再整窗淡第二遍
+                                        params?.let { it.alpha = 0f }
                                         collapse()
                                     }
                                 }
                                 rowFlyAnimator?.start()
                             } else {
-                                // 没过阈值：和面板 springPanelBack 同一条 140ms 平滑归位，
-                                // 以前这里是 resetRow() 瞬移，大小胶囊手感不一样
-                                springRowBack(row)
+                                // 没过阈值：和面板 springPanelBack 同一条 140ms 平滑归位。
+                                // 窗跟过手就整窗回（只动行会让窗停在半空，看着像卡住）
+                                if (windowFollow && !(isSplitRow(row))) {
+                                    springWindowFollowBack(p, v, dragStartX, dragStartY, horizontal = false)
+                                    windowSpringing = true
+                                } else {
+                                    springRowBack(row)
+                                }
                             }
                         } else {
                             // 下划：整窗跟手过，松手必须回弹到拖拽起点。
                             // 之前这段被上滑分支吞掉了，p.y 停在手指离开的位置不动。
                             springWindowBack(p, v, dragStartY)
+                        }
+                        // 独占窗体且没划走：手势挪过的窗体几何落回起点（划走的交给离场回调撤窗）。
+                        // 已经在走整窗回弹时不要重复硬落位，否则会和回弹动画打架、停在半路
+                        if (windowFollow && !dismissed && !windowSpringing &&
+                            row?.visibility == View.VISIBLE
+                        ) {
+                            resetWindowFollow(root, p, dragStartX, dragStartY)
                         }
                     } else if (event.actionMasked == MotionEvent.ACTION_UP) {
                         when (extraTap) {
@@ -2928,10 +4042,25 @@ class MediaIslandView(private val context: Context) {
             return
         }
         val toX = dir * screenW().toFloat()
+        val sync = rowWindowSync(row)
+        // 主窗被这一行带着一起飞出屏外（不是消息独立窗）：结束后窗也停在屏外、alpha 0，
+        // 不能再把主窗几何拉回原位——行已经 GONE，拉回会在原位露出一枚只剩玻璃背景的空壳。
+        val mainWindowFollowed = sync != null && !(isSplitRow(row))
         // 透明度接手指松开那一刻的值继续到 0，不再从 1 重新淡（松手闪一下颜色）
-        rowFlyAnimator = CapsuleAnimator.rowSwipeOut(row, toX) {
+        rowFlyAnimator = CapsuleAnimator.rowSwipeOut(
+            row, toX, sync = sync
+        ) {
             row.visibility = View.GONE
             rowFlyAnimator = null
+            if (!mainWindowFollowed) {
+                // 窗没跟走（消息独立窗 / 共用主窗）：主窗留在原位给其余行，几何本就在原位，
+                // 这里复位只兜手势期间被挪过的情况，别让窗停在屏外。
+                params?.let { pp ->
+                    pp.x = layoutX(lastSnapshot.xDp)
+                    pp.y = restY(lastSnapshot.yDp)
+                    pp.alpha = windowBaseAlpha
+                }
+            }
             then()
         }
         rowFlyAnimator?.start()
@@ -2946,7 +4075,9 @@ class MediaIslandView(private val context: Context) {
             row.alpha = 1f
             return
         }
-        rowFlyAnimator = CapsuleAnimator.rowSwipeBack(row) {
+        rowFlyAnimator = CapsuleAnimator.rowSwipeBack(
+            row, sync = rowWindowSync(row)
+        ) {
             rowFlyAnimator = null
         }
         rowFlyAnimator?.start()
@@ -2973,12 +4104,12 @@ class MediaIslandView(private val context: Context) {
             p = p,
             fromY = from,
             toY = target,
-            onFrame = { runCatching { wm.updateViewLayout(v, p) } }
+            onFrame = { runCatching { relayout(v, p) } }
         )
         reflowAnimator?.start()
         IslandTapDiag.record(
             context,
-            "实况让位 y=$from → $target（实况 ${LiveReserve.rows} 条）"
+            "实况让位 y=$from → $target（实况 ${LiveReserve.rows} 位）"
         )
     }
 
@@ -2993,7 +4124,7 @@ class MediaIslandView(private val context: Context) {
         val target = restY(lastSnapshot.yDp)
         if (p.y != target) p.y = target
         applyStackWidth(lastSnapshot)
-        runCatching { wm.updateViewLayout(v, p) }
+        runCatching { relayout(v, p) }
         IslandTapDiag.record(context, "转屏重排 y=$target（${if (IslandLayout.isLandscape(context)) "横屏" else "竖屏"}）")
     }
 
@@ -3007,7 +4138,7 @@ class MediaIslandView(private val context: Context) {
         if (!CapsuleAnimator.ENABLED) {
             p.y = targetY
             v.alpha = 1f
-            runCatching { wm.updateViewLayout(v, p) }
+            runCatching { relayout(v, p) }
             return
         }
         animator = CapsuleAnimator.springUp(
@@ -3016,8 +4147,78 @@ class MediaIslandView(private val context: Context) {
             fromY = fromY,
             toY = targetY,
             fromAlpha = fromAlpha,
-            onFrame = { runCatching { wm.updateViewLayout(v, p) } }
+            onFrame = { runCatching { relayout(v, p) } }
         )
+        animator?.start()
+    }
+
+    /** 独占窗体手势没到临界点：把窗体 x/y、透明度一次性落回拖拽起点 */
+    private fun resetWindowFollow(v: View?, p: WindowManager.LayoutParams, toX: Int, toY: Int) {
+        if (p.x != toX) p.x = toX
+        if (p.y != toY) p.y = toY
+        // 跟手阶段窗口 alpha 可能被同步压过，回弹要连同透明度一起回到基准，否则会偏灰
+        p.alpha = windowBaseAlpha
+        v?.translationX = 0f
+        v?.translationY = 0f
+        v?.alpha = 1f
+        runCatching { relayout(v, p) }
+    }
+
+    /**
+     * 独占窗体没到临界点：窗带着行一起平滑回到拖拽起点（x / y / 透明度同时收）。
+     *
+     * 不能走 [springRowBack]：那条路把位移记在行上、窗口固定 base，
+     * 而跟手阶段位移全在窗口上（行 translation 已归零），回弹会被算成「窗留在半空」，
+     * 再被 [resetWindowFollow] 硬拉一次，观感就是卡在半路。
+     */
+    private fun springWindowFollowBack(
+        p: WindowManager.LayoutParams,
+        v: View,
+        toX: Int,
+        toY: Int,
+        horizontal: Boolean = true
+    ) {
+        animator?.cancel()
+        val fromX = p.x
+        val fromY = p.y
+        val fromA = v.alpha.coerceIn(0f, 1f)
+        if (!CapsuleAnimator.ENABLED || (fromX == toX && fromY == toY && fromA >= 0.99f)) {
+            p.x = toX
+            p.y = toY
+            p.alpha = windowBaseAlpha
+            v.alpha = 1f
+            runCatching { relayout(v, p) }
+            return
+        }
+        animator = android.animation.ValueAnimator.ofFloat(0f, 1f).apply {
+            // 和行级回弹同一口径：横滑 220ms Overshoot(1.1)，上滑 140ms Decelerate(1.2)。
+            // 以前整窗一律 190ms Decelerate(1.4)，横向收得比行级「硬」、纵向又比行级「拖」。
+            duration = if (horizontal) CapsuleSwipe.H_SPRING_MS else CapsuleSwipe.SPRING_BACK_MS
+            interpolator = if (horizontal) {
+                android.view.animation.OvershootInterpolator(1.1f)
+            } else {
+                android.view.animation.DecelerateInterpolator(1.2f)
+            }
+            addUpdateListener { a ->
+                val f = (a.animatedValue as Float).coerceIn(0f, 1f)
+                p.x = (fromX + (toX - fromX) * f).toInt()
+                p.y = (fromY + (toY - fromY) * f).toInt()
+                p.alpha = windowBaseAlpha
+                v.alpha = (fromA + (1f - fromA) * f).coerceIn(0f, 1f)
+                runCatching { relayout(v, p) }
+            }
+            addListener(object : android.animation.AnimatorListenerAdapter() {
+                override fun onAnimationEnd(animation: android.animation.Animator) {
+                    p.x = toX
+                    p.y = toY
+                    p.alpha = windowBaseAlpha
+                    v.translationX = 0f
+                    v.translationY = 0f
+                    v.alpha = 1f
+                    runCatching { relayout(v, p) }
+                }
+            })
+        }
         animator?.start()
     }
 
@@ -3095,7 +4296,9 @@ class MediaIslandView(private val context: Context) {
         }
         // 和小面板 springPanelBack 同一条 140ms 平滑归位（位移 + 透明度一起回）
         rowFlyAnimator?.cancel()
-        rowFlyAnimator = CapsuleAnimator.springBackRow(row) { rowFlyAnimator = null }
+        rowFlyAnimator = CapsuleAnimator.springBackRow(
+            row, sync = rowWindowSync(row)
+        ) { rowFlyAnimator = null }
         rowFlyAnimator?.start()
     }
 
@@ -3110,7 +4313,7 @@ class MediaIslandView(private val context: Context) {
             fromY = fromY,
             toY = toY,
             fromAlpha = fromAlpha,
-            onFrame = { runCatching { wm.updateViewLayout(v, p) } }
+            onFrame = { runCatching { relayout(v, p) } }
         )
         animator?.start()
     }
@@ -3127,7 +4330,7 @@ class MediaIslandView(private val context: Context) {
             fromY = fromY,
             toY = fromY - rise,
             fromAlpha = fromAlpha,
-            onFrame = { runCatching { wm.updateViewLayout(v, p) } },
+            onFrame = { runCatching { relayout(v, p) } },
             onEnd = onEnd
         )
         animator?.start()
@@ -3162,7 +4365,7 @@ class MediaIslandView(private val context: Context) {
             p = p,
             fromX = fromX,
             toX = toX,
-            onFrame = { runCatching { wm.updateViewLayout(v, p) } }
+            onFrame = { runCatching { relayout(v, p) } }
         )
         animator?.start()
     }
@@ -3182,7 +4385,7 @@ class MediaIslandView(private val context: Context) {
             p = p,
             fromX = fromX,
             toX = toX.toInt(),
-            onFrame = { runCatching { wm.updateViewLayout(v, p) } },
+            onFrame = { runCatching { relayout(v, p) } },
             onEnd = {
                 if (pauseOnly) {
                     // 只把窗口收掉，不清会话：再播放时轮询/通知能立刻把它放回来
@@ -3250,9 +4453,9 @@ class MediaIslandView(private val context: Context) {
                 newTitle?.let {
                     if (it.isNotBlank()) titleScroll?.setContent(it)
                 }
-                val art = metadata.getBitmap(MediaMetadata.METADATA_KEY_ALBUM_ART)
-                    ?: metadata.getBitmap(MediaMetadata.METADATA_KEY_ART)
-                if (art != null) artView?.setImageBitmap(art)
+                val art = artFrom(metadata)
+                // 走 applyArt：同步 artKey / NowArt，避免回调直接贴图后缓存与画面脱节
+                if (art != null) applyArt(art, currentPkg, allowIcon = false, source = "session-cb")
                 // 元数据刷新（封面/时长/歌词）绝不重置回缩计时；
                 // 切歌也不重排：本轮 3 秒从音乐岛显示那一刻算起，避免又被一直续命。
             }
@@ -3297,8 +4500,7 @@ class MediaIslandView(private val context: Context) {
         val title = meta?.getString(MediaMetadata.METADATA_KEY_TITLE).orEmpty()
         val artist = meta?.getString(MediaMetadata.METADATA_KEY_ARTIST)
             ?: meta?.getString(MediaMetadata.METADATA_KEY_ALBUM).orEmpty()
-        val art = meta?.getBitmap(MediaMetadata.METADATA_KEY_ALBUM_ART)
-            ?: meta?.getBitmap(MediaMetadata.METADATA_KEY_ART)
+        val art = artFrom(meta)
         // 会话刚切歌时 metadata 可能是空的：这时保留上一首的标题，等回调补上，
         // 不要先写「正在播放」再改回来（就是「歌名闪一下变正在播放」的来源）
         val nExtras = lastNotification?.extras
@@ -3307,12 +4509,19 @@ class MediaIslandView(private val context: Context) {
         @Suppress("DEPRECATION")
         val notifArt = nExtras?.getParcelable(Notification.EXTRA_LARGE_ICON) as? android.graphics.Bitmap
             ?: nExtras?.getParcelable(Notification.EXTRA_PICTURE) as? android.graphics.Bitmap
-        applyArt(art ?: notifArt, pkg, allowIcon = artKey == null)
+        val artSource = when {
+            art != null -> "session"
+            notifArt != null -> "notif"
+            NowArt.bitmap != null -> "nowart"
+            else -> "icon"
+        }
+        applyArt(art ?: notifArt ?: NowArt.bitmap, pkg, allowIcon = artKey == null, source = artSource)
         // 会话元数据缺字段时用通知里的补（番茄畅听刚恢复时 metadata 常常是空的）
         val showTitle = title.ifBlank { notifTitle }
         val showArtist = artist.ifBlank { notifText }
         if (showTitle.isNotBlank()) titleScroll?.setContent(showTitle)
         if (showArtist.isNotBlank()) subScroll?.setContent(showArtist)
+        ensureRowHasContent(pkg, showTitle, showArtist)
         durationMs = meta?.getLong(MediaMetadata.METADATA_KEY_DURATION) ?: 0L
         if (buttonRow?.childCount == 0) {
             runCatching { buttonsFrom(null) }
@@ -3343,7 +4552,11 @@ class MediaIslandView(private val context: Context) {
         }
         // 手动点开也不再额外保 8 秒：与消息胶囊一样，点完从零数 3 秒
         userExpanded = false
-        CapsuleCountdown.showMusic({ collapse() }, lastSnapshot.mediaCollapseMs)
+        CapsuleCountdown.showMusic({
+            // 到点只收音乐行，不整块带走还在的通话/下载/消息；整块撤走由
+            // hideMusicOnly 内部判空处理（真没别的行了才撤窗）。
+            if (!blocksAutoCollapse()) hideMusicOnly("超时", manual = false)
+        }, lastSnapshot.mediaCollapseMs)
         // 音乐岛在 App、消息胶囊可能在 SystemUI：把同一个截止时间广播过去，
         // 不能在这里重新 now+duration，否则面板晚 120ms 开就会把宿主拖后 120ms
         IslandBridge.capsuleTimer(
@@ -3361,8 +4574,13 @@ class MediaIslandView(private val context: Context) {
     }
 
     private fun capsuleTouchUp() {
-        CapsuleCountdown.touchUp()
-        IslandBridge.capsuleTimer(context, IslandBridge.CAPSULE_EVENT_UP, lastSnapshot.mediaCollapseMs, true)
+        val d = lastSnapshot.mediaCollapseMs
+        CapsuleCountdown.touchUp(d)
+        // 和面板一致：松手后把同一个绝对 deadline 发给另一个进程，避免两边各数各的
+        IslandBridge.capsuleTimer(
+            context, IslandBridge.CAPSULE_EVENT_UP, d, true,
+            CapsuleCountdown.deadlineFor(d)
+        )
     }
 
     private fun sessionStatePlaying(): Boolean {
@@ -3461,16 +4679,56 @@ class MediaIslandView(private val context: Context) {
             .firstOrNull { it.packageName == pkg }
     }.getOrNull()
 
+    /** 视频场景：胶囊照弹，但整窗压到 30% 透明度 */
+    private fun sceneDim(): Boolean =
+        GameGuard.isSuppressed() && GameGuard.isVideoScene()
+
+    /** 进出视频场景时窗口 alpha 跟上；同值时不动，避免每 500ms 白刷一次 layout */
+    private fun syncSceneAlpha() {
+        val r = root ?: return
+        val p = params ?: return
+        val want = if (sceneDim()) VIDEO_ALPHA else 1f
+        if (abs(p.alpha - want) > 0.01f) {
+            p.alpha = want
+            runCatching { relayout(r, p) }
+            IslandTapDiag.recordEvent(
+                context, "ALPHA", "大胶囊", "MediaIslandView",
+                "场景透明度 → ${"%.2f".format(want)}（视频=${GameGuard.isVideoScene()}）"
+            )
+        }
+    }
+
     private fun startTick() {
         stopTick()
         val r = object : Runnable {
             override fun run() {
                 updateProgress()
+                syncSceneAlpha()
+                selfHealCountdown()
                 tickHandler.postDelayed(this, 500L)
             }
         }
         tickRunnable = r
         tickHandler.post(r)
+    }
+
+    /**
+     * 计时自愈：音乐行明明还在屏幕上，整组却一个到点动作都没有（消息行先把音乐计时撤掉、
+     * 或收起入口在无窗时把动作清空），就会永久挂着不收 —— 诊断里那句
+     * 「运行中 ｜ 没排计时」就是这个状态。每 2 秒查一次，缺了就补排一轮。
+     */
+    private fun selfHealCountdown() {
+        if (docked || messageShowing || root == null) return
+        if (!musicRowVisible()) return
+        if (CapsuleCountdown.isPaused() || CapsuleCountdown.isPending()) return
+        val now = SystemClock.uptimeMillis()
+        if (now - lastCountdownCheckAt < 2000L) return
+        lastCountdownCheckAt = now
+        IslandTapDiag.recordEvent(
+            context, "SCHED", "音乐计时", "MediaIslandView",
+            "音乐行在但没排计时，自愈补排一轮"
+        )
+        scheduleAutoCollapse()
     }
 
     private fun stopTick() {
@@ -3545,11 +4803,18 @@ class MediaIslandView(private val context: Context) {
 
     /** 按会话当前状态刷一次按钮（图标 + 置灰） */
     private fun refreshButtons() {
-        updateButtonsState(controller?.playbackState?.state ?: PlaybackState.STATE_NONE)
+        // 控制器短暂丢失时不要当成「没在播」把图标怼回 ▶：那会让在播的胶囊显示成暂停键
+        val c = controller ?: activeControllerFor(currentPkg)?.also { controller = it } ?: return
+        updateButtonsState(c.playbackState?.state ?: PlaybackState.STATE_NONE)
     }
 
     private fun updateButtonsState(state: Int) {
-        isPlaying = state == PlaybackState.STATE_PLAYING
+        // 和 isPlayingNow() 同一口径：缓冲/连接中也是「在播」。
+        // 以前这里只认 STATE_PLAYING，番茄畅听这类流式播放常年报 BUFFERING，
+        // 结果就是声音在放、按钮却挂着 ▶（再点一下等于又发一次 play）。
+        isPlaying = state == PlaybackState.STATE_PLAYING ||
+            state == PlaybackState.STATE_BUFFERING ||
+            state == PlaybackState.STATE_CONNECTING
         val actions = controller?.playbackState?.actions ?: 0L
         buttonRow?.let { r ->
             for (i in 0 until r.childCount) {
@@ -3578,7 +4843,12 @@ class MediaIslandView(private val context: Context) {
         if (controller == null) controller = activeControllerFor(currentPkg)
         val controls = controller?.transportControls
         val playing = runCatching {
-            controller?.playbackState?.state == PlaybackState.STATE_PLAYING
+            when (controller?.playbackState?.state) {
+                PlaybackState.STATE_PLAYING,
+                PlaybackState.STATE_BUFFERING,
+                PlaybackState.STATE_CONNECTING -> true
+                else -> false
+            }
         }.getOrDefault(false)
         val ok = if (controls != null) {
             runCatching {
@@ -3818,6 +5088,13 @@ class MediaIconButton(context: Context, kind: Int) : View(context) {
         invalidate()
     }
 
+    /** 底色是浅色时图标要反过来画成深色，不然白图标压白底看不见 */
+    fun setInk(color: Int) {
+        if (paint.color == color) return
+        paint.color = color
+        invalidate()
+    }
+
 
     companion object {
         const val PREV = 0
@@ -3834,6 +5111,9 @@ class MediaIconButton(context: Context, kind: Int) : View(context) {
 
     override fun onDraw(canvas: Canvas) {
         super.onDraw(canvas)
+        // 每帧按当前底色取墨色：浅底深笔画、深底白笔画。
+        // 不在构建时定死——按钮可能在材质刷新之后才加入，定死就会漏掉这一轮。
+        paint.color = if (GlassStyle.light(context)) Color.parseColor("#E6141416") else Color.WHITE
         val w = width.toFloat()
         val h = height.toFloat()
         val cx = w / 2f

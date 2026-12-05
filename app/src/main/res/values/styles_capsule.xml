@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!--
+      胶囊窗的主题：必须是「浮动 + 半透明」，系统才肯给窗口背景模糊。
+      Dialog 只是为了拿到一个真正的 Window（公开的 Window#setBackgroundBlurRadius 挂在它上面）。
+    -->
+    <style name="CapsuleDialog" parent="@android:style/Theme.DeviceDefault.Dialog.NoActionBar">
+        <item name="android:windowIsTranslucent">true</item>
+        <item name="android:windowIsFloating">true</item>
+        <item name="android:windowBackground">@android:color/transparent</item>
+        <item name="android:backgroundDimEnabled">false</item>
+        <item name="android:windowNoTitle">true</item>
+        <item name="android:windowAnimationStyle">@null</item>
+    </style>
+</resources>

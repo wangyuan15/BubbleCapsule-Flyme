@@ -18,6 +18,8 @@ internal object BigCapsulePanelHost {
         synchronized(this) {
             view?.let { return it }
             val created = MediaIslandView(context.applicationContext ?: context)
+            // 宿主进程（SystemUI）也要读一次实测结论，否则每次起胶囊都会重跑一遍像素实测
+            runCatching { BlurProbe.load(context) }
             view = created
             return created
         }

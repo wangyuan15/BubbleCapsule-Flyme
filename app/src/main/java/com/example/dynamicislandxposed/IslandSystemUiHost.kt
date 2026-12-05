@@ -166,7 +166,7 @@ object IslandSystemUiHost {
             IslandInbox.clear()
             lastBadge = 0
             IslandBridge.clearInbox(appCtx)
-            IslandBridge.hostFlowerState(appCtx, false)
+            sendFlowerState(appCtx, false)
         }
 
         view.onDismissed = {
@@ -177,6 +177,9 @@ object IslandSystemUiHost {
         }
         context = appCtx
         island = view
+        // 宿主窗口级模糊实测：注入模式下我们没有自己的窗口，先建一扇 1dp 透明窗试
+        // setBlurRegions 到底调不调得通（结论回传 App 落盘，诊断页可看）
+        runCatching { HostBlurProbe.runOnce(appCtx) }
         // 窗口一建成，注入状态栏那条就永久停用：它自己还有一个 2.2s 的收起定时器，
         // 不关掉就会在窗口的花旁边再摆一朵（双花的另一个来源）
         if (StatusBarIsland.isReady) runCatching { StatusBarIsland.hideAll() }
@@ -202,10 +205,10 @@ object IslandSystemUiHost {
         // 配置是否已从 App 同步过来：没同步就会按默认位置画（花往摄像头那边跑）
         (if (configReceived) "配置=已同步 ${lastSnapshot.dockXDp},${lastSnapshot.dockYDp} ${lastSnapshot.dockDp}dp"
         else "配置=默认（还没收到 App 的 CONFIG）") +
-            "｜图标=${island?.flowerIconCount() ?: 0}个/包名=${lastIconPkgs.size}个｜" +
+            "｜图标=${island?.flowerIconCount() ?: 0}个/包名=${lastIconPkgs.size}个/图=${lastIcons.size}张｜" +
             StatusBarIsland.styleDiag() + "｜" + NowArt.diag() +
             "｜岛计时=" + CapsuleCountdown.diagText() +
-            "｜" + SpectrumTap.diag() + "｜窗体模糊=" + WindowBlur.report +
+            "｜" + SpectrumTap.diag() +
             "｜游戏守护=" + GameGuard.diag() + "｜触摸区=" + IslandTouchRegion.mode + "｜" + flowerLast
 
     /** IslandView 的花被点到了（用来区分“没点到花”还是“点到了但面板没开”） */
@@ -330,6 +333,27 @@ object IslandSystemUiHost {
     @Volatile
     var lastIconPkgs: List<String> = emptyList()
 
+    /** App 下发的应用图标本体：图标环直接用它，和 App 侧逐个像素同源 */
+    @Volatile
+    var lastIcons: List<android.graphics.Bitmap> = emptyList()
+
+    /**
+     * 回传状态时带一份宿主手里的图标环：App 队列为空时用它兜底（空图标 → 注入同步到 App），
+     * 其它情况 App 自己的图标仍会覆盖这一份（App → 注入那条链不变）。
+     */
+    private fun sendFlowerState(ctx: Context, visible: Boolean) {
+        val icons = if (lastIcons.isNotEmpty()) lastIcons
+        else runCatching { FlowerIcons.fromPkgs(ctx, lastIconPkgs) }.getOrDefault(emptyList())
+        IslandBridge.hostFlowerState(ctx, visible, lastIconPkgs, icons)
+    }
+
+    /** 图标环的唯一取法：先 App 下发的位图 → 再按包名自查 → 最后系统默认图标 */
+    fun iconDrawables(ctx: Context): List<android.graphics.drawable.Drawable> {
+        val fromApp = FlowerIcons.drawables(ctx, lastIcons)
+        if (fromApp.isNotEmpty()) return fromApp
+        return FlowerIcons.drawablesFromPkgs(ctx, lastIconPkgs)
+    }
+
     fun showFlowerOnly(
         ctx: Context,
         badge: Int,
@@ -368,7 +392,7 @@ object IslandSystemUiHost {
                     runCatching { v.hide(animateCollapse = false) }
                 }
             }
-            IslandBridge.hostFlowerState(ctx, mediaLive || badge > 0)
+            sendFlowerState(ctx, mediaLive || badge > 0)
             return
         }
         // 宿主侧这份状态只用于「点花/保留」判断，别无条件写成 true
@@ -394,7 +418,7 @@ object IslandSystemUiHost {
             island?.let { v ->
                 if (!v.isPreviewShowing()) runCatching { v.hide(animateCollapse = false) }
             }
-            IslandBridge.hostFlowerState(ctx, badge > 0 || mediaLive)
+            sendFlowerState(ctx, badge > 0 || mediaLive)
             return
         }
         val view = ensure(ctx)
@@ -408,11 +432,15 @@ object IslandSystemUiHost {
         // keepForMedia 只看「这次有没有把播放器收进来」，不再用 15 分钟时间窗：
         // 那个窗口会让「队列 0 条、音乐早停了」也留着一朵唱片花
         val ok = view.showFlower(badge.coerceAtLeast(0), keepForMedia = mediaDocked)
-        IslandBridge.hostFlowerState(ctx, ok)
+        sendFlowerState(ctx, ok)
     }
 
     /** App 的位置/花朵配置变更：存快照 + 让岛上的花立刻挪过去 */
-    fun updateConfig(snapshot: IslandPrefs.Snapshot, pkgs: List<String> = emptyList()) {
+    fun updateConfig(
+        snapshot: IslandPrefs.Snapshot,
+        pkgs: List<String> = emptyList(),
+        icons: List<android.graphics.Bitmap> = emptyList()
+    ) {
         val first = !configReceived
         configReceived = true
         lastSnapshot = snapshot
@@ -420,7 +448,10 @@ object IslandSystemUiHost {
         StatusBarIsland.setConfig(snapshot)
         // 必须无条件覆盖：只在非空时才写，会出现「队列 0 条但图标=1 个」的僵尸包名
         lastIconPkgs = pkgs
+        lastIcons = icons
         island?.updateDock(snapshot)
+        // 亮度/磨砂等外观配置变更：在屏的大面板按新值重刷一遍背景
+        BigCapsulePanelHost.peek()?.refreshMaterials()
         // 之前因为没有位置信息而没画的花，配置到手后补上
         if (first) {
             val ctx = context
@@ -429,7 +460,7 @@ object IslandSystemUiHost {
                 v.setBadge(lastBadge)
                 if (lastBadge > 0 || mediaDockAlive()) v.showFlower(lastBadge, mediaDockAlive())
                 else v.dismissQuietly()
-                IslandBridge.hostFlowerState(ctx, lastBadge > 0)
+                sendFlowerState(ctx, lastBadge > 0)
             }
         }
     }
@@ -449,6 +480,13 @@ object IslandSystemUiHost {
         if (!preview) {
             IslandInbox.add(message)
             shown = message
+        }
+
+        // 横屏游戏 / 横屏视频：只入队、不建窗。窗口建起来再被 hideAll 收掉会闪一下，
+        // 所以在这一步就断掉；退出场景后花上的角标照旧能点开看。
+        if (!preview && GameGuard.isSuppressed()) {
+            Log.d(TAG, "host suppressed (game/video), queue only: $pkg")
+            return false
         }
 
         // 自建窗口优先。状态栏注入只能画进状态栏那条 ~34dp 高的窗口表面，
@@ -542,7 +580,7 @@ object IslandSystemUiHost {
         // 宿主自己的 IslandInbox 只有「这次经宿主显示的那条」，拿它判 0 会把 App 里
         // 16 条消息的花当成空花 hideAll 掉 —— 表现就是「点一次花之后花再也没回来」。
         val badgeNow = maxOf(lastBadge, IslandInbox.size)
-        context?.let { IslandBridge.hostFlowerState(it, badgeNow > 0 || mediaDockAlive()) }
+        context?.let { sendFlowerState(it, badgeNow > 0 || mediaDockAlive()) }
         // 一次只留一朵花。窗口态花朵在窗口里（island.hide() 会把窗口缩成花），
         // 再顺手让注入状态栏也画一朵，就是屏幕上上下两朵花的来源。
         if (injectedFlowerAllowed()) {

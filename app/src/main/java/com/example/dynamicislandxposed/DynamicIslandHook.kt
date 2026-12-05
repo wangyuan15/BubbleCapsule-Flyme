@@ -139,6 +139,9 @@ class DynamicIslandHook {
     // ---------------------------------------------------------------- SystemUI 主路径
 
     private fun hookSystemUi(cl: ClassLoader) {
+        // 宿主进程里 GlassStyle 不能去读 App 的 SharedPreferences（读到的是 SystemUI 自己的空配置），
+        // 置上这个标记后一律用 App 随 CONFIG 下发的那份
+        GlassStyle.hostProcess = true
         var total = 0
         for (name in SYSTEMUI_LISTENER_CLASSES) {
             val clazz = Hooks.findClass(name, cl) ?: continue
@@ -384,6 +387,12 @@ class DynamicIslandHook {
             log("host: island shown in systemui")
         }.onFailure { log("host show failed: ${it.message}") }
     }
+
+    /** 广播里带下来的应用图标位图（App 侧队列的真实样子）；没有就返回空，宿主再按包名兜底 */
+    private fun topIcons(intent: Intent): List<Bitmap> = runCatching {
+        @Suppress("DEPRECATION")
+        intent.getParcelableArrayListExtra<Bitmap>(IslandBridge.EXTRA_TOP_ICONS).orEmpty()
+    }.getOrDefault(emptyList())
 
     private fun readSnapshot(intent: Intent, base: IslandPrefs.Snapshot): IslandPrefs.Snapshot =
         IslandPrefs.Snapshot(
@@ -732,7 +741,33 @@ class DynamicIslandHook {
                                 )
                             }
                             val pkgs = intent.getStringArrayExtra(IslandBridge.EXTRA_TOP_PKGS)?.toList().orEmpty()
-                            handler.post { IslandSystemUiHost.updateConfig(config, pkgs) }
+                            val icons = topIcons(intent)
+                            // 磨砂参数：宿主读不到 App 的 prefs，只能随配置带；不带来就一直是「磨砂关」
+                            if (intent.hasExtra(IslandBridge.EXTRA_GLASS_ON)) {
+                                runCatching {
+                                    GlassStyle.applyHostConfig(
+                                        on = intent.getBooleanExtra(IslandBridge.EXTRA_GLASS_ON, false),
+                                        radiusDp = intent.getIntExtra(
+                                            IslandBridge.EXTRA_GLASS_RADIUS, GlassStyle.DEFAULT_RADIUS_DP
+                                        ),
+                                        brightness = intent.getIntExtra(
+                                            IslandBridge.EXTRA_GLASS_BRIGHTNESS, GlassStyle.DEFAULT_BRIGHTNESS
+                                        ),
+                                        rows = intent.getBooleanExtra(IslandBridge.EXTRA_GLASS_ROWS, true),
+                                        tintRgb = intent.getIntExtra(
+                                            IslandBridge.EXTRA_GLASS_TINT, GlassStyle.DEFAULT_TINT_RGB
+                                        ),
+                                        tintOriginal = intent.getBooleanExtra(
+                                            IslandBridge.EXTRA_GLASS_TINT_ORIGINAL, false
+                                        ),
+                                        density = intent.getIntExtra(
+                                            IslandBridge.EXTRA_GLASS_DENSITY,
+                                            GlassStyle.DEFAULT_TINT_DENSITY
+                                        )
+                                    )
+                                }
+                            }
+                            handler.post { IslandSystemUiHost.updateConfig(config, pkgs, icons) }
                             log("config updated: $config")
                         }
                         IslandBridge.ACTION_PREVIEW -> {
@@ -765,6 +800,7 @@ class DynamicIslandHook {
                             val c = ctx ?: appContext ?: currentApp() ?: return
                             val badge = intent.getIntExtra(IslandBridge.EXTRA_BADGE, 0)
                             val pkgs = intent.getStringArrayExtra(IslandBridge.EXTRA_TOP_PKGS)?.toList().orEmpty()
+                            val icons = topIcons(intent)
                             // 广播里自带位置时先落地，宿主就不必再索要一次配置
                             if (intent.hasExtra(IslandBridge.EXTRA_DOCK_DP)) {
                                 config = readSnapshot(intent, config)
@@ -772,7 +808,7 @@ class DynamicIslandHook {
                             handler.post {
                                 IslandSystemUiHost.lastIconPkgs = pkgs
                                 runCatching {
-                                    IslandSystemUiHost.updateConfig(config, pkgs)
+                                    IslandSystemUiHost.updateConfig(config, pkgs, icons)
                                     IslandSystemUiHost.showFlowerOnly(
                                         c, badge,
                                         intent.getBooleanExtra(IslandBridge.EXTRA_MEDIA_DOCKED, false),
@@ -780,6 +816,30 @@ class DynamicIslandHook {
                                     )
                                 }
                             }
+                        }
+                        IslandBridge.ACTION_PANEL_SHOW -> {
+                            val c = ctx ?: appContext ?: currentApp() ?: return
+                            val layer = intent.getIntExtra(IslandBridge.EXTRA_PANEL_LAYER, 1)
+                            val pkg = intent.getStringExtra(IslandBridge.EXTRA_PANEL_PKG).orEmpty()
+                            val user = intent.getIntExtra(IslandBridge.EXTRA_PANEL_USER, 0)
+                            val rows = intent.getStringArrayExtra(IslandBridge.EXTRA_PANEL_ROWS)?.toList().orEmpty()
+                            val y = intent.getIntExtra(IslandBridge.EXTRA_PANEL_Y, -1)
+                            val w = intent.getIntExtra(IslandBridge.EXTRA_PANEL_W, -1)
+                            handler.post {
+                                runCatching { HostInboxPanel.show(c, layer, pkg, user, rows, y, w) }
+                                    .onFailure {
+                                        log("host panel show failed: ${it.message}")
+                                        IslandBridge.panelAck(c, false)
+                                    }
+                            }
+                        }
+                        IslandBridge.ACTION_PANEL_HIDE -> {
+                            handler.post { runCatching { HostInboxPanel.hide("App 请求收起") } }
+                        }
+                        IslandBridge.ACTION_PANEL_GEOM -> {
+                            val y = intent.getIntExtra(IslandBridge.EXTRA_PANEL_Y, -1)
+                            val w = intent.getIntExtra(IslandBridge.EXTRA_PANEL_W, -1)
+                            handler.post { runCatching { HostInboxPanel.updateGeometry(y, w) } }
                         }
                         IslandBridge.ACTION_MINI_JUMP -> {
                             val c = ctx ?: appContext ?: currentApp() ?: return
@@ -794,6 +854,8 @@ class DynamicIslandHook {
                         IslandBridge.ACTION_PING -> {
                             val c = ctx ?: appContext ?: currentApp()
                             if (c != null) {
+                                // 宿主窗口级模糊实测：App 进程看不到这组隐藏方法，只能在宿主里试
+                                runCatching { HostBlurProbe.runOnce(c) }
                                 val type = IslandSystemUiHost.windowType()
                                 // 默认不扫窗口树：只在用户点「抓一帧顶部结构」时扫一次，
                                 // 把这一帧存成「抓帧顶部结构」，不再每 3 秒后台轮询。
@@ -863,6 +925,9 @@ class DynamicIslandHook {
                 addAction(IslandBridge.ACTION_PING)
                 addAction(IslandBridge.ACTION_MINI_JUMP)
                 addAction(IslandBridge.ACTION_HOST_FLOWER)
+                addAction(IslandBridge.ACTION_PANEL_SHOW)
+                addAction(IslandBridge.ACTION_PANEL_HIDE)
+                addAction(IslandBridge.ACTION_PANEL_GEOM)
                 addAction(IslandBridge.ACTION_REMOVE_MESSAGE)
                 addAction(IslandBridge.ACTION_CAPSULE_TIMER)
                 addAction(IslandBridge.ACTION_CALL_SPEAKER)
@@ -899,6 +964,12 @@ class DynamicIslandHook {
             "｜触碰板=${StatusBarIsland.touchPadDiag()}" +
             "｜挖孔板=${StatusBarIsland.cutoutPadDiag()}" +
             "｜触摸=${StatusBarIsland.touchDiag()}" +
+            // 大胶囊在宿主进程时，只有这里能拿到它真正的窗和 SC
+            "｜大胶囊窗=${BigCapsulePanelHost.peek()?.windowDiag() ?: "无"}" +
+            "｜模糊探测=${BlurSweep.report(BigCapsulePanelHost.peek()?.sweepRoot(), BigCapsulePanelHost.peek()?.sweepWindow()).joinToString("；")}" +
+            "｜逐行区域=${RowBlurRegions.lastResult}" +
+            "｜签名=${BlurSweep.signatures().joinToString("；").take(260)}" +
+            "｜活窗探测=${BlurSweep.lastLive.ifBlank { "未跑" }}" +
             "｜自检=${java.text.SimpleDateFormat("HH:mm:ss", java.util.Locale.US).format(java.util.Date())}" +
             "｜代码=${BuildConfig.VERSION_CODE}(${BuildConfig.VERSION_NAME})" +
             "｜进程=${moduleProc()}" +

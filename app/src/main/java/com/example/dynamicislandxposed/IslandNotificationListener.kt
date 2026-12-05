@@ -106,6 +106,19 @@ class IslandNotificationListener : NotificationListenerService() {
                 ?.notification?.contentIntent
         }
 
+        /**
+         * 诊断要「此刻」是谁在占实况位：把监听器手里的活动通知重新过一遍再出文字。
+         * 只读 [LiveReserve] 的缓存不够 —— 缓存只在通知变化时刷新，开诊断页时可能已经过期。
+         */
+        fun liveDiagText(context: Context): String {
+            val svc = instance
+                ?: return "监听器没连着（只能看缓存）｜${LiveReserve.diagText()}"
+            val list = runCatching { svc.activeNotifications }.getOrNull()
+                ?: return "活动通知读不到（只能看缓存）｜${LiveReserve.diagText()}"
+            runCatching { LiveReserve.refresh(context, list) }
+            return LiveReserve.diagText()
+        }
+
         fun record(message: String) {
             lastEvent = "${java.text.SimpleDateFormat("HH:mm:ss", java.util.Locale.getDefault()).format(java.util.Date())} $message"
         }
@@ -372,8 +385,14 @@ class IslandNotificationListener : NotificationListenerService() {
 
         val notification = sbn.notification
         if (notification != null && MediaIslandView.isMedia(notification)) {
-            // 番茄畅听/QQ 音乐会「先撤通知再发」，只要会话还在播就别把音乐岛收掉
-            if (mediaIsland?.matchesPkg(pkg) == true && !pkgPlaying(pkg)) {
+            // 番茄畅听/QQ 音乐会「先撤通知再发」，只要会话还在播就别把音乐岛收掉。
+            // 通话在屏时更不能收：来电会让音乐变暂停（pkgPlaying=false），
+            // 这时播放器若撤掉通知，暂停态的音乐岛必须留在台上和通话胶囊并排，
+            // 等挂断后系统恢复播放再由 PLAYING 回调接回来。
+            val callBusy = mediaIsland?.isCallShowing() == true
+            if (callBusy) {
+                record("音乐暂停但通话在屏，保留暂停态音乐岛（$pkg）")
+            } else if (mediaIsland?.matchesPkg(pkg) == true && !pkgPlaying(pkg)) {
                 mediaIsland?.dismissFor(pkg)
             }
         }
@@ -614,6 +633,9 @@ class IslandNotificationListener : NotificationListenerService() {
 
     private val pollHandler = android.os.Handler(android.os.Looper.getMainLooper())
     private var polling = false
+
+    /** 轮询兜底补显示过的会话（包名#token）：同一会话只补一次，别把收起的胶囊又弹回来 */
+    private var autoShownSession: String = ""
     private val pollRunnable = object : Runnable {
         override fun run() {
             if (!connected) { polling = false; return }
@@ -653,10 +675,17 @@ class IslandNotificationListener : NotificationListenerService() {
                     val dismissed = mediaIsland?.isDismissed(playing.packageName) == true
                     // 只在「没显示」时补一次；已经在显示就交给内部 tick 和会话回调，
                     // 每 3 秒重渲染一遍正是封面、按钮来回闪的原因
-                    if (!showing && !dismissed) {
+                    // 再加一道「同一会话只补一次」：胶囊被整组计时收起后，如果这里条件仍成立，
+                    // 每 1.2 秒就会把它重新弹出来 —— 就是那个「音乐岛一直自动弹出」的死循环。
+                    val key = playing.packageName + "#" + playing.sessionToken
+                    if (!showing && !dismissed && key != autoShownSession) {
+                        autoShownSession = key
                         record("轮询发现 ${playing.packageName} 在播，补显示音乐岛")
                         handleActiveSessions(sessions)
                     }
+                } else {
+                    // 没有在播的会话：清掉记忆，下次真开播还能补一次
+                    autoShownSession = ""
                 }
             }
             pollHandler.postDelayed(this, 1200L)
@@ -684,14 +713,24 @@ class IslandNotificationListener : NotificationListenerService() {
         return pkg in mediaPkgs
     }
 
+    private var probeLoaded = false
+
     private fun handle(sbn: StatusBarNotification) {
         instance = this
         if (!IslandPrefs.moduleEnabled(this)) return
         val pkg = sbn.packageName ?: return
         if (pkg == packageName || pkg == "android" || pkg == "com.android.systemui") return
 
+        // 宿主进程写下的实测结论，本进程启动后要读一次，否则永远停在「未测」白抓快照
+        if (!probeLoaded) {
+            probeLoaded = true
+            runCatching { BlurProbe.load(this) }
+        }
         // 胶囊磨砂：趁面板还没弹出来先抓一张背景快照（面板弹出来后再抓会把自己拍进去）
-        if (GlassStyle.enabled(this)) runCatching { GlassSnapshot.ensureFresh(this) }
+        // 实测已确认系统真模糊可用时不必抓：那时候胶囊走窗级模糊，快照纯属白起一次 su
+        if (GlassStyle.enabled(this) && BlurProbe.state != BlurProbe.WORKS) {
+            runCatching { GlassSnapshot.ensureFresh(this) }
+        }
 
         if (pkg in IslandPrefs.blockedPackages(this)) {
             record("$pkg 在黑名单，忽略")
@@ -703,8 +742,9 @@ class IslandNotificationListener : NotificationListenerService() {
         val callNotification = sbn.notification
         // Flyme 原生实况：把 extras 原文记一笔（同一包同一形态只记一次）。
         // 让位高度算错、胶囊被实况压住时，诊断里能直接看到是哪条实况、什么胶囊类型。
+        // 双行包（美团 / 美团外卖 / 百度地图）没走实况 extras 时，兜底按常驻在途卡片记。
         runCatching {
-            val d = FlymeLive.describe(callNotification)
+            val d = LiveReserve.describeLive(sbn)
             if (d != null && d != liveSeen[pkg]) {
                 liveSeen[pkg] = d
                 record("$pkg 实况：$d")
@@ -962,6 +1002,21 @@ class IslandNotificationListener : NotificationListenerService() {
         val isSummary = runCatching {
             notification.extras?.getBoolean("android.isGroupSummary", false) == true
         }.getOrDefault(false)
+        // 分组摘要不是一条真实消息：微信清空后常会重发一条 id=0 的汇总通知，
+        // 以前把它当新消息收进队列，结果「撤回恢复」后大胶囊又自己弹出来，
+        // 还会因为 MAX=16 把刚恢复的最旧一条挤掉。聊天类摘要一律跳过；
+        // 其它应用只有在同组已经有真实子通知时才跳过，避免误吞只有摘要的通知。
+        if (isSummary) {
+            val groupKey = sbn.groupKey.orEmpty()
+            val hasRealChild = groupKey.isNotEmpty() && activeNotifications.orEmpty().any { other ->
+                other.key != sbn.key && other.groupKey == groupKey &&
+                    other.notification?.extras?.getBoolean("android.isGroupSummary", false) != true
+            }
+            if (hasRealChild || IslandInbox.isChatPackage(pkg)) {
+                record("$pkg 分组摘要，跳过（group=$groupKey 子通知=${if (hasRealChild) "有" else "无"}）")
+                return
+            }
+        }
         val code = detectCode(title, cleanText)
         if (code != null) record("$pkg 识别到验证码/取件码：$code（已钉住）")
         if (pkg in PUSH_AGGREGATORS) record("推送extras：${dumpExtras(extras)}")

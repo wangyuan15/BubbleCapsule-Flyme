@@ -165,7 +165,6 @@ class IslandView(
         private const val MIN_WIDTH_DP = 130
         private const val DOCK_DP = 26            // 比摄像头略大，能看见花瓣旋转
         private const val MAX_CAPSULE_DP = 320     // 胶囊最大宽度，横竖屏物理尺寸一致
-        private const val FLOWER_EXTRA_BELOW_DP = 30
         /** 上划拖到多少 dp 完全透明 */
         private const val VERTICAL_FADE_DP = CapsuleSwipe.VERTICAL_FADE_DP
         /** 上划消失门槛 = 淡出距离的这个比例（40% ≈ 44dp）。10dp 时代手指一动就判消失 */
@@ -236,6 +235,13 @@ class IslandView(
     ): Boolean {
         LiveReserve.observe(reserveHook)
         ConfigWatch.observe(context, configHook)
+        // 横屏游戏/横屏视频：连新消息也不弹窗。消息在进这里之前已经落进队列，
+        // 退出场景后花上的角标还在，点花就能看到，不会丢。
+        // 大胶囊那条路在 MediaIslandView.ensureWindow 里已经被拦住，这里补的是回落的老窗口。
+        if (!preview && GameGuard.isSuppressed()) {
+            Log.d(TAG, "suppressed (game/video), skip message window: $pkg")
+            return false
+        }
         // 同一通知可能被多条 hook 路径触发，短时去重
         if (!preview && islandView != null) {
             val key = "$pkg|$title|$text"
@@ -401,7 +407,6 @@ class IslandView(
     /** 角标来源：系统窗口（宿主进程）听 App 下发的值，本地窗口听本进程队列 */
     /** 上划起始 y 与「完全透明」的拖动距离 */
     /** 应用图标缓存：避免每次刷新都打一轮 PackageManager */
-    private val iconCache = HashMap<String, android.graphics.drawable.Drawable>(8)
     private var dragStartY = 0
     private var verticalSwiping = false
 
@@ -483,6 +488,15 @@ class IslandView(
             log("flower delegated to host injection badge=$badge")
             IslandTapDiag.record(context, "花让位给宿主注入层 badge=$badge")
             return true
+        }
+        // 设置要求「注入失败时回落到 App 花窗」：岛窗不抢这朵花，
+        // 先把自己这朵收干净再返回 false，由 DockBus 开那扇上下各 12dp 透明边的独立窗。
+        // 这样花心落点和注入侧完全一致，不会被 +30dp 触条整体压低 15dp。
+        if (!systemWindow && IslandPrefs.flowerFallbackApp(context)) {
+            DockBus.islandOwnsFlower = false
+            if (islandView != null) dismissQuietly()
+            IslandTapDiag.record(context, "岛窗让位：胶囊盒回落到 App 花窗 badge=$badge")
+            return false
         }
         badgeCount = badge.coerceIn(0, 99)
         if (badgeCount <= 0 && !keepForMedia) {
@@ -596,9 +610,13 @@ class IslandView(
     }
 
     private fun capsuleTouchUp() {
-        CapsuleCountdown.touchUp()
+        val d = lastConfig.mediaCollapseMs
+        CapsuleCountdown.touchUp(d)
         if (systemWindow) {
-            IslandBridge.capsuleTimer(context, IslandBridge.CAPSULE_EVENT_UP, lastConfig.mediaCollapseMs, false)
+            IslandBridge.capsuleTimer(
+                context, IslandBridge.CAPSULE_EVENT_UP, d, false,
+                CapsuleCountdown.deadlineFor(d)
+            )
         }
     }
 
@@ -659,10 +677,10 @@ class IslandView(
         var targetX = p.x
         val target = if (flowerMode) {
             val snap = if (systemWindow) lastConfig else IslandPrefs.load(context)
-            // 花的落位和 DockBus/预览走同一个 FlowerSlot：不吃实况让位
-            val visual = dp(snap.dockDp.coerceIn(14, 72))
-            targetX = FlowerSlot.xOffsetPx(context, snap)
-            FlowerSlot.topPx(context, snap, visual)
+            // 花的落位和 DockBus/注入/预览走同一个 FlowerSlot：不吃实况让位
+            val g = FlowerSlot.box(context, snap, DockBus.musicLive)
+            targetX = g.xOffset(context.resources.displayMetrics.widthPixels)
+            g.top
         } else {
             (layoutY(lastConfig.yDp) + if (DockBus.mediaExpanded) dp(MEDIA_GAP_DP) else 0) + reserve
         }
@@ -824,22 +842,20 @@ class IslandView(
             CutoutHole.of(context)
         } else null
         // 直径永远等于滑杆数值：挖孔只负责「定心」，不再参与尺寸计算。
-        // （之前在 SystemUI 里 CutoutHole 可能取不到，取不到就回落成固定 26dp，
-        //   于是滑杆调到 60 看着还是原来那么大。）
-        val visual = dp(snap.dockDp.coerceIn(14, 72))
-        // 触摸尺寸：窗口至少 48dp，视觉圆仍按 dockDp 画，点得中但不显得更大
-        val touch = maxOf(visual, dp(48))
+        val visual = FlowerSlot.sizePx(context, snap)
         // 播放中且没有未读消息：花是「左封面 · 中唱盘 · 右音频条」的胶囊，宽度 3.2×高
         val pill = DockBus.musicLive
-        val visualW = FlowerView.widthPxFor(visual, pill)
-        val extra = dp(FLOWER_EXTRA_BELOW_DP)
-        params.width = maxOf(visualW, touch)
-        params.height = touch + extra
+        val visualW = FlowerSlot.visualWidthPx(context, snap, pill)
+        // 窗口几何交给 FlowerSlot：注入侧是「热区即窗口」；App 侧兜底时这扇窗在状态栏下面，
+        // 高度再加 30dp 触条、花在窗口里居中 —— 花心会比注入侧低 15dp，但下半朵因此露到
+        // 状态栏带子下面，点得到。没有这 30dp，整朵花都落在状态栏的触摸区里，点不动。
+        val touchExtra = if (systemWindow) 0 else dp(FlowerSlot.FALLBACK_TOUCH_ISLAND_DP)
+        val g = FlowerSlot.box(context, snap, pill, extraBelowPx = touchExtra)
+        params.width = g.w
+        params.height = g.h
         params.gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
-        // 位置统一走 FlowerSlot：贴孔/不贴孔、横竖屏一套口径，也不再叠「实况让位」
-        // —— 实况条数一变就把花往下推 78dp×N，那正是「花的位置一直乱跑」
-        params.x = FlowerSlot.xOffsetPx(context, snap)
-        params.y = FlowerSlot.topPx(context, snap, visual)
+        params.x = g.xOffset(context.resources.displayMetrics.widthPixels)
+        params.y = g.top
         // 圆角只作用于底板那一层，窗口本身透明
         setIslandPlate(visible = false)
         view.setPadding(0, 0, 0, 0)
@@ -847,11 +863,10 @@ class IslandView(
         textContainerView?.visibility = View.GONE
         styleFlowerPlate(inCutout = hole != null)
         val plateW = if (hole != null) visualW + dp(2) else visualW
-        flowerPlate?.layoutParams =
-            FrameLayout.LayoutParams(plateW, visual, Gravity.TOP or Gravity.CENTER_HORIZONTAL)
+        // 花居中：注入侧窗口＝热区，正好是同一落点；App 兜底时窗口高 30dp，花心随之下移 15dp
+        flowerPlate?.layoutParams = FrameLayout.LayoutParams(plateW, visual, Gravity.CENTER)
         flowerPlate?.visibility = View.VISIBLE
-        flower.layoutParams =
-            FrameLayout.LayoutParams(visualW, visual, Gravity.TOP or Gravity.CENTER_HORIZONTAL)
+        flower.layoutParams = FrameLayout.LayoutParams(visualW, visual, Gravity.CENTER)
         // 透明热区铺满整窗：点击区域按可见子 View 并集计算，不铺这层只有小圆可点
         flowerHitPad?.visibility = View.VISIBLE
         flower.setBadge(badgeCount)
@@ -889,28 +904,11 @@ class IslandView(
     }
 
     /** 花心外圈的应用图标：按收纳里的应用分组取，最多 6 个 */
-    private fun flowerAppIcons(): List<android.graphics.drawable.Drawable> {
-        // 宿主进程读不到 App 的收纳列表，用 CONFIG 广播带下来的包名
-        // 宿主：优先用 App 下发的包名；一个都没拿到就退回宿主自己那份队列
-        // 宿主进程里的 IslandInbox 是从 App 落盘的旧快照读出来的，队列早清空了它还留着包名，
-        // 于是「收纳 0 条、盘上还挂着应用图标」。宿主只用 App 现发下来的包名，空了就是空了。
-        val pkgs = if (systemWindow) {
-            IslandSystemUiHost.lastIconPkgs
-        } else IslandInbox.groups().take(6).map { it.pkg }
-        val pm = context.packageManager
-        val out = ArrayList<android.graphics.drawable.Drawable>(pkgs.size)
-        for (pkg in pkgs.take(6)) {
-            // 图标进缓存：每次改角标都往 PackageManager 打 6 次 binder，界面就会一顿一顿的
-            var icon = iconCache[pkg]
-            if (icon == null) {
-                icon = runCatching { pm.getApplicationIcon(pkg) }.getOrNull()
-                    ?: runCatching { pm.defaultActivityIcon }.getOrNull()
-                if (icon != null) iconCache[pkg] = icon
-            }
-            if (icon != null) out.add(icon)
-        }
-        return out
-    }
+    private fun flowerAppIcons(): List<android.graphics.drawable.Drawable> =
+        // 唯一来源：宿主用 App 随广播带下来的图标本体（没有才按包名兜底），App 用本进程那份。
+        // 以前两边各查一遍 PackageManager，宿主拿不到就少位、整圈角度重排，看着就是两朵不同的花。
+        if (systemWindow) IslandSystemUiHost.iconDrawables(context)
+        else FlowerIcons.drawables(context, FlowerIcons.ringBitmaps(context))
 
     /** 从花朵态回到胶囊态：花藏起来，图标露出来 */
     private fun exitFlower() {
@@ -1071,7 +1069,6 @@ class IslandView(
         stackAnimator?.cancel()
         val view = islandView ?: return
         if (runCatching { wm.removeView(view) }.isSuccess) {
-            WindowBlur.clear(view)
             onWindowRemoved()
             if (systemWindow) runCatching { IslandSystemUiHost.ackNow(context) }
         }
@@ -1203,12 +1200,12 @@ class IslandView(
         }
         val params = addedParams ?: return false
         onWindowAdded()
-        // 系统级背景模糊：只在独立悬浮窗上能开；注入状态栏的子视图没有自己的 SurfaceControl
-        if (GlassStyle.enabled(context)) {
-            val r = (GlassStyle.radiusDp(context) * context.resources.displayMetrics.density).toInt()
-            WindowBlur.apply(container, r)
-        }
         if (systemWindow) runCatching { IslandSystemUiHost.ackNow(context) }
+        // Stage0 探针：宿主窗口挂上后，对它的 SC 反射调一次模糊相关方法，结果进 hostDiag。
+        // 只在宿主进程跑；App 进程反射本就被隐藏 API 拦，不在这里白跑。
+        if (systemWindow) {
+            container.post { runCatching { BlurSweep.probeHostView(container) } }
+        }
 
         attachSwipeHandler(container, params)
         // 点击必须在这里挂：showFlower()/HOST_FLOWER 建的花不经过 show()，

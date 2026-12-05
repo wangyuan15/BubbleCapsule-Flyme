@@ -332,12 +332,17 @@ class FlowerView(context: Context) : View(context) {
         val count = SpectrumTap.BANDS
         val base = cy + h * 0.20f
         val span = h * 0.40f
-        val live = SpectrumTap.running
+        // 静音（有回调但全局输出全 0）时五根一起归零：整排落到底，不再退回节拍动画。
+        // 只有「根本拿不到频谱」（无权限/没起来）才走节拍兜底。
+        val runningNow = SpectrumTap.running
+        val muted = runningNow && SpectrumTap.silent()
+        val live = runningNow && !muted
         // 细柱：宽度按高度取比例，缝略大于柱，5 根居中放在槽位里
         val barW = (h * 0.075f).coerceAtLeast(1.4f)
         val gap = (h * 0.080f).coerceAtLeast(1.4f)
         val total = barW * count + gap * (count - 1)
-        // 银灰竖向渐变：顶部亮、底部压暗，柱身像一根拉丝金属丝
+        // 柱身固定银白渐变：旧逻辑按底色明暗翻转，浅着色压在深色壁纸上还是暗玻璃，
+        // 深灰柱身会贴进黑玻璃里看不见。细柱在浅玻璃上银灰也认得出来，不再翻深色。
         barPaint.shader = LinearGradient(
             0f, base - span, 0f, base,
             intArrayOf(
@@ -350,10 +355,19 @@ class FlowerView(context: Context) : View(context) {
         )
         var x = cx - total / 2f
         for (i in 0 until count) {
-            val v = if (live) SpectrumTap.levels[i]
-            else 0.62f + 0.38f * kotlin.math.sin(barsPhase + i * 1.7f)
-            val hgt = (span * v).coerceAtLeast(barW)
-            barPaint.alpha = if (live) 245 else 200
+            val v = when {
+                live -> SpectrumTap.levels[i]
+                muted -> 0f
+                else -> 0.62f + 0.38f * kotlin.math.sin(barsPhase + i * 1.7f)
+            }
+            // 静音就是 0 高度（不画），不再用 barW 兜成一个点
+            val hgt = if (muted) 0f else (span * v).coerceAtLeast(barW)
+            if (hgt <= 0f) {
+                x += barW + gap
+                continue
+            }
+            // 真实频谱和节拍回退同一亮度：App 进程拿不到录音时画出来的柱子和注入侧一个样
+            barPaint.alpha = 245
             canvas.drawRoundRect(
                 RectF(x, base - hgt, x + barW, base),
                 barW / 2f, barW / 2f, barPaint

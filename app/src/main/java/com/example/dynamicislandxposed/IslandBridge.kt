@@ -47,10 +47,16 @@ object IslandBridge {
     /** 宿主判定「横屏游戏，隐藏整套胶囊」时通知 App 进程一起收 */
     const val ACTION_GAME_SUPPRESS = "com.example.dynamicislandxposed.GAME_SUPPRESS"
     const val EXTRA_GAME_SUPPRESS = "on"
+    /** 这次隐藏是不是横屏视频（true 时新消息胶囊照弹，但整窗降到 30% 透明度） */
+    const val EXTRA_GAME_SUPPRESS_VIDEO = "suppress_video"
     const val EXTRA_MEDIA_EXPANDED = "extra_media_expanded"
 
     /** SystemUI → App：通知堆叠探测结果（单独一条，不挤在宿主自检里） */
     const val ACTION_STACK_PROBE = "com.example.dynamicislandxposed.STACK_PROBE"
+
+    /** SystemUI → App：宿主进程里建窗实测的模糊能力（setBlurRegions / radius 是否调得通） */
+    const val ACTION_HOST_BLUR_PROBE = "com.example.dynamicislandxposed.HOST_BLUR_PROBE"
+    const val EXTRA_HOST_BLUR_PROBE = "extra_host_blur_probe"
 
     /** SystemUI → App：栈探测文本 */
     const val EXTRA_STACK_PROBE = "extra_stack_probe"
@@ -77,6 +83,33 @@ object IslandBridge {
     const val ACTION_OPEN_PANEL = "com.example.dynamicislandxposed.OPEN_PANEL"
     /** 请 App 进程弹出「收纳面板」：面板只由 App 进程画，SystemUI 宿主只负责转发点击 */
     const val ACTION_OPEN_INBOX = "com.example.dynamicislandxposed.OPEN_INBOX"
+
+    /** 宿主面板：App 推数据 → 宿主画；宿主回事件 → App 执行。数据不跨进程共享，只传行快照 */
+    const val ACTION_PANEL_SHOW = "com.example.dynamicislandxposed.PANEL_SHOW"
+    const val ACTION_PANEL_HIDE = "com.example.dynamicislandxposed.PANEL_HIDE"
+    const val ACTION_PANEL_EVENT = "com.example.dynamicislandxposed.PANEL_EVENT"
+    const val ACTION_PANEL_ACK = "com.example.dynamicislandxposed.PANEL_ACK"
+    /** 面板几何修正：拆窗/让位后大胶囊高度变了，宿主面板要跟着下移，不能压在消息胶囊上 */
+    const val ACTION_PANEL_GEOM = "com.example.dynamicislandxposed.PANEL_GEOM"
+    const val EXTRA_PANEL_LAYER = "extra_panel_layer"
+    const val EXTRA_PANEL_PKG = "extra_panel_pkg"
+    const val EXTRA_PANEL_USER = "extra_panel_user"
+    const val EXTRA_PANEL_ROWS = "extra_panel_rows"
+    const val EXTRA_PANEL_EVENT = "extra_panel_event"
+    const val EXTRA_PANEL_KEY = "extra_panel_key"
+    const val EXTRA_PANEL_SHOWN = "extra_panel_shown"
+    /** 宿主面板几何：宿主读不到 App 的 prefs，位置/宽度必须由 App 算好带过来 */
+    const val EXTRA_PANEL_Y = "extra_panel_y"
+    const val EXTRA_PANEL_W = "extra_panel_w"
+
+    /** 磨砂配置随 CONFIG 一起下发（宿主进程读不到 App 的 SharedPreferences） */
+    const val EXTRA_GLASS_ON = "extra_glass_on"
+    const val EXTRA_GLASS_RADIUS = "extra_glass_radius"
+    const val EXTRA_GLASS_BRIGHTNESS = "extra_glass_brightness"
+    const val EXTRA_GLASS_ROWS = "extra_glass_rows"
+    const val EXTRA_GLASS_TINT = "extra_glass_tint"
+    const val EXTRA_GLASS_TINT_ORIGINAL = "extra_glass_tint_original"
+    const val EXTRA_GLASS_DENSITY = "extra_glass_density"
 
     /** App → SystemUI：通知被撤回，删掉对应收纳条目 */
     const val ACTION_REMOVE_MESSAGE = "com.example.dynamicislandxposed.REMOVE_MESSAGE"
@@ -107,6 +140,8 @@ object IslandBridge {
     const val EXTRA_DOCK_DP = "extra_dock_dp"
     const val EXTRA_DOCK_X_DP = "extra_dock_x_dp"
     const val EXTRA_TOP_PKGS = "top_pkgs"
+    /** 应用图标位图本体：宿主进程读不到 App 的队列，直接带图过去，图标环才能和 App 一模一样 */
+    const val EXTRA_TOP_ICONS = "top_icons"
     /** 这次开花里是否含着「播放器收在这里」 */
     const val EXTRA_MEDIA_DOCKED = "extra_media_docked"
     /** 是否真有音乐在播（不要求已收进花里）：混合盘的唱片层用这个 */
@@ -248,11 +283,22 @@ object IslandBridge {
         }
     }
 
-    fun hostFlowerState(context: Context, visible: Boolean) {
+    /**
+     * 宿主那朵花画着没有 + 它手里这份图标环。
+     * 反向同步：App 队列为空（图标环空）时用宿主这份兜底，其余情况仍是 App 覆盖宿主。
+     */
+    fun hostFlowerState(
+        context: Context,
+        visible: Boolean,
+        pkgs: List<String> = emptyList(),
+        icons: List<android.graphics.Bitmap> = emptyList()
+    ) {
         val intent = Intent(ACTION_HOST_FLOWER_STATE).apply {
             addFlags(0x01000000)
             setPackage(MODULE_PACKAGE)
             putExtra(EXTRA_HOST_FLOWER, visible)
+            if (pkgs.isNotEmpty()) putExtra(EXTRA_TOP_PKGS, pkgs.toTypedArray())
+            if (icons.isNotEmpty()) putExtra(EXTRA_TOP_ICONS, ArrayList(icons))
         }
         runCatching { context.sendBroadcast(intent) }
     }
@@ -282,6 +328,7 @@ object IslandBridge {
             putExtra(EXTRA_DOCK_X_DP, snap.dockXDp)
             putExtra(EXTRA_DOCK_Y_DP, snap.dockYDp)
             putExtra(EXTRA_TOP_PKGS, IslandInbox.groups().take(6).map { it.pkg }.toTypedArray())
+            putExtra(EXTRA_TOP_ICONS, ArrayList(FlowerIcons.bitmaps(context)))
             // 每次请宿主开花都重新带一份封面：只在 applyArt 变化时推一次的话，
             // 那次推送要是赶上宿主还没注册接收器（刚重启 SystemUI），后面就再也没机会补了。
             // 没封面时不要 putExtra(null)：那会把宿主手里上一张好图清成占位
@@ -337,7 +384,16 @@ object IslandBridge {
                     IslandPrefs.gameWhitelistAll(context).toTypedArray()
                 )
                 putExtra(EXTRA_TOP_PKGS, IslandInbox.groups().take(6).map { it.pkg }.toTypedArray())
+                putExtra(EXTRA_TOP_ICONS, ArrayList(FlowerIcons.bitmaps(context)))
                 putExtra(EXTRA_ALBUM_ART, scaleArt(NowArt.bitmap))
+                // 磨砂参数：宿主进程读不到 App 的 SharedPreferences，只能随配置一起带
+                putExtra(EXTRA_GLASS_ON, GlassStyle.enabled(context))
+                putExtra(EXTRA_GLASS_RADIUS, GlassStyle.radiusDp(context))
+                putExtra(EXTRA_GLASS_BRIGHTNESS, GlassStyle.brightness(context))
+                putExtra(EXTRA_GLASS_ROWS, GlassStyle.rowRegions(context))
+                putExtra(EXTRA_GLASS_TINT, GlassStyle.tintRgb(context))
+                putExtra(EXTRA_GLASS_TINT_ORIGINAL, GlassStyle.tintOriginal(context))
+                putExtra(EXTRA_GLASS_DENSITY, GlassStyle.density(context))
             }
         )
     }
@@ -355,12 +411,13 @@ object IslandBridge {
     }
 
     /** 横屏游戏守护：宿主判定变化时通知 App，让 App 窗口（大面板）一起收 */
-    fun notifyGameSuppress(context: Context, on: Boolean) {
+    fun notifyGameSuppress(context: Context, on: Boolean, video: Boolean = false) {
         runCatching {
             broadcast(
                 context,
                 Intent(ACTION_GAME_SUPPRESS).apply {
                     putExtra(EXTRA_GAME_SUPPRESS, on)
+                    putExtra(EXTRA_GAME_SUPPRESS_VIDEO, on && video)
                     setPackage(context.packageName)
                 }
             )
@@ -443,6 +500,81 @@ object IslandBridge {
                 putExtra(EXTRA_STACK_PROBE, text)
                 putExtra(EXTRA_STACK_PROBE_BEST, best)
             }
+        )
+    }
+
+    /** 宿主窗口级模糊探针结果回传（宿主进程的内存 App 读不到，只能走广播落盘） */
+    fun hostBlurProbe(context: Context, text: String) {
+        broadcast(
+            context,
+            Intent(ACTION_HOST_BLUR_PROBE).apply { putExtra(EXTRA_HOST_BLUR_PROBE, text) }
+        )
+    }
+
+    /** App → 宿主：把这一层的行数据推过去，由宿主进程画面板（只有宿主能逐行下发模糊区域） */
+    fun panelShow(
+        context: Context,
+        layer: Int,
+        pkg: String,
+        user: Int,
+        rows: List<String>,
+        yPx: Int = -1,
+        widthPx: Int = -1
+    ) {
+        broadcast(
+            context,
+            Intent(ACTION_PANEL_SHOW).apply {
+                putExtra(EXTRA_PANEL_LAYER, layer)
+                putExtra(EXTRA_PANEL_PKG, pkg)
+                putExtra(EXTRA_PANEL_USER, user)
+                putExtra(EXTRA_PANEL_ROWS, rows.toTypedArray())
+                putExtra(EXTRA_PANEL_Y, yPx)
+                putExtra(EXTRA_PANEL_W, widthPx)
+            }
+        )
+    }
+
+    fun panelHide(context: Context) {
+        broadcast(context, Intent(ACTION_PANEL_HIDE))
+    }
+
+    /** App → 宿主：只更新面板 y / 宽度（面板已经画出来之后用） */
+    fun panelGeom(context: Context, yPx: Int, widthPx: Int) {
+        broadcast(
+            context,
+            Intent(ACTION_PANEL_GEOM).apply {
+                putExtra(EXTRA_PANEL_Y, yPx)
+                putExtra(EXTRA_PANEL_W, widthPx)
+            }
+        )
+    }
+
+    /** 宿主 → App：面板上的点击/滑动/清空/收起 */
+    fun panelEvent(
+        context: Context,
+        event: String,
+        key: String,
+        layer: Int,
+        pkg: String,
+        user: Int
+    ) {
+        broadcast(
+            context,
+            Intent(ACTION_PANEL_EVENT).apply {
+                putExtra(EXTRA_PANEL_EVENT, event)
+                putExtra(EXTRA_PANEL_KEY, key)
+                putExtra(EXTRA_PANEL_LAYER, layer)
+                putExtra(EXTRA_PANEL_PKG, pkg)
+                putExtra(EXTRA_PANEL_USER, user)
+            }
+        )
+    }
+
+    /** 宿主 → App：面板到底画出来没有（没画出来 App 就退回自己的悬浮窗） */
+    fun panelAck(context: Context, shown: Boolean) {
+        broadcast(
+            context,
+            Intent(ACTION_PANEL_ACK).apply { putExtra(EXTRA_PANEL_SHOWN, shown) }
         )
     }
 

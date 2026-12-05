@@ -38,13 +38,19 @@ internal object NowArt {
         stampAt = 0L
     }
 
+    /** 缓存封面是否已陈旧：空图视为陈旧；有图但超过 olderThanMs 没更新也算 */
+    fun stale(olderThanMs: Long): Boolean {
+        val b = bitmap ?: return true
+        return stampAt <= 0L || android.os.SystemClock.uptimeMillis() - stampAt > olderThanMs
+    }
+
     /**
      * 宿主侧的兜底：SystemUI 进程自己就能读媒体会话（它持 MEDIA_CONTENT_CONTROL）。
      * 广播那条路只要有一次没送到（刚重启、Binder 拒了大图），花就永远是占位色块；
      * 这里有权限就自己捞一张，捞不到再退回占位。
      */
-    fun pullFromSystem(context: Context): Boolean {
-        if (bitmap != null) return true
+    fun pullFromSystem(context: Context, staleMs: Long = 120_000L): Boolean {
+        if (bitmap != null && !stale(staleMs)) return true
         val msm = context.getSystemService(Context.MEDIA_SESSION_SERVICE) as? MediaSessionManager ?: return false
         val sessions = runCatching { msm.getActiveSessions(null) }.getOrNull() ?: return false
         for (c in sessions) {

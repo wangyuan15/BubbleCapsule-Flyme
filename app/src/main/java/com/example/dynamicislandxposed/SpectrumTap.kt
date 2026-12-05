@@ -47,6 +47,17 @@ internal object SpectrumTap {
     fun start(context: Context) {
         if (vis != null) return
         val ctx = context.applicationContext ?: context
+        // App 进程的清单里没有 RECORD_AUDIO，root 补授权也只补给了 com.android.systemui。
+        // 这里先看权限：没有就直接走节拍回退，不再建一个永远输出 0 的 Visualizer 会话。
+        // （宿主 SystemUI 进程有权限，照常走真 FFT —— 两处同一套判据、同一个绘制分支。）
+        val canRecord = runCatching {
+            ctx.checkSelfPermission(android.Manifest.permission.RECORD_AUDIO) ==
+                android.content.pm.PackageManager.PERMISSION_GRANTED
+        }.getOrDefault(false)
+        if (!canRecord) {
+            status = "无录音权限（本进程），柱身走节拍"
+            return
+        }
         runCatching {
             val v = Visualizer(0)
             val size = Visualizer.getCaptureSizeRange()[1].coerceAtMost(1024)

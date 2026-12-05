@@ -108,6 +108,8 @@ object IslandInbox {
     }
 
     /** 聊天类应用：同一个人（= 通知标题）的多条消息合成一个会话 */
+    fun isChatPackage(pkg: String): Boolean = pkg in CHAT_PACKAGES
+
     private val CHAT_PACKAGES = setOf(
         "com.tencent.mm",          // 微信
         "com.tencent.mobileqq",    // QQ

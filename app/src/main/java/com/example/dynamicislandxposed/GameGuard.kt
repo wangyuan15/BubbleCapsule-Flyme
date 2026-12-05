@@ -69,6 +69,17 @@ object GameGuard {
     @Volatile
     private var external = false
 
+    /**
+     * 这次隐藏是「横屏看视频」而不是游戏。
+     * 视频场景不再一律不弹：新消息胶囊照弹，但整窗降到 30% 透明度，尽量不挡画面。
+     * 游戏场景维持原口径（不弹）。
+     */
+    @Volatile
+    private var videoLocal = false
+
+    @Volatile
+    private var videoExternal = false
+
     /** 最近一次判定的说明，给诊断行用 */
     @Volatile
     var report = "未检测"
@@ -147,12 +158,17 @@ object GameGuard {
 
     fun isSuppressed(): Boolean = local || external
 
-    fun setExternal(value: Boolean) {
+    /** 隐藏的起因是不是横屏视频（App 侧由宿主广播带过来，宿主侧自己判） */
+    fun isVideoScene(): Boolean = videoLocal || videoExternal
+
+    fun setExternal(value: Boolean, video: Boolean = false) {
         external = value
+        videoExternal = value && video
     }
 
-    fun setLocal(value: Boolean, why: String) {
+    fun setLocal(value: Boolean, why: String, video: Boolean = false) {
         local = value
+        videoLocal = value && video
         report = why
     }
 
@@ -227,6 +243,7 @@ object GameGuard {
     fun evaluate(context: Context): Boolean {
         if (!enabled(context)) {
             local = false
+            videoLocal = false
             exitSince = 0L
             report = "开关关闭"
             return isSuppressed()
@@ -260,12 +277,13 @@ object GameGuard {
             video -> "${where}视频 $pkg${shortCls(cls)} → 隐藏（不影响画面）"
             else -> "${where}非游戏 $pkg${shortCls(cls)}"
         }
-        return settle(v.game || video, why, now)
+        return settle(v.game || video, why, now, video)
     }
 
     /** 进入/退出统一走这里：进入立即生效，退出压 [EXIT_HOLD_MS] 防抖 */
-    private fun settle(want: Boolean, why: String, now: Long): Boolean {
+    private fun settle(want: Boolean, why: String, now: Long, video: Boolean = false): Boolean {
         if (want) {
+            videoLocal = video
             exitSince = 0L
             if (!local) {
                 hideCount++
@@ -277,6 +295,7 @@ object GameGuard {
         }
         if (!local) {
             exitSince = 0L
+            videoLocal = false
             report = why
             return isSuppressed()
         }
@@ -292,6 +311,7 @@ object GameGuard {
         }
         exitSince = 0L
         local = false
+        videoLocal = false
         report = why
         return isSuppressed()
     }
@@ -304,7 +324,7 @@ object GameGuard {
     }
 
     fun diag(): String {
-        val base = if (isSuppressed()) "隐藏中" else "显示"
+        val base = if (isSuppressed()) (if (isVideoScene()) "视频隐藏中" else "隐藏中") else "显示"
         val src = buildString {
             if (local) append("宿主判定")
             if (local && external) append("+")

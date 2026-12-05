@@ -52,17 +52,69 @@ object LiveReserve {
         for (l in listeners) runCatching { l() }
     }
 
+    /**
+     * 双行实况包名：这些 App 的在途卡片（外卖进度 / 驾车导航）比普通实况高一行，
+     * 一条占**两个实况位**，胶囊按 2× 每条让位高度下移。
+     */
+    private val DOUBLE_ROW_PKGS = setOf(
+        "com.sankuai.meituan",                 // 美团
+        "com.sankuai.meituan.takeoutnew",     // 美团外卖
+        "com.baidu.BaiduMap",                  // 百度地图
+        "com.meizu.suggestion"                // 魅族系统生成的实况建议卡
+    )
+
+    /**
+     * 兜底识别：这些包没按 Flyme 实况 extras 发通知，但常驻（在途）通知本身就是
+     * 状态栏那张卡片 —— 导航中 / 配送中一直在，结束后通知撤掉。
+     */
+    private fun fallbackLive(sbn: StatusBarNotification): Boolean {
+        if (sbn.packageName !in DOUBLE_ROW_PKGS) return false
+        val n = sbn.notification ?: return false
+        return (n.flags and Notification.FLAG_ONGOING_EVENT) != 0
+    }
+
+    /** 一条实况占几个位：双行包 ×2，其余 ×1 */
+    private fun weight(pkg: String?): Int = if (pkg in DOUBLE_ROW_PKGS) 2 else 1
+
+    /** 最近一次实况占用的逐条快照（诊断用）：包名 / 位 / 文案 */
+    @Volatile
+    private var lastLive: List<String> = emptyList()
+
+    /** 诊断：当前是谁在占实况位（逐条包名 + 位数 + 文案），没有就写无 */
+    fun diagText(): String {
+        val list = lastLive
+        if (list.isEmpty()) return "无实况占用"
+        return list.joinToString(" ｜ ")
+    }
+
     /** 按当前活动通知重算条数；条数变了才回调（避免每秒 notify 触发无意义重排） */
     fun refresh(context: Context, active: Array<StatusBarNotification>?) {
         val list = active ?: return
         var n = 0
+        // 诊断快照每次刷新都更新：条数没变但「谁在占」可能已经换人了
+        val occupants = ArrayList<String>(4)
         for (sbn in list) {
-            if (isLiveCapsule(sbn.notification)) n++
+            val live = isLiveCapsule(sbn.notification)
+            val fallback = !live && fallbackLive(sbn)
+            if (!live && !fallback) continue
+            val w = weight(sbn.packageName)
+            n += w
+            val why = if (live) liveLabel(sbn.notification) else "常驻在途卡片"
+            occupants.add("${sbn.packageName}（$why）×$w")
         }
+        lastLive = occupants
         if (n == rows) return
         Log.d(TAG, "live reserve rows: $rows -> $n")
         rows = n
         notifyChanged()
+    }
+
+    /** 诊断用的短标签：实况类型 + 文案前几个字，够认出是哪张卡片 */
+    private fun liveLabel(n: Notification?): String {
+        val info = FlymeLive.parse(n) ?: return "实况"
+        val content = info.content?.replace('\n', ' ')?.take(14)
+        val type = info.liveType?.let { "type$it" } ?: "实况"
+        return if (content.isNullOrBlank()) type else "$type $content"
     }
 
     fun isLiveCapsule(n: Notification?): Boolean =
@@ -72,9 +124,17 @@ object LiveReserve {
     fun describe(context: Context, active: Array<StatusBarNotification>?): String {
         val list = active.orEmpty()
         val items = list.mapNotNull { sbn ->
-            FlymeLive.describe(sbn.notification)?.let { "${sbn.packageName}：$it" }
+            describeLive(sbn)?.let { "${sbn.packageName}：$it" }
         }
         if (items.isEmpty()) return "无实况通知"
         return items.joinToString("\n")
+    }
+
+    /** 单条实况的诊断描述（含兜底双行卡片）；不是实况返回 null */
+    fun describeLive(sbn: StatusBarNotification): String? {
+        val d = FlymeLive.describe(sbn.notification)
+        if (d != null) return d
+        if (fallbackLive(sbn)) return "常驻在途卡片 ×2位"
+        return null
     }
 }

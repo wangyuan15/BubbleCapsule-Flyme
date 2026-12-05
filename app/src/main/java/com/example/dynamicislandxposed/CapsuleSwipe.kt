@@ -1,5 +1,7 @@
 package com.example.dynamicislandxposed
 
+import kotlin.math.abs
+
 /**
  * 三种胶囊（消息 / 音乐 / 通话）和收纳面板共用的上划口径。
  * 以前每个文件各写一份 110 / 0.4，改一处就容易只剩一处生效，这里统一成一个来源。
@@ -59,4 +61,25 @@ internal object CapsuleSwipe {
 
     /** 入场起跑点：从自身宽度再往外这么多，保证是「从屏外切进来」；大小胶囊同一口径 */
     const val ENTER_FROM_GAP_DP = 16
+
+    /** 下划阻尼：只回弹不划走，大胶囊主窗 / 消息独立窗 / 小面板同一套 0.7 */
+    const val DOWN_DAMP = 0.7f
+
+    /** 上滑收起门槛（px）：VERTICAL_FADE_DP × UP_DISMISS_RATIO */
+    fun upDismissPx(density: Float): Int =
+        (VERTICAL_FADE_DP * UP_DISMISS_RATIO * density).toInt()
+
+    /** 横滑划走临界点（px） */
+    fun horizontalDismissPx(density: Float): Int = (H_DISMISS_DP * density).toInt()
+
+    /** 横滑跟手透明度：160dp 参照，最多淡一半 */
+    fun horizontalAlpha(density: Float, dx: Float): Float =
+        1f - (abs(dx) / (H_FOLLOW_FADE_DP * density)).coerceIn(0f, 1f) * 0.5f
+
+    /** 上滑跟手透明度：110dp 参照，最多淡到 0.1 */
+    fun upAlpha(density: Float, dy: Float): Float =
+        1f - (-dy / (VERTICAL_FADE_DP * density)).coerceIn(0f, 1f) * 0.9f
+
+    /** 下划跟手位移：0.7 阻尼 */
+    fun downOffset(dy: Float): Float = dy * DOWN_DAMP
 }

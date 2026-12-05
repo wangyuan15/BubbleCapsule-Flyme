@@ -92,6 +92,12 @@ internal object CapsuleCountdown {
         restart()
     }
 
+    /** 本轮手动结束：点花那次的整组截止时间作废，别让旧 deadline 给新动作续命 */
+    fun clearSession() {
+        sessionDeadlineMs = 0L
+        sessionValidUntil = 0L
+    }
+
     fun hasSession(): Boolean =
         sessionDeadlineMs > 0L && SystemClock.uptimeMillis() <= sessionValidUntil
 
@@ -235,11 +241,17 @@ internal object CapsuleCountdown {
         cancelTimer()
     }
 
-    /** 手指离开：整组从零重新开始 */
-    fun touchUp() {
+    /** 手指离开：整组从零重新开始；duration 非空时按这颗胶囊自己的停留时长重置 */
+    fun touchUp(duration: Long? = null) {
         if (!paused) return
+        if (duration != null) durationMs = duration.coerceIn(1000L, 10_000L)
         paused = false
         pausedAt = 0L
+        // 松手 = 这一轮从零开始：整组起点和绝对诞生时刻一起重算，
+        // 否则在旧 episode/20s 绝对上限快结束时按一下，重置出来的时间会被旧硬顶削掉
+        groupStartAt = 0L
+        groupBornAt = 0L
+        beginEpisode()
         restart()
     }
 
@@ -277,15 +289,23 @@ internal object CapsuleCountdown {
     fun remoteTouchDown() {
         paused = true
         pausedAt = SystemClock.uptimeMillis()
+        // 和本地 touchDown 同语义：按住后以松手时刻为准，旧 session 截止时间作废
+        sessionDeadlineMs = 0L
+        sessionValidUntil = 0L
         cancelTimer()
     }
 
     /** 另一个进程松手：本进程也从头重数，并排到同一个绝对时间点 */
     fun remoteTouchUp(duration: Long = CapsuleSwipe.AUTO_COLLAPSE_MS, deadlineMs: Long = 0L) {
         if (!paused) return
-        durationMs = duration
+        durationMs = duration.coerceIn(1000L, 10_000L)
         paused = false
         pausedAt = 0L
+        // 对端已经按「松手 = 新一轮」重置了硬顶；本进程也得一起重置，
+        // 否则本地 groupBornAt 老了会把对端发来的 deadline 夹到过去，松手立刻收
+        groupStartAt = 0L
+        groupBornAt = 0L
+        beginEpisode()
         restartAt(deadlineMs)
     }
 
@@ -411,7 +431,9 @@ internal object CapsuleCountdown {
         pa?.invoke()
         m?.invoke()
         mu?.invoke()
-        closeVisible?.invoke()
+        // 兜底只在没有任何注册动作时跑：动作已经各自收行了，closeVisible 再整块一次
+        // 会把 action 特意留下的行（音乐/通话）一并带走，就是「上滑消息把音乐也收了」。
+        if (!hasWork) closeVisible?.invoke()
         // 本进程的计时到点：通知另一进程也立刻收，两个胶囊同进同出
         fireRelay?.invoke()
     }

@@ -1,0 +1,1338 @@
+# 气泡胶囊 · 变更记录
+
+## 1.03.69 / vc337（正式版）— 小胶囊换承载、删除手势重做、动画三档统一
+- 正式发布，汇总 1.03.66 之后的全部改动：小胶囊改走公开 API（一行一窗 + 窗口级真模糊，注入保留兜底）、胶囊盘四端统一、去掉长按、左右划删一行 / 下划清空都碎纸（连带磨砂底一起碎）、撤回胶囊材质与小胶囊同源、实况按「位」让位（美团 / 美团外卖 / 百度地图 / 魅族建议卡各占 2 位）并列出占用者、点花之后三条承载统一 16dp 左入。
+- 完整发布说明见 `docs/release-notes-1.03.69.md`；测试包「气泡胶囊 1.03.68-测163.apk」与本版同源，版本号升到 1.03.69（337）。
+
+## dev-166（测163，未发布）— 点胶囊盒之后三条承载的入场动画统一
+- **走查结论**：同一次「点花 → 小面板弹出」，三条承载原本跑三套动画：
+  - 大胶囊（`CapsuleAnimator.rowEnter`）：16dp 左入 + 260ms + `Decelerate(1.55)` + alpha 0.12→0.72→1。
+  - API 行窗（`AppRowPanel.RowWindow.enterIn`）：上一版起已改推整窗 16dp，同曲线，间距 70ms、领跑 90ms。
+  - App UI / 宿主注入（`InboxPanelView.animateRowsInFromLeft`）：**整幅胶囊宽 + 16dp** 从屏外飞入 —— 比大胶囊夸张一大截。
+- **改动**：
+  - `InboxPanelView.animateRowsInFromLeft()` 起跑距离改为 `-16dp`，曲线/时长/alpha 段保持与本文件原口径一致（`ENTER_MS` + `Decelerate(1.55)`，90ms 领跑、70ms 错峰）。
+  - `InboxPanelView.animateBottomRowIn()`（面板在屏时新来一行）由「从下方 54dp 上浮 280ms + 先补列底边占位」改为同一套 **16dp 左入**，和大胶囊新增行、API 新增行完全同一条动画；去掉占位 hack，窗口是 `WRAP_CONTENT`，头几帧 alpha 还在 0.1 以下，裁不到看得见的部分。
+  - `AppRowPanel` 层切换（整窗屏外飞入）起点从 `-窗宽` 调成 `-(窗宽 + 16dp)`，与注入版 `-(capsuleWidth() + 16dp)` 对齐；层切换仍按设计整幅飞入，不改成 16dp。
+- 版本仍 1.03.68（336），测试包「气泡胶囊 1.03.68-测163.apk」。
+
+## dev-165（测162，未发布）— API 小胶囊入场改为整枚胶囊从上往下依次左入
+- **问题**：API 下点胶囊盒弹出小面板时，只有行**内容**在淡入（24dp 轻微滑），玻璃壳早就在终点等着 —— 看上去不像「胶囊飞进来」，和大胶囊的逐行左入对不上。
+- **成因**：API 是一行一窗、玻璃挂在窗背景上；`RowWindow.enterIn()` 的普通分支只推 `row.translationX`，`lp.x` 一直是 0，所以壳不动。
+- **改动**：普通入场改成推**整扇窗**的 `lp.x`（起点 `-CapsuleSwipe.ENTER_FROM_GAP_DP` = 16dp，与大胶囊 `CapsuleAnimator.rowEnter` 同一起跑距离、同一条曲线 `ENTER_MS` + `Decelerate(1.55)` + 同一段 alpha 曲线），每行按 `order × CASCADE_STAGGER_MS` 错峰，自上而下依次左入；收尾统一回 `lp.x=0`。
+- 新增行、层切换（原本就是整窗屏外飞入）、`freezeForGroupDrag` 收口逻辑不变。
+- 版本仍 1.03.68（336），测试包「气泡胶囊 1.03.68-测162.apk」。
+
+## dev-164（测161，未发布）— 魅族系统建议实况卡按双位让位
+- `com.meizu.suggestion`（魅族系统生成的实况建议卡）加入双行实况包名，一条占 2 个实况位，胶囊按 2× 每条让位高度下移。
+- 版本仍 1.03.68（336），测试包「气泡胶囊 1.03.68-测161.apk」。
+
+## dev-163（测160，未发布）— 诊断新增「实况占用」逐条程序与包名
+- 诊断页在「实况让位」下面新增一行 **实况占用**：逐条列出此刻占位的 App，格式 `包名（类型 文案前 14 字）×位数`，多条用 `｜` 连起；没有实况写「无实况占用」。
+- 数据来源是**现取**不是缓存：新增 `IslandNotificationListener.liveDiagText()`，拿监听器手里的 `activeNotifications` 重跑一遍再出文字；监听器没连着 / 读不到活动通知时降级为缓存值并注明原因。
+- `LiveReserve`：`refresh()` 每次都更新占用快照（条数没变也可能换人），新增 `diagText()` / `liveLabel()`（`typeN` + 实况文案前缀）；双行兜底卡片显示为 `常驻在途卡片`，并带 `×2`。
+- 「实况让位」那行的单位由「条」改「位」，和让位高度口径一致。
+- 版本仍 1.03.68（336），测试包「气泡胶囊 1.03.68-测160.apk」。
+
+## dev-162（测159，未发布）— 美团 / 美团外卖 / 百度地图实况按双位让位
+- **口径**：这三个 App 的在途卡片（外卖进度、驾车导航）比普通实况高一行，一条占**两个实况位**，胶囊按 2× 每条让位高度下移；其余实况仍一位一条。
+- `LiveReserve`：
+  - 新增 `DOUBLE_ROW_PKGS`：`com.sankuai.meituan`、`com.sankuai.meituan.takeoutnew`、`com.baidu.BaiduMap`；`rows` 改为按权重求和（普通 ×1、双行 ×2）。
+  - 兜底识别：这三个包即使没按 Flyme 实况 extras 发通知，只要是常驻在途通知（`FLAG_ONGOING_EVENT`）也认成实况卡片；结束撤通知后让位自动收回。
+  - `describe()` / 时间线标注 `×2位`；诊断汇总行措辞由「条」改「位」。
+- 版本仍 1.03.68（336），测试包「气泡胶囊 1.03.68-测159.apk」。
+
+## dev-161（测158，未发布）— 撤回胶囊底色与小胶囊统一（API / App UI / 注入三档同源）
+- **现象**：清空后的「已移除 N 条消息 / 点这里撤回」胶囊和小胶囊不是一个颜色 —— 浅底时撤回发白、正文白字几乎看不见；深底时两者深浅也对不上。
+- **成因**：撤回单开了一套「实心救命按钮」材质：`0xF2000000 or 底色`（固定 95% 不透明度）、不走磨砂、不叠快照、不换字色；小胶囊走的是 `GlassStyle.solidTint/snapshotTint`（浓度 25%~60%）+ `GlassPillDrawable`。两条链路算出来的颜色天然不同。
+- **改动**：
+  - `pillBackground()`：删掉 `undoMode` 的固定 0xF2 分支，一律 `GlassStyle.solidTint()`，圆角/描边不变。
+  - `applyPillBackground()`：删掉 `undoMode` 提前 return，撤回行与普通行走**完全同一条材质链路** —— 磨砂关→纯色；宿主注入无真模糊→纯色；真模糊→薄着色；能取样→快照玻璃。
+  - 纯色分支补 `GlassStyle.applyTextContrast()`：浅底自动换深字，深底留白字（之前只有玻璃分支才换）。
+  - `showUndo()`：建行前先 `panelRealBlur = false`（撤回不要窗级模糊）；`attach()` 之后再压回 false 并 `repaintColumnRows()` 整列重铺，避免 attach 重算把它铺成 blurBacked 薄着色、窗底一撤就看不见；建完文字补一次 `applyTextContrast`。
+  - 三档承载（API 面板清空后、App 侧 Dialog、宿主注入）共用同一套换算，颜色随底色/浓度/明度滑杆一起变。
+- 版本仍 1.03.68（336），测试包「气泡胶囊 1.03.68-测158.apk」。
+
+## dev-160（测157，未发布）— 碎纸把后面的磨砂背景一起碎掉
+- **问题**：API 小胶囊下划碎纸时，只有内容层碎成条往下掉，背后那枚磨砂胶囊纹丝不动 —— 观感就是「view 碎了、背景没碎」。
+- **成因**：API 路径的玻璃是画在**窗背景**上的（`GlassStyle.windowPill` 挂在 Dialog window，真模糊时靠 `setBackgroundBlurRadius`），行 View 只有内容；`shredThen` 抓碎片走 `rowBitmap(row)`（`row.draw()`），拿到的自然是纯内容位图，且碎纸期间只把 `row.alpha=0`、窗背景原地不动。
+- **改动**：
+  - 新增 `capsuleBitmap(view, w, h)`：先按窗上同一套 `GlassStyle.windowPill(..., blurBacked=false, trackSnapshot=false)`（带快照取样、柱面折射、着色、描边）画一层玻璃底，再把行内容叠上去 —— 碎片本身就是一**整枚**胶囊。
+  - 碎纸开始即撤窗底：`setBackgroundBlurRadius(0)` + 窗背景透明，屏上不再留一枚不动的空胶囊（顺带把「碎完留空玻璃胶囊」也一起消掉）。
+  - `refreshGlass()` 在 `shredding` 期间直接返回，防止材质重铺把窗底又挂回来。
+  - 快照治理：面板在屏时 `GlassSnapshot.ensureFresh()`（30s TTL，平时零开销）；真模糊窗也 `register(container)` 进「挖空清单」，避免面板在屏时拍到的快照把自身胶囊拍进去、碎片里出现自己的鬼影；面板收起（`notePanelGone`）后 `refreshAfterHide()` 补一张干净底图。
+- 版本仍 1.03.68（336），测试包「气泡胶囊 1.03.68-测157.apk」。
+
+## dev-159（测156，未发布）— 注入 UI 面板补齐窗清扫与碎纸守护（与 API 路径同口径）
+- **口径对齐**：API 小胶囊是「一行一窗」，注入/本地面板是「单窗多行」。两条路径的兜底对象不同，这一版把注入侧补到同一强度：
+  - **面板窗清扫** `sweepPanelWindows()`：面板自己 `addView` 的容器登记在 `liveWindows`，凡不是当前 `root` 的一律 1px 透明化 + `removeViewImmediate` 强摘，并记 `SWEEP` 诊断（坐标/尺寸/孤儿数）。
+  - **attach 前先归位**：`attach()` 开头 `forceDropShred()` + `sweepPanelWindows()`，避免上一轮碎纸卡在「撑满屏」状态把新窗挡住、旧窗留成透明白板。
+  - **碎纸超时守护**：单行碎纸、整列碎纸各挂一条 `total+2500ms` 兜底，收尾回调被打断时强制「撤碎片 + 还窗几何 + shredding=false」，不再让 `hide()` 被「碎纸中」永久挡住。
+  - **Dialog 摘窗加固**：收起时先 `setBackgroundBlurRadius(0)` + 背景透明再 `dismiss`；成功后再等 400ms 复查 `decor.isAttachedToWindow`，仍挂载就强摘（记「面板表面强摘」）；`dismiss` 抛异常直接强摘。
+  - 收起后补一条 `SWEEP 窗清点`（活窗数、remove 失败数）。
+- **影响范围**：两份清单各自只装自己创建的窗/容器 —— `AppRowPanel.liveWindows` 只装它自己的 `RowWindow`，`InboxPanelView.liveWindows` 只装它自己的面板容器；大胶囊（`MediaIslandView`/`StatusBarIsland`/`IslandView`）、音乐岛、对方的窗都不在清单里，清扫碰不到。
+- 版本仍 1.03.68（336），测试包「气泡胶囊 1.03.68-测156.apk」。
+
+## dev-158（测155，未发布）— 碎纸后空胶囊残影：活窗清单 + 孤儿窗清扫 + 表面强摘
+- **现象**：API 小胶囊下划清空、碎纸动画放完，屏上仍留一枚空的磨砂胶囊（实测 880×58dp、与上一行间隔 6dp，尺寸/间距都与面板行完全一致），位置在原来某一行的 y 上。
+- **成因**：对账（`rebuild`）遇到「正在碎纸」的旧行会把窗留在屏上等它自己收尾，同时把这行摘出 `items`；一旦这扇窗的收尾回调没回来（对账/守护/数据刷新交叉），它就既不在 `items` 里、也没有任何地方再认得它 —— 屏上只剩窗背景那层玻璃，看起来就是一枚空胶囊。另外 `dismiss()` 只是把移除任务排进队列，真机上出现过「任务排了、表面没摘」。
+- **加固**：
+  - 新增**活窗清单** `liveWindows`：每扇建成的行窗都登记，摘窗成功即划掉。
+  - 新增 `sweepOrphans()`：把「不在 `items` 里」的窗一律摘掉，并在诊断时间线写 `SWEEP` 事件（含 `loc=(x,y) w×h`、孤儿数量、活窗数量）。
+  - 清扫时机：下划清空碎纸收尾（守护 +400ms）、对账后（若这一轮有碎纸行）、收起退场后、强制收起、销毁。
+  - `dismiss()` 与 `closeShredOverlay()`：`dismiss` 成功后再等 400ms 复查 `decor.isAttachedToWindow`，仍挂载就 `removeViewImmediate` 强摘表面，并记一条「表面残留强摘」诊断。
+- 版本仍 1.03.68（336），测试包「气泡胶囊 1.03.68-测155.apk」。
+
+## dev-157（测154，未发布）— 单行左右划改回淡出/飞出删除，不碎纸
+- **口径调整**：按真机反馈，单行左右划只要淡出/飞出删除，**不再播碎纸**；下划清空整列仍保留碎纸。
+- `AppRowPanel`：横滑动作从 `shredThen`（原地碎纸）改回 `exitRight`（右出 + 透明度曲线淡出），退场结束再摘窗 + 删数据、其余行补位。
+- `InboxPanelView`：横滑临界分支从 `shredPill`（撑窗碎纸）改回 `swipeOutPill`（按划动方向飞出淡出），结束摘行 + 补位 + 删数据。
+- 单行碎纸相关方法保留给下划清空链路，未删。
+- 版本仍 1.03.68（336），测试包「气泡胶囊 1.03.68-测154.apk」。
+
+## dev-156（测153，未发布）— 双小胶囊横滑兜底原因进诊断 + 位图零尺寸兜底
+- **现象**：API 小胶囊（AppRowPanel）与注入/本地面板（InboxPanelView）左右划删一行都只淡出/飞出，不播碎纸。两条碎纸入口各有静默兜底：位图拿不到、动画开关关、窗撑不起来、碎片数为 0 时直接退回旧飞出，原因不落诊断，真机上看不出卡在哪一环。
+- **改动**：
+  - 两个 `rowBitmap()` 在行宽/高为 0 时先按面板宽/胶囊高强制 `measure` 一次再抓图，避免刚入场/刚补位的行因零尺寸直接退化成无动画删除。
+  - 碎纸入口每个兜底分支都写一条 `SHRED` 诊断：跳过原因（`disabled` / `bmpNull` 尺寸 / `noRoot` / `noParams` / `alreadyShredding`）、扩窗失败、碎片数=0、实际碎片条数与行尺寸，诊断页时间线可直接对照。
+  - 碎片构建出 0 条时不再静默收尾，记诊断后再退回飞出。
+- 版本仍 1.03.68（336），测试包「气泡胶囊 1.03.68-测153.apk」。
+
+## dev-155（测152，未发布）— 修 API 小胶囊清空碎纸后窗口/表面残留
+- **问题**：API 小胶囊（AppRowPanel）下划清空、整列碎纸结束后，个别行窗的 Dialog SurfaceControl 留在屏上成一块空玻璃板；触发条件主要是碎纸回调被打断/卡住，或对账重建中途把碎纸窗摘出 `items`，收尾只摘 `items` 里还在的窗就漏掉了它。
+- **摘窗链路加固**：
+  - `shredAllThen` 一开始就把本次碎纸的行窗捕获成固定清单，收尾（正常碎完或守护超时）对清单逐窗 `dismiss`，不再只依赖当时的 `items`；收尾加幂等标记，清空调度不会跑两遍。
+  - 加 3.2s 兜底守护：有一行碎纸回调没回来，也强制把这批窗摘掉。
+  - 单行碎纸收尾 `finishShredOnce` 改成只跑一次：守护/中断/异常同时触达不会重复回调；碎片构建中途抛异常走 `abortShred` 正常收尾并记诊断，不再让窗悬空。
+  - 摘窗前先把窗级模糊半径归零、背景置透明，再 `dismiss`；`dismiss` 因 token 失效抛异常时，回退 `WindowManager.removeViewImmediate(decorView)` 直接摘表面。碎纸覆盖层同样加了这条回退。
+- 版本仍 1.03.68（336），测试包「气泡胶囊 1.03.68-测152.apk」。
+
+## dev-154（测151，未发布）— 删除手势统一：去掉长按，左右划删一行 / 下划清空都碎纸
+- **去掉长按清空**：`AppRowPanel`、`InboxPanelView` 两处 480ms 长按清空一并删除（`longFired` 状态位与 UP 分支的二次拦截一起清掉）。按住不动和单点太容易混淆，删除只留两种手势。
+- **左右划删一行 = 碎纸**：注入 / App 本地面板原本是 `swipeOutPill` 飞出，现改为新增的 `shredPill()` —— 和清空同一条碎纸：窗顶不动、只把面板窗往下撑到屏底，碎片按屏幕坐标画在窗里，被划的那一行先转 INVISIBLE，碎完再摘行 + `reflowRows` 补位 + 删数据。撑不起窗 / 位图拿不到时退回原飞出，保证删得掉。API 面板本来就是单行碎纸，不动。
+- **下划清空 = 碎纸**：API 面板原本是 `onClearAll` → 数据清空 → 整组 `exitRight`，现改为 `shredAllThen()` —— 逐窗 `shredThen()`，最后一行报完成才 `forceHide` + 清队列，中途不摘窗（否则碎片跟着窗一起没）。
+- **大胶囊未改**：`MediaIslandView` / `StatusBarIsland` 的单行横滑仍是飞出（那是「收起这条消息」，没有面板补位与撤回语义），要一起改成碎纸需另开覆盖层，等拍板。
+- 版本仍 1.03.68（336），测试包「气泡胶囊 1.03.68-测151.apk」。
+
+## dev-153（测150，未发布）— 注入兜底胶囊不再画死黑 + 宿主磨砂状态进诊断
+- **链路核对（22:52 诊断）**：「公开 API 开关关闭」时，消息大胶囊在 App 侧 `showBigMessage` 直接返回 false，回落旧岛窗，由宿主 `StatusBarIsland.show()` 画；小面板走宿主 `HostInboxPanel`。
+- **问题一：兜底大胶囊是写死的 95% 黑板**。`StatusBarIsland` 的 pill 背景硬编码 `#F20A0A0C`，全文件不读 `GlassStyle`；这条注入视图挂不上自己的窗级模糊，黑板直接压在浅色背景上就是「黑胶囊」。改为 `GlassStyle.solidTint(ctx)`（跟底色/明度/浓度走），并按底色明暗重挂文字对比度；描边保留。
+- **问题二：宿主面板行到底走纯色还是玻璃，诊断里看不出**。`realBlurState()` 补上 `hostGlassDiag()`（磨砂开关 / 配置收没收到 / 宿主开关 / 浓度 / 底色）；逐行区域补刷回传也带上面板状态，下次复制诊断能直接分清是「配置没同步」还是「探针/跨窗掉了」。
+- 保留测149 的行底首帧画死修复（attach 后按确定的真模糊状态重刷整列行底）。版本仍 1.03.68（336），测试包「气泡胶囊 1.03.68-测150.apk」。
+
+## dev-152（测149，未发布）— 修注入态新消息胶囊发黑：行底按过期的真模糊状态画死
+- **现象**：UI 注入路径下的新消息胶囊（左侧蓝竖条 + 应用图标 + 标题/摘要 + ×N）是一整块深灰近黑的板，底下的模糊完全看不见。像素采样内部 ≈RGB(99~113)，正是 `solidTint` 单层纯色（浓度偏高时约 57~60%）盖在白底上的结果。
+- **根因**：行底在**建列时**就画好了，而决定用玻璃还是纯色的 `panelRealBlur` 要到 `attach()` 里才第一次算出来。首次建列时它还是 `false` → `applyPillBackground()` 走 `systemWindow && !panelRealBlur` 分支，每行都被画成一整块 `pillBackground()` 纯色板；随后 `attach()` 把真模糊接通、逐行区域也挂上了，但**没有任何地方回头重刷行底**，那块不透明的深板就一直盖在模糊上面。
+- **修复**：`attach()` 在 `column = newColumn` 后调用新增的 `repaintColumnRows()`，按已确定的 `panelRealBlur` 把这一列每行重挂一次背景（玻璃的分支会同时重挂文字对比度）。层的切换、普通刷新不受影响。
+- 版本仍 1.03.68（336），测试包「气泡胶囊 1.03.68-测149.apk」。
+
+## dev-151（测148，未发布）— 修测147 层切换动画的两个失效点
+- **现象一（App API 版只有右出、没有左入）**：点应用进联系人时旧行飞出去了，新行没有左入。
+  - 根因一：点按瞬间 `touchActive=true`，`rebuild` 把对账挂进 `pendingRebuild`，但**只存了 specs、没存层切换标记**；320ms 后 `flushPendingRebuild()` 用默认参数重放，层切换退化成普通新增（24dp 轻微滑入）。
+  - 根因二：即使当场执行，`enterIn(offScreen)` 的起点用的是 `row.width`——首帧行还没量出来是 0，位移只有 16dp 的缝，看起来等于没动。
+  - 修复：层切换标记随 `pendingRebuild` 一起挂起（新增 `pendingLayerSwitch`）；`offScreen` 改为**整窗飞入**——起点 `-lp.width`（窗宽=胶囊宽，首帧完全在屏外），动画 `lp.x` 回到 0，配合透明度曲线，和右出对称。
+- **现象二（注入版右出后左入是一层空白模糊、没有内容）**：`present()` 前段给交叉淡变把 `newColumn.alpha` 置 0，层切换分支只动了行、没把列 alpha 放开，行动画跑完整列仍是全透明，只剩窗背景的模糊。
+  - 修复：层切换分支先把 `newColumn.alpha = 1f`，再逐行做屏外左入。
+- 大胶囊、普通新增行、普通新消息刷新（交叉淡变）均不受影响。版本仍 1.03.68（336），测试包「气泡胶囊 1.03.68-测148.apk」。
+
+## dev-150（测147，未发布）— 小胶囊应用↔联系人切换：旧行右出、新行左入
+- **诉求**：小胶囊里点应用胶囊进联系人胶囊时，旧应用胶囊先向右飞出，新联系人胶囊再从左滑入；只改小胶囊，不动大胶囊。
+- **App API 版（AppRowPanel）**：`rebuild` 增加层切换标记；应用层↔联系人层互切时，旧行照旧 `exitRight` 右出，新行 `enterIn` 晚半拍（EXIT_MS/2）从屏外左侧飞入；普通新增/删除行仍走原来的并行补位 + 24dp 轻微滑入。
+- **宿主注入版（InboxPanelView）**：`present` 增加层切换判定；层切换时旧列逐行右出飞出、新列晚半拍屏外左入（复用行级右出/左入曲线与 cascade 时序）；普通新消息刷新仍走原交叉淡变，不重播横向进出。
+- 时序取轻微叠化（旧行右出约一半新行入场），非完全串行；左入起点与右出飞出对称（屏外）。版本仍 1.03.68（336），测试包「气泡胶囊 1.03.68-测147.apk」。
+
+## dev-149（测146，未发布）— 诊断页支持复制文字版
+- **诉求**：诊断长图只能截图反馈，希望能直接复制/导出文字。
+- **改动**：通知诊断对话框正文改为可长按选词的等宽 TextView（ScrollView 包裹）；新增「复制」按钮，一键把整段诊断写入剪贴板，头部带版本号、时间戳和设备型号，Toast 提示字数；复制被系统拦住时可退成长按正文选择。
+- 未引入 FileProvider、不改 manifest；本轮不做落盘 txt 分享。版本仍 1.03.68（336），测试包「气泡胶囊 1.03.68-测146.apk」。
+
+## dev-148（测145，未发布）— 诊断口径分离：探针结论不再被收起后的 nativeBlur 残留盖掉；小面板补探针入口
+- **现象**：21:46 探针在 32dp 临时半径下判有效（比=0.12），但收起后再开诊断，材质段仍报「App 侧窗模糊未接通 / View 自绘磨砂」，和探针结论矛盾。
+- **根因**：`GlassStyle.nativeBlur` 是进程态，大胶囊 `detachWindow` 时复位成 false；诊断页拿这个残留 false 当「模糊通没接通」的依据，于是收起后误报未接通。持久化的探针结论（`BlurProbe.state/detail`）其实没丢。
+- **修复一（诊断分离）**：`GlassStyle.describe()` 改按探针结论 + 系统跨窗模糊总开关表述，不再依赖 `nativeBlur`；诊断页拆成两行——「当前窗材质」按大/小胶囊在屏状态给（无在屏窗 / 在屏真模糊 / 在屏快照兜底），「探针结论」单独列持久化实测结果。不再用收起后的残留值误报。
+- **修复二（小面板探针）**：`AppRowPanel` 以前只读全局 `BlurProbe.state` 跟大胶囊结论走，自己的行窗从不量梯度。现在 state=UNKNOWN（还没全局结论）时，建窗后在本扇行窗上跑一次 `BlurProbe.ensure` 实测；判死当场切回快照玻璃。已有 WORKS/BROKEN 结论则沿用，不重复截屏。
+- 遗留：32dp 实测有效 ≠ 设置里 8dp 有效；WORKS 落盘后下次建窗仍按设置半径，8dp 档是否糊得住需在 16~24dp 下再看观感。版本仍 1.03.68（336），测试包「气泡胶囊 1.03.68-测145.apk」。
+
+## dev-147（测144，未发布）— 公开 API 真模糊可重测：加窗口属性诊断 + 临时大半径
+- **现象**：设置里重开「胶囊磨砂」不会重测，诊断永远停在「无效 0.91」，大/小胶囊一直是快照玻璃。
+- **根因（死锁）**：`BlurProbe.ensure()` 第一行 `if (running || state != UNKNOWN) return`，而 `state` 会落盘到 SharedPreferences；判一次 `BROKEN` 后永远不再测。`MediaIslandView.attachWindow` 又只在 `GlassStyle.nativeBlur` 为真时才调用 `ensure`，`nativeBlur` 的计算里含 `state != BROKEN` —— 两边互相锁死。全工程也没有任何地方调用 `BlurProbe.reset()`。
+- **修复一（可重测）**：`ensure()` 增加 `force` 参数；`attachWindow` 的调用条件改成 `nativeBlur || state == UNKNOWN`，即使半径没设上（`radiusOk=false`）也跑一次，至少把窗口属性拿回来。设置页「胶囊磨砂」卡片新增「重测公开 API 真模糊」：`reset()` → 在屏大胶囊临时切 live 薄着色 → 用**至少 32dp** 的临时半径实测（8dp≈22px 分不清「半径太小」和「根本没糊」）→ 回写结论、恢复设置半径、刷新材质。
+- **修复二（诊断）**：`BlurProbe` 新增 `lastWindowDiag`，记录 `type / flags / BLUR_BEHIND / blurBehindRadius`；`setBackgroundBlurRadius` 抛的异常不再被 `runCatching` 吞掉，写进 detail 和 `GLASS/模糊实测` 链路。诊断页新增「模糊窗属性」一行。
+- 说明：本轮不改默认承载，大/小胶囊仍是 App 进程公开 API；`FLAG_BLUR_BEHIND` 暂不默认加（Flyme 历史上会糊整屏），等这次实测结论再决定是否做 A/B。
+- 版本仍 1.03.68（336），测试包「气泡胶囊 1.03.68-测144.apk」。
+
+## dev-146（测143，未发布）— 碎纸改独立覆盖层，原窗背景虚化不再被摘
+- **现象**：横滑过删除阈值后，碎纸那一下背景虚化**当场消失**，碎片在纯透明/纯色底上落下。
+- **根因**：`shredThen()` 要把行窗往下拉长到屏底（碎片落 170~300dp，不拉长会被窗边界裁掉）；而窗背景就是一枚 58dp 胶囊的玻璃/真模糊，拉长后会变成一条顶到屏底的长玻璃板或长模糊板，所以代码只能先 `setBackgroundBlurRadius(0)` + 背景透明 + `windowBlur=false` —— 材质一摘，碎纸期间自然不糊了。
+- **修复（方案 B）**：碎片改画在**独立的全屏透明覆盖 Dialog** 里（`MATCH_PARENT`、`FLAG_NOT_TOUCHABLE / NOT_FOCUSABLE / LAYOUT_IN_SCREEN / NO_LIMITS`、无 dim、`TOP|START`），起点用 `row.getLocationOnScreen()` 的原胶囊屏幕坐标，碎片落出窗边界也不会被裁；**原行窗不再拉长、不再摘材质**，行内容 `alpha=0` 留在原位撑住容器尺寸（摘掉行会让容器塌成 0 高，`windowPill` 的圆角轮廓跟着画不出来），窗还是那枚 58dp 玻璃胶囊，真模糊/快照玻璃继续糊到碎片落完。
+- **防残影（dev-26 的坑）**：覆盖窗引用挂在 `RowWindow` 上，碎纸收尾 `removeAllViews()+dismiss()`；`dismiss()`（面板收起/整组到点/外部摘窗）同步销毁；另加 `total+2500ms` 超时守护，动画回调被卡住也会强收；覆盖窗建不起来时回退旧的窗内碎纸路径，保证行删得掉。
+- **诊断**：`SHRED` 新增 `覆盖层 loc=(x,y) 行=WxH 窗高保持=N`，另有 `覆盖层守护/超时强制收尾`、`建窗失败` 两条，真机可区分走的是哪条路。
+- 版本仍 1.03.68（336）。
+
+## dev-145（测142，未发布）— 小胶囊接真实时的窗口级模糊
+- **现象**：小胶囊的背景不随画面实时变，像贴了一张几秒前的旧截图（大胶囊是实时的）。
+- **根因**：小面板每行是 `wm.addView(container, lp)` 的裸 overlay 窗，**没有 Window 对象**，而 `Window#setBackgroundBlurRadius`（唯一的公开真模糊入口）只能在 Window 上调用——所以小胶囊从来只能吃 `GlassSnapshot` 的 root `screencap` 快照：TTL 30s、`startLive` 最快 650ms/拍（之后 2.5s）、而且只有**大胶囊在屏时**才启动补拍，小面板单独在屏时干脆不拍。
+- **修复**：行窗载体换成 `Dialog`（与大胶囊、拆窗消息行同一条已验证路径），show 前后各设一次 `setBackgroundBlurRadius`，行背景置空、材质统一交给窗背景 `windowPill`：真模糊时只留薄着色 + 高光 + 颗粒，系统每帧自己糊；半径设不上或实测判死时当场回退快照玻璃。
+- **窗宽跟着胶囊走**：窗宽从整屏宽改为胶囊宽（复用行也会同步）——窗级模糊的糊区就是整扇窗，还按屏宽建窗会糊出一条横贯全屏的矩形光板。
+- **碎纸**：窗要往下拉长到屏底，开始前先摘掉窗级材质（模糊半径归 0 + 背景透明），只让碎片悬空落下，避免拉出一整条长玻璃板。
+- **滑杆刷新**：`refreshMaterials()` 从「刷行背景」改为「按当前口径重铺每扇窗的材质」，改亮度/模糊强度即时生效。
+- 诊断：每扇行窗挂上时记一条 `GLASS`，含 `realBlur/cross/probe/radiusFail`，真机可直接判有没有走上真模糊。版本仍 1.03.68（336）。
+
+## dev-144（测141，未发布）— 修小胶囊跟着大胶囊下划走出两倍距离
+- **现象**：下拉大胶囊时，下方小胶囊下移幅度约为大胶囊的 **2 倍**。
+- **根因**：服务端 `hostPanelY()` 取 `liveBigBottomPx()` 实时底边来让位，而 `visibleBottomPx() = p.y + 高`，拖动中 `p.y` 已经含本次下划偏移；geom 让位轮询（120/200ms 一拍）把这条「静止底 + 偏移」算成新的 `topY` 推给面板。`layoutRows()` 据此把每行 `restY` 改写到被抬高的基准，随后 `offsetRows()` 再套一次 `dragOffset`——**基准被抬高一次、偏移又叠一次**，合计约两倍。
+- **修复**：外部拖动期间（`dragOffset != 0`）冻结基准：`setGeometry()` 不再采纳被抬高的 `topY/width`；`layoutRows()` 拖动分支不再 `moveTo(target)` 重写 `restY`，只在现有冻结基准上套 `restY + dragOffset`；摘行补位、中途重建同样按冻结基准落位。偏移只由 `dragOffset` 这一条给，不再有第二条让位链路叠加。
+- **诊断**：行窗 `report()` 新增 `rest=基准y`，对照 `win=…@x,y` 即可看出基准是否又被抬高（`lp.y - rest` 应恒等于当前偏移）。
+- 遗留：注入版 `InboxPanelView`（宿主承载）同一条实时底边让位链路本轮未改，若宿主模式复现两倍距离再按同口径冻结；版本仍 1.03.68（336）。
+
+## dev-143（测140，未发布）— 大胶囊下划带小胶囊：松手同一拍回位
+- **现象**：按住大胶囊下划，下方小胶囊跟着下移后**停在下边回不来**（偶尔还会在动画期间干脆不跟）。
+- **根因**：`AppRowPanel.offsetRows()` 有三道早退（`groupAnim != null` 等），`releaseRows()` 又要等 210ms 再逐行 `moveToAnimated`；只要那一次回弹被 `groupAnim`/`closingUp`/重建跳过，就再没人把小胶囊拉回基准位——偏移是直接写在 `lp.y` 上的，没有状态可恢复。
+- **修复**：外部拖动偏移改成有状态的 `dragOffset`：跟手时随时可改（先停掉正在跑的回弹）、中途重建按它落位；松手一律立刻起一条 `springGroupToRest(H_SPRING_MS=220ms)`，与大胶囊整窗回弹同一条时长和曲线，两块同时落回。
+- 版本仍 1.03.68（336）。
+
+
+
+> 规则：本文件只追加、不覆盖。每轮改动追加一节；**版本号与内部版本号在用户说「发布」之前保持不变**，
+> 只有发布版才 bump（`app/build.gradle.kts` 与 `META-INF/xposed/module.prop` 同步改）。
+
+## dev-142（测139，未发布）— 修小胶囊点不动的真正拦路：行 View 把 DOWN 吃了
+- **根因**：`AppRowPanel` 的手势 `OnTouchListener` 挂在整扇窗的 `container` 上，而 dev-140 加的 `restoreTouchable()` 把**行 View** 设成了 `isClickable = true`，又没有给它设 `OnClickListener`。ViewGroup 只把「没被子 View 消费」的事件交给自己 listener —— 行一旦 clickable 就会吃掉 `ACTION_DOWN` 然后什么也不做：没有点按、没有跟手、没有按压反馈，连 `TOUCH` 诊断都不会出现。这就是「胶囊看得见、怎么点都没反应」的最后一层。
+- **修复**：`restoreTouchable()` 改为 `row.isClickable = false`；行与容器**都**挂同一个 `onTouch`，事件无论落在胶囊上还是整条带上都进同一套手势。`exitRight()` 的不可触摸标志仍在复位时清掉。
+- **诊断**：`挂窗后` 一行新增 `click=行/容器`，可直接确认没有 clickable 子 View 抢事件；UP 增加「raw 全 0 的幽灵事件」兜底，未跟手时按点按处理。
+- 版本仍 1.03.68（336）。
+
+## dev-141（测138，未发布）— 胶囊盘统一 + API 小胶囊按注入口径重做
+- **小胶囊从测129口径重做**：`AppRowPanel` 不再保留 dev-131 那套「整组纵向状态机」（`verticalGest/verticalSpring/fadingUp/fadeGen/pendingRebuild` 五件套），收敛成一条整组跟手：按下定格每行基准 → 移动整组写同一组目标值 → 松手只走「清空 / 上滑淡出 / 140ms 回弹」三选一；整组动画同一时刻只允许一条，重建期间到达的刷新统一挂起、动画结束后再对账。
+- **上下划动画对齐 UI 注入版**：下划阻尼 0.7、72dp 淡到 0.65 并清空；上滑 1:1 跟手、110dp 参照淡到 0.1、44dp 过线后整组上浮 28dp / 230ms 淡出；未过线统一 140ms 回弹。与注入版 `InboxPanelView` 同一条 `CapsuleSwipe` 常量。
+- **点按不再被跟手吞掉**：开始时跟手门槛 = 系统 `scaledTouchSlop`；松手按「总位移 < slop」判点按，即使中途跟过一小段也先归位再打开，不再出现「胶囊看得见、按下去没反应」。
+- **按住暂停 / 松手重置**：DOWN 调 `CapsuleCountdown.touchDown()` 暂停整组并同步宿主；UP/CANCEL、摘窗、强收都补 `touchUp(dwell)`，整组从满时长重数，避免漏 UP 把计时永久按住。
+- **动画并发自检**：整组动画被新动作接管时记一条 `ANIM 整组动画被接管`；UP 诊断新增 `tap=真/假`，可区分「手势吞点按」「窗在屏外」「回调未路由」。
+- **胶囊盘图标双向同步**：宿主 `hostFlowerState` 现在随状态回传自己的图标环；App 只有在**自己队列为空**时才采用宿主这份（`FlowerIcons.ringBitmaps`），其余情况仍是 App → 注入覆盖。
+- **胶囊盘位置/尺寸统一**：App 侧三处承载（本地花窗 / 岛窗 / 预览）都走 `FlowerSlot`，默认回落改成「App 花窗 + 上下各 12dp 透明边」，花心与注入侧同一落点；岛窗的 `+30dp 触条`（花心低 15dp）降级为可选。
+- **新增设置**：外观 → 位置与尺寸 → 「注入失败回落到 App 花窗」；关闭则用岛窗 +30dp 触条。切换后当前这朵花按新承载原地重开。
+- **音乐岛音柱静音归零**：`SpectrumTap.silent()` 为真时五根柱直接 0 高度，不再退回节拍动画；只有完全拿不到频谱（无权限/未启动）才走节拍兜底。
+- 验证：`compileReleaseKotlin -q` 通过；版本仍 1.03.68（336）；待真机确认点按、上下划、按住暂停与两种回落承载。
+
+## dev-140（测138，未发布）— 修复 API 小胶囊点按被纵向手势吞掉
+- **根因**：API 小面板 `AppRowPanel` 的纵向跟手门槛曾压到 2dp（约 5.5px）。普通点按时手指自然漂移超过这个门槛就会被标成 `moved/vertical`；松手时 `endGroupVertical()` 小位移回弹并返回已处理，导致 `onTap()` 被跳过，表现为胶囊可见、按下却不开应用。
+- **修复**：API 行窗横/纵手势门槛都恢复为系统 `scaledTouchSlop`；`rebind()`、淡出复活和入场时统一恢复 `clickable` 并清除 `FLAG_NOT_TOUCHABLE`，避免复用行残留不可触摸标志。
+- **诊断补强**：UP/CANCEL 记录行窗真实坐标、透明度、窗口 flags 和纵向手势是否已处理，便于区分「手势吞点按」「窗在屏外/不可触摸」「点按回调未路由」。
+- 验证：`compileReleaseKotlin` 通过；待 Release 打包、R8/资源收缩、签名与对齐校验通过后发布。
+
+## dev-139（测137，未发布）— API 小胶囊点按慢/点不动
+- **根因一：行窗整扇从屏外滑入**。`AppRowPanel.RowWindow.enterIn()` 原来把 `lp.x` 从 `-(rowW+16dp)`（约 -824px）动画到 0，时长 90ms 起步 + 260ms。窗口本体还在屏幕外时，手指点到的就是空桌面；时间链里 `loc=(-824,134)` 就是这一帧。
+- **根因二：首次落点从 134px 变 316px 还在补位**。点花瞬间大胶囊还没量完高，API 面板先按 134px 建窗，80ms 后才算出 316px；这 182px 若走 210ms 补位，手指按 316px 时窗还在半路。
+- **修复**：行窗 `lp.x` 始终留在最终位置，只给行 View 做 24dp `translationX` 入场，触摸命中区不再飞；诊断加 `tx` 与真实 `container.alpha`。API 面板开头 320ms 的几何修正直接 `setGeometry(..., repositionNow=true)`，不再播补位动画。
+- 版本仍 1.03.67（335）；待真机点小胶囊确认 DOWN/UP 立即入链路。
+
+## dev-138（测136，未发布）— 大/小胶囊统一公开 API + 设置菜单清理
+- **API 大胶囊并入同一开关**：`IslandPrefs` 新增 `capsulesUseApi()`，大胶囊（`MediaIslandView` 主窗 + `CapsuleRowWindow` 行窗）和小胶囊（`AppRowPanel`）共用 `row_panel_api`；老配置里关着的一次性打开，之后尊重用户手关。
+- **大胶囊消息路径接开关**：`showBigMessage()` 在开关关闭时回落旧岛窗/宿主；点花展示最新一条也优先走统一大胶囊 API 路径。
+- **删除没用的开关**：移除“接管原生媒体面板”；它只有 UI 和 `KEY_MEDIA_HOST_PANEL` 读取函数，没有任何实际调用点。顺带清掉同样无入口的 `flyme_live_capsule` / `live_media_capsule` 死键。
+- **删除重复菜单项**：“打开控制面板”和“黑色控制面板”写的是同一个 `KEY_CONTROL_PANEL`，保留外观页的“黑色控制面板”；“游戏白名单”在首页和通知页重复，通知页那份删除。
+- **菜单重新分类**：
+  - “小胶囊走公开 API”从“胶囊磨砂”移到“系统与权限 → 胶囊承载”，改名“大 / 小胶囊走公开 API”。
+  - “游戏里隐藏整套 / 横屏看视频也隐藏”从“通知与胶囊”移到“游戏与全屏 → 显示规则”，首页分类同步改名。
+  - “系统与权限”页删掉与首页重复的“通知使用权 / 悬浮窗权限”，只保留系统注入与生效操作。
+- 版本仍 1.03.67（335）；待真机确认开关默认开启、设置页无重复项。
+
+## dev-137（测135，未发布）— API 大胶囊拆出的行窗接入按住暂停
+- **上一张检查表漏了 API 大胶囊这一行**：`MediaIslandView` 主行走公开 API 窗，附加行（音乐/通话/下载/消息）会拆到 `CapsuleRowWindow`，同样是一行一窗的公开 API 承载。主行早就接了 `CapsuleCountdown`，但 `CapsuleRowWindow.attachTouch` 只处理位移/点击，DOWN/UP 完全没碰计时，所以按住拆出的消息行/音乐行仍会被整组计时收走。
+- **`CapsuleRowWindow` 增加按住回调**：`show()` 新增 `onTouchDown/onTouchUp`，`attachTouch` 在 DOWN 命中行内容且不是按钮时调用，UP/CANCEL 统一解除；`forceDismiss` / 延迟撤窗补一次释放，避免手指没收到 UP 时整组永久暂停。
+- **`MediaIslandView` 接线**：`attachSlot()` 把 `capsuleTouchDown()/capsuleTouchUp()` 传给每个拆出的行窗，和主窗走同一个 `CapsuleCountdown`，并继续向宿主同步 DOWN/UP。
+- 验证：`compileReleaseKotlin -q` 通过；版本仍 1.03.67（335）；待真机按住音乐岛下方的消息行、通话行、下载行，确认按住期间不缩、松手后从满时长重数。
+
+## dev-136（测134，未发布）— 按住任意小胶囊只保留一把回缩时钟
+- **根因**：注入小面板 `HostInboxPanel` 建出的 `InboxPanelView` 没有 `bindSharedTimer()`，`sharedTimer` 一直是 false。它自己排了一把 5 秒 `autoHideRunnable`，同时 App 侧 `resumeSharedTimerForHost()` 又给 `hostPanelOwner` 注册了一把 `CapsuleCountdown`。按住时 DOWN 只移除了宿主本地那把，App 那把仍在倒计时，到点 `panelHide` 把面板收走，于是“按住仍自动回缩”。
+- **宿主面板不再自己数**：`HostInboxPanel.show()` 每次显示/刷新前调 `p.bindSharedTimer()`，关闭宿主面板的本地 5 秒自收；`InboxPanelView` 增加 `usesSharedTimer()`（注入面板即使 bind 漏掉也按共享计时处理），DOWN/UP 统一走 `CapsuleCountdown.touchDown()/touchUp()` 并转发给 App。
+- **宿主不注册 panelAction**：`InboxPanelView.refreshSharedTimer()` 对 `systemWindow` 直接返回，宿主进程不调用 `CapsuleCountdown.showPanel()`。面板的回缩动作只在 App 侧注册，宿主只负责画和转发 DOWN/UP，避免同一块面板两把闸门。
+- **撤回胶囊保持独立**：`showUndo()` 仍 `sharedTimer=false` + 本地 5 秒计时，`undoMode` 下不参与共享暂停，避免撤回层被整组计时提前收走。
+- 验证：`compileReleaseKotlin -q` 通过；版本仍 1.03.67（335）；待真机分别按住 App 小面板、API 小面板、注入小面板，确认按住期间不缩、松手后从满时长重数。
+
+## dev-135（测133，未发布）— 宿主逐行模糊区域逐帧跟随
+- **根因**：`InboxPanelView` 的宿主逐行区域只在 `relayout()` 发现 `p.y` 变化、或删除动画结束后 120ms 才补下发；单行横滑删除是**高度变、y 不变**，120ms 回调又可能撞上 `swipeAnimating` 被 `rowsMoving()` 挡掉，旧 `setBlurRegions` 矩形就留在被删行位置，形成一块没有内容、只有背景模糊的“影子”。
+- **改为 pre-draw 逐帧对齐**：宿主小面板建窗时挂 `ViewTreeObserver.OnPreDrawListener`，每一帧用 `row.getLocationInWindow()` 重新算每行在窗内的矩形；签名（行对象 + left/top/w/h）变化才调 `RowBlurRegions.applyOn`，签名不变不重复反射。入场、退场、横滑、补位、整组拖动、窗口让位全部走这同一条，SurfaceControl 区域始终贴着行。
+- **不再先 clear 再等停稳**：`noteRowsMotion()` 和 `HostInboxPanel.pushRowRegions()` 去掉动画开头的 `clearOn`；`setBlurRegions` 是整体替换，新区域直接覆盖旧区域，避免“胶囊还在飞、磨砂先消失”的闪断。只有行列表为空、撤回层、摘窗时才 clear。
+- **窗移动不重复刷区域**：区域坐标是窗内坐标，窗口整体移动时 SurfaceControl 和内容一起走；`relayout()` 的 y 变化只 `invalidate` 一帧，不重置签名，避免拖动/让位时每帧反射下发同一组矩形。
+- **撤回层隔离**：`showUndo()` 进入实心撤回胶囊时清掉上一层的逐行区域，并让 pre-draw 在 `undoMode` 下跳过重下；`present()` 回到普通层后自动恢复。
+- **摘窗兜底**：`hideNow()` 先移除 pre-draw 监听并 `RowBlurRegions.clearOn()`，再摘窗；避免窗口销毁后仍残留 SurfaceControl 区域。
+- 验证：`compileReleaseKotlin -q` / `assembleRelease -q` 通过；版本仍 1.03.67（335）；待真机确认单行删除、整行滑出、补位、整组拖动、收起/展开时不再出现无内容的磨砂影子。
+
+## dev-134（测132，未发布）— 撤回恢复后旧计时/分组摘要回灌
+- **清空时撤掉宿主面板的整组 action**：`clearAllMessages` 以前只 `panelHide` 收窗并把 `hostPanelActive=false`，但 `CapsuleCountdown` 里 `hostPanelOwner` 的旧 `panelAction` 还在。撤回后 `showContactLayerOnHost` 再挂计时时，`showPanel` 会因 owner 相同判定为“原地刷新”，沿用已经到点的旧 deadline，面板可能刚恢复就又被收走。现在清空时一并 `CapsuleCountdown.hidePanel(hostPanelOwner)`。
+- **撤回恢复走 fresh 计时**：`showContactLayerOnHost` 补上 `resumeSharedTimerForHost(fresh = true)`，并让 `resumeSharedTimerForHost` 支持 `showPanelFresh`。撤回后联系人层按一次全新露面重新数满 `messageDwellMs`，不再继承上一轮/清空前的硬顶。
+- **跳过聊天分组摘要**：微信清空后常重发一条 `id=0` 的 group summary。监听器原来只把 `isGroupSummary` 写进诊断、没有过滤，摘要会被当成新消息收进队列，撤回恢复后大胶囊自己又弹出来，还会因 `MAX=16` 挤掉刚恢复的最旧一条。现在聊天类摘要一律跳过；其它应用只在同组已有真实子通知时跳过，避免误吞只有摘要的通知。
+- **撤回快照 6 秒过期**：`lastClearedAt` 落点后，超过 6 秒的迟到点击不再恢复旧消息，避免撤回胶囊超时后旧快照被二次使用。
+- 验证：`compileReleaseKotlin -q` / `assembleRelease -q` 通过；版本仍 1.03.67（335）；待真机确认清空 16 条→点撤回后联系人层完整恢复并停留满 5 秒、不再自己弹大胶囊。
+
+---
+
+## dev-133（测131，未发布）— 黑色消息行 + 宿主面板压叠
+- **独立消息窗材质兜底**：`CapsuleRowWindow.show()` 不再无条件把 `GlassStyle.nativeBlur` 当窗级真模糊。新增与主窗同一套判据：磨砂开 + 系统 `isCrossWindowBlurEnabled()` + 主窗 `nativeBlur` 实测有效才走 live tint；否则窗背景直接走 `windowPill(blurBacked=false, trackSnapshot=true)` 快照玻璃。`show()` 后 `setBackgroundBlurRadius` 失败也立即切回快照玻璃，不再留下「只剩 36% 近黑 tint」的黑板。
+- **去掉独立窗双层材质**：同一行以前可能同时挂「行快照玻璃 + 窗快照玻璃」，两层黑叠在一起；现在一行窗只由窗背景画一层，只有磨砂整个关闭时才给行纯色底。
+- **宿主小面板优先用 App 下发的 y**：`HostInboxPanel.show/updateGeometry` 以前优先用宿主自己的 `BigCapsulePanelHost.visibleBottomPx()`（只看主窗，不含拆出去的消息行），于是把面板顶到拆窗消息行上。现在只要 App 给了有效 `panelGeom y`（按 `DockBus.bigPanelBottomPx` 含全部在屏行算），就一律以 App 的 y 为准，宿主实测底边只做无值兜底。
+- **进程恢复不再弹旧黑板**：`IslandOverlayService.onCreate` 的队列恢复预览不再直接走旧 `IslandView(旧)`（实心 `#0A0A0C`，会压在小面板上）。宿主已接管时直接跳过恢复预览；否则优先走统一 `showBigMessage()`，失败才回退旧窗。
+- **补 GEOM 诊断**：宿主面板每次让位/补对齐都记 `GEOM`（y、宽、大胶囊高度、记录底边），下一张链路图能直接核对面板有没有跟着拆窗行下移。
+- 验证：`compileReleaseKotlin -q` / `assembleRelease -q` 通过；版本仍 1.03.67（335）；待真机确认黑色消息大胶囊与宿主小面板压叠。
+
+---
+
+## dev-132（测130，未发布）— 避让/碰撞收口：API 面板也参与大胶囊让位
+- **补 `DockBus.smallPanelShowing`**：`AppRowPanel` 在 `rebuild` / 空层 / 收尾 / 强摘时同步这个标记；此前只有注入面板会写，API 面板开着时大胶囊逻辑以为下方没有小面板，新消息会直接压上来。
+- **新消息分支覆盖 API 面板**：`IslandOverlayService` 的“面板开着→先让位再放大胶囊”原来只认 `panel`（InboxPanelView）；现在同时认 `rowApiActive + rowPanel.isShowing()`。新窗口先 `deferEnter`，`AppRowPanel.reposition(animated, onEnd)` 让整组行下移后再 `startDeferredEnter()`；大胶囊落位后再 `refreshApiPanel()` 补新行。
+- **让位锁 watchdog 不再硬起跑**：`MediaIslandView` 的 `enterWatchdog` 在 `holdPanelYield && smallPanelShowing` 时 200ms 顺延，不再 420ms 后强行压过小面板；`DockBus.onSmallPanelIdle` 在面板松手/回弹结束时补一次“重新让位→放行”。
+- **拆窗底边修正**：`MediaIslandView.visibleBottomPx()` 和 `DockBus.bigPanelBottomPx` 从 `stackHeightDp()`（不含拆出去的消息行）改为 `panelHeightDp()`（含全部在屏行）；`visibleHeightDp()` 的兜底也改用 `panelHeightDp()`。否则音乐+拆窗消息时小面板会按短底边落位，压在消息行上。
+- **注入面板同步实测底边**：`InboxPanelView.panelY()` 除 dp 估算外，也取 `max(DockBus.bigPanelBottomPx, liveBigBottomPx)` + 8dp，避免大胶囊拖动/拆窗时注入面板停在旧高度。
+- **花朵回位**：`AppRowPanel` 空层/收尾/强摘统一走 `notePanelGone()`，清 `smallPanelShowing` 并触发 `DockBus.onPanelClosed`，避免花朵停在面板让位时的半空位置。
+- 验证：`compileReleaseKotlin -q` 通过；未改版本号；待真机确认大胶囊常驻/新消息/拆窗/拖动四类场景下小面板不再压叠。
+
+---
+
+---
+
+## dev-131（未发布）— 小胶囊统一 App 版 + 上下划改注入口径 + 整组计时暂停/重置
+- **小胶囊以 App 版（`AppRowPanel`）为统一承载**：多会话应用点按不再先 `hide("点应用")`，而是留在同一块面板上让 `showContacts` 按 key 对账——旧应用行逐个右出、新联系人行逐个左入（`lead=0` + 70ms 错峰），和 App 版换层动画一致；只有「应用下只有 1 个会话、直接开聊天」才先收面板。单会话直达 / 联系人点按仍先 `hide`，避免聊天页上残留面板。
+- **上下划按 UI 注入版整组执行**：`AppRowPanel` 的纵向手势从「只动被按的那一行（下划才整组跟）」改成整组跟手。下划 `dy*0.7`、alpha `1-f*0.35`，72dp 震动 + 「松手清空 N 条消息」并锁定清空；上划 `dy` 1:1、alpha 按 `1-(-dy/110dp)*0.9`，44dp 过线后整组上浮 28dp、230ms 淡出再摘窗；未过线整组 140ms 回弹（默认加减速，同 `springPanelBackTo`）。`BigCapsuleGesture` 新增可选 `verticalSlopPx`，小面板传 **2dp**，纵向进入跟手门槛和注入版一致（大胶囊仍用原 slop）；横滑仍只动被按行。
+- **同时执行冲突清理**：`touchEnd` 不再无条件 `layoutRows`（以前会和上滑淡出/整组回弹抢 y）；纵向手势不再调 `DockBus.panelGroupRelease`（以前 210ms 后补一次 `moveToAnimated` 会把回弹/淡出拽回）；`fadeAllUpThen` 收尾改 `hide(skipExit=true)`（以前淡完再右出一次）；按住/回弹期间到达的刷新挂 `pendingRebuild`，松手后再对账，且最新 `rebuild` 会作废旧挂起；`rebuild` 遇到正在淡出会先作废该批次（`fadeGen`），避免 230ms 后旧回调把新面板收掉；入场/退场动画取消加 `canceled` 护栏，取消时不再把行拉回 x=0 或重复 `dismiss`；退场行立即设 `FLAG_NOT_TOUCHABLE`，换层时旧行不再和新行一起可点；`finishPendingDismiss` 只处理真正的长按待摘，普通松手不再提前摘掉正在淡出的那一行；`hide/forceHide` 取消回弹时保留拖到位移直接右出；`releaseRows()` 的 210ms 延时回调补上 `verticalGest/verticalSpring/fadingUp` 守卫，避免延时补位把新手势/淡出的 y 拽回基准。
+- **计时统一暂停 + 从零重置**：`AppRowPanel` 的 DOWN/UP 收口到 `notifyTouchDown/notifyTouchUp`，面板 hide/forceHide/行被外部摘走时统一 `releaseTouchIfHeld` 解暂停，避免手指没收到 UP 留下 `paused=true`；`CapsuleCountdown.touchUp(duration)` 支持按当前胶囊停留时长重置，并把 `groupStartAt/groupBornAt` 一起归零重算，旧 episode 或 20s 绝对上限不会再削掉重置后的时长；`InboxPanelView` 非共享计时的撤回面板松手也改成满 5s 重置；`MediaIslandView / IslandView / StatusBarIsland` 的 UP 广播补上同一绝对 `deadline`，两个进程不再各数各的。
+- **收起/重排补护栏**：`InboxPanelView.hide/forceHide/clearAllWithShred/hideNow` 与 `AppRowPanel.hide/forceHide` 在面板被收起、手指还没收到 UP 时统一补一次 `touchUp(d)`，避免整组计时永久停在暂停态；`AppRowPanel.layoutRows()` 增加 `verticalGest/verticalSpring/fadingUp` 守卫，`showApps/showContacts` 的 `setGeometry(repositionNow=true)` 在回弹/淡出期间不再把行 y 拽回基准；`RowWindow.onSwipeUp` 已无调用，删除。
+- **复核/优化**：整组回弹从「每行一个 ValueAnimator」收成一个整组动画；纵向基线/目标用 HashMap 一次算好，逐帧只写 `lp.y + container.alpha`；无挂起对账时不排 320ms 空任务；淡出批次号、入场取消标记、回弹取消清理都做了幂等。
+- 待真机确认：① 多会话应用点按后旧行右出、新行左入是否同时进行且无叠字/误点；② 上下划是否整组一起跟手，下划 72dp 震动+提示、松手清空，未过线 140ms 回弹，上滑 44dp 后整组淡出；③ 上滑淡出中按回来、按住时来新消息、回弹中来刷新，是否还会闪回/提前收起/残留空壳；④ 按住小胶囊期间大胶囊/音乐/面板是否全停，松手后是否从满时长重新数（含撤回面板和跨进程宿主胶囊）。
+
+---
+
+## dev-130（测130，未发布）— 胶囊盘统一：App / 注入 / 岛窗 / 预览用同一套
+- **图标跨进程同步（空图标不再退化）**：新增 `FlowerIcons` 作为应用图标的唯一来源——App 把收纳队列前 6 个应用的**图标位图本体**（64px，带包名缓存、缺失补系统默认图标）随 `ACTION_CONFIG` / `ACTION_HOST_FLOWER` 广播下发（`IslandBridge.EXTRA_TOP_ICONS`）；宿主存进 `IslandSystemUiHost.lastIcons`，`iconDrawables()` 先用这份图、没有才按包名自查。App 本地花窗与岛窗同样走 `FlowerIcons`。以前宿主重启 SystemUI 或广播未到时会少位、整圈角度重排退回花瓣，现在两边逐个图标同源。
+- **落位与尺寸统一（以注入侧为准）**：`FlowerSlot` 重写成唯一盒模型：直径＝`dockDp`、触摸热区＝`max(直径, 48dp)`、窗口＝热区、花在窗口正中；贴孔时热区中心对孔心 + `dockXDp/dockYDp`，不贴孔时以状态栏带中心（读 `status_bar_height`，缺省 30dp）为基准，竖向偏移统一限 ±15dp；位置页那根「胶囊盒垂直偏移」滑杆和 `IslandPrefs` 读写也一起收到 ±15dp（以前 UI 给 -60~300，拖过 ±15 花不动，看着像滑杆坏了）。注入窗、`DockBus` 本地窗、`IslandView` 岛窗、位置页预览四处全部改用它，横屏也不再单独走 `yDp=0`。
+- **注入失败兜底必须留触摸余量**：App 侧窗口（2038）永远压在状态栏窗口下面，落在状态栏带子里的那一段收不到触摸，这是 z 序决定的，没有别的绕法。所以注入不可用时保留两处例外：① `DockBus` 本地小花窗四周留 **12dp 透明边**（花仍居中，位置不变），花下面多出 12dp 可点；② `IslandView` 岛窗花态高度 = 热区 **+30dp**，花在窗口里居中，花心比注入侧低 15dp，但下半朵露到状态栏带子外，点得到。两个值提成 `FlowerSlot.FALLBACK_TOUCH_LOCAL_DP / FALLBACK_TOUCH_ISLAND_DP`，注入路径（`extraBelowPx=0`）完全不叠加。
+- **音柱判据统一**：`FlowerView.drawBars` 的 live 判据由 `running` 改为 `running && !silent()`，静音时五根不再贴底成点；`SpectrumTap.start()` 先查本进程 RECORD_AUDIO，没有就直接标记「无录音权限，柱身走节拍」并跳过建会话（App 进程永远拿不到全局输出，宿主 SystemUI 有权限照常真 FFT）；真实与节拍柱身 alpha 统一 245，两侧亮度一致。
+- **预览对齐真机**：原来 `previewFlower` / `previewPill` 各写一套窗口，现在合并成唯一的 `previewPlate`：真实形态（在播=胶囊）、真实图标、真实队列角标、`FlowerSlot` 盒模型，两处只差「保持多久」。
+- **删死实例**：`MediaIslandView` 里固定 26dp、永远 GONE、从不 `setPill/setAppIcons/startSpin` 的 `dockFlower` 及其字段一并删除，避免以后误用。
+- 待真机确认：① 应用盘的图标个数、顺序、大小在 App 与注入两侧完全一致（含刚重启 SystemUI / 广播未到的时刻）；② 花在贴孔与不贴孔两种设置下位置、直径一致，切横竖屏不跳位；③ 音柱 App 侧走节拍、注入侧走真实频谱且同一亮度，系统静音时五根不贴底；④ 位置页预览和真机落点/形态一致；⑤ 停用注入/注入失败时，点花的下沿（岛窗是下半朵）能正常弹面板，不再出现「看得见点不动」。
+
+---
+
+## dev-129（测129，未发布）— 修音乐岛收起再展开封面丢失 + 封面来源诊断
+- **会话渲染补回 URI 解码**：`renderFromSession` 以前只取 metadata 里的 ALBUM_ART / ART 位图，不解析 ALBUM_ART_URI / ART_URI；番茄畅听这类只给 URI 的播放器，收起→展开走会话路径时首帧拿不到封面。抽出统一的 `artFrom(meta)`（位图 → 位图 → URI 解码 → URI 解码），`sessionArt()` 与会话渲染都走它，和通知路径同一条取数链。
+- **元数据回调同步封面缓存**：`onMetadataChanged` 以前直接 `setImageBitmap`，不回写 `artKey` / `NowArt`，回调贴图后缓存与画面脱节；改走 `applyArt`，URI 解码一并补上。
+- **封面来源落诊断**：`applyArt` 新增 ART 事件，记录封面来自 session / notif / nowart / icon 哪一路、尺寸与包名；下一轮真机链路图能直接看出是会话空、通知空还是缓存兜底。
+- **宿主花陈旧封面重捞**：`NowArt.pullFromSystem` 以前只在缓存为空时自捞，旧图挂着就一直不刷新；放宽为缓存空或超过 120s 陈旧也重捞（捞不到保留旧图，不清空）。
+- 待真机确认：① 音乐岛收起成花再点开，封面是否正常回来（不再停在上一首 / 应用图标）；② 链路图 ART 事件里封面来源是哪一路；③ 切歌后花上唱片封面是否跟着更新。
+
+---
+
+## dev-128（测128，未发布）— 大胶囊动画对齐：主窗 / 每行独立窗同一套曲线
+- **退场对齐（自动回缩 / 点按跳转）**：`CapsuleRowWindow.exitRight` 由「230ms Accelerate(1.2) + 单段线性淡」改成和 `rowsOutRight` 完全同一条：时间线性、alpha 走 **1→0.7→0.16→0** 三段（再乘窗的基准透明度）；去掉了窗口与 host 两层各写一次 alpha 的 α² 双淡。同一场收起里独立行不再比主窗行先黑。
+- **单行横滑对齐**：新增 `CapsuleRowWindow.swipeOut()`，和 `rowSwipeOut` 同一条（230ms Accelerate(1.15) + 三段 alpha × 松手时透明度）。消息 / 音乐 / 通话 / 下载四个独立窗的横滑过线，都改成「窗飞出屏右缘再删」，不再是松手即摘窗的硬切。
+- **单行上滑对齐**：`CapsuleRowWindow.fadeUpOut` 由 200ms Decelerate(1.2) 改成 **230ms 默认加减速**（同 `fadeUpRow`），上浮 28dp；消息 / 下载行独立窗上滑也改走这条（以前消息行是直接摘窗、没有任何淡出）。
+- **手势跟手对齐**：独立窗横滑 / 上滑的透明度从「只淡 content」改成压在**窗口**这一层（玻璃和内容一起淡），屏上不再留一枚不透明的空壳；透明度还乘上窗的基准值（横屏视频 30% 不会第一帧跳亮）。`follow()` 同步同口径。
+- **回弹对齐**：独立窗松手回弹按方向分：横滑 **220ms Overshoot(1.1)**（同 `rowSwipeBack`）、上滑 **140ms Decelerate(1.2)**（同 `springRowBack`），不再一律 190ms Decelerate(1.4)；主窗独占一行时的整窗回弹（`springWindowFollowBack`）同样按方向分。
+- **手动收起对齐**：`fadeOutPanel` 现在会让所有独立窗走 `fadeOutWithPanel()` —— 和主窗同一条 230ms Accelerate(1.4) 一起淡；主行已淡到 0 但还有独立窗时不提前收尾，避免「主胶囊没了、余下几枚瞬删」。
+- **入场补齐**：新建独立窗走 `enterIn()`（左移 16dp + 0.12→0.72→1 的 alpha，260ms Decel(1.55)），和主窗里 `rowEnter` 同口径；整块胶囊正在入场（`DockBus.bigCapsuleEntering`）时不重播，避免两种位移叠加。
+- 退场中的行统一标记 `leavingRows`，reconcile 不会把正在淡出的独立窗重新挂回来；淡出途中按住也不再把窗拉回手势。
+- 待真机确认：① 音乐 + 消息同时在屏时上滑收起，主行与独立行是否一起淡完（无先后硬切）；② 消息行独立窗横滑 / 上滑是否有完整飞出 / 上浮；③ 横滑回弹是否有轻微过冲、不硬；④ 新消息行独立窗出现时是否有左入 + 淡入。
+
+---
+
+## dev-127（测127，未发布）— API 单行删除改碎纸 + 删一行不再收起面板 + 诊断文字整理
+- **API 删除加碎纸**：新增 `RowWindow.shredThen()`。横滑过线后不再右出，而是把这一行切成 16dp 竖条（6–12 片）往下掉：片间错开 8ms、加速下落 + 横漂 + 旋转、后 38% 淡出。碎片和注入版一样画在**这扇行窗自己**里——窗口只往下长高（顶边/x 不动）并设成不可触摸，所以碎片坐标就是行内坐标，收尾 `removeAllViews` 后不可能有残留。碎片首帧继承横滑时的透明度，不会再「先亮回实心再碎」。
+- **删一行不再收起整块面板**：`showAppLayerApi` / `showContactLayerApi` 的 `onSwipeDelete` 去掉了 `hideApiPanel("删除后撤回")` + `showApiUndo`，改成 `left==0 ? afterInboxChanged() : refreshApiPanel()`。碎完 → 摘这一扇窗 → `removeWindow` 把下面几行 `moveToAnimated` 补位，面板继续开着。`showApiUndo` 已删除（不再有调用方）。
+- 并发保护：`rebuild` 对账时跳过 `shredding` 的窗（既不重绑也不右出）；`hide/forceHide` 不为碎纸中的行起右出；`removeWindow` 在整组已清空时也会摘窗，碎纸窗不会残留在屏上；面板中途被收起时 `dismiss()` 会补跑 `onEnd`，数据照样删掉。
+- **诊断文字整理**：`IslandTapDiag.formatTimeline` 从等宽表格改成一行一条：连续重复事件（事件/对象/绘制/细节全同）合并成一条并标 `×N（最后时刻）`，绘制方换短名（大胶囊 / API行窗 / 注入面板 / 宿主面板 …），细节截 46 字。`formatCompact` 同口径。设置页诊断增加分区标题：队列与胶囊 / 最近链路 / 材质与模糊 / 宿主与注入 / 系统通知。
+- 待真机确认：① API 面板横滑删一行是否原地碎纸、下方行是否平滑补位；② 删完面板是否仍在（不会整块收起）；③ 删到最后一行时是否自然收起；④ 链路图里的重复 SHOW/HEIGHT 是否合成 ×N、读起来是否清爽。
+
+---
+
+## dev-126（测126，未发布）— 音柱固定银白 + 小胶囊字号再加大一档
+- 真机反馈 ①：音乐胶囊右侧五根音频柱变黑。根因：`FlowerView.drawBars` 按 `GlassStyle.light()` 翻转柱身颜色，浅着色压在深色壁纸上仍是暗玻璃，深灰渐变（`#3A3F45→#24282D→#141619`）贴进黑玻璃里看不见。按方案 1：柱身固定银白渐变（`#F2F4F7→#C8CDD4→#98A0AA`），不再跟着底色翻转；删掉已失效的 `barsDark / setBarsDark`。
+- 真机反馈 ②：应用小胶囊字体还是太小。标题 13.5→**15sp**，副标题 11.5→**12.5sp**，条数角标 12→**12.5sp**；API `AppRowPanel` 与注入 `InboxPanelView` 两条路径同口径。行高 58dp 未改，两行文字仍居中单行省略。
+- 本包同时包含：dev-124 几何修复（实测底边 + 常驻跟随 + `GEOM` 诊断）、dev-125 新消息大胶囊字号（16/12.5/12）。
+- 待真机确认：① 深色壁纸上五根音柱是否银白清晰、不再发黑；② 小胶囊标题/副标题字号是否合适，两行不被裁切；③ 大小胶囊是否还重叠。
+
+---
+
+## dev-125（测125，未发布）— 小胶囊 / 新消息大胶囊字号各加一档（含 dev-124 几何修复）
+- 真机要求：小胶囊字体都加大一号，新消息大胶囊字体也加大一号。
+- 小胶囊（API `AppRowPanel` 与注入 `InboxPanelView` 两条路径同口径）：标题 12.5→13.5sp，副标题 10.5→11.5sp，条数角标 11→12sp。头像首字母保持 12.5sp 未动。
+- 新消息大胶囊行（`buildMessageRow`）：标题 15→16sp、副标题 11.5→12.5sp、条数 11→12sp；新增 `MSG_TITLE_SP/MSG_SUB_SP` 常量。音乐行仍沿用 `CAPSULE_TITLE_SP/CAPSULE_SUB_SP`（15/11.5），未放大。
+- 行高 58dp 未改：两行文字（标题+副标题）放得下，标题/副标题仍是单行省略。
+- 本包同时包含 dev-124 的几何修复：面板落点改读大胶囊实测底边、面板在屏期间常驻跟随、`GEOM` 诊断。
+- 待真机确认：① 小胶囊标题/副标题放大后不被行高裁切、省略号正常；② 消息大胶囊放大后和音乐行并排时不拥挤；③ 顺带回看 dev-124 的重叠是否已消除。
+
+---
+
+## dev-124（测124，未发布）— API 面板落点改读大胶囊实测底边 + 常驻跟随
+- 真机反馈：API 路径下大胶囊和小胶囊一直重叠（18:32 截图：音乐大胶囊 + 消息大胶囊 + `微信 [50条]` 小胶囊三层压在一起，设置页「黑色控制面板」被盖住）。
+- **根因方向**：API 面板的落点 `hostPanelY()` 一直靠 `DockBus.bigPanelHeightDp` + `DockBus.bigPanelBottomPx` 两个「事件时记下的旧值」估算。这两个值是两扇 `MediaIslandView`（岛本体 + 大胶囊面板）共写的全局量：岛本体 `hide()` 会无条件清零、大胶囊改高/让位/拆窗后也不会立刻回写，面板照旧值落位就会压上去。dp 估算的胶囊顶本身也和窗口真实 y 差十几 dp。
+- **落点改用实测底边**：`DockBus` 新增 `liveBigBottomPx`（进程内所有 `MediaIslandView` 在 init 时登记，取各自 `visibleBottomPx()` 的最大值），`hostPanelY()` 取 `max(dp 估算, bigPanelBottomPx + 8dp, 实测底边 + 8dp)`。
+- **跟随窗口由 32 拍改常驻**：`scheduleRowPanelGeometry` 原来只盯 32×120ms≈3.8s 就收工，之后大胶囊再长高（新消息、音乐行加入）面板不再跟随。现在面板在屏期间一直盯：前 32 拍 120ms 密跟，之后 200ms 长盯，只有落点真的变了才动窗；`hideApiPanel` 显式取消。
+- 新增 `GEOM 小面板` 诊断：每次落点变化记 `顶=… 大胶囊高=… 记录底=… 实测底=…`，用于核对到底哪个来源在生效。
+- 待真机确认：① 消息大胶囊 + 音乐行同时在场时，`微信 [50条]` 小胶囊是否稳定落在大胶囊下方 8dp，不再压叠；② 面板开着时来新消息（大胶囊长高），小胶囊是否跟着往下让，而不是被盖住；③ 大胶囊收起后小胶囊是否回抬到原位；④ 诊断里 `实测底` 是否非 0 且和 `记录底` 一致。
+
+---
+
+## dev-123（测123，未发布）— API 面板动画对齐注入版（双 alpha / 整组重播 / 上滑收起）
+- 真机反馈：注入的小胶囊动画都对，API 面板（一行一窗）动画全不对。查下来是三处结构性偏差，不是曲线参数问题。
+- **双 alpha（α²）**：`enterIn/exitRight/fadeUpOut/springBack/手势` 每帧同时写 `lp.alpha` 和 `container.alpha`，合成时相乘 —— 曲线 0.25 的位置屏上只有 0.06。现在窗口 alpha 恒 1，透明度只走容器；`baseAlpha` 也改读容器。这是「入场像闪一下」「淡出忽然没」的直接原因。
+- **每次刷新重播整组入场**：`rebuild()` 原来无条件摘掉全部窗再挂回来，来一条新消息整个面板就重播一遍 90ms 领跑 + 70ms 错峰。改成按 key 原地对账：同 key 只换内容/回调、窗不重挂，位置走补位动画；新 key 单行左入（在屏时 lead=0）；消失的 key 单行右出。新增 `rebind()`、`removeWindow()`，`RowItem.row` 取用改走 `win.row`。
+- **上滑收起只淡一行**：原来只有被按的那扇窗 fadeUp，其他行还亮着就集体右出。改成 `fadeAllUpThen{}` 整组一起上浮 28dp 淡出，出完再收，和注入版 `fadePanelUp` 同一条。
+- 收起尾帧：摘窗延时由固定 420ms 改为按行数算（`base + (n-1)*70 + 230 + 120`），第 4 行以后不再被半路掐断。
+- `forceHostPanel` 关回 false：小面板走注入还是公开 API，重新由「小胶囊走公开 API」开关决定，方便两条路径来回对比。
+- 待真机确认：① API 面板入场是否和注入版同样「先暗后亮、逐行错峰」而不是闪一下；② 面板开着时来新消息，是否只多一行、上面的行平滑下移；③ 上滑时是否整组一起上浮淡出；④ 横滑删除后其余行补位是否平滑；⑤ 5 行以上收起时最后一行是否完整飞出。
+
+## dev-122（测122，未发布）— 胶囊小字加深 + 面板模糊半径封顶
+- 真机反馈：胶囊副标题（"安装成功""[44条]…"）现在几乎和背景同色，看不清。原因不是文字被糊，而是副标题一直是 60% 白、标题纯白：底色一浅（薄着色 + 浅壁纸），白字的对比度就掉到看不出。
+- `GlassStyle.subTextColor`：60% 白 → **92%+ 不透明**（深底 #F0FFFFFF、浅底 #F2101214）；标题浅底用 #FF101014，不再靠 42% 白撑。
+- `GlassStyle.applyTextContrast`：描影按底色反色（深底黑影 0x70、浅底白影 0x66），模糊 1.5dp→1.8dp，把字的边缘从玻璃里拎出来；对全部玻璃行生效（小面板、大胶囊、音乐行同口径）。
+- `RowBlurRegions`：新增 `PANEL_RADIUS_MAX_DP=10`，面板半径 = min(全局×0.62, 10dp)。当前全局滑杆拉到 44dp，面板行只有 58dp 高，不封顶就只剩一团平均色，文字和胶囊形状全没了。
+- 待真机确认：① 副标题是否一眼可读（尤其粉色/浅色壁纸下）；② 描影会不会太重、显脏；③ 面板模糊是否比 44dp 时更有层次（预期约 10dp）；④ 大胶囊小字有没有被连带改得过实。
+
+## dev-121（测121，未发布）— 注入面板调材质：面板独立半径 + 薄着色 + 承载诊断
+- 真机结论先记一笔：18:00 那帧 `宿主小面板已画出（SystemUI 进程）`、`逐行区域（3 行）已下发 3 区（成功）`、模糊内容是当前微博正文而非陈旧快照 → 注入侧逐行实时模糊确认可用。
+- 像素复核（1080 宽实测）：行 1 底边 474、行 2 顶边 490，间距正好 6dp；区域矩形与胶囊逐像素对齐，**没有**「区域比胶囊大一圈」的问题，上一轮按肉眼判断的溢糊结论作废。
+- `RowBlurRegions`：`applyOn` 增加 `radiusScale`；新增 `PANEL_RADIUS_SCALE=0.62`（全局 8dp → 面板 5dp 左右）。半径是逐区第一个 float，面板可单独调，不动全局设置；返回值补「半径/行高/前三区矩形」，直接落在诊断「宿主建窗实测」。
+- `GlassStyle`：新增 `panelLiveTint`（在 liveTint 基础上 alpha×0.72），小面板真模糊层比大胶囊更薄，底图透出来；`describe()` 那句误导性的「窗模糊未接通，按行快照兜底」改成标明宿主面板另走逐行区域。
+- `InboxPanelView`：真模糊判定拆项落进 `blurWhy`，新增 `realBlurState()` 供宿主回传；真模糊分支改用 `panelLiveTint`。
+- `HostInboxPanel.pushRowRegions`：三处下发统一走面板半径系数，回传串里带上 `面板真模糊=…（磨砂/跨窗/探针）`。
+- 待真机确认：① 胶囊底下文字是否从「一团灰」回到能看出笔画走向的磨砂；② 与顶部大胶囊的玻璃浓度是否终于一致；③ 诊断「宿主建窗实测」是否出现 `已下发 N 区 … 半径=5.0dp 高=… 区=[l,t,r,b]`；④ 若仍偏糊，`PANEL_RADIUS_SCALE` 往下调（0.5/0.45），偏清则回调 0.7。
+
+## dev-120（测120，未发布）— 小面板临时强制回 SystemUI 注入路径，验实时逐行模糊
+- 背景：路线A/B 底图都是 TTL 30s 快照，非实时；大音乐胶囊走系统真模糊拿不到像素。回注入侧验证 SystemUI 进程逐行 `setBlurRegions`（SF 实时算模糊）这条链还通不通。
+- 改动：`IslandOverlayService` 加 `forceHostPanel=true` 临时常量与 `useApiPanel()`；四处路由（开花 / 撤回保护期 / 宿主删除撤回 / 清空撤回）从 `rowPanelApi` 开关改为先判强制宿主，宿主不可用时仍按原链回退本地 `InboxPanelView`。公开 API 行窗代码原样保留，未删。
+- 链路：App 广播 `PANEL_SHOW` → `DynamicIslandHook` 收 → `HostInboxPanel.show` → 宿主进程 `InboxPanelView(systemWindow=true)` → `RowBlurRegions.applyOn` 逐行 10-float 圆角区域下发；宿主不跑 screencap，真模糊未接通时直接纯色板，不注册快照。
+- 待真机确认：① 诊断页「宿主画岛」是否为「是」、逐行区域下发结果（`lastResult`/模糊探针）；② 点花后小胶囊是否由 SystemUI 画出，背景滚动时模糊是否实时跟随（对比快照路径 30s 不刷新）；③ 有没有旧注入版的顶部白带 / 底部黑块；④ 手势、动画、行增删补位是否与 API 版一致；⑤ 注意：宿主侧同样没有公开背光像素通道，实时模糊能验，折射弯折仍插不进去。
+- 还原：测完把 `forceHostPanel` 改回 `false`，即恢复「小胶囊走公开 API」开关口径。
+
+## dev-119（测119，未发布）— 路线A：逐列 CPU 重映射折射窄条
+- 路线B 的分段仿射被 14dp 模糊抹平，真机看不出弯曲；改上逐像素重映射。
+- `GlassSnapshot`：模糊前另存一张同尺寸 `sharp` 副本（已 punchOut 抹自身），折射取样用未糊底图，模糊结果仍走原 `bitmap`。
+- `GlassPillDrawable`：按胶囊屏幕矩形在快照坐标系裁条带；逐列套 Demo 同一套 `traceRay`（n=1.45）算源列，水平双线性采样、竖直直通；重映射完再按设置模糊半径给窄条轻糊一遍，保住磨砂观感。窄条位图按「快照身份 + 条带几何」缓存，只在变化时重建，不在 60fps 搬像素。
+- 兜底：条带宽/高不足 2px 或 sharp 缺失时，退回整张快照仿射取样；纯色兜底分支不动。
+- 待真机确认：① 胶囊底下的文字/色块有没有被逐列拉伸的透镜感（中心鼓、边缘收）；② 条带重映射后有没有错位、鬼影或竖缝；③ 性能：面板在屏滑动/入场时有没有掉帧；④ 强度调 `refrN`（1.45→1.6 加大）。
+
+## dev-118（测118，未发布）— 路线B：分段透镜近似柱面折射
+- 需求：按附件「半圆玻璃棒」演示，把折射感搬进胶囊玻璃；先做成本最低的分段仿射近似（路线B），逐像素 CPU 重映射（路线A）留待这版观感不够时再上。
+- 做法：快照磨砂分支把胶囊宽切成 12 条竖片，先沿圆角裁切；每片按 Demo 同一套 `traceRay`（n=1.45）算源列位置与数值导数，矩阵单独平移 + 水平缩放，竖直方向不动；片间用同一快照 shader，只换 localMatrix。
+- 参数：`sliceCount=12`、`refrN=1.45`、基准 `lensZoom=1.045` 保留；片内缩放夹在 0.85–1.25，避免边缘拉爆。
+- 说明：BitmapShader 只支持仿射矩阵，非线性逐列弯曲靠分段拟合；快照本身已模糊，只能看到色块轻微鼓胀，清晰文字拉伸要路线A + 未模糊窄快照。
+- 待真机确认：① 中间鼓、边缘收的透镜感是否可见；② 12 片之间有没有拼缝/硬边；③ 折射方向（当前水平拉伸）要不要改成竖直；④ 强度偏大/偏小（调 `refrN` 与 `lensZoom`）。
+
+## dev-117（测117，未发布）— 胶囊玻璃加轻微折射观感
+- 需求：胶囊底下的颜色/文字能带一点玻璃折射效果。
+- 快照磨砂分支：取样矩阵以胶囊中心为轴做 1.045 倍透镜放大，底下的颜色/文字像被弧面玻璃拢住放大，边缘内容自然往中间收；纯色兜底分支不动。
+- 文字：标题/副标题各加一层很淡的投影（1.5dp 模糊、1dp 下移，55% 黑），文字浮在玻璃面上而不是印在底色上。
+- 说明：真实逐像素光线弯折在 App 进程做不到（隐藏 API 反射被拦、RenderNode 背光效本机不可用），这版是透镜放大 + 边缘反光的近似观感；强度要再大/再小都只调 `lensZoom` 一个数。
+- 待真机确认：① 底下颜色/文字有没有被轻微放大的玻璃感；② 文字投影是否过深；③ 快照不可用（纯色兜底）时观感是否正常。
+
+## dev-116（测116，未发布）— 修上下划不跟手、上下跳动
+- 真机反馈：上划/下划不跟手，窗口上下跳动。
+- 根因：点花后 `scheduleRowPanelGeometry` 要连跑 32 次 ×120ms 的让位补位，`onMediaLayoutChanged` 也会调 `reposition(animated=true)`；手指按下期间这些补位动画仍在写 `lp.y`，跟手位移每帧被动画拽回基准位，两条写位链路互相打架，观感就是上下跳。
+- 改法：对齐旧面板 `touchActive` 守卫——DOWN 记 `touchActive=true` 并记下被按的行；期间 `reposition/layoutRows` 直接跳过，`offsetRows` 不再二次覆盖被按的那行；MOVE 前先 cancel 掉还在跑的补位/让位动画；DOWN 时把 `restY` 对齐到当前窗位，整组联动基准不跑偏。UP/CANCEL 解除守卫，松手后再按最新让位目标补一次位。
+- 待真机确认：① 上划/下划窗位紧贴手指、不再回弹跳动；② 松手未过线平滑归位；③ 整组联动行跟随拖动；④ 松手后各槽位对齐大胶囊底边。
+
+## dev-115（测115，未发布）— 把注入小胶囊的手势/动画/效果逐项映射到 API 行窗
+- 对照旧 `InboxPanelView.attachPillGestures`（注入面板）补齐 API 行窗此前缺的效果，不再只对齐独立消息窗 `CapsuleRowWindow`。
+- 入场级联：每行从「自身宽度 + 16dp」屏外左切进来，晚 90ms 大胶囊先行、每行错峰 70ms，alpha 走 0→0.12→0.72→1 统一曲线（`rowEnter` 口径）。
+- 退场级联：收起时大胶囊在上则晚 70ms，每行错峰 70ms 右出；右出 alpha 接手指松开时的当前值，走 1→0.7→0.16→0 的 bullet-out 曲线，不再线性淡出。
+- 下划清空：下划 72dp 阈值，到位震动 + 锁定窗顶；划回 0.8 阈值内解除锁定；松手过线出派发再触发清空。长按 480ms 同样一键清空；长按触发后 UP 不再重复当点击/划走处理。
+- 下划衰减：旧面板下划透明度 `1 - f*0.35`（越接近清空阈值越淡），API 行窗同步；上滑过线先上浮 28dp + 淡出（`fadePanelUp` 同曲线）再收起，不再一帧消失。
+- 手势开关：跟随 `IslandPrefs.mediaSwipe`；关闭时仍可点按，不跟手拖拽。
+- 计时同步：DOWN/UP 经 `IslandBridge.capsuleTimer` 通知宿主消息胶囊暂停/重数，UP 带上 `deadlineFor` 同一截止时间；按住期间整组倒计时暂停，松手从零重数。
+- 补位：横滑删除后剩余行按 Y_SHIFT_MS 平滑上移补位（旧 `reflowRows` 等效观感）。
+- 待真机确认：① 入场逐行左切、退场逐行右出的错峰节奏；② 下划变淡 + 72dp 震动清空；③ 长按清空；④ 上滑上浮淡出；⑤ 横滑过线从当前位置飞出；⑥ 关闭滑动开关后只剩点按。
+
+## dev-114（测114，未发布）— API 行窗手势/动画对齐旧胶囊口径
+- 测113 反馈：手势动画都没效果。原因是 `RowWindow` 自写的轻量触摸只记 down/move/up、12dp 阈值，没有接旧独立窗的统一手势状态机，也没有跟手衰减、回弹和右出动画。
+- 接入 `BigCapsuleGesture`：DOWN 记录基准窗位与透明度，MOVE 越过 slop 后定死横/竖方向；上滑门槛 44dp、横滑门槛 96dp，分别走 `CapsuleSwipe.upDismissPx/horizontalDismissPx`。
+- 跟手映射对齐旧版：横滑 `lp.x` 跟手 + `horizontalAlpha`（160dp 参照，最多淡一半）；上滑 `lp.y` 跟手 + `upAlpha`（110dp 参照，淡到 0.1）；下划 0.7 阻尼并 `DockBus.panelGroupDrag` 联动整组，松手 `panelGroupRelease` 回弹归位。
+- 未过阈值：140ms `SPRING_BACK_MS` 回弹到基准位置、透明度补回 1；横滑过阈值从手指带到的位置继续右出（`EXIT_MS`，透明度接当前值走到 0）；上滑过阈值收起整组；点按在出派发后再触发，避免补发 CANCEL。
+- 按住任意一行暂停整组倒计时（`CapsuleCountdown.touchDown/touchUp`），松手从零重数；手指未离开时先透明留窗，UP/CANCEL 后再真拆窗。
+- 待真机确认：① 横滑跟手变淡、过线飞出；② 上滑跟手淡出、过线收起；③ 没过线回弹归位；④ 点按进层、下划整组联动；⑤ 链路里 TOUCH/SWIPE/TAP 事件是否成对出现。
+
+## dev-113（测113，未发布）— 修「小胶囊闪一下」：行窗建好又被自己拆掉
+- 测112 诊断给出决定性一行：`挂窗后 row=880x159 loc=(0,0) vis=false`。宽高已经量出来，但窗口已经不在屏上——说明这一帧里窗被挂上又被摘掉。
+- 根因：`showApps/showContacts` 在 `map { buildItem(...) }` 阶段就 `addView`（旧版是 `Dialog.show()`），紧接着 `rebuild()` 无条件 `dismiss()` 掉刚进 `items` 的所有行窗。同一帧「挂上→拆掉」，真机就是闪一下；旧 Dialog 版连一帧都画不出来，所以表现为完全看不见。
+- 改法：拆成两段——`RowSpec` 只描述行内容与回调（此时不建窗），`rebuild()` 先摘旧窗、再逐行挂新窗。行窗改为「全屏宽容器 + 行居中」后仍保留。
+- 诊断精简：每次重建只回报首行 `挂窗后 row=… loc=… vis=… a=… win=…`，`vis=true / loc.y≈topY` 才算真进屏。
+- 材质恢复成 `GlassStyle.applyPillBackground` 行级玻璃（快照未就绪时自动纯色兜底），不再强制不透明深灰。
+- 待真机确认：① 小胶囊能稳定停留到计时结束；② 点应用进行、横滑删除、上滑收起；③ 诊断里 `挂窗后` 是否 `vis=true`。
+
+## dev-112（测112，未发布）— WM 行窗套全屏容器 + 纯色兜底 + 挂窗几何诊断
+- 测111 真机反馈“小胶囊闪了一下”：链路 `WM n=3 topY=706`，说明 `addView` 成功、计时也在走，但首帧后行内容没稳住。
+- 改法：每行不再把裸 `LinearLayout` 直接挂 WM；外层套 `FrameLayout` 全屏宽容器，行子 View 居中，对齐旧 `InboxPanelView` 的 WM 挂窗口径（旧宿主面板也是容器整扇挂、行在容器里居中）。
+- 测112 暂时绕开 `GlassPillDrawable` 快照材质，行背景先压一块不透明深灰圆角纯色 + 细描边；这样可以区分到底是“窗/几何挂不住”还是“快照玻璃把行画没”。
+- 补挂窗后诊断：`挂窗后 row=宽x高 loc=(x,y) vis=… a=… lp=宽x高@x,y`；若 `addView` 被拒仍记失败原因。
+- 补 `layoutInDisplayCutoutMode=ALWAYS`，避免挖孔/边距把行窗裁掉。
+- 待真机确认：① 三行深色胶囊是否稳定可见；② 诊断里 row 宽高是否为 880x159、loc.y 是否≈706；③ 若仍只闪一下，把“挂窗后”那行发我。
+
+## dev-111（测111，未发布）— API 行窗改 WindowManager 直挂，绕开 Dialog
+- 测110 链路里 `topY` 已经能从 134 变到 348/530，说明几何重排生效，但行窗仍不出图；换 Application Context 也没解决。判断问题在 Dialog 承载本身：Flyme 上 `Dialog.show()` 成功、能记录参数，但独立行窗整扇不渲染。
+- 改法：`AppRowPanel` 不再复用 `CapsuleRowWindow`（Dialog 路），内部新增 `RowWindow`，直接 `WindowManager.addView(row, LayoutParams)` 一行一窗；参数口径对齐旧宿主 WM 悬浮窗：`TYPE_APPLICATION_OVERLAY`、`NOT_FOCUSABLE | LAYOUT_IN_SCREEN | LAYOUT_NO_LIMITS | NOT_TOUCH_MODAL`、`fitInsetsTypes=0`、顶中重力。
+- 行背景仍走 `GlassStyle.applyPillBackground` 行快照兜底；点按、上滑收起、横滑删除、整组纵向拖动、逐行右出退场、补位动画都在 `RowWindow` 内重接。
+- 诊断从 `API 小面板行窗` 改成 `WM n=… topY=… w=… 首行=…`；若 `addView` 被拒，会记 `addView 失败 …`。
+- 待真机确认：① 点花后 WM 行窗直接可见；② 点击/横滑/上滑手势正常；③ 若 `addView` 失败，把链路里的失败原因发我。
+
+## dev-110（测110，未发布）— 行窗改用 Application Context
+- 测109 仍只看到 `API 小面板行窗 n=4 topY=134`，没有可见胶囊。对照发现音乐岛的 `CapsuleRowWindow` 是用 `applicationContext` 建 Dialog，而 API 面板用的是 `IslandOverlayService` 实例上下文；Flyme 上 Service 上下文建出的行窗能 `show()` 成功、`topY` 正常，但整扇窗不出图。
+- 改法：`ensureRowPanel()` 改用 `applicationContext ?: this` 创建 `AppRowPanel`，行窗的 Dialog 与音乐岛同源。
+- 保留测108 的行快照兜底（不强制窗级模糊）和测109 的入场期重排。
+- 待真机确认：① 点花后能看到小胶囊；② 行窗位置在音乐岛下方；③ 若仍空白，下一步直接改为 `WindowManager.addView` 承载，绕开 Dialog。
+
+## dev-109（测109，未发布）— 大胶囊入场抑制期也重排 API 面板
+- 时间链路：点花后 `API 行窗 topY=134`，紧接着 `HEIGHT 大胶囊面板 目标=58dp`。大胶囊入场时 `DockBus.holdPanelYield=true`，旧逻辑把面板自身的重新落位也一起挡掉；等大胶囊落位后又没有新的回调，面板就一直停在 134px（正好在大胶囊下半截），直到 5 秒计时一起收。
+- 改法：`DockBus.onMediaLayoutChanged` 里只要 API 面板在屏，就先按 `hostPanelY()` 重排 + 重启几何对齐，不再受 `holdPanelYield` 影响；`placeCapsuleBelowPanel()` 仍只在非抑制期执行，避免把消息胶囊提前顶下去。
+- 对齐窗口从 12 次延长到 32 次（80ms 起 / 120ms 间隔，约 3.9 秒），覆盖“点花后音乐岛 1.5~2 秒才展开”的真实时序。
+- 待真机确认：① 音乐岛展开后小胶囊能滑到它下面；② 不再出现 topY 停在大胶囊内部、5 秒空白。
+
+## dev-108（测108，未发布）— API 行窗材质退回行快照，先保证可见
+- 测107 链路已确认窗建出来了：`API 小面板行窗 n=3 topY=134 w=880 首行=134`，但屏上仍空白。判断是强制走 `Window#setBackgroundBlurRadius` 后，这台 Flyme 没把独立 Dialog 窗的真模糊画出来，窗底变透明；行内又是白字，在浅色页面上看起来就是“什么都没有”。
+- 改法：`AppRowPanel.windowBlurUsable()` 先固定 false，行窗改走和音乐岛同一套行快照/纯色兜底（`GlassStyle.applyPillBackground` + `windowPill(blurBacked=false)`），不再让窗底空着。窗承载仍是 App 进程一行一窗，没有退回注入。
+- 保留测107 的连续几何对齐（80ms 起 12 次），避免被大胶囊盖住。
+- 待真机确认：① 点花后能看到 3 行小胶囊；② 行底色/文字和音乐岛一致；③ 确认可见后再单独验证窗级模糊是否值得打开。
+
+## dev-107（测107，未发布）— 修 API 小面板被大胶囊盖住 / 淡入停在透明
+- 真机：点花后面板计时在走（链路有 `API 小面板 收起（计时）`），屏上却没有任何小胶囊。日志显示面板先按大胶囊展开前的高度落位，紧接着音乐岛在 41.443 展开、41.447 高度变 58dp，把面板整块盖住；5 秒后两者一起收，看起来就是“没弹”。
+- 修法一：`AppRowPanel` 去掉逐窗 alpha 淡入。每行是独立窗，逐扇窗 alpha 动画在重建/让位时容易留在 0；改为直接 `alpha=1` 亮相，退场仍走逐行右出。
+- 修法二：新增 `scheduleRowPanelGeometry()`，像宿主版一样在面板出现后 80ms 起、每 120ms 连续对齐 12 次，按 `hostPanelY()` 把行窗滑到大胶囊底边 + 8dp；大胶囊后续高度变化也会重启这串对齐。
+- 新增诊断：`API 小面板行窗 n=… topY=… w=… 首行=…`，下次可直接看到行窗实际落点。
+- 待真机确认：① 点花后小胶囊能出现在音乐岛下方；② 音乐岛收起后面板能上移；③ 面板不再出现“计时在走但屏上空白”。
+
+## dev-106（测106，未发布）— 小胶囊改走公开 API：一行一窗
+- 目标：把收纳面板从 SystemUI 注入（`HostInboxPanel` + 隐藏 `setBlurRegions`）迁到 App 进程公开接口，每行一扇 `Dialog` 窗，窗背景用 `Window#setBackgroundBlurRadius`。注入路径保留，设置里可切回对照。
+- 新增 `AppRowPanel`：按应用层/联系人层建最多 8 行，每行一枚 `CapsuleRowWindow`；行高 58dp、行间 6dp 真缝，窗口圆角 29dp，颜色/浓度/明度继续吃 `GlassStyle`。行内容、图标、头像、计数、点击/横滑删除全部在 App 侧完成。
+- `CapsuleRowWindow.show()` 增加 `useWindowBlur` 参数：小面板显式传 `true`，不再依赖大胶囊先 attach 把 `GlassStyle.nativeBlur` 置真；建窗前后各设一次模糊半径。`refreshBackground()` 同步按这个标记选窗口玻璃/行快照。
+- 服务接线：新增 `rowPanel` 与 `KEY_ROW_API`（默认开）。开花时若开关开且队列非空，直接 `showAppLayerApi()`；点应用行进入 `showContactLayerApi()`；右滑删除、清空、撤回恢复、新消息让位、整组拖动、`ACTION_CONFIG` 刷材质、`onDestroy` 都已接。关掉开关仍走原宿主注入/本地面板。
+- 让位：`AppRowPanel.bottomPx()` 参与 `placeCapsuleBelowPanel()`；大胶囊高度变化时 API 面板按 `hostPanelY()` 重排。整组拖动由 `DockBus.panelGroupDrag/Release` 驱动，所有行跟手，松手回位。
+- 已知取舍：撤回胶囊仍由旧 `InboxPanelView` 本地小窗画，删除一行后先收 API 面板再出撤回；API 面板暂未接整组上滑清空与碎纸动画。
+- 待真机确认：① 小面板每行独立磨砂、行间不糊成整板；② 点应用/联系人能进对应层，右滑删除与清空正常；③ 面板开着来新消息能跟着大胶囊让位；④ 设置里关掉「小胶囊走公开 API」能回到注入版。
+
+## dev-105（测105，未发布）— 彩色底色压深 + 浓度/明度拆分
+- 分析结论：透明感看的是「α 后的合成色和背景差多少」。初始 `#141416` 与深壁纸差小，42% 也像玻璃；彩色 `#F2B705` 在 85%~95% 时合成 (218,167,7)，就是漆。旧代码彩色 alpha 跟亮度滑杆走、最暗端 242（95%），无真模糊时兜底还写死 `0xF2`，两条路都会把彩色做成实心。
+- 改法一：七色换深色版（红 `#9E2B27`、黄 `#B38600`、蓝 `#1B5E93`、绿 `#2E7D32`、紫 `#6A3FA0`、白 `#E8E8E4`），保留色相、压掉明度；彩色 alpha 统一由浓度算，范围 25%~60%，不再能到 95%；所有 `0xF2` 纯色兜底改 `GlassStyle.solidTint()`，跟浓度一致。初始档仍固定 0x6B/0x5C，不受影响。
+- 改法二：新增「底色浓度」滑杆，只控制 alpha；原「胶囊亮度」改名「底色明度」，只调 HSV 的 V（0.6x~1.4x），不再兼职透明度。宿主新增 `EXTRA_GLASS_DENSITY`，`applyHostConfig` 多收 `density`，大小胶囊同口径。
+- 待真机确认：① 彩色底透出壁纸、不再实心；② 浓度 25%/60% 两端差异明显；③ 明度调深/调浅不改变透明度；④ 初始档与之前一致。
+
+## dev-104（测104，未发布）— 底色加「初始」档，回到最早那版透明度
+- 真机：红黄蓝绿紫这些彩色底一选上就发实，透明感不如最早那版深色玻璃。原因是彩色只换了 RGB，alpha 仍由亮度滑杆算，彩色在深壁纸上很容易糊成一块实色板。
+- 色板最前面加「初始」：RGB 用默认 `#141416`，透明度固定回最早的两个常量——快照层 0x6B（42%）、真模糊层 0x5C（36%），不再跟亮度滑杆走；选其它颜色时自动清掉这个标记。初始圆点也画成半透明，不再用 0xF2 冒充实色。
+- 宿主进程读不到 prefs：新增 `EXTRA_GLASS_TINT_ORIGINAL` 随 CONFIG 下发，`applyHostConfig` 多收一个 `tintOriginal`，大小胶囊共用。
+- 八档色板在 360dp 上放不下，外层套了横向滚动，圆点缩到 28dp。
+- 待真机确认：① 选「初始」后底色恢复成半透明深玻璃；② 大小胶囊透明度一致；③ 色板能横滑到最后一档「白」。
+
+## dev-103（测103，未发布）— 小面板拖动/让位时的磨砂拖影
+- 真机：小胶囊拖动、整组下移、补位时，前景在走、背后那块磨砂像被拖着一起跑，留一道影子。逐行模糊区域是贴在 SurfaceControl 上的独立图层，窗顶一变它和前景会差帧；行在窗内横移时更明显，区域完全跟不上行。
+- `InboxPanelView` 新增「移动态」：只要窗顶 `p.y` 变化（拖动、回弹、让位、补位、整组拖动都会走 `relayout()`），先 `RowBlurRegions.clearOn()` 把磨砂区域撤掉，停稳 120ms 后再由 `regionWatcher` 按最终位置重下；行横滑/飞出/回弹时同样清区域，动画期间 `rowsMoving()` 为 true，宿主的下发循环和布局监听都跳过，等动画结束再加回来。
+- 效果取舍：移动那 100~200ms 面板是纯色着色（不叠磨砂），停稳才恢复，换掉原来「磨砂层被拖着走」的残影。
+- 待真机确认：① 上下拖动小面板时没有磨砂影子拖着；② 右滑删除一行时，模糊不跟着行飞；③ 让位/补位停稳后磨砂正常回来。
+
+## dev-102（测102，未发布）— 注入小面板跟随大胶囊让位/补位
+- 真机：小面板开着时来新消息，大胶囊压在面板上；大胶囊收起后，面板也不上移。根因是宿主 `HostInboxPanel.resolveY()` 依赖的 `BigCapsulePanelHost` 只存在于 App 进程，SystemUI 里 peek 恒 null；App 只在面板 show 后对齐 1.6 秒，之后大胶囊高度怎么变都不再推。
+- App 侧：`DockBus.onMediaLayoutChanged` 里新增 `syncHostPanelGeometry()`——大胶囊出现、长高、拆窗、整块收起（`hide()` 清零 DockBus 高度后也会回调）时，按 `hostPanelY()` 重新算落点并经 `ACTION_PANEL_GEOM` 推给宿主；按上次 y/宽去重，避免重复广播。
+- 宿主侧：`InboxPanelView.applyHostGeometry()` 增加 190ms 平滑移动（Decelerate），面板跟着大胶囊入场/收起滑过去，不再硬跳一格。
+- 待真机确认：① 面板开着时新消息大胶囊出现，面板下滑让位且不重叠；② 大胶囊收起后，面板自动上移补位；③ 连续两条消息、行数变化时位置跟得上。
+
+## dev-101（测101，未发布）— 注入小面板应用行白字 + 音乐键白笔画
+- 真机（12:06，黄底）逐行看：联系人行「星雪天空」字已经深了，但应用行「微信 / 微信·分身 / 软件包安装程序」还是白字。原因在 `fillAppRow`/`fillContactRow`：先 `applyPillBackground()` 再 `addView` 文字，对比度遍历发生在加文字之前，一个 TextView 都找不到；后续也没有再刷。两个填充函数末尾各补一次 `GlassStyle.applyTextContrast(row)`，原地更新路径同样覆盖。
+- 音乐行三个控制键仍是白笔画：`MediaIconButton` 原来靠构建后 `setInk()` 刷一次，按钮晚于刷新加入就漏。改成 `onDraw` 每帧按 `GlassStyle.light(context)` 取墨色，浅底深笔画、深底白笔画，不再依赖刷新时序；`FlowerView` 频谱柱同样改为绘制时判断浅底。
+- 待真机确认：黄/白底上，注入小面板的应用行标题、副标题、×N 全部深色，音乐行控制键深色。
+
+## dev-100（测100，未发布）— 音乐行浅底配色没生效：刷新顺序错了
+- 真机（12:01，黄底）：消息行字已经是深的，音乐行「第1155章…/闫不二」、三个控制键、频谱柱还是白的。查下来配色逻辑没错，是 `MediaIslandView` 构建音乐行时 `refreshRowMaterials()` 调得太早：`titleScroll/subScroll/buttonRow/flower` 都是构建末尾才赋值的字段，第一次刷新时全为 null，深色分支被空安全跳过；只有之后再来一次 `ACTION_CONFIG` 才会补上。用户先选底、后弹胶囊，就永远等不到那次补刷。
+- 修法：把 `refreshRowMaterials()` 从构建中段挪到所有字段赋值之后（`docked = false` 之后），首帧就按当前底色把 ScrollingText、控制键墨迹、频谱柱一次刷对。
+- 待真机确认：黄/白底上，音乐行标题、副标题、上一首/暂停/下一首、频谱柱全部转深色且清晰。
+
+## dev-99（测99，未发布）— 白底下的文字/图标对比度
+- 真机（11:43，白色底）：文字只有消息行走 `GlassStyle.applyTextContrast` 变黑，音乐行标题/副标题还是白的，压在白胶囊上基本看不见。原因：音乐行这两行是 `ScrollingText` 自绘（`textColorInt`），不是 TextView，遍历 TextView 的对比度逻辑根本碰不到它们。`MediaIslandView.refreshRowMaterials()` 里单独给 `titleScroll/subScroll` 设 `GlassStyle.textColor/subTextColor` 并重绘。
+- 同一行里还有自绘元素：上一首/播放/下一首是 `MediaIconButton`（白笔画 + `#14FFFFFF` 圆底）、右侧花里的频谱柱是固定银白渐变，白底上同样消失。`MediaIconButton` 加 `setInk()`，`FlowerView` 加 `setBarsDark()`，刷新材质时按 `GlassStyle.light()` 一并切成深色。
+- 注意：大胶囊不在 SystemUI 里，是 App 进程自己的悬浮窗（`CapsuleRowWindow`），模糊走公开的 `Window#setBackgroundBlurRadius`；只有小面板宿主是注入 SystemUI 用 `setBlurRegions`。所以这轮改的是 App 侧 `MediaIslandView`/`FlowerView`，与宿主无关。
+- 待真机确认：白/黄底上音乐行的歌名、副标题、三个控制键、频谱柱都清晰可读。
+
+## dev-98（测98，未发布）— 面板拖影、让位、删后补位
+- 「小胶囊右出有模糊拖影」：逐行模糊区域挂在 SurfaceControl 上，行是 View 自己右出的，区域不会跟着飞。`InboxPanelView` 新增 `onExitStart` 回调，`hide()` 在起动画之前先调它；宿主把它接到 `RowBlurRegions.clearOn(contentRoot())`，行一起飞就先清区域，不再留一块糊在原地。
+- 「面板不给新消息大胶囊让位」：App 进程看不到 SystemUI 里的大胶囊，`DockBus.bigPanelHeightDp` 在宿主模式下常年是 0，`hostPanelY()` 只能按「大胶囊高度 0」算，面板就贴在胶囊顶。改为宿主自己算：`MediaIslandView.visibleBottomPx()`（窗 y + 整块 stack 高度），`HostInboxPanel.resolveY()` 优先用它 + 8dp，App 传来的 y 只当兜底；`updateGeometry` 每次也走同一口径。
+- 「右划删掉一行后不补位」：宿主原来只发 `del_app/del_contact`，要等 App 回推才重排，中间那格空着。现在 `HostInboxPanel` 里抽了 `bindApps/bindContacts`，删除回调先本地过滤再 `showApps/showContacts`，靠既有的 `updateAppRowsInPlace + reflowRows` 立即上滑补位，App 那边的真实删除随后到达时数据一致、不会再跳。
+- 待真机确认：① 面板收起时没有糊影残留；② 新消息大胶囊出现后，面板整块下移让位；③ 右划删一行，下面几行立刻补上来。
+
+## dev-97（测97，未发布）— 白条/黑块回退 + 第五行漏糊
+- 测96 真机：颜色终于一致，但 Dialog 自带的 decor 底把「顶上一条白带 + 底部一块黑」带回来了（宿主里 Dialog 的 theme 底盖不住）。撤回改法：宿主面板仍用 `wm.addView` 建窗（无 decor、无主题底），逐行区域改走新增的 `RowBlurRegions.applyOn(rootView, rows)` / `clearOn(rootView)`——区域只需要这一层的 ViewRootImpl 和坐标系，从内容根 View 反查即可，不必依赖 `windowOf()`。App 本地面板继续用 Dialog（`setBackgroundBlurRadius` 需要真 Window）。
+- 「第五个胶囊有一小部分透明」：区域只在 show 后 60/240/480ms 校准，面板开着时再来新消息会在 480ms 之后才多出第 5 行，这一行没有机会补下发。校准窗口拉长到 3 秒（25 次 ×120ms），按下发结果去重，行数/位置一变就补，第 5 行不再漏。
+- 待真机确认：① 白带和黑块消失；② 面板 5 行时最后一行也整块糊住，不出现半透明缺口。
+
+## dev-96（测96，未发布）— 小面板没有背景模糊：宿主建窗方式把区域通道掐了
+- 真机（11:07，紫色底）对比：同一张桌面，新消息大胶囊后面的图标/文字是糊的，小面板后面「TapTap / 微博 / 闲鱼 / 相机」原样清清楚楚，只蒙了一层紫——小面板根本没糊，只是半透明着色。
+- 根因：dev-88 把宿主面板从 Dialog 改成 `wm.addView` 建窗。`RowBlurRegions.apply(window, rows)` 的第一步是 `p.windowOf()`，而 `windowOf()` 返回的是 `dialog?.window` —— WM 路径下 dialog 为 null，区域每次都被判成「无窗（悬浮窗承载）」直接 return。日志里那句「已下发 N 区」是 dev-84 还走 Dialog 时的旧记录，之后一直没再真正下发过。
+- 修法：宿主面板回到 Dialog 承载（`plainWindow` 只有撤回胶囊才为真）。窗口底仍是 `ColorDrawable(TRANSPARENT)`、不挂 blockOutline、不设 `setBackgroundBlurRadius`，所以不会再出现 dev-87 那块「没有内容的浅色板」；`windowOf()` 重新拿得到 Window，逐行 `setBlurRegions` 才能落到 SurfaceControl 上。
+- 待真机确认：小面板每行背后应是真模糊（和大胶囊同一档半径/同一套着色），背后的桌面图标文字不能再清楚透出来。
+
+## dev-95（测95，未发布）— 七档纯色 + 小面板换色不生效修复
+- 色板换成七档纯色：红 `#E53935`、黄 `#F2B705`、蓝 `#1E88E5`、绿 `#43A047`、紫 `#8E57C7`、黑 `#141416`、白 `#F2F2F0`；alpha 仍由「胶囊亮度」控制。
+- 修「只改了大胶囊、小胶囊没变」：底色在画背景时一次性写死进 `GlassPillDrawable`，小面板行建好之后不会再读 prefs。改为着色走 `tintProvider` 回调，每帧取最新 `snapshotTint/liveTint`；`InboxPanelView.refreshMaterials()` 逐行重挂背景；服务端监听 `ACTION_CONFIG`，配置一变就同时刷大胶囊（`BigCapsulePanelHost.peek()`）和在屏小面板。
+- 文字对比度按底色亮度自动切：相对亮度 > 0.62（黄、白）用深字 `#141416`，其余用白字；大胶囊、小面板共用 `GlassStyle.applyTextContrast`。
+- 纯色兜底（磨砂没接通 / 宿主无真模糊）也跟着 `tintRgb` 走，不再写死近黑。
+- 待真机确认：切色后大小胶囊同时变色；黄/白两档字是深色，红/蓝/绿/紫/黑是白字。
+
+## dev-94（测94，未发布）— 胶囊底色可选色相
+- 新增 6 档深色色相：近黑 `#0A0A0C`（默认）、蓝黑 `#0A1626`、墨绿 `#08170F`、酒红 `#1B0A12`、紫黑 `#150A20`、石墨 `#15171B`。只换色相，**透明度仍由「胶囊亮度」统一控制**，不新增第二条滑杆。
+- 存储 `GlassStyle.KEY_TINT_RGB`；`snapshotTint/liveTint` 的 RGB 改为读它，alpha 仍走亮度映射。宿主进程读不到 App prefs，所以 `updateConfig` 增加 `EXTRA_GLASS_TINT`，宿主 `applyHostConfig(..., tintRgb)` 一并接收，保证 SystemUI 里画的大胶囊同色。
+- 兜底纯色也并入：`GlassStyle` 的无模糊纯色板、`InboxPanelView` 的快照/纯色兜底都改成 `F2 alpha | tintRgb`；小面板原先按层区分的蓝黑/红黑不再作为底色，层级差异留给左侧竖条和蓝色/红色描边。
+- 设置页「胶囊磨砂」卡片底部加一行「胶囊底色」色板（30dp 圆点 + 名称，选中白圈），点一下写 prefs 并立即 `updateConfig` 下发给宿主。
+- 注意：已在屏的 App 侧胶囊不会即时重绘，换色后下一次弹出/展开生效；宿主那边随配置即时生效。
+
+## dev-93（测93，未发布）— 大小胶囊材质口径对齐 + 再压深一档
+- 走查结论（此前确实不一致）：大胶囊是**整窗一层** `GlassStyle.windowPill`，着色走 `liveTint/snapshotTint`，跟着「胶囊亮度」滑杆变；小面板是**逐行一枚** `GlassPillDrawable`，着色写死 `#D9…`（真模糊）/`#A6…`（快照），**完全不吃亮度滑杆**——同一个滑杆位置，两套深浅自然对不上。底色色相也不同：大胶囊 `#F20A0A0C`（近黑），小面板 `#F2121A27`（蓝黑）/`#F2221622`（红黑）。
+- 对齐项：`InboxPanelView` 的真模糊/快照两条分支都改用 `GlassStyle.liveTint(context)` / `snapshotTint(context)`，与大小胶囊共用同一套亮度换算；圆角（58dp 行高 → 29dp）、行高、模糊半径（滑杆 dp × 密度）原本就一致，不动。
+- 仍保留的差异（有意）：小面板描边用分层色（应用蓝 `#405AC8FA` / 联系人红 `#40FF9FB0`），大胶囊用白色淡描边 `#26FFFFFF`；小面板底色纯色兜底仍是蓝黑/红黑（宿主拿不到真模糊时才用）。
+- 再压深一档：快照层最暗 220→238、真模糊层 198→230，上限 245→248，最亮 60→66 / 40→44。深色荷花壁纸上「偏暗」端应基本压住花纹。
+- 待真机确认：同一亮度档下，大胶囊与张开的小面板深浅是否一致；「偏暗」端在荷花壁纸上是否读得清。
+
+## dev-92（测92，未发布）— 杂乱壁纸上胶囊底色加深、文字读不清
+- 真机（暗色荷花壁纸，08:59）：消息胶囊底色太浅，标题/副标题压在杂乱底色上几乎看不清；滑杆已经拖到头仍不够。原来「亮度 0 档」黑着色 alpha 快照层 174/真模糊层 138，最高档 40/26，封顶 220 —— 深色壁纸下这层压不住背景。
+- 调深映射：快照层 dark 174→220、light 40→60；真模糊层 dark 138→198、light 26→40；alpha 上限 220→245。小面板真模糊分支着色 `A6…`→`D9…`（217/255）。滑杆范围仍是 0..100，语义不变：左端「偏暗」= 黑底更厚，右端「偏亮」= 黑底更薄。
+- 文字不动：标题纯白、副标题 `#99FFFFFF`。
+- 待真机确认：在杂乱/深色壁纸上胶囊行底色是否压得住背景、两行字能否一眼读出；若左端仍不够，下一步把纯色兜底层也加深，或给副标题提一档白度。
+
+## dev-91（测91，未发布）— 撤回胶囊看不清：改成纯色小胶囊
+- 测90 真机上撤回胶囊终于出来了（截图 08:46，屏幕正中一条），但整条是「一块模糊灰带」：玻璃底走的是快照磨砂，快照截到的正是它自己刚画出来的两行字，糊回去就成了没有内容的色块；窗本身还挂着 `setBackgroundBlurRadius`/blockOutline，外围多一圈光晕。字也停在入场动画的半透明帧上，几乎读不出来。
+- 改法（撤回胶囊从此不参与磨砂体系）：① `undoMode` 提前到建行之前置位，`applyPillBackground` 见 `undoMode` 直接给纯色深底 + 描边，不注册快照、不用 `GlassPillDrawable`；② `attach` 见 `undoMode` 不建 Dialog、不算真模糊，直接 WM 透明窗；复用旧窗时先 `setBackgroundBlurRadius(0)` 并换透明窗底；③ 建完窗取消入场动画、根和所有行强制 alpha=1、位移清零；④ 行宽收窄到 `min(面板宽, 240dp)`，不再铺满整条，文案改为「已移除 N 条消息 / 点这里撤回」。
+- 待真机确认：撤回胶囊应是一条深色小胶囊，两行白字清晰，屏幕正中，5 秒内可点。
+
+## dev-90（测90，未发布）— 撤回胶囊：面板实例没建过
+- 测89 真机链路证明「清空」走到了终点：`CLICK 宿主面板 event=clear` → `CLICK 清空 层=1 清=1 剩=0`，但屏幕上什么都没有。原因很直接：宿主模式下面板一直由 SystemUI 画，App 这边的 `panel` 从来没被创建，`panel?.showUndo(...)` 的空安全判断把整段撤回落掉了 —— 日志里连一条 `GLASS 小面板` 都没有，说明窗口根本没建。
+- 修法：清空路径改成「没有就建」——`panel ?: InboxPanelView(this).also { panel = it }` 再 `showUndo`；单行删除早已走 `showHostUndo` 的同类兜底。
+- 顺手在 `showUndo` 入口补一条链路记录 `SHOW 撤回胶囊｜条数/层/已有窗/宿主`，下次真机一看就知道是没建窗还是建了没显出来。
+
+## dev-89（测89，未发布）— 面板压住消息胶囊 + 宿主删除没有撤回胶囊
+- 「胶囊叠加」：08:21 链路里 `CLICK 花 打开小胶囊面板` 在 `SPLIT 消息行独立窗 y=310` **之前**，宿主面板的 y 是点击那一刻按「大胶囊只有 58dp」算出来的；随后消息行拆窗落到 y=310、高 159，面板顶还在原地，于是第一行面板压在消息胶囊上。修法两条：① `MediaIslandView.syncWindowHeight` 把整块大胶囊（含拆出去的消息窗）的**实际底边**写进 `DockBus.bigPanelBottomPx`，`hostPanelY()` 取 dp 估算与实测底边+8dp 的较大值；② 新增 `ACTION_PANEL_GEOM`：宿主面板画出后 120ms 起、每 150ms 对齐一次共 10 次，y 变了才下发，宿主 `HostInboxPanel.updateGeometry` → `InboxPanelView.applyHostGeometry` 只挪窗不重建（逐行区域是窗内坐标，跟着窗走）。
+- 「没有撤回胶囊」：① 宿主面板的 `del_app / del_contact` 只改队列再重推，宿主路径根本没有撤回逻辑；② `clearAllMessages` 末尾无条件调 `afterHostPanelChange()`，空队列时它走 `afterInboxChanged()` → `panel?.hide()`，把刚弹出来的撤回胶囊自己摘掉了。修法：宿主删除/清空都改用 App 侧 `showUndo`（数据仍在 App，宿主不碰），删前按 pkg/user 或会话留快照，撤回走 `IslandInbox.restoreAll` 合并回去；清空路径先 `panelHide` 收宿主面板，绝不再走 `afterInboxChanged` 摘撤回窗；撤回后若宿主在画花，把面板重新推回宿主并强摘本地窗，不留孤窗。
+- 新增 `hostPanelActive` 记录「面板此刻谁在画」：显示成功置位，收到隐藏、清空、宿主 ACK 失败、整组计时到点时清位，删除/清空后决定收谁的面板全靠它。
+- 待真机确认：① 点花开面板后，面板整块应在消息胶囊下方，不再压第一条；② 面板里下划删一行 / 清空整层，屏幕正中应出现「已清空 N 条消息 · 点这里撤回」，点它能恢复且面板回到宿主。
+
+## dev-88（测88，未发布）— 音乐岛状态/自弹循环 + 面板首条浅色板
+- 音乐岛按钮与实际不符：`updateButtonsState` 只认 `STATE_PLAYING`，而番茄畅听这类流式播放常年报 `STATE_BUFFERING`；`isPlayingNow()` 却把 BUFFERING/CONNECTING 算作在播 —— 于是声音在放、按钮挂 ▶，点一下等于又发一次 play。统一口径：PLAYING/BUFFERING/CONNECTING 都算在播（按钮、`doTransport`、点击时的 effective 判定三处同步）；`refreshButtons` 在 controller 短暂丢失时先按包名重绑，绑不到就保持原图标，不再硬怼回 ▶。
+- 音乐岛「一直自动弹出」：轮询兜底每 1.2s 判断「在播 && 没显示 && 没被划走」就补显示一次。胶囊被整组计时收起后条件仍然成立，于是收起→1.2s 后又弹→再收起，形成循环。加会话记忆 `autoShownSession = 包名#sessionToken`：同一会话只兜底补一次，没有在播会话时清空。要给用户重新叫出来的入口是点花。
+- 面板第一条浅色空板：定位为 **App 本地面板的残留窗**。`resumeSharedTimerForHost()` 里交棒用的是普通 `hide("交给宿主")`，只要上一轮刚清空过（`undoGuardUntil` 5 秒保护期），hide 被保护挡回、窗不摘；行已经没了，只剩窗级模糊那块底色，正好落在面板第一条位置。新增 `forceHide()`（清保护期 + `hiding=false` + 同步摘窗），交棒前对 `isShowing() || hasWindowLeft()` 一律强摘。
+- 宿主面板改走 WM 建窗（不再用 Dialog）：Dialog 的主题底/窗口背景在宿主里没有用途，还会引入额外一层看不见的底；宿主本来就能调 `setBlurRegions`，不需要 Dialog 的 `setBackgroundBlurRadius`。
+- 待真机确认：① 播放中按钮应为 ⏸，点一次能暂停；② 收起后不再自己弹回；③ 面板第一条浅色空板消失。
+
+## dev-87（测87，未发布）— 宿主面板：去掉窗级轮廓，区域跟行刷新
+- 现象（测86 真机）：点花开面板时，面板第一格位置多出一块**没有内容、只有模糊的浅灰空玻璃板**，把聊天内容盖住；正常那一行（微信[3条]）画在它下面。诊断显示 `宿主小面板 已画出`、逐行区域 `已下发 4 区（成功）`，即区域通道本身是通的。
+- 原因（两处叠加）：① 宿主里 `InboxPanelView.attach` 仍给窗口挂了 `GlassStyle.blockOutline` 窗背景 —— 那是「一窗一个凸轮廓」的老路，会糊出一整块没有行着色的玻璃板；宿主要的是逐行 `setBlurRegions`，两者争同一扇窗。② 区域只在 show 那一帧量一次，行在入场/补位动画里还在横移、上下动，区域就停在旧位置，留下"空玻璃"。
+- 修法：宿主模式窗口背景固定为 `ColorDrawable(TRANSPARENT)`、不再设 `setBackgroundBlurRadius`；`applyPanelOutline` 在宿主直接跳过（只有 App 本地面板才走 outline）。`HostInboxPanel.pushRowRegions` 改成：先 `RowBlurRegions.clear` 清旧区域 → 下发当前行 → 60/240/480ms 各校准一次 → 再挂 `watchRowLayout` 监听列布局变化持续重下发（新列只挂一次监听，不叠）。
+- 效果预期：空玻璃板消失；行增删、补位、入场动画结束后区域都贴着行；行间 6dp 缝隙不应再有糊。
+- 待真机确认：面板是否只剩「有内容的那一行玻璃」；行背景是否仍保留亮度/着色（宿主窗不再提供窗级模糊，行材质改由逐行区域提供）。
+
+## dev-86（测86，未发布）— 修 SystemUI 崩溃循环：区域数组必须是 10 个 float
+- 事故：测85 装机后 SystemUI 在 4 秒内连崩 4 次（07:37:42 / 45 / 48 / 51，PID 19692→20033→20369→20763），每次都是 `SIGABRT`，abort message 为 `Throwing new exception 'float[] offset=0 length=10 src.length=5' with unexpected pending exception: ArrayIndexOutOfBoundsException`，栈顶是 `SurfaceControl$Transaction.setBlurRegions` ← `BlurSweep.transactionCall` ← `HostBlurProbe.probe`。
+- 根因：AOSP `core/jni/android_view_SurfaceControl.cpp#nativeSetBlurRegions` 对**每个区域固定按 10 个 float 读**，顺序为 `[blurRadius, alpha, left, top, right, bottom, cornerTL, cornerTR, cornerBL, cornerBR]`。我们按 5 个 float 传（left/top/right/bottom/圆角），native `GetFloatArrayRegion(..., 10)` 直接越界；这个异常在 JNI 里带 pending exception 抛出，ART 判定为致命 → `abort()` 整个进程，Java 侧 catch 不住。
+- 修法：`RowBlurRegions.apply` 与 `HostBlurProbe.probe` 全部改成 10 个 float 一组，半径带 alpha=1、四角圆角分别填；半径从 dp 换成像素（原生吃像素，之前直接喂 14 只有 14px）。`BlurSweep.liveTest / probeHostView` 里两处探针区域同步改。
+- 防御：`BlurSweep.transactionCall` 在调 `setBlurRegions` 前逐组校验长度必须 == 10，不合法就返回「区域#n 长度=x（必须是 10）」而不是交 native；`HostBlurProbe` 加代号标记（`bc_blur_probe_<代号>.flag` 写在宿主 filesDir），同一代号跑过一次就不再跑 —— 万一将来探针又把宿主搞崩，重启后不会自动重演崩溃循环。本版代号 `g2-20261203`。
+- 待真机确认：SystemUI 不再崩；诊断页「宿主建窗实测」应出现 `regions2=成功`（或明确的失败原因）；宿主面板打开后「逐行区域」应为「已下发 N 区」。
+
+## dev-85（测85，未发布）— 小面板搬进 SystemUI 宿主：逐行 setBlurRegions
+- Stage0 探针重做：注入模式下宿主自己没有任何窗口，上一包挂在 `IslandView` 上的探针天然跑不到。改为 `HostBlurProbe` 临时建一扇 1dp 全透明窗（type 依次 2038 / 2017 / 2041，非 2038 补 `token` 与 `setTrustedOverlay()`，`alpha=0`），落窗 420ms 后取 ViewRootImpl→SurfaceControl，依次试 `setBackgroundBlurRadius(14)`、`setBlurRegions(两个 1px 区域)`、清零清场，随即 `removeViewImmediate`。结果走新广播 `ACTION_HOST_BLUR_PROBE` 回传 App 落盘（跨进程 static 读不到）。触发点：`ACTION_PING`、`IslandSystemUiHost.ensure()`，进程内只跑一次。
+- 宿主面板本体 `HostInboxPanel`：宿主侧持 `InboxPanelView(app, systemWindow=true)`，行数据由 App 序列化推送（`\u0001` 分隔，应用行 pkg/user/contacts/count/lastText/lastTime，联系人行 contact/count/lastText/lastTime），宿主只负责画、糊、手势，点按 / 滑动删 / 清空一律回传事件，真正跳转与队列仍在 App。
+- 协议：`IslandBridge` 新增 `ACTION_PANEL_SHOW / HIDE / EVENT / ACK` 与 `EXTRA_PANEL_LAYER/PKG/USER/ROWS/EVENT/KEY/SHOWN/Y/W`，外加 `panelShow/panelHide/panelEvent/panelAck` 四个发送口；ACK=false 时 App 退回本地面板，保证点花不会没反应。
+- 逐行模糊：布局落定与入场动画结束后各推一次 `RowBlurRegions.apply(window, rowViews)`，结果用 `hostBlurProbe` 回传诊断页。
+- 宿主读不到 App 配置的老坑：`GlassStyle` 增加 `hostProcess / hostGlassOn / hostGlassReceived / hostRadiusDp / hostBrightness / hostRowRegions` 与 `applyHostConfig(...)`，三个 getter 在宿主已收到配置时直接返回宿主侧值；`updateConfig()` 增补 `EXTRA_GLASS_ON/RADIUS/BRIGHTNESS/ROWS`，`ACTION_CONFIG` 分支读到就落库。宿主尚未收到配置时面板画纯色板（不去注册整屏快照）。
+- `InboxPanelView`：新增 `rowViews()`、`windowOf()`、`setHostGeometry(yPx,widthPx)`（宿主模式直接返回覆盖值），宿主窗口类型 2041 → 2038（2041 在 Flyme 被拒，2038 是 IslandView 实证可用型）。
+- App 侧接管：`openPanelFromFlower` 先试 `showAppLayerOnHost()`，成功即「面板交给宿主」并 `resumeSharedTimerForHost()`（owner=`hostPanelOwner`，到点 `panelHide`）；`onHostPanelEvent()` 处理 `tap_app/tap_contact/del_app/del_contact/clear/hide`，`afterHostPanelChange()` 按当前层重推或收起。跳转会话、整组到点兜底、清空后都会补一次 `panelHide` / 重推。
+- 诊断页新增「宿主建窗实测」与「小面板承载」两行。
+- 待真机确认：① 宿主里 Dialog + type 2038 能否落窗（失败有 WM 兜底，再失败 App 退本地面板）；② `RowBlurRegions.apply` 在宿主真实窗口上是否返回「成功」、区域是否贴合行；③ 逐行区域与整块 outline 同时存在时系统取哪套。
+- 已知未接：宿主面板的纵向整组拖动、碎纸动画、撤回胶囊、上划清空动画。
+
+## dev-84（测84，未发布）— 宿主迁移 Stage0：窗口 SC 探针
+- 目标：把小面板搬进 SystemUI 宿主进程，用 `SurfaceControl.Transaction.setBlurRegions` 逐行下发模糊区域，绕开 App 进程隐藏 API 拦截。
+- Stage0 只做能力探针（不搬面板本体）：宿主窗口 addView 成功后，反射取 ViewRootImpl→SurfaceControl，对本进程窗口 SC 试调 `setBackgroundBlurRadius(0)` 与 `setBlurRegions(1px 惰性区域)`，并列出 Transaction 上含 blur/radius 的方法名；结果写入 `BlurSweep.lastLive`，随 `hostDiag` 的「活窗探测」回传到诊断页。
+- 只读、不持有 SC、不建窗；1px 区域不可见。App 进程不跑这段（反射本就被拦）。
+- 待真机确认：宿主 SC 上两个调用是否「成功」而非 NoSuchMethod/反射拒绝。通过后再进 Stage1（宿主面板壳 + App↔宿主行数据 DTO 协议）。
+
+## dev-83（测83，未发布）
+- 自研 View 级近实时背景虚化：不依赖系统窗级模糊，背景仍由 root `screencap` 取，但把自绘链路换成自己的轻量引擎。
+- 新增 `SeparableBlur`：横向+纵向两遍可分离滑动窗口平均，替代 StackBlur。旧实现每次抓取要按整图分配 r/g/b 三块大数组；新引擎每遍只走一行/一列的运行和，分配只剩两个 IntArray，半径更大也不涨开销。
+- 缩略图宽 320→256，解码和模糊面积一起压下来；在屏补拍节奏加快：前 10 张 ≈0.65s 一张，之后 2.5s 一张。
+- 新增「在屏期间实时补拍」开关（`glass_live_frames`，默认开）：关掉就退回「弹一次拍一张」的旧节奏，省快门与 CPU。
+- 边界：自绘通道受 root 截屏延迟限制，做不到 60fps 跟手，只能近实时（约 0.65s 一帧）；真正实时仍需系统窗级模糊或宿主进程 `setBlurRegions`。盒式模糊观感比栈式略方正，靠快照降采样 + 叠颗粒压住，需真机 A/B 确认。
+
+## dev-82（测82，未发布）
+- 回滚 dev-81 的多矩形 Path：真机证明 `Outline` 只认凸形状，N 个分离圆角矩形会被合成一个外接矩形，结果是「模糊区比胶囊更宽、右边多一条竖带」。
+- 改成**胶囊宽的整块轮廓**：横向收到行矩形的最左/最右，纵向覆盖首行到末行，圆角仍是行高一半。模糊区现在和胶囊严丝合缝，不再多糊屏幕边缘。
+- 行间 6dp 缝里会透出一层薄玻璃（一整块模糊底），这是单窗方案的物理上限；想让每行完全独立，只能拆窗或在 SystemUI 宿主里用 `SurfaceControl.Transaction.setBlurRegions`（诊断显示宿主进程里这组方法可见）。
+
+## dev-81（测81，未发布）
+- 小面板逐行模糊轮廓（实验）：窗背景的 `Outline` 改成用 `Outline.setPath` 塞一个含 N 个圆角矩形的 Path —— 每行一枚，行间那 6dp 缝不再进模糊区。系统底层模糊区域本来就是一组矩形，所以这条路不走隐藏 API。
+- 行集合/位置变化时按真实行位重挂轮廓（监听布局 + 首次 post），签名没变就空转，不会反复重算。
+- 若真机证明系统只取外接矩形，观感最多退回上一版整块板，不会更差；诊断 `GLASS 小面板` 照常记录承载与真模糊状态。
+
+## dev-80（测80，未发布）
+- 小面板（InboxPanel）接入系统窗级真模糊：面板窗优先用 Dialog 承载（和大胶囊同一套 `setBackgroundBlurRadius` 路径），建不起来再退回原来的 WM 悬浮窗。
+- 真模糊判定和大胶囊同口径：磨砂开关开 + 跨窗模糊启用 + 探针没判死。命中时面板各行只叠薄着色 + 高光/颗粒，不再注册整屏快照；蓝/红层级色压薄保留，左侧色条不动。
+- 窗几何刷新收口到 `relayout()`：Dialog 路径改 `window.attributes`，WM 路径仍走 `updateViewLayout`；摘窗 Dialog 走 `dismiss`。
+- 兜底不变：Dialog 起不来 / 模糊没接通时，行背景仍是旧的自绘快照 + 深色层级板。
+
+## dev-79（测79，未发布）
+- 模糊实测取样改进：dev-78 在设置页测得「梯度 0.0」，因为胶囊下面本来就是纯白顶栏，没有纹理可比。现在先从清晰帧里在三个候选区（上窄带 / 下窄带 / 中右空档）中挑纹理最丰富的一块，再用**同一块区域**去量糊后帧，避免两次量的不是同一处。
+- 无纹理不再当成结论：标明「背景无纹理，看不出差别；换个有内容的页面再弹一次」，不写死有效/无效。每次实测（含取样失败、无纹理、结论）都写进时间链路 `GLASS/模糊实测`；单进程最多试 4 次，避免纯色页反复闪。
+- 修无效开销：实测确认系统真模糊可用时，通知到达不再预抓 root 快照（`GlassSnapshot.ensureFresh`），面板收起也不再补拍（`refreshAfterHide`）。此前即便是窗级模糊路径，每条通知都会白起一次 su + 整屏截屏。
+- 实测等待从 320ms 提到 420ms：等入场动画落定再拍，避免截到半透明淡入状态。
+- 绘制提效：`GlassPillDrawable.onDraw` 不再每帧 new `LinearGradient`/`RectF`（上下渐变、斜向反光、内侧高光、兜底渐变四处全改成按尺寸缓存）。60fps 下每秒省掉上百个临时对象，观感零变化。
+
+## dev-78（测78，未发布）
+- 修真机上诊断自相矛盾：`承载原因` 报「模糊半径设置失败 NPE」，同一页却 `nativeBlur=true`。原因有两个：① `show()` 之前 ViewRootImpl 未建，`setBackgroundBlurRadius` 必抛 NPE，这是**预期行为**，却被当成致命失败；② `addCrossWindowBlurEnabledListener` 注册后系统会立刻回调一次 `true`，回调里无条件 `nativeBlur = wantReal`，把刚判出的失败又盖回去。
+- `attachWindow` 拆成两次判定：show 前失败只记「前置跳过（预期）」，只有 **show 后**那次失败才算失败；`radiusOk` 只认 show 后的结果。
+- 监听回调改为**重算**而非强置：`nativeBlur = 开关开 && 系统跨窗模糊启用 && radiusOk && 实测未判死`。
+- 新增 `BlurProbe`：窗级真模糊的**像素实测**。半径设 0 截一张、设回 R 再截一张，比胶囊内部「无前景内容」上下两条 10px 窄带的梯度能量；比值 ≤0.60 判有效，判无效则整体回退快照磨砂。只测一次、结果落盘缓存；背景太平（纯色页）或截屏失败不下结论、下次再测。宿主进程经 `BigCapsulePanelHost.obtain()` 同步读取结论。
+- 诊断页新增「模糊实测：有效/无效/未测 ｜ 梯度明细」；`GLASS` 事件不再写死「View 自绘，每行一枚」，改为如实记录当前走的是系统真模糊还是快照兜底。
+
+## dev-77（测77，未发布）
+- 虚化通道判定改准：以前 `nativeBlur` 只按「磨砂开关开 + Dialog 建起来」置位，并不代表系统真把背景糊了，诊断页因此出现过 `nativeBlur=true` 却实际走兜底的矛盾。
+- attach 时先查 `WindowManager.isCrossWindowBlurEnabled()`：系统跨窗模糊未启用（省电模式 / 视频隧道 / ROM 关闭）时不再把真模糊置成开；半径设置两次都抛致命异常也判为不通。真模糊 = 开关开 + 系统启用 + 半径未失败，三条件同时满足。
+- 新增 `GlassStyle.crossBlurEnabled`（系统侧总开关状态），注册 `addCrossWindowBlurEnabledListener`：运行时模糊被关，在屏面板就地回退行快照兜底并补拍快照；重新开则切回系统真模糊、停掉自拍补拍。detach 时反注册。
+- 主窗 / 独立窗背景 Drawable 跟随判定：真模糊走薄着色不叠快照，不通时窗背景也走快照取样兜底，避免行透明、窗只剩一层薄黑板。诊断页与材质分层行补打 `crossBlur` 状态。
+
+## dev-76（测76，未发布）
+- 修「上滑消息后音乐岛被连带收走」。日志链路：消息上滑 → 旧的点花 session 截止时间没作废，`restart()` 沿用旧 deadline，0.4 秒就到点；到点音乐动作还是 `collapse(auto=true)`（整块撤），`closeVisible` 兜底又整块收一遍。
+- `musicAction` 从整块 `collapse` 改成行级 `hideMusicOnly("超时")`：到点只收音乐行，通话/下载/消息还在就留下；真没别的行了才由 `hideMusicOnly` 内部判空撤窗。
+- 新增 `CapsuleCountdown.clearSession()`：`hideMessage` / `hideMusicOnly` 开头作废点花那次的整组截止时间，旧 deadline 不再给新动作续命。
+- `fire()` 的 `closeVisible` 兜底改为「三方 action 全空时才跑」：动作已经各自收行了，兜底再整块一次会把特意留下的行带走。跨进程同步的 `remoteCollapse` 仍保留 `closeVisible`。
+
+## dev-75（测75，未发布）
+- 优先级改成用户口径：**通话 > 音乐 > 下载 / 消息（并列）**。`mainRow()` 取值顺序改为 call → music → download → message；`panelRows()/visibleRowList()` 本来就是通话在前，拆窗 y 也按这个顺序累计。
+- 音乐岛新增 `SplitSlot("音乐行独立窗")`：以前它只能待主窗，通话一来自动被顶到第二行是不可能的。现在通话占第一行时音乐整行拆进自己的 `CapsuleRowWindow`（宽度/玻璃/圆角/按钮命中都复用同一套）。
+- `hideMusicOnly()` 支持“音乐在拆窗里”：这种情形主窗几何和透明度从没被它带动过，只摘窗、不还原 `p.x/p.y/alpha`，也不跑主窗行动画；另加幂等保护（拆窗上滑是「先淡出再回调」，可能被再叫一次）。
+- 修上滑音乐后「整块跟着没一下」：去掉 `p.alpha = 0f` + 140ms 淡入，直接落到 `windowBaseAlpha`，补位统一走 `animateRowReflow`（以前拆窗分支跳过它，拆窗行在 reconcile 里被收回后没有位移过渡）。
+- `CapsuleRowWindow` 新增 `moveToAnimated()`（190ms 减速，同主窗收缩曲线）和 `fadeUpOut()`（上浮 28dp 淡出）；`moveTo()` 在“同一目标正在动画”时不再硬落位，否则主窗高度动画每帧 relayout 都会把补位动画打断成瞬移。
+- 补位链路诊断：`detachSlot` 记录「回主窗 / 回栈失败(parent=…)」，`syncWindowHeight` 记录「目标高度 / 主窗行数 / 拆窗数」。
+
+## dev-74（测74，未发布）
+- 修「音乐岛 + 消息 + 通话三枚同屏，上滑音乐岛，补位动画过后消息看见了、上方空开一个位置」。
+- 根因：`mainRow()` 只认 `callShowing / downloadShowing` 这类布尔量，而这两个布尔要到退场动画（230ms）回调才置 false。这段时间里通话行其实已经飞走，却仍被当成主行 → 消息被判定「不是主行」继续留在独立窗，排在第二行；主窗又因为 `splitWins` 非空固定 58dp → 第一行成了一条空玻璃。
+- `mainRow()` 改为只认「真的还在屏上」的行：新增 `leavingRows` 标记（`fadeUpRow` 期间打标）+ `extraOutAnimators` 查询，正在退场/已 GONE 的行一律不占主行。
+- `splitYFor()` 改用新的 `layoutRows()`（面板顺序排除退场行）；主窗里一行都没剩下时，第一个拆窗行顶到第 0 槽，不再留 58dp 空位。
+- `reconcileSplitSlots()` 加兜底 occupant：`mainRow()` 选不出行时把第一枚可布局行收回主窗；退场中的槽位整段跳过，不硬收（否则会把淡出中的行又拉回可见，或让它凭空消失）。
+- `syncWindowHeight()`：主窗没有可见行时高度收 0，不再留空壳玻璃。
+
+## dev-73（测73，未发布）
+- 来电口径：音乐暂停/恢复交给系统音频焦点，模块不碰播放控制，只保证“通话期间不收音乐岛”。
+- `onNotificationRemoved` 媒体分支加闸门：通话在屏时不再因 `pkgPlaying=false` 走 `dismissFor`，暂停态音乐岛留在台上与通话胶囊并排。
+- `dismissFor` 从整块 `hide(keepMessage=false)` 改为只收音乐行（`hideMusicOnly`）；只有整块确实空了才撤窗。这是最后一个“整块收”的漏网路径，以前来电暂停 + 播放器撤通知会把通话一起收走。
+- `hideCall` 收尾：常驻闸门解除后，音乐岛若还在屏补排一轮回缩计时（挂断后 PLAYING 回调会再排一次，幂等）。
+
+## dev-72（测72，未发布）
+- 修多行组合下「整块要不要撤」还停留在双行时代的判断：`hideMessage("超时")` 在通话/下载常驻时本来只收消息行，但函数末尾仍按「有没有音乐」判空，没音乐就直接 `hide(keepMessage=false)`，把刚保住通话又一起带走了。现在按整块面板 `panelRows()` 判空。
+- `hideMusicOnly` 同理：音乐收起时不再只判「消息还在不在」，改判整块面板是否还有行，否则一句话就把通话/下载整块收掉。
+- `hideCall` / `hideDownload` 收尾判空统一改用 `panelRows()`（先摘拆窗再判，含拆到独立窗的行）。
+- 新增 `holdsAutoCollapse()` 公开闸门，供整组计时兜底查询常驻行状态。
+
+## dev-71（测71，未发布）
+- 通话行、下载行从主窗 stack 拆成各自独立的 `CapsuleRowWindow`（一行一窗），和消息行同一套槽位机制：主窗只留一行（音乐优先，其次通话/下载/消息），其余在屏行各占一扇窗，不再被同一块整窗灰板罩在一起。
+- 槽位泛化：`SplitSlot` 注册表（通话/下载/消息），`mainRow()` 决定主 occupant，`reconcileSplitSlots()` 对齐挂/拆；`attachSlot/detachSlot/splitYFor` 取代原先只服务消息的 `attachMsgWindow/detachMsgWindow/reconcileMsgWindow`。
+- 手势搬进各自独立窗：点按打开应用；下载上滑收起 / 横滑取消；通话横滑挂断、上滑只回弹不划走；消息上滑/横滑收起。通话行接听/挂断/免提圆钮保留按钮命中透传（`buttonHit`），不被拆窗手势吃掉。
+- `CapsuleRowWindow` 回调泛化：新增 `onSwipeHorizontal`（横滑）与 `buttonHit`；上滑/横滑分别触发，未接上滑动作的行过了上滑门槛也只回弹。
+- 退场/让位/材质/撤销全部泛化到多扇拆窗：`exitRowsThenFinish` 各拆窗按错峰 `exitRight`；`visibleRowList` 排除所有拆窗行；让位高度仍按整块面板算；`refreshMaterials` 批量刷各窗背景；`reviveIfCollapsing` 批量 `cancelExit`；整块 `hide` 批量摘窗。
+- 音乐收起后重新选主 occupant：剩余通话/下载/消息中第一个回栈当主窗，其余继续拆；不再只认消息。
+- 修四枚同屏时拆窗行坐标按原始面板顺序算、和主行叠到一起：主行固定占第 0 槽，其余行按原顺序排在后面累计 y。
+
+## dev-70（测70，未发布）
+- 修「自动回缩右出时，排第一个的胶囊有一层壳留在原地」：`rowsOutRight` 以前只推行的 `translationX`，胶囊壳是**窗口背景**，钉在静止位不动，于是内容先飞走、壳后消失；拆到独立窗的消息行是整窗一起飞，所以看着正常。现在 `rowsOutRight` 增加 `syncOf`，独占主窗的行把位移/透明度整份交给窗体（壳和内容一块走），行自身 translation/alpha 归零避免两倍位移。
+- 附加行退场（通话/下载/导航结束）同样接 `syncOf`，不再留壳。
+- 拆窗消息行排在主窗各行之后按 70ms 错峰起飞（`exitRight(delayMs)`），恢复「音乐先出、消息后出」的先后。
+- 退场途中来新消息撤销收起（`reviveIfCollapsing`）：把已经飞出/压到 0 的主窗位置与透明度拉回静止位，并 `CapsuleRowWindow.cancelExit()` 叫回半路的消息窗（以前只复位行，整窗飞出后救回来的岛会在屏外或全透明）。
+- 窗体跟手/退场时的窗口透明度改为 `windowBaseAlpha × 行 alpha`，横屏视频 30% 透明档动画第一帧不再跳亮。
+
+## dev-69（测69，未发布）
+- 恢复「自动回缩」的逐行右出退场：dev-55 起定时器到点 / 消息超时整块收都走原地淡出，右出只剩给点按跳应用。现在 `collapse(auto=true)` 走 `rowsOutRight` 自上而下错峰右出；手动上滑 / 横滑收起仍保留原地淡出，两段式（先淡后飞）不恢复。
+- 拆窗情形下消息独立窗并行右出：新增 `CapsuleRowWindow.exitRight`（窗 x 滑出右缘 + alpha→0 后撤窗），和主窗行级右出并行，两侧都结束再摘窗收花。
+
+## dev-68（测68，未发布）
+- 大胶囊两条手势路径并入统一状态机：新增 `BigCapsuleGesture`（DOWN/MOVE/UP 状态、横/竖判定、跟手门槛、划走阈值），主窗 `attachSwipeDismiss` 与消息独立窗 `CapsuleRowWindow.attachTouch` 都喂同一套事件；业务回调（收哪行、点哪个应用、暂停计时）仍留在各自宿主。
+- 手势规则收口到 `CapsuleSwipe`：上滑门槛（≈44dp）、横滑临界点（96dp）、横滑淡出（160dp 参照 / 最多半透）、上滑淡出（110dp 参照 / 0.9）、下划阻尼 0.7 各只有一处来源。拆窗原来的 28dp 上滑门槛、48dp 淡出参照已对齐主窗口径。
+- 主窗删掉本地留存的门槛/淡别名常量，避免两处各改各的。
+
+## dev-67（测67，未发布）
+- 修「音乐岛 + 消息大胶囊同屏时，消息胶囊下划没反应」：消息独立窗的下划分支以前直接 `return` 不跟随。现在下划按主窗同口径 0.7 阻尼跟手，并把整组偏移同步给小面板一起下移（`panelGroupDrag`），松手统一 `panelGroupRelease`。
+- 修「按住消息胶囊先上划再回下划，胶囊卡在半空回不到原位」：未过阈值时原来是硬复位，跟手位移/透明度没收干净就会留偏移。改为整窗 190ms 平滑回弹（x/y/窗 alpha/行 alpha 一起回拖拽起点），回弹动画在新 DOWN 时取消；回弹基准取窗初始透明度，不只回 1。
+- 设置页「胶囊磨砂」下新增「胶囊亮度」滑杆（0..100，默认 50）：缩放窗底层与快照兜底层的黑着色 alpha，越亮黑越薄；默认档对齐现有 32%/42% 黑，观感不变。配置变更后在屏面板（行背景 + 主窗背景 + 消息独立窗背景）立即重刷。
+
+## dev-66（测66，未发布）
+- 修「上滑音乐岛后消息大胶囊看不见、只留一条空位」：上滑收音乐时窗是跟着音乐行一起上浮并淡到 0 的（`rowWindowSync` 整窗跟手），音乐走后消息行虽然回了第一行，窗还停在「被带走」的位移和 0 透明度上。`hideMusicOnly` 现在把窗的 x/y/alpha 拉回静止态。
+- 拆窗情形（消息在独立窗）下，回栈后不再让它「从第二行滑上来」（那会先露出只有玻璃没有内容的空壳），改为行直接落第一行后整窗 140ms 淡入，并记 `ALPHA 拆窗消息回第一行` 事件。
+- 非拆窗情形仍走原来的补位动画（消息从第二行平滑上滑）。
+
+## dev-65（测65，未发布）
+- 修「上滑消息大胶囊，音乐岛被一起带走」：消息独立窗在手指未离屏时被撤窗，系统会把余下手势重新分发成主窗的一个新 DOWN，主窗当成上滑音乐岛处理。现在独立窗在被按住期间只透明不撤窗（等 UP/CANCEL 再撤），并给主窗加 600ms 幽灵手势闸门，吞掉时记 `GUARD` 事件。
+- 修「收完留下一个空位」：`hide(keepMessage=false)` 以前从不撤拆出去的消息窗，整块面板收掉后它留在屏上成为一枚不再更新的空壳胶囊。现在 hide 先 `detachMsgWindow`，并记一条 `HIDE 消息行独立窗` 事件。
+- 消息独立窗链路日志区分 `UP` / `CANCEL`，并标出「手势被系统中断」；同一轮手势只触发一次 SWIPE 回调，避免二次收起。
+- 拆窗触摸链路补记窗被按住状态，便于下一轮核对是否仍有窗在手势中途被移除。
+
+## dev-64（测64，未发布）
+- 主窗模糊半径改为 `show()` 附着后再设一次（原只在 show 前设，会话/SurfaceControl 未就绪即抛 NPE、模糊不出帧）；失败原因补上异常类型与 message。
+- 修诊断「材质分层」nativeBlur 打印成对象引用（`$GlassStyle.nativeBlur` 缺 `${}`），现在输出真布尔值。
+- 消息独立窗挂上和主窗同一套形状触摸区域（IslandTouchRegion），两侧透明区不挡下面应用；独立窗诊断补 type/flags/root 附着状态。
+- 主窗 DOWN/UP 写入 TOUCH 链路事件（带行类名/是否消息/是否跟随窗），下一轮真机可判定触摸究竟落在哪扇窗。
+
+## dev-63（测63，未发布）
+- 上滑收音乐岛时，消息独立窗不再被主窗拖拽偏移一起带上浮淡出；`relayout` 加 `followSplit` 开关，音乐离场动画与上滑拖拽期间不回写消息窗位置。
+- 修消息行从独立窗回栈后被无条件置 GONE：音乐收起、消息仍在时回可见；回栈先 `resetRow` 清旧透明度/位移。
+- 收音乐后的补位动画把回栈消息行算进旧槽位（第二行 58+6dp），不再在第一行位置留空槽。
+- 诊断页新增「材质分层」：主窗/消息行/独立窗背景类与 live/snap 口径、nativeBlur、半径、消息窗几何；消息独立窗 DOWN/UP 触摸事件入链路，用来核对手势到底落在哪扇窗。
+
+## 1.03.57 / vc325
+- 消息停留滑杆上线，音乐行与消息行的回缩时长分开。
+
+## 1.03.58 / vc326
+- 新建 `NowArt` 进程内封面缓存；`FlowerView` 增加 pill 形态（`drawPill/drawCover/drawBars`、`widthPxFor` 按 3.2 倍宽）。
+- `DockBus`、`IslandView`、`StatusBarIsland` 三处花窗按形态给宽度。
+
+## 1.03.59 / vc327
+- 胶囊形态只看「音乐在播」，未读压成封面角标；三处判定统一。
+- 设置页加「预览唱片胶囊」入口。
+
+## 1.03.60 / vc328
+- 注入层改开独立花窗（2024→2026→2038 回退），解决状态栏窗口表面裁掉胶囊下半截的问题。
+
+## 1.03.61 / vc329
+- 注入路径垂直偏移限位 ±15dp，以状态栏带子为中心。
+- 展开动画：0.18→1 横向缩放，240ms，从中间向两边。
+- 图标环沿用旧公式绕中间唱盘转；胶囊态不画消息数字。
+
+## 1.03.62 / vc330
+- 跨进程传封面：`IslandBridge.EXTRA_ALBUM_ART` 带 ≤140px 缩略图，宿主 `readSnapshot` 写宿主侧 `NowArt`。
+- 修 `hostFlower` 广播无封面字段时把好图清成空的问题（`hasExtra` 判断）。
+
+## 1.03.63 / vc331
+- 形态与播放态解耦：新增 `FlowerView.setPill()`，`isPill` 只认它，杜绝「圆盘 + 数字 + 唱片」混合态。
+- App 打开时比对宿主代码号，落后就弹「状态栏里的模块还是旧版」+ 一键重启系统界面。
+- 诊断新增注入几何：`注入偏移=Xdp(限±15) 带高/热区顶/花心y/直径/宽`。
+
+## 1.03.64 / vc332
+- 修封面传不过去：`scaleArt` 对 HARDWARE 位图先 `copy(ARGB_8888)`（硬件位图写不进 Parcel，会把整条 CONFIG 广播带崩）。
+- 每次请宿主开花都附一份当前封面；没图时不带该字段。
+- 宿主收到封面后主动 `refreshArt()` 重绘；新增宿主自取兜底 `SpectrumTap` 之外的 `NowArt.pullFromSystem`（MediaSessionManager）。
+- 诊断加 `封面=WxH@时间`。
+
+## 1.03.65 / vc333
+- 修音乐胶囊不自动回缩：宿主 `IslandView.show()` 不再被听书类 App 的每秒通知刷新无限续命（同一面板刷新不动计时）。
+- 宿主面板计时按时长分流：音乐面板用 `mediaCollapseMs`，消息面板用 `messageDwellMs`。
+- 宿主诊断加 `岛计时=`。
+
+## 未发布（dev，版本号仍为 1.03.65 / vc333）
+- 右格音柱由 4 根假节拍改为 **5 根真实频段能量**：新建 `SpectrumTap`，`Visualizer(0)` 读全局输出 FFT，
+  按 60/240/1k/4k/12k 五段取峰值能量，对数压缩 + 快攻慢放平滑。
+- 柱色按频段渐变：`#7BE3B8 / #A8E6C9 / #8FD7FF / #B9A8FF / #FF9ECF`。
+- 采集起不来时自动退回原节拍动画，不把花画死；诊断新增 `频谱=运行中/起不来：原因`。
+- 宿主（SystemUI）与 App 两处都尝试启动，宿主的 system uid 权限更可能成功。
+
+## 未发布（dev-2，版本号仍为 1.03.65 / vc333）
+- 真机实测：`Visualizer(0)` 在 SystemUI 里能开、1024 点，但每帧 FFT 恒为 0.00 —— audioserver 按 `RECORD_AUDIO`
+  的 appop 判定是否喂数据，SystemUI 没有这条运行时权限，会话能开、数据被静音。
+- `SpectrumTap` 加帧计数 + 静音判定：`帧=N 静音=是/否`，连续 30 帧全低于 0.008 即判静音。
+- 新增 `IslandBridge.ACTION_SPECTRUM_RESTART`：宿主收到后先 `stop()` 再 `start()`，权限变更后不必重启系统界面。
+- App 打开时若诊断读到「静音=是」：用 root 执行 `pm grant com.android.systemui android.permission.RECORD_AUDIO`
+  与 `appops set com.android.systemui RECORD_AUDIO allow`，随后广播让宿主重建采集（每版本只自动试一次）。
+- 铺设失败时的备选（未落码）：root `app_process` 采集守护进程写私有目录，App 读后转给宿主。
+
+## 未发布（dev-3，版本号仍为 1.03.65 / vc333）
+- 定位到「帧在涨、五段恒 0.00」的真因：`OnDataCaptureListener` 回调里的 `samplingRate` 单位是**毫赫兹**，
+  48kHz 传进来是 48_000_000。之前直接当 Hz 算 bin 宽，被放大 1000 倍（每 bin 约 43kHz），
+  所有 bin 都落在 40–16000Hz 之外，五段自然恒 0 —— 与录音授权无关（`pm grant` 实际是成功的）。
+- `analyze()` 先把 rate 归一成 Hz（>200000 视为毫赫兹），并夹到 ≥4000Hz；新增 `sampleRateHz` 供诊断。
+- 诊断行加 `采样=xxxxxHz`，一眼确认单位换算对不对。
+
+## 未发布（dev-4，版本号仍为 1.03.65 / vc333）
+- 右格音柱改细：柱宽约 0.075×高（≈2.2dp），缝 0.080×高，5 根合计只占槽位约 0.7，两侧留白。
+- 配色从「绿→青→蓝紫→粉」改为统一银灰，柱身用竖向渐变 `#F2F4F7 → #C8CDD4 → #98A0AA` 做金属感，不再按频段区分颜色。
+
+## 未发布（dev-5，版本号仍为 1.03.65 / vc333）
+- 左格封面圆放大一圈：直径由 0.60×高（≈18dp）改为 0.68×高（≈20.4dp），上下留白 4.8dp；槽位上限同步放到 0.90。
+
+## 未发布（dev-6，版本号仍为 1.03.65 / vc333）
+- 胶囊里的唱盘换材质：不再直接铺整张 `record.png`（那张图自己是 `#030306~#12101A` 的一块独立圆片），
+  改为「胶囊同款外壳 + 淡唱片」——`#0A0A0C` 实底，唱片图压到 alpha 96 只留纹槽层次，
+  盘沿换成胶囊一样的 `#1FFFFFFF` 细边（0.014×高）。视觉上从「贴在带子上的黑胶」变成「胶囊上开的圆窗」。
+- 圆形花形态仍走原 `drawRecord`，不受影响。
+
+## 未发布（dev-7，版本号仍为 1.03.65 / vc333）
+- 回退 dev-6 唱盘材质改动，唱片恢复原黑胶画法。
+- 新增 `WindowBlur`：系统级**背景模糊**（background blur，非 blur behind）。通过反射取视图根
+  `SurfaceControl`，`Transaction.setBackgroundBlurRadius` 设半径；只在独立悬浮窗上生效。
+- 悬浮窗附着成功后按磨砂强度开背景模糊；摘窗时归零。背景模糊生效后 `GlassPillDrawable` 不再叠
+  截图快照，避免双重模糊压死颜色；拿不到根 Surface / 系统未暴露接口时自动退回截图磨砂。
+- 诊断新增「窗体模糊」一行（App 侧）与宿主诊断里的 `窗体模糊=` 字段。
+- 已知限制：注入进 SystemUI 状态栏的子视图与父窗共享一块 SurfaceControl，不能单独开背景模糊，
+  那条路径仍走快照磨砂。
+
+## 未发布（dev-8，版本号仍为 1.03.65 / vc333）
+- 大胶囊补上磨砂：问题不在模糊算法，而在开关判断——原来用 `GlassStyle.drawable()`（=开关 + 快照已就绪）
+  决定挂不挂磨砂，冷启动那一刻快照还没到手，就直接固化成了纯黑底，之后快照到了也不会再换。
+- 改为只看开关：`GlassStyle.enabled()` 为真就用 `GlassPillDrawable`，没快照时它自己画纯色兜底，
+  快照就绪后自动重绘成磨砂。消息小胶囊 `InboxPanelView` 同步改成同一口径。
+- 大面板每次弹出时补拍一张背景快照（`ensureFresh`），避免用几十分钟前的老图。
+- 撤销大面板窗口的系统级背景模糊：窗口是全屏宽 + 上下各 40dp 余量（横向子弹入场要用），
+  窗口级模糊只会糊出一整条横贯屏幕的矩形灰带，做不到"沿胶囊形状"。小胶囊窗口≈胶囊本身，那边保留。
+
+## 未发布（dev-9，版本号仍为 1.03.65 / vc333）
+- 大面板「先渲染再弹出」：窗口建好后先置 INVISIBLE，等背景快照就绪再播入场动画；
+  超时 `GlassStyle.READY_WAIT_MS = 300ms` 仍未就绪，直接按纯色兜底弹出，不堵通知队列。
+- `GlassSnapshot` 新增 `onReady` 一次性就绪回调（已就绪立即回调，否则抓到图后统一触发）；
+  `unavailable`（root 截屏不可用）不进等待，直接走兜底。
+
+## 未发布（dev-10，版本号仍为 1.03.65 / vc333）
+- 核对两处图标尺寸：圆形应用盘 radius=花直径/2×0.98、图标 0.34R（单个 0.56R）；
+  胶囊唱盘原来按 discR=0.42×高 算同样的 0.34R。27dp 花 / 30dp 带子下分别是 4.50dp 与 4.28dp，
+  相差约 5%，肉眼几乎看不出但确实不是同一口径。
+- 胶囊里的图标改为**取圆形应用盘的绝对像素**（`iconSizeOfCircleFlower()`），两边图标同一尺寸；
+  环半径仍按 discR − 图标半径 − 0.04R 贴内壁。
+- `drawIconRing` 增加 `forcedIconSize` 参数，圆形花形态不传，行为不变。
+
+## 未发布（dev-11，版本号仍为 1.03.65 / vc333）
+- 图标尺寸口径修正：dev-10 按 `IslandPrefs` 读花直径，宿主进程读不到模块的偏好，退回默认 26dp，
+  算出的图标反而更小，实测依旧不一致。
+- 改为按**本视图高度**算（胶囊高度 = 收起的圆形花直径），系数取应用盘「无唱片遮挡」时的 0.50R
+  （单个图标 0.56R）。30dp 带子下图标约 20px / 7.3dp，和截图里那圈应用图标同尺寸。
+
+## 未发布（dev-12，版本号仍为 1.03.65 / vc333）
+- 唱盘图标系数由 0.50R 收到 **0.44R**（单个图标 0.50R）。30dp 带子下约 17.8px / 6.5dp，
+  环上相邻图标留出约 6px 缝，不再贴着挤。
+
+## 未发布（dev-13，版本号仍为 1.03.65 / vc333）
+- 唱盘半径 0.42 → **0.45×高**：30dp 带子下直径约 27dp（74px），上下各余 1.5dp。
+- 图标旋转半径统一：两种形态都用「图标外缘离盘沿 = 图标尺寸的 12%」，
+  即 `ring = R − iconSize/2 − 0.12×iconSize`；替换掉原来按 R 的 4% 取间隙（大 R 时环会偏外）。
+
+## 未发布（dev-14，版本号仍为 1.03.65 / vc333）
+- 正常核对两盘直径：圆形应用盘 = 0.98×花直径；胶囊高度本身就等于花直径，而盘半径 0.45 → 直径 0.90×高，
+  比应用盘小约 8%。改为 **0.49×高**（= 0.98×花直径），两盘同大；代价是盘沿与胶囊边线只剩约 0.8px。
+
+## 未发布（dev-15，版本号仍为 1.03.65 / vc333）
+- 新增 `GameGuard`：**横屏 + 前台是游戏**时整套花/胶囊/面板都不显示。
+  判定：`Configuration` 是横屏，且前台包名在 manifest 里带 `CATEGORY_GAME` 或 `FLAG_IS_GAME`。
+- 宿主（SystemUI）每 900ms 判一次（内部再节流 700ms）：命中就 `hideAll()`，并让 `show()` /
+  `showFlowerIfNeeded()` 直接短路；状态变化时广播 `ACTION_GAME_SUPPRESS` 给 App。
+- App 侧收到广播后收起 `island`、收纳面板、大面板（`BigCapsulePanelHost.peek()`）、控制面板；
+  `MediaIslandView.ensureWindow` 在隐藏期间不再建窗。
+- 取不到前台包名时**不隐藏**（宁可多显示，也不误吞正常通知）。
+- 诊断新增「横屏游戏守护：…」一行，含命中原因与前台包名。
+
+## 未发布（dev-16，版本号仍为 1.03.65 / vc333）
+- 诊断修正：`GameGuard` 的状态在宿主（SystemUI）进程里算，App 进程读到的永远是「未检测」。
+  现在把 `GameGuard.diag()` 并进宿主诊断行（`游戏守护=`），App 那行标注为「App 侧」。
+- 守护诊断新增「最近=…」环形记录：保留最近 4 个前台包名，逐个标 `[游戏]/[非游戏]`，
+  方便核对到底哪个包没被识别成游戏。
+
+## 未发布（dev-17，版本号仍为 1.03.65 / vc333）
+- 横屏判定改用屏幕旋转角（`Display.rotation` 90/270），读不到才退回 `configuration.orientation`：
+  SystemUI 的资源方向在切方向瞬间会慢半拍。
+- 守护诊断补「上次隐藏=HH:mm:ss（共N次）」：事后看诊断就能确认打在游戏里到底有没有藏过，
+  不用再拿「当时是竖屏」的瞬时状态猜。
+- 实测包名口径：`com.tencent.tmgp.speedmobile`（QQ飞车手游）已被正确判成 `[游戏]`。
+
+## 未发布（dev-18，版本号仍为 1.03.65 / vc333）
+- 游戏白名单：`IslandPrefs.KEY_GAME_WHITELIST`（自定义）+ 内置 `com.lingxigames.zszs`（宗师之上，
+  `.cn` 官方包与 `.aligames` 渠道包共用该前缀）。规则口径：精确包名；以 `.` / `*` 结尾按前缀匹配；
+  裸包名同时当它自己的前缀（`com.a.b` 覆盖 `com.a.b.*`）。
+- 白名单随 `ACTION_CONFIG` 下发（`EXTRA_GAME_WHITELIST`），宿主 `GameGuard.setWhitelist` 落地：
+  宿主读不到 App 的 SharedPreferences，只能走广播。
+- 守护总开关也一并下发（`EXTRA_GAME_HIDE` → `GameGuard.setEnabled`），关掉后宿主立即停止隐藏。
+- 设置 → 通知与胶囊 → 横屏游戏：新增「横屏游戏隐藏整套」开关 + 「游戏白名单」管理（内置条目只读，
+  自定义可增删，改完立刻 push 给宿主）。
+- 诊断：命中白名单时标记为 `包名[白名单]`，report 里写「（白名单）」。
+
+## 未发布（dev-19，版本号仍为 1.03.65 / vc333）
+参照 github.com/1enmon/flymebobo-next 的 `ImmersiveSceneGuard` + `GamePackages` 重做识别链：
+- 新增 `GameCatalog`：内置 79 条游戏包名（取自对方 `games.txt` v845，含国际版），离线兜底。
+- 新增引擎 Activity 特征判据：主 Activity 类名含 `UnityPlayer / GameActivity / Cocos2dx /
+  Unreal / Godot` 即认定游戏。宗师之上这类「不写 appCategory、包名也不在任何名单里」的
+  Unity 游戏靠这条接住，不需要人工加包名。
+- 识别顺序定为：白名单 → 内置名单 → 系统分类/FLAG_IS_GAME → 引擎特征 → 非游戏；
+  判据写进诊断（`包名[分类]` / `[名单]` / `[引擎]` / `[白名单]`），漏判能自己解释自己。
+- 退出场景加 1600ms 防抖（进入不延迟）：游戏切广告、播片头、弹权限框时会瞬掉横屏，
+  以前每次抖动都会拆窗重建，花和小胶囊闪一下再回来。
+- GameObject 前台取的是 `ComponentName`（包名+类名），类名只留尾段进诊断。
+
+## 未发布（dev-20，版本号仍为 1.03.65 / vc333）
+- 游戏白名单从「只认手输包名」升级成勾选式菜单：设置 → 通知与胶囊 → 游戏白名单（独立页面）。
+  - 列表默认**只列用户应用**，顶部「显示系统程序」开关可放出系统组件；
+  - 每行左侧应用图标 + 名称，副标题写清判据：`系统匹配 · 分类/名单/引擎`、`人工勾选`、`已排除`；
+  - 系统已认出来的默认打勾；取消勾选即写入排除表 `KEY_GAME_EXCLUDE`，该包以后不再隐藏；
+  - 系统没认出来的应用，勾一下即人工加白名单；
+  - 顶部计数：系统匹配 N 个 ｜ 人工勾选 M 个 ｜ 已排除 K 个 ｜ 当前列表 X 个;
+  - 底部保留「按包名 / 前缀添加」，渠道包仍可用一条前缀兜住。
+- 排除表随白名单同一条广播下发：列表里以 `!包名` 表示排除，宿主 `GameGuard.setWhitelist` 自动拆成两个集合，
+  免得多开一个 extra；`classify` 里排除优先于白名单和所有自动判据。
+- 新增 `GameGuard.auto(...)`：只看 名单 / 分类 / 游戏标记 / 引擎 四路，不看用户勾选，供设置页画勾选框用。
+
+## 未发布（dev-21，版本号仍为 1.03.65 / vc333）
+- 游戏白名单提到一级菜单：首页「功能」卡新增「🎮 游戏白名单」入口，通知页那条改成直达入口。
+- 修白名单列表空白（dev-20 的坑）：RecyclerView 嵌在 ScrollView 里，计数 133、行数也对，
+  但一行都不画（只留一个 420dp 白框）。这一页不需要回收（一百多行），改成普通 LinearLayout
+  逐行直出 + 勾选后 `post { render() }` 重建，滚动交给外层 ScrollView。
+- 行样式保持：图标 / 名称 / 副标题（`系统匹配·分类|名单|引擎`、`人工勾选`、`已排除`、`未匹配` + 包名）/ 勾选框。
+- 加载完成后按 `系统应用在后` + 名称排序，默认只列用户应用。
+
+## 未发布（dev-22，版本号仍为 1.03.65 / vc333）
+- 守护判定去掉「必须横屏」这条：宗师之上（`com.lingxigames.zszs.cn.tap`）是竖屏游戏，
+  勾了白名单也不隐藏，因为旧逻辑先看方向、竖屏直接放行。现在只看「前台是不是游戏」，
+  横屏竖屏一律隐藏；方向仍写进诊断（`竖屏游戏 …` / `横屏游戏 …`）。
+- 开关文案跟着改：「横屏游戏隐藏整套」→「游戏里隐藏整套」，副标题写清横屏竖屏都算。
+- 实测：宗师之上走的是人工白名单（自动判据没命中：既无 GAME 分类，主 Activity 类名也不带
+  Unity/Unreal/Cocos/Godot 特征），说明白名单这条路是必需的。
+
+## 未发布（dev-23，版本号仍为 1.03.65 / vc333）
+- 横屏落位改口径：消息大胶囊不再贴 `y = 0`，改为空开一条状态栏的高度
+  （`IslandLayout.capsuleYDp` = max(状态栏高度, 34dp)）。34dp = 唱片胶囊 30dp + 4dp 缝，
+  保证横屏时唱片盘和消息大胶囊不再叠在一起；唱片胶囊仍留在状态栏那条带子里（横屏状态栏默认不显示）。
+  影响 `IslandView` / `InboxPanelView`，`MediaIslandView` 保持 0。
+- 新增「横屏看视频也隐藏」：横屏 + 前台是视频应用（B站/爱奇艺/腾讯/优酷/芒果/Netflix/YouTube 等
+  12 个包 + `VideoPlayer/Fullscreen` 类名特征）时整套不出现，退出播放恢复。
+  开关 `KEY_HIDE_VIDEO` 默认开，随 CONFIG 广播下发（`EXTRA_VIDEO_HIDE` → `GameGuard.setVideoEnabled`）。
+- 诊断：判据新增 `[视频]`，report 写「横屏视频 com.xxx → 隐藏（不影响画面）」。
+
+## 未发布（dev-24，版本号仍为 1.03.65 / vc333）
+- 横屏消息大胶囊还贴边：`MediaIslandView.restY` 之前只认 `IslandLayout.yDp`（横屏恒 0）。
+  改为「窗口里没有音乐行时走 `capsuleYDp`（状态栏/34dp 让位）」，有音乐行时窗口仍顶在 0，
+  音乐行占状态栏位置、消息行自然排在它下面，两者不叠。
+- 触摸遮蔽过大（横屏截图圈出的左上角死区）：大胶囊窗口原本铺满屏宽（`p.width = screenW()`），
+  行从侧面飞入不被裁，但代价是整条 58dp 横带都吃触摸，胶囊两侧的透明区点不动下面的游戏。
+  现在：动画开始时窗口临时恢复铺满屏宽，动画停下 620ms 后收窄到「胶囊宽 + 10dp」，
+  平时只有可见胶囊那一块吃触摸。`shrinkWindowToContent` 遇到弹入/果冻/退出动画在跑会
+  自我延后 260ms 重试，避免把飞行中的行裁掉。
+- 竖屏同一扇窗口同样适用（窗口宽度口径一致，不是横屏专用补丁）。
+
+## 未发布（dev-25，版本号仍为 1.03.65 / vc333）
+- 修「新消息大胶囊弹出时抖一下」：dev-24 的「窗口空闲收窄到胶囊宽 + 10dp、动画前再放大」
+  被整段删除（`scheduleShrinkWindow` / `shrinkWindowToContent` / `growWindow` / `shrinkWindowTask`）。
+  根因是每次新消息都要改一次窗口宽度（收窄 → 放大 → 再收窄），宿主要重新分配 surface、
+  可见胶囊跟着重新布局，看上去就是弹一下抖一下。窗口宽度恢复为固定铺满屏宽，动画期间也不再变。
+- 触摸遮蔽仍按「只让胶囊本身吃触摸」处理，但换成不动窗口尺寸的做法：
+  `IslandTouchRegion.attach(container)` 走 `AttachedSurfaceControl#setTouchableRegion`，
+  按实际画出来的子 View 形状把可点区域收在胶囊上，两侧透明区透给下面的游戏/应用。
+- 两盘应用图标再收一档：`iconSizeOfCircleFlower` 多图标 0.44R → 0.40R（单个保持 0.50R），
+  `drawIconRing` 单图标默认系数 0.56R → 0.50R，圆形应用盘与胶囊唱盘像素口径完全对齐。
+
+## 未发布（dev-26，版本号仍为 1.03.65 / vc333）
+- 横屏游戏里胶囊两侧仍点不动：只设 `AttachedSurfaceControl#setTouchableRegion` 不顶用 ——
+  那条改的是 surface，输入系统认的是窗口的 `InputWindowHandle.touchableRegion`，两者不通。
+  补上真正决定触摸路由的那一层：反射挂 `ViewTreeObserver#OnComputeInternalInsetsListener`
+  （`InternalInsetsInfo` 在 AOSP 里是 @hide），每帧把 `touchableInsets` 置成 `TOUCHABLE_INSETS_REGION`、
+  区域给可见胶囊的矩形；挂上后补一次 `requestLayout`，让 WMS 拿到新区域。
+  SystemUI 是平台签名，隐藏 API 对本进程不设限。
+- 诊断新增 `触摸区=insets(N)`：N 是回调次数。若看到 `insets(0)` 说明钩子挂上但没被回调，
+  若显示 `无` 说明反射没通过 —— 两种情况都能从诊断里直接分辨。
+
+## 未发布（dev-27，版本号仍为 1.03.65 / vc333）
+- 应用旋转盘的图标尺寸不再随个数跳档：`iconSizeOfCircleFlower` 与 `drawIconRing` 的兜底系数
+  统一成 0.40R，1 个 / 2 个 / 更多个都是同一尺寸（此前单个给 0.50R，切到两个图标会突然变小）。
+  环半径公式不变（R − 图标半径 − 12% 图标尺寸），单个图标自然贴到外缘一圈。
+
+## 未发布（dev-28，版本号仍为 1.03.65 / vc333）
+- 横屏新消息大胶囊两侧仍点不动（insets/`setTouchableRegion` 两条路都没进输入路由）：
+  改成结构上不给死区 —— 窗口宽度不再是 `screenW()`，而是「胶囊宽度 + 两侧各 12dp」
+  （`windowWidth = targetWidth + WIN_PAD_DP`）。窗口本身就只有胶囊那么宽，两侧不属于这扇窗，
+  触摸天然透给下面的游戏/应用；`FLAG_NOT_TOUCH_MODAL` 管窗口内，尺寸管窗口外，两头都通。
+  宽度只跟设置里的胶囊宽度走（`widthPercent`），不随消息条数/文字长度变 → 不会因为改窗宽再抖。
+- 行的左入/右出动画改为被窗口边缘裁一刀：观感是从胶囊边缘滑进来，落位与时长不变。
+- 竖屏同样生效（同一扇窗口）：状态栏那条带子里胶囊两侧的触摸也透下去了。
+
+## 1.03.66 / vc334（正式版，已发布）
+- 对外发布：把 1.03.51 → 1.03.66 的全部改动合成一版（详见下方 dev-1 ~ dev-28 各节），
+  版本号/内部版本号 `1.03.66 / vc334`，`app/build.gradle.kts` 与 `META-INF/xposed/module.prop` 已同步。
+- 发布说明见 `docs/release-notes-1.03.66.md`；GitHub Release `v1.03.66`，资产 `1.03.66.apk`。
+
+## 未发布（dev-29，版本号仍为 1.03.66 / vc334）
+- 下载行/通话行背景没有跟音乐行、消息行走同一套磨砂：原来附加行各自挂了纯色
+  `GradientDrawable`（`capsuleBackground`），磨砂开关开着也不换 `GlassPillDrawable`。
+  把背景安装器下沉到 `GlassStyle.applyPillBackground(view, radius)`，四行（音乐/消息/下载/通话）
+  统一调用；快照没就绪时依旧纯色兜底，就绪后自动换磨砂。
+
+## 未发布（dev-30，版本号 1.03.67 / vc335，发布后开启新一轮）
+- 音乐岛「黑壳」：番茄畅听这类通知 extras 常年为空、切歌瞬间会话 metadata 也可能空，
+  两路都空时音乐行只剩一块黑底（封面/标题/按键全无）。`render`/`renderFromSession` 加三路兜底：
+  封面 会话 → 通知 largeIcon → `NowArt` 缓存；标题空写应用名、副标题空写包名；
+  按键为空时拿最后一条通知补一轮。新增 `ensureRowHasContent()`。
+- 诊断加音乐行实参：`音乐行= / 字=标题长/副标题长 / 封面= / 键=N / 窗=宽x高@x,y a=alpha`。
+- 计时自愈：音乐行还在屏幕上、整组却「运行中 ｜ 没排计时」（消息行先把音乐计时撤掉、
+  或收起入口在无窗时清空动作）时，每 2 秒补排一轮 `scheduleAutoCollapse()`，不再永久挂着不收。
+
+## 未发布（dev-31，版本号仍 1.03.67 / vc335）
+- 横屏游戏 / 横屏视频里「新消息胶囊照样弹」：大胶囊那条路 `MediaIslandView.ensureWindow()`
+  开头就判 `GameGuard.isSuppressed()`，建不出窗；`showBigMessage()` 返回 false 后回落到旧
+  `IslandView`（App 的 `renderLocal` 或宿主 `IslandSystemUiHost.show`），这两处当时**没有**任何
+  游戏判断，于是新消息仍从左滑入。
+- 修法：`IslandView.show()` 与 `IslandSystemUiHost.show()` 在开窗前各加一道
+  `if (!preview && GameGuard.isSuppressed()) return false`，消息只入队、不建窗（窗口建起来再被
+  `hideAll` 收掉会闪一下）。位置页预览不受影响。退出场景后角标还在，点花即可查看。
+
+## 未发布（dev-32，版本号仍 1.03.67 / vc335）
+- 横屏视频里的新消息不再「不弹」：视频场景放开大胶囊建窗，整窗 `alpha=0.30`
+  （`VIDEO_ALPHA`），看得见内容又不糊画面。游戏场景维持不弹。
+- 区分来源：`GameGuard` 增 `videoLocal/videoExternal`、`isVideoScene()`；
+  宿主广播加 `EXTRA_GAME_SUPPRESS_VIDEO`，`setExternal(on, video)` 带上来源。
+- 隐藏期间宿主每 10s 补发一次状态（App 进程半路起来也能拿到口径）；App 侧只在
+  0→1 那一刻收窗，重复广播不再 hide（否则会把 30% 那条胶囊打死）。
+- `syncSceneAlpha()` 每 500ms 对齐一次窗口 alpha；诊断 `大胶囊面板` 行改读窗口 alpha
+  并追加 `视频=是/否`。
+
+## 未发布（dev-33，版本号仍 1.03.67 / vc335）
+- 实时背景磨砂探路：`WindowBlur` 重写。先查 `isCrossWindowBlurEnabled()` 与
+  `ro.surface_flinger.supports_background_blur`，再依次试两条隐藏通路——
+  `Transaction#setBackgroundBlurRadius` 反射、`LayoutParams.backgroundBlurRadius` 字段
+  + `updateViewLayout`；探测到的 cross/prop/LP字段/TX方法 全写进诊断「窗体模糊」行。
+- 大胶囊窗（`MediaIslandView`）挂窗后也调 `WindowBlur.apply`，与旧消息窗同一条路径；
+  系统模糊走不通时自动回落快照磨砂。
+- 兜底快照软化：缩略宽 216→168，盒模糊 radius 5→7、两遍→三遍；着色层 alpha A6→8C，
+  不再把糊出来的层次压死。
+
+## 未发布（dev-34，版本号仍 1.03.67 / vc335）
+- 诊断定位：`cross=开｜prop=1｜LP字段=FLAG_BLUR_BEHIND｜TX方法=无` —— Flyme 把
+  `Transaction#setBackgroundBlurRadius` 和 `LayoutParams.backgroundBlurRadius` 都收了，
+  前两条路在这台机器上结构性不成立。
+- 改走 AOSP / SystemUI 音量条的正路：`ViewRootImpl#createBackgroundBlurDrawable()`
+  → `setColor(TRANSPARENT)` + `setBlurRadius(px)` + `setCornerRadius(px)`。
+  `WindowBlur` 新增 `canBlur/createBlurDrawable/pillBackground`，`pillActive` 标记接通。
+- 实时磨砂按「行」挂：`GlassStyle.applyPillBackground` 优先 LayerDrawable（模糊层 + 薄着色层 + 描边），
+  实时模糊时着色层 alpha 8C→5C，别把底下糊出来的画面盖成黑板。
+- 建窗流程补一拍：四行背景在 `wm.addView` 之后重挂一次（此前 View 未 attach，取不到 ViewRootImpl）。
+- 新增诊断事件 `GLASS 胶囊磨砂｜系统模糊=接通/未接通｜<WindowBlur.report>`。
+
+## 未发布（dev-35，版本号仍 1.03.67 / vc335）
+- 测34 真机：`系统模糊=未接通`，且 `WindowBlur.apply()` 在 LP 失败处直接 return，
+  根本没走到 `createBackgroundBlurDrawable` 那条；同时 `View#getViewRootImpl()`
+  在 targetSdk 34 下多半被隐藏 API 拦掉。
+- 取 ViewRootImpl 换成不碰隐藏 API 的路：`view.parent`（addView 后父节点就是 ViewRootImpl），
+  取不到才退回 `getViewRootImpl()`。
+- 新增 `BubbleApp` + `HiddenApi.unlock()`：进程启动时 `VMRuntime.setHiddenApiExemptions(["L"])`，
+  给 `createBackgroundBlurDrawable / setBlurRadius / setCornerRadius` 放行；诊断加 `隐藏API=`。
+- 失败原因分步上报：无 ViewRootImpl / 无 create 方法 / setColor / setBlurRadius / setCornerRadius
+  各自写清异常类与消息，不再只有一句「未接通」。
+
+## 未发布（dev-36，版本号仍 1.03.67 / vc335）
+- 测35 真机结论：`ViewRootImpl 无 createBackgroundBlurDrawable (NoSuchMethodException)`，
+  且隐藏 API 豁免本身也失败（`VMRuntime.setHiddenApiExemptions` 找不到）。
+  这台 Flyme 12 把三条系统模糊接口全摘了，实时系统模糊在本机**结构性不可用**。
+- 模糊成员探测：取不到 create 方法时，把 ViewRootImpl 里名字含 blur 的成员和
+  `BackgroundBlurDrawable` 的方法一并列进诊断，万一 Flyme 换了名字下一轮可直接接。
+- 观感改走「像玻璃」而不是「一块色」：`GlassPillDrawable` 加
+  上亮下暗渐变、96px 静态颗粒（约 8%）、内侧 1.2px 顶端高光，模糊画面饱和度 1.18。
+- 着色层 8C→6B，快照缩略宽 168→240、盒模糊半径 7→9，TTL 90s→30s；
+  大胶囊收起后补拍干净快照（`refreshAfterHide`），避免把上一次胶囊残影糊进磨砂。
+
+## 未发布（dev-37，版本号仍 1.03.67 / vc335）
+- 系统模糊第三条路验证：`BlurProbe`。Dialog 有真正的 Window，把窗口类型改成
+  `TYPE_APPLICATION_OVERLAY`、主题 `BlurProbeDialog`（floating + translucent + 无 dim），
+  再调公开 API `Window#setBackgroundBlurRadius()`——完全不碰隐藏接口。
+- 设置 →「胶囊磨砂」新增「试一下实时磨砂」：弹一块 58dp 高、圆角 29dp 的胶囊形状
+  实时磨砂，8 秒自动收；结果（show / setBackgroundBlurRadius / cross / 类型）写进诊断，
+  诊断页新增「Dialog 实时磨砂：…」一行。
+- 验证通过后再把这套 Dialog 窗口换成大胶囊的承载；不通过就继续用快照磨砂。
+
+## 未发布（dev-38，版本号仍 1.03.67 / vc335）
+- 系统模糊判死后的兜底：**实时快门**。胶囊在屏期间每 0.8 秒重拍一次屏幕顶部 900px 条带
+  （raw + `head -c` 截断，只写约 3.9MB，不写整张 PNG），裁到 240 宽、盒模糊 r9×3 后直接换掉
+  磨砂底图，所以底下的画面会跟着动，不再是 30 秒一张的静止快照。
+- 自拍遮蔽：截屏里必然有我们自己的胶囊，`GlassSnapshot.liveMask` 记录窗口矩形，
+  命中区内用左右两侧像素横向线性插值抹平（反正后面还要重糊），不会把胶囊的残影糊进去。
+- 失败自限：连续 3 帧取不到就停，退回「弹一次拍一张」，不空转 su。
+- 设置 →「胶囊磨砂」新增「实时背景（每 0.8 秒重拍）」开关（默认开）。
+- 诊断新增「实时快门：在跑｜帧=…｜帧耗=…ms｜条带=…｜遮罩=y…」。
+- 结论记录：Flyme 12（MEIZU 20 Pro / Android 16）已把系统背景模糊整段删除——
+  `ViewRootImpl` 无任何 blur 成员、`BackgroundBlurDrawable` 只剩 Drawable 的 8 个基础方法、
+  `Window#setBackgroundBlurRadius` 调用不报错但完全不出效果。实时只能靠自己截屏。
+
+## 未发布（dev-39，版本号仍 1.03.67 / vc335）
+- **真·实时磨砂接通**：测37 的 Dialog 探针在壁纸上验证成功——`Window#setBackgroundBlurRadius`
+  在 Flyme 12 上确实糊，且跟着底下画面动。于是新增 `BlurPlate`：不改胶囊窗，只在它**下面**
+  垫一层同尺寸、同圆角的透明 Dialog 窗，专门负责糊。
+- 两个窗都是 `TYPE_APPLICATION_OVERLAY`，按添加顺序叠，所以每次先建磨砂盘再建胶囊窗；
+  磨砂盘 `NOT_TOUCHABLE`，不抢任何触摸。
+- 磨砂盘每 80ms 对一次位置，取可见行在屏幕上的并集：胶囊拖动、行增减、面板收放都跟得上。
+- 真模糊生效时 `GlassPillDrawable` 不再叠快照（避免双重模糊压死颜色），着色层从 42% 降到 24%，
+  渐变/颗粒/内高光保留。
+- 诊断新增「磨砂盘（Dialog 背景模糊）：在/停 + 位置尺寸」。
+
+## 未发布（dev-40，版本号仍 1.03.67 / vc335）
+- **取消第二层磨砂盘，胶囊窗自己带模糊**。上一版的 BlurPlate 是另垫一层 Dialog 镜像窗，
+  每 80ms 对齐一次，拖动时跟不上、有拖影；面板多行时并集尺寸也会跳。
+  现在大胶囊直接用 `Dialog` 承载：`Window#setBackgroundBlurRadius` 由这扇窗自己调，
+  模糊随窗口的位置、宽度、高度原生走，不存在第二层窗。
+- 两种承载路径收口到 `attachWindow / relayout / detachWindow`：Dialog 建不起来时
+  自动退回原生悬浮窗 + BlurPlate 兜底，不会因为 Dialog 抛异常把胶囊弄丢。
+- 窗内实时模糊生效后不再跑截屏快门（`GlassSnapshot.startLive` 自检 `nativeBlur` 直接退出），
+  着色层维持 24% 薄透；诊断行改为「胶囊窗模糊：Dialog 窗内实时模糊」。
+
+## 未发布（dev-41，版本号仍 1.03.67 / vc335）
+- **模糊这条链整理成一条**。之前同时存在五套机制（反射 Transaction、LayoutParams 字段、
+  ViewRootImpl 工厂、截屏快照、截屏实时快门、第二层 Dialog 磨砂盘），互相兜底、也互相干扰。
+  现在只留一条：
+    · 大胶囊 → Dialog 承载，`Window#setBackgroundBlurRadius` 由窗口自己调（真模糊，跟手）；
+    · 行内背景 → `GlassPillDrawable(blurBacked=true)`，只画薄着色 + 渐变 + 颗粒 + 描边；
+    · Dialog 建不起来 → 退回原生悬浮窗 + 快照磨砂（`GlassPillDrawable(blurBacked=false)`）；
+    · 磨砂开关关着 → 纯色圆角。
+- 删除：`WindowBlur.kt`（反射三路全死）、`BlurProbe.kt`（探针已验完）、`BlurPlate.kt`（第二层镜像窗，
+  拖影的来源）、`BubbleApp.kt` + `HiddenApi`（隐藏 API 豁免被拦，留着只会误导）、
+  `GlassSnapshot` 的实时快门整段（整屏 `screencap` 循环、raw 头解析、自拍遮罩）。
+- 删除对应设置项（实时背景开关、试一下实时磨砂）与四条诊断行，只留
+  「胶囊窗模糊：开（Dialog 窗口自带实时模糊）／关（退回快照磨砂）」。
+- 建窗不再等快照就绪（`READY_WAIT_MS` 与 hold-reveal 一起删）：真模糊是系统现算的，没有可等的东西。
+
+## 未发布（dev-42，版本号仍 1.03.67 / vc335）
+- 磨砂盘贴合胶囊轮廓。Dialog 承载时模糊轮廓贴着窗表面走，此前窗为触摸余量（两侧 12dp）
+  和飞入/纵向动画留白（上下各 40dp）放大过，模糊把这些留白也糊进去，顶出一块比胶囊大一圈的灰板。
+  `WIN_PAD_DP`、`SLACK_DP` 置 0：窗宽高收进胶囊本体，模糊只糊胶囊形状；两侧触摸命中仍由
+  IslandTouchRegion 按形状收，不靠窗尺寸留死区。飞入/跟手位移可能被表面边缘裁一刀（已接受）。
+
+## 未发布（dev-43，版本号仍 1.03.67 / vc335）
+- 磨砂只留一层：材质从「每行各画一块」提到「整扇窗的背景」。
+  · Dialog 承载：窗口背景 = GlassPillDrawable(blurBacked=true)，窗口自己模糊 + 自己画着色/高光/颗粒/描边；
+    行全部透明，不再各铺一块底色 —— 消掉「一大块板上又贴一排小胶囊」的双层观感。
+  · 悬浮窗兜底：同一块材质换成快照磨砂，仍然只有一层。
+  · 行间距 6dp → 1dp：多行连成一条长胶囊，圆角固定 29dp（不再按 h/2 撑成椭圆）。
+  · 单行时这块就是胶囊本身，尺寸 = 胶囊本体（上一版已把窗口余量归零）。
+- 诊断补两行：「胶囊窗矩形」= 承载方式 + 窗 (x,y) w×h + 可见行实际上下沿（屏幕坐标），
+  可据此核对模糊盘与胶囊是否对齐；attachWindow 的异常不再被 runCatching 吞掉，失败原因直接写在诊断里。
+
+## 未发布（dev-44，版本号仍 1.03.67 / vc335）
+- 只读模糊能力探测，先把这台机器到底哪条 SC/Window 模糊路径可调摸清，不凭旧结论走死路。
+  · 探测结果双路输出：App 侧「通知诊断」里必然打出类能力（Transaction/SC/Window/LayoutParams/
+    BackgroundBlurDrawable），有窗时再补 ViewRootImpl→SC 与试调结果；宿主诊断里新增
+    「大胶囊窗=…｜模糊探测=…」，接管状态栏时大胶囊活在 SystemUI，只有这条链拿得到它的真 SC。
+  · 新增 `BlurSweep.kt`：枚举 Transaction 含 blur/radius 的方法、SurfaceControl 的 blur 方法、
+    `Window#setBackgroundBlurRadius` 是否存在、LayoutParams 的 blur 字段、
+    BackgroundBlurDrawable 剩余方法清单；反射解析 ViewRootImpl 与 SurfaceControl，
+    并试调一次 `Transaction#setBackgroundBlurRadius(sc,0)` 只记成败。
+  · `MediaIslandView` 暴露 `sweepRoot()`/`sweepWindow()`；诊断页「胶囊窗矩形」下方逐条列出探测结果。
+  · 旧结论（ViewRootImpl 无 blur 成员、SC 无 blur 方法、隐藏 API 被拦）与桌面拍到过真模糊存在矛盾，
+    以本机诊断 dump 为准复测。
+
+## 未发布（dev-46，版本号仍 1.03.67 / vc335）
+- 逐行圆角模糊区域上线（试跑）：一扇窗里把每行各糊成一枚胶囊，不再是一整块矩形板。
+  · 新增 `RowBlurRegions`：按 `decorView` 本地坐标算每行矩形（圆角 = min(w,h)/2），
+    反射 `Transaction#setBlurRegions(sc, float[][])` 下发；每区 5 个 float = left,top,right,bottom,radius。
+  · 区域模式下窗口不再调 `setBackgroundBlurRadius`（两者叠加会变成「整块板 + 几枚胶囊」）；
+    行尾缝从 1dp 放到 6dp，各行才看得出是独立胶囊。
+  · 新增设置「每行各自一枚胶囊」（默认开）。下发失败自动退回整窗模糊，不会留下没磨砂的黑板。
+  · 每 400ms 重下发一次区域，兜住 relayout、行进出场动画期间的位移；窗销毁即停泵。
+- 探测补强：`BlurSweep.signatures()` 打出带参数类型的完整签名；`liveTest()` 在活窗上真调
+  `setBackgroundBlurRadius(sc,0)` 与 `setBlurRegions`，结果存 `lastLive` 由宿主诊断带回。
+- 结论修正（dev-45 dump）：App 进程里 `Transaction` 看不到 blur 方法，是隐藏 API 策略过滤所致；
+  同一台机器在 SystemUI 进程里能列出 `setBackgroundBlurRadius / setBlurRegions / setBezierCornerRadius /
+  setClientDrawnCornerRadius / setCornerRadius / setShadowRadius`。此前「SC 路已死」的结论作废。
+
+## 未发布（dev-47，版本号仍 1.03.67 / vc335）
+- 修 dev-46 的假失败：`getMethod(name, types)` 在隐藏 API 策略下会直接抛 NoSuchMethodException，
+  哪怕 `methods` 里列着这个方法。改成从 `methods` 里按名字挑、按参数个数补位再 `invoke`，
+  已拿到的 Method 对象不再被这层拦。`setBackgroundBlurRadius` / `setBlurRegions` 都走这条路。
+- 修 `surfaceControlOf` 把 `mSurface`（是 android.view.Surface，不是 SurfaceControl）当 SC 返回，
+  dev-46 的「参数类型对不上」有一部分是它造成的；现在只认真 SurfaceControl。
+- 宿主诊断补「签名=」，把 Transaction 上 blur 方法的完整参数类型打出来（App 进程那行是空的，
+  因为方法在 App 里被过滤，这是预期）。
+
+## 未发布（dev-48，版本号仍 1.03.67 / vc335）
+- 诊断补强：面板收起后也能看到上次 Dialog 承载失败的原始原因（「承载原因」行）；
+  探测补 ViewRootImpl 上含 surface/control 的字段名清单，定位 SC 到底挂在哪个字段。
+- 现状梳理：大胶囊面板跑在模块自己的服务进程里，SystemUI 宿主只注入了花/小胶囊，
+  所以宿主诊断里「大胶囊窗=无」是预期；该进程反射被隐藏 API 过滤（Transaction 方法=无），
+  区域模糊在当前进程能不能走通，取决于 Dialog 能否承载、SC 能否取到。
+
+## 未发布（dev-49，版本号仍 1.03.67 / vc335）
+- 大胶囊开始真拆窗：音乐 + 消息并存时，消息行挂进**自己的一扇 Dialog 窗**，
+  两行各自带背景模糊，不再共用一块矩形磨砂板。开关沿用「每行各自一枚胶囊」。
+  · 新增 `CapsuleRowWindow`：一行一窗（窗高 = 行高 58dp），横向 x / 透明度跟主窗对齐，
+    y = 主窗 y + 行高 + 行尾缝；主窗 y 一动（让位、回弹）就跟着挪。
+  · 主窗高度在拆窗时只留 58dp；`DockBus.bigPanelHeightDp` 仍报整组总高，小面板让位不变。
+  · 消息行独立窗里：点一下打开应用、上滑收起这一行（其余手势仍归主窗）。
+  · 消息收掉时把行还回 stack，下次复用。
+- 区域模糊（setBlurRegions）在 App 进程永久停用：拿不到 SurfaceControl，隐藏 API 拦死，
+  保留也不会生效；逐行胶囊改走多窗这条路。
+
+## 未发布（dev-50，版本号仍 1.03.67 / vc335）
+- 快照磨砂换算法：自写的三遍可分离盒式模糊 → 移植 realTimeBlurView2 的 Stack Blur。
+  · 新增 `StackBlur`（Mario Klingemann 的 Stack Blur v1.0，原版 FastBlur 的 Kotlin 移植），
+    单遍 O(w×h)，观感比盒式柔和、没有方块接缝；alpha 保留原值，不强行刷成 0xFF。
+  · 缩略图宽度 240 → 320：模糊半径要跟设置走，太小的图撑不住大半径。
+  · 模糊强度终于接上「模糊半径」滑杆：dp 折算到缩略图坐标系（radiusDp × density × 320 / 屏宽），
+    夹在 4~60。以前写死 9px×3 遍，滑杆只影响窗级模糊，对快照那条路完全不生效。
+
+## 未发布（dev-51，版本号仍 1.03.67 / vc335）
+- 修胶囊四角露出方形模糊板：窗口背景 Drawable 补 `getOutline()`，把圆角矩形 outline 交回系统，
+  背景模糊区域按胶囊弧面裁切（AOSP 约定：模糊区域形状跟随窗口背景 Drawable 的 outline）。
+  · 消息行独立窗同样把胶囊 Drawable 落到 Window 背景上（原来只挂在内容 View 上，不算数）。
+- 修「消息大胶囊先在、点小花弹音乐岛时两扇窗拼一起」：新增 `reconcileMsgWindow()`，
+  在每次算窗高前按音乐/消息可见性对齐拆窗状态——音乐后弹出时消息行这时才拆进自己那扇窗，
+  音乐收起时再把消息行收回主窗；不再只在消息刚到时拆一次。
+
+## 未发布（dev-52，版本号仍 1.03.67 / vc335）
+- 手势跟随窗体：独占一扇窗的那一行（拆窗后的音乐行 / 消息行）横滑、上滑时连窗体一起跟手，
+  背景板不再留在原地只挪文字；没过阈值窗体落回起点，划走才撤窗。
+- 消息行独立窗补回完整手势：点按打开应用（带诊断事件）、横滑 / 上滑收起，窗体跟手平移与淡出；
+  修音乐岛在时新消息胶囊点按没反应的问题。
+
+## 未发布（dev-53，版本号仍 1.03.67 / vc335）
+- 行级动画补齐窗体同步：入场左滑、横滑飞出/回弹、上滑收起、没到阈值回弹这几条原语，
+  独占一扇窗的行把每帧位移 / 透明度同步推给所属窗体，窗体和 View 一起移动、一起淡出，
+  不再出现「文字飞走、背景板留在原地」。
+  · CapsuleAnimator 新增 RowWindowSync 回调；共用主窗的行不挂（窗体不能跟着某一行分家）。
+  · CapsuleRowWindow 记下基准 x/y，follow() 按行位移改窗体几何与透明度。
+
+## 未发布（dev-54，版本号仍 1.03.67 / vc335）
+- 磨砂材质改回 **View 自绘**，不再请系统糊窗口：窗背景透明，每一行自己画一枚胶囊玻璃。
+  · 形状彻底归 View 管：圆角是画出来的，四角不会再被系统按矩形 outline 糊成方板。
+  · 同一扇窗里多行各画各的，中间 6dp 的缝天然透明，不再需要拆窗防粘连；
+    msgSplitWanted 恒 false，少一扇窗、少一层位置/点击同步。
+  · 玻璃质感：快照取样 + 上亮下暗 + 斜向反光 + 3% 颗粒 + 内描边高光。
+- 「实时」：面板在屏期间按 1.1s（12 张后降到 4s）重拍背景；
+  抓拍前把自己那些行 View 的屏幕矩形按左右邻像素横向抹平（punchOut），
+  所以不用隐藏窗口也不会把上一帧的胶囊拍进玻璃里。收起后 420ms 再补一张干净的。
+- 顺手修 dev-53 的双倍位移：窗体同步生效时把行自身 translation / alpha 归零，
+  位移只走一处（窗带行整体走），飞出／回弹／上滑不再「移两倍」。
+- 行级入场改成 16dp 提前量 + 淡入（原来按整行宽从屏外推入，窗只有胶囊宽，
+  实际会被裁成「从右端擦进来」）。
+- 横滑划走整窗后把窗 x/y/alpha 复位，避免留在窗里的其它行跟着停在屏外。
+
+## 未发布（dev-55，版本号仍 1.03.67 / vc335）
+- 大胶囊收起动画统一：上滑手动收起 / 自动回缩只做原地淡出（窗和内容一起 alpha→0），
+  不再在淡出后再接一段逐行右出。横向右出只保留给「点主体跳应用」。
+- 音乐行 / 消息行收起后，下一帧把窗高强制落回目标高度，兜底高度收缩动画被下一次
+  刷新打断时残留的空槽。
+- dev-55/56：材质从 View 自绘退回**窗口级系统模糊**（dev-53 路线）——
+  窗背景用 GlassPillDrawable(blurBacked=true) 只画 24% 薄着色 + 描边，模糊交给系统；
+  行背景置空（`refreshRowMaterials()` 在窗口建好后统一刷），不再「窗一块、行一块」叠两层。
+  行窗 CapsuleRowWindow 同步恢复窗模糊；不再启动/补拍 GlassSnapshot 快照。
+- dev-55/56：修上滑淡出闪烁——淡出只动窗口 alpha 一层，不再同时乘 view.alpha；
+  淡出前停掉快照补拍。手势中被压过的 view.alpha 不强行拉回 1，避免先亮一下。
+- dev-57：恢复消息行独立窗拆封——音乐行与消息行并存时消息行单独成窗（dev-53 口径），
+  不再连成一块长胶囊；拆出后主窗行列表不再计入消息行，避免主窗底部空一条 58dp 槽。
+- dev-57：修横滑飞出后原地空壳——主窗跟着行飞出屏外时，结束回调不再把窗拉回原位
+  （行已 GONE，拉回会在原位露出一枚只剩玻璃背景的空壳）；只有共用窗/消息独立窗才复位几何。
+- dev-57：修上滑二次淡出——行级淡出已把窗 alpha 带到 0 后，收尾动画不再用基准透明度
+  兜底回 1，避免整窗从头再淡一遍。
+- dev-58：修音乐岛上滑「二次上划」——跟手时窗已被手指推到上面，松手过阈值后
+  不再把窗瞬移回起点再上浮，改为从当前位置接着上浮淡出；淡出起点透明度取屏幕真实值
+  （跟手阶段根 alpha 已被压低），不再从 1 重新起淡。收起前先把窗 alpha 归零，
+  避免 collapse 再整窗淡一遍。
+- dev-58：窗口同步接管时把根 View alpha 归 1，透明度统一由窗口承担，
+  防止跟手压低过的 alpha 与窗口 alpha 叠乘导致首帧变暗。
+- dev-59：玻璃着色从 24% 黑（0x3D）加深到 32% 黑（0x52）——白底上偏白雾的问题。
+- dev-59：修音乐岛上滑「卡在半路」——未过阈值回弹时，窗跟过手却只做行级回弹，
+  窗被留在偏移位（再被硬落位顶一次）。改为独占窗走整窗回弹（x/y/alpha 一起平滑归位），
+  并给回弹期间加标记，跳过重复的硬落位。
+- dev-60：默认模糊半径 24→32dp（32% 黑着色保持不动，只提升底图糊度与玻璃质感）。
+- dev-60：消息独立窗（音乐岛在场时拆出的消息行）窗体对齐主窗——LayoutParams 完整沿用
+  主窗 type/flags/format/x/边距/透明度，只覆盖高度/y/重力；容器裁剪方式改为和主窗一致
+  （圆角交给窗背景 outline，不另套默认矩形裁剪）。
+- dev-60：独立窗在 show() 之后再补设一次背景模糊半径，规避第二扇窗附着前设置不生效。
+- dev-61：消息行不再拆独立小窗（该窗在真机上吃不到系统背景模糊，只剩薄着色，
+  和主窗音乐岛深浅完全对不上；且拆窗后主窗只上报 58dp，小面板顶上来压住消息胶囊）。
+  统一回一扇窗，音乐 + 消息 = 同一扇窗里两枚各自完整的胶囊。
+- dev-61：玻璃改成「窗只提供形状 + 模糊，颜色由每一行自己画」：窗口背景换成
+  只带圆角 outline 的透明 Drawable，行背景统一挂 blurBacked 玻璃（32% 黑 + 上下渐变
+  高光 + 斜向反光 + 颗粒 + 1dp 描边）。这样两枚胶囊的深浅/高光由同一套常量算出来。
+- dev-61：syncWindowHeight 先对齐拆窗状态再算高度，DockBus.bigPanelHeightDp 改为
+  上报全部可见行总高，修「新消息大胶囊和应用小胶囊堆叠」。
+- dev-62：修「两个大胶囊被一块椭圆窗口罩住」——窗级模糊只能把整扇窗裁成一块形状，
+  一扇窗里放两行时模糊区域就是一整条光板。恢复「一行一窗」，让每扇窗的模糊恰好等于一枚胶囊。
+- dev-62：胶囊圆角与模糊滑杆解耦——圆角固定按行高一半（真胶囊），滑杆只管模糊强度；
+  滑杆调到 5dp 时不会再出现方角胶囊。
+- dev-62：进独立窗/回主窗时强制按窗判定行背景（进独立窗先清空行玻璃），
+  消除「行快照玻璃 42% 黑 + 窗玻璃 32% 黑」两层叠色导致的深浅不一致。
+- dev-62：new 消息先落独立窗再跑左入，避免动画起跑就被搬窗打断；
+  上一版反了顺序，行入场会瞬断。

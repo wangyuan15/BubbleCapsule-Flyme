@@ -24,10 +24,27 @@ class IslandOverlayService : Service() {
     /** A=false：点花只弹最新消息胶囊，不弹收纳面板；B=true：弹面板，并把面板接进 3 秒计时 */
     private val flowerPanelMode = true
 
+    /** 测120 临时强制：小面板回 SystemUI 注入路径。测123 起恢复由「小胶囊走公开 API」开关决定 */
+    private val forceHostPanel = false
+
+    private fun useApiPanel(): Boolean =
+        !forceHostPanel && IslandPrefs.capsulesUseApi(this)
+
     private lateinit var island: IslandView
     private var panel: InboxPanelView? = null
+    /** 小胶囊 API 版：一行一窗，走公开 Window#setBackgroundBlurRadius */
+    private var rowPanel: AppRowPanel? = null
+    private var rowApiActive = false
+    /** API 小面板刚展开的时刻：头 320ms 的几何修正直接落位，不播 210ms 补位动画 */
+    private var rowPanelShownAt = 0L
+    private var rowGeomRunnable: Runnable? = null
+    /** 上一次真正应用给行窗的落点：没变就不动窗，避免每 120ms 重排一次 */
+    private var lastRowGeomY = -1
+    private var lastRowGeomW = -1
+    private val rowPanelOwner = Any()
     /** 最近一次清空的快照：撤回用，5 秒后随撤回胶囊一起过期 */
     private var lastCleared: List<IslandMessage> = emptyList()
+    private var lastClearedAt = 0L
     /** 清空发生时所在的层：撤回后要回到这一层（1 应用层 / 2 联系人层） */
     private var lastScopeLayer = 0
     private var lastScopePkg = ""
@@ -91,6 +108,8 @@ class IslandOverlayService : Service() {
             // 音乐岛由 musicAction 自己收；这里兜底 App 侧消息胶囊和面板
             if (::island.isInitialized) runCatching { island.hide() }
             panel?.let { runCatching { it.hide("整组兜底") } }
+            // 面板画在宿主里时，App 侧那块本来就不存在，得单独通知宿主收
+            if (IslandPrefs.hostInjected(this)) runCatching { IslandBridge.panelHide(this) }
         }
         island = IslandView(this, systemWindow = false)
         IslandInbox.restore(this)
@@ -104,7 +123,15 @@ class IslandOverlayService : Service() {
 
         DockBus.onMediaLayoutChanged = {
             val p = panel
-            if (DockBus.holdPanelYield) {
+            val rp = rowPanel
+            if (rp?.isShowing() == true) {
+                // 大胶囊入场时 holdPanelYield 会挡住“小胶囊让位”，但不能连面板自己的
+                // 重新落位一起挡掉：否则面板永远停在大胶囊下面，计时到了直接消失。
+                rp.setGeometry(hostPanelY(), hostPanelWidth(), repositionNow = false)
+                rp.reposition(animated = true)
+                scheduleRowPanelGeometry()
+                if (!DockBus.holdPanelYield) placeCapsuleBelowPanel()
+            } else if (DockBus.holdPanelYield) {
                 // 大胶囊还在入场：先别让列表下移，等它落位后再走“下移 → 新增小胶囊”
                 if (::island.isInitialized) island.repositionForMedia()
             } else if (p?.isShowing() == true && !p.isHiding()) {
@@ -116,6 +143,24 @@ class IslandOverlayService : Service() {
             }
             // 音乐岛在 App、宿主消息胶囊在 SystemUI：把展开态广播过去一起让位
             IslandBridge.mediaLayout(this, DockBus.mediaExpanded)
+            // 宿主面板读不到 App 的 DockBus：大胶囊出现/长高/收起后，必须由 App 把新的落点推过去，
+            // 否则面板永远停在第一次 show 时的 y（压住大胶囊 / 大胶囊走了也不上移）。
+            syncHostPanelGeometry()
+        }
+
+        DockBus.onSmallPanelIdle = {
+            val bp = BigCapsulePanelHost.peek()
+            if (bp?.hasPendingEnter() == true) {
+                when {
+                    rowPanel?.isShowing() == true -> rowPanel?.reposition(animated = true) {
+                        bp.startDeferredEnter()
+                    }
+                    panel?.isShowing() == true -> panel?.reposition(animated = true) {
+                        bp.startDeferredEnter()
+                    }
+                    else -> bp.startDeferredEnter()
+                }
+            }
         }
 
         DockBus.onPanelClosed = {
@@ -142,9 +187,18 @@ class IslandOverlayService : Service() {
             panel?.hide()
         }
 
-        // 进程重建后如果队列里还有消息，先弹一下再收进花朵，让条数可见
+        // 进程重建后如果队列里还有消息，先用新的统一大胶囊弹一下再收进花朵。
+        // 宿主已接管时绝不能再走旧 IslandView(旧)：那扇窗是实心 #0A0A0C，
+        // 既没有玻璃材质，又不知道宿主小面板的落点，会直接压在小面板第一行上。
         IslandInbox.current()?.let { message ->
-            showMessage(message, preview = false)
+            if (IslandPrefs.hostInjected(this)) {
+                IslandTapDiag.recordEvent(
+                    this, "RESTORE", "大胶囊", "App",
+                    "宿主已接管，跳过旧岛窗恢复预览 pkg=${message.pkg}"
+                )
+            } else if (!showBigMessage(message)) {
+                showMessage(message, preview = false)
+            }
         }
     }
 
@@ -191,14 +245,24 @@ class IslandOverlayService : Service() {
         val hasMessages = IslandInbox.size > 0
         if (hasMessages) {
             abandonLocalWindow()
-            if (flowerPanelMode) {
-                val p = panel ?: InboxPanelView(this).also { panel = it }
-                IslandTapDiag.record(this, "弹面板 groups=${IslandInbox.appGroups().size}")
-                showAppLayer(p)
-                // B：面板本身接进整组 3 秒计时；自己那套 5 秒 autoHide 关掉
-                p.bindSharedTimer()
-                if (p.isShowing()) {
-                    CapsuleCountdown.showPanel(p, { p.hide("计时") }, durationMs)
+            if (useApiPanel()) {
+                // API 版：不注入、不广播，App 自己一行一窗，每扇窗用公开接口糊
+                if (showAppLayerApi()) {
+                    IslandTapDiag.record(this, "面板走公开 API groups=${IslandInbox.appGroups().size}")
+                }
+            } else if (flowerPanelMode) {
+                // 宿主在画：面板推给 SystemUI，那边才能用 SurfaceControl 逐行下发模糊区域
+                if (showAppLayerOnHost()) {
+                    IslandTapDiag.record(this, "面板交给宿主 groups=${IslandInbox.appGroups().size}")
+                } else {
+                    val p = panel ?: InboxPanelView(this).also { panel = it }
+                    IslandTapDiag.record(this, "弹面板 groups=${IslandInbox.appGroups().size}")
+                    showAppLayer(p)
+                    // B：面板本身接进整组 3 秒计时；自己那套 5 秒 autoHide 关掉
+                    p.bindSharedTimer()
+                    if (p.isShowing()) {
+                        CapsuleCountdown.showPanel(p, { p.hide("计时") }, durationMs)
+                    }
                 }
             } else {
                 // A：不弹收纳面板，只把最新一条消息胶囊弹出来，和音乐岛同一组
@@ -229,6 +293,10 @@ class IslandOverlayService : Service() {
         val msg = IslandInbox.current() ?: return
         val prefs = IslandPrefs.load(this)
         island.setBadge(IslandInbox.size)
+        if (IslandPrefs.capsulesUseApi(this) && showBigMessage(msg)) {
+            // 大胶囊统一走公开 API：和正常消息同一条承载，按住/松手也归同一个计时
+            return
+        }
         if (IslandPrefs.systemUiHost(this) && IslandPrefs.hostInjected(this)) {
             // 和正常通知一样交给宿主：宿主窗口/注入胶囊会注册 CapsuleCountdown
             IslandBridge.showToHost(
@@ -248,8 +316,427 @@ class IslandOverlayService : Service() {
         }
     }
 
-    private fun showAppLayer(p: InboxPanelView) {
+    // ------------------------------------------------------- 宿主面板（SystemUI 进程）
+    //
+    // 面板搬进宿主只为一件事：SurfaceControl#setBlurRegions 在 App 进程被隐藏 API 拦，
+    // 只有 SystemUI 里能调，调通了才能「一行一枚胶囊」各自糊。数据仍归 App：
+    // 宿主只收行快照负责画，点击/滑动删/清空回传事件，App 执行完再推新的一份。
+
+    /** 宿主在画、且这条通路可用 */
+    private fun hostPanelAvailable(): Boolean =
+        IslandPrefs.systemUiHost(this) && IslandPrefs.hostInjected(this)
+
+    private fun appRows(): List<String> = IslandInbox.appGroups().map { g ->
+        HostInboxPanel.encodeAppRow(
+            pkg = g.pkg,
+            user = g.user,
+            contacts = g.contacts,
+            count = g.count,
+            lastText = g.lastText,
+            lastTime = g.lastTime
+        )
+    }
+
+    private fun contactRows(pkg: String, user: Int): List<String> =
+        IslandInbox.conversationsOf(pkg, user).map { c ->
+            HostInboxPanel.encodeContactRow(
+                contact = c.contact,
+                count = c.count,
+                lastText = c.last.text.ifBlank { c.last.title },
+                lastTime = c.last.time
+            )
+        }
+
+    /** 宿主面板的几何：宿主读不到 App 的 prefs，位置和宽度只能 App 算好带过去 */
+    private fun hostPanelY(): Int {
+        val snap = IslandPrefs.load(this)
+        val appBig = BigCapsulePanelHost.peek()?.visibleHeightDp() ?: 0
+        val big = maxOf(DockBus.bigPanelHeightDp, appBig)
+        val offset = if (big > 0) big + 8 else 0
+        val byDp = dp(IslandLayout.capsuleYDp(this, snap.yDp) + offset) + LiveReserve.px(this)
+        // 实测底边优先：拆窗/让位后 dp 估算会滞后一帧，面板就会压到消息胶囊上。
+        // 三个来源取最大：窗口实时底边（最准）、改高时记录的底边、旧 dp 估算
+        val live = runCatching { DockBus.liveBigBottomPx() }.getOrDefault(0)
+        val bottom = maxOf(DockBus.bigPanelBottomPx, live)
+        val byBottom = if (bottom > 0) bottom + dp(8) else 0
+        return maxOf(byDp, byBottom)
+    }
+
+    private fun hostPanelWidth(): Int {
+        val percent = IslandPrefs.load(this).widthPercent.coerceIn(60, 100)
+        val w = (resources.displayMetrics.widthPixels * (percent / 100f)).toInt()
+        return w.coerceAtMost(dp(320))
+    }
+
+    private fun dp(value: Int): Int = (value * resources.displayMetrics.density).toInt()
+
+    /** 推应用层给宿主；不可用/空列表返回 false，调用方退回本地面板 */
+    /** 面板此刻到底谁在画：宿主画=true。删除/清空后决定「收谁的面板」「撤回交给谁」全靠它 */
+    private var hostPanelActive = false
+
+    /** 上一次推给宿主的面板几何：只在变化时发，避免每帧广播 */
+    private var lastHostGeomY = -1
+    private var lastHostGeomW = -1
+
+    /** 大胶囊几何一变就推一次；宿主拿到后把面板窗平滑挪到新位置 */
+    private fun syncHostPanelGeometry() {
+        if (!hostPanelActive) return
+        val y = hostPanelY()
+        val w = hostPanelWidth()
+        if (y <= 0) return
+        if (y == lastHostGeomY && w == lastHostGeomW) return
+        lastHostGeomY = y
+        lastHostGeomW = w
+        IslandTapDiag.recordEvent(
+            this, "GEOM", "宿主小面板", "IslandOverlayService",
+            "y=$y w=$w 大高=${DockBus.bigPanelHeightDp}dp 底=${DockBus.bigPanelBottomPx}"
+        )
+        IslandBridge.panelGeom(this, y, w)
+    }
+
+    /** 拆窗/让位后大胶囊高度会变，面板要在几个时间点重新对齐，不能压住消息胶囊 */
+    private fun scheduleHostPanelGeom() {
+        if (!hostPanelActive) return
+        // 面板开着的时候大胶囊还可能拆窗/让位（消息晚到、音乐收起），所以持续对齐一小段时间
+        var lastY = -1
+        for (tick in 0 until 10) {
+            handler.postDelayed({
+                if (!hostPanelActive) return@postDelayed
+                val y = hostPanelY()
+                if (y != lastY) {
+                    lastY = y
+                    IslandTapDiag.recordEvent(
+                        this, "GEOM", "宿主小面板", "补对齐",
+                        "y=$y 大高=${DockBus.bigPanelHeightDp}dp 底=${DockBus.bigPanelBottomPx}"
+                    )
+                    IslandBridge.panelGeom(this, y, hostPanelWidth())
+                }
+            }, 120L + tick * 150L)
+        }
+    }
+
+    private fun showAppLayerOnHost(): Boolean {
+        if (!hostPanelAvailable()) return false
+        val rows = appRows()
+        if (rows.isEmpty()) return false
         panelMode = 1
+        panelPkg = ""
+        panelUser = 0
+        val gy = hostPanelY()
+        val gw = hostPanelWidth()
+        IslandBridge.panelShow(this, 1, "", 0, rows, gy, gw)
+        lastHostGeomY = gy
+        lastHostGeomW = gw
+        hostPanelActive = true
+        resumeSharedTimerForHost()
+        scheduleHostPanelGeom()
+        return true
+    }
+
+    private fun showContactLayerOnHost(pkg: String, user: Int): Boolean {
+        if (!hostPanelAvailable()) return false
+        val rows = contactRows(pkg, user)
+        if (rows.isEmpty()) return false
+        panelMode = 2
+        panelPkg = pkg
+        panelUser = user
+        val gy = hostPanelY()
+        val gw = hostPanelWidth()
+        IslandBridge.panelShow(this, 2, pkg, user, rows, gy, gw)
+        lastHostGeomY = gy
+        lastHostGeomW = gw
+        hostPanelActive = true
+        // 联系人层和撤回恢复都算一次新露面：旧 owner 的 panelAction 可能还在
+        // （清空时只收了宿主窗，没撤整组计时），showPanel 会判定“原地刷新”而沿用旧 deadline。
+        resumeSharedTimerForHost(fresh = true)
+        scheduleHostPanelGeom()
+        return true
+    }
+
+    // ------------------------------------------------------------ 小胶囊 API 版
+    //
+    // 一行一窗：每行自己的 Window + 公开 setBackgroundBlurRadius。不再依赖注入，
+    // 也不再逐行下发 blur region；窗口圆角由 windowPill 画，行间 6dp 是真缝。
+
+    private fun ensureRowPanel(): AppRowPanel =
+        // 和音乐岛同源：MediaIslandView 用的是 applicationContext 建 Dialog。
+        // 用 Service 上下文建出来的行窗在 Flyme 上能 show() 成功、但整扇窗不出图，
+        // 现象就是链路里有 topY / n，屏上却什么都没有。
+        rowPanel ?: AppRowPanel(applicationContext ?: this).also {
+            rowPanel = it
+            it.onHidden = {
+                rowApiActive = false
+                CapsuleCountdown.hidePanel(rowPanelOwner)
+            }
+        }
+
+    private fun showAppLayerApi(resetTimer: Boolean = true): Boolean {
+        val groups = IslandInbox.appGroups()
+        if (groups.isEmpty()) return false
+        panelMode = 1
+        panelPkg = ""
+        panelUser = 0
+        val rp = ensureRowPanel()
+        if (!rowApiActive) rowPanelShownAt = android.os.SystemClock.elapsedRealtime()
+        rp.setGeometry(hostPanelY(), hostPanelWidth(), repositionNow = true)
+        rp.onHidden = {
+            rowApiActive = false
+            CapsuleCountdown.hidePanel(rowPanelOwner)
+        }
+        rp.showApps(
+            groups = groups,
+            onPick = { group ->
+                IslandTapDiag.recordEvent(
+                    this, "CLICK", "应用行", "AppRowPanel",
+                    "pkg=${group.pkg} user=${group.user} 会话=${IslandInbox.conversationsOf(group.pkg, group.user).size}"
+                )
+                val conversations = IslandInbox.conversationsOf(group.pkg, group.user)
+                if (conversations.size == 1) {
+                    rp.hide("点应用直达")
+                    openConversation(conversations.first(), "API 应用行直达")
+                } else if (!showContactLayerApi(group.pkg, group.user)) {
+                    // 并发删到空：层开不出来就把面板收掉，别留一块旧应用层
+                    rp.hide("联系人层空")
+                }
+            },
+            onSwipeDelete = { group ->
+                // 划走一行只删这一行：面板继续开着，其余行在碎纸结束后补位
+                IslandInbox.removeApp(group.pkg, group.user)
+                IslandInbox.persist(this)
+                val left = IslandInbox.size
+                island.setBadge(left)
+                DockBus.setBadge(left)
+                if (left == 0) afterInboxChanged() else refreshApiPanel()
+            },
+            onClearAll = { clearAllMessages() }
+        )
+        rowApiActive = true
+        scheduleRowPanelGeometry()
+        if (resetTimer) {
+            CapsuleCountdown.showPanel(
+                rowPanelOwner,
+                { rp.hide("计时") },
+                IslandPrefs.load(this).messageDwellMs
+            )
+        }
+        return true
+    }
+
+    private fun showContactLayerApi(pkg: String, user: Int = 0, resetTimer: Boolean = true): Boolean {
+        val convs = IslandInbox.conversationsOf(pkg, user)
+        if (convs.isEmpty()) return false
+        panelMode = 2
+        panelPkg = pkg
+        panelUser = user
+        val rp = ensureRowPanel()
+        if (!rowApiActive) rowPanelShownAt = android.os.SystemClock.elapsedRealtime()
+        rp.setGeometry(hostPanelY(), hostPanelWidth(), repositionNow = true)
+        rp.onHidden = {
+            rowApiActive = false
+            CapsuleCountdown.hidePanel(rowPanelOwner)
+        }
+        rp.showContacts(
+            pkgIn = pkg,
+            userIn = user,
+            conversations = convs,
+            onPick = { conv -> openConversation(conv, "API 联系人行") },
+            onSwipeDelete = { conv ->
+                // 同应用层：只摘这一行，面板不收起，下面几行补位
+                clearSourceNotifications(conv)
+                IslandInbox.removeConversation(conv.pkg, conv.contact, conv.user)
+                if (conv.contact.isBlank()) IslandInbox.removeMessage(conv.last)
+                IslandInbox.persist(this)
+                val left = IslandInbox.size
+                island.setBadge(left)
+                DockBus.setBadge(left)
+                if (left == 0) afterInboxChanged() else refreshApiPanel()
+            },
+            onClearAll = { clearAllMessages() }
+        )
+        rowApiActive = true
+        scheduleRowPanelGeometry()
+        if (resetTimer) {
+            CapsuleCountdown.showPanel(
+                rowPanelOwner,
+                { rp.hide("计时") },
+                IslandPrefs.load(this).messageDwellMs
+            )
+        }
+        return true
+    }
+
+    /** 队列变了但面板还开着：原地重放当前层，不动倒计时 */
+    private fun refreshApiPanel() {
+        if (!rowApiActive) return
+        when (panelMode) {
+            2 -> if (!showContactLayerApi(panelPkg, panelUser, resetTimer = false)) hideApiPanel("层空")
+            else -> if (!showAppLayerApi(resetTimer = false)) hideApiPanel("层空")
+        }
+    }
+
+    private fun hideApiPanel(reason: String) {
+        rowApiActive = false
+        rowGeomRunnable?.let { handler.removeCallbacks(it) }
+        rowGeomRunnable = null
+        rowPanel?.hide(reason)
+    }
+
+    /**
+     * 点花会顺带展开音乐岛，面板先按展开前的高度落位就容易被大胶囊盖住；
+     * 这里像宿主版一样连续对齐一段时间，等大胶囊落位后再把行窗滑到它下面。
+     */
+    private fun scheduleRowPanelGeometry() {
+        rowGeomRunnable?.let { handler.removeCallbacks(it) }
+        val r = object : Runnable {
+            private var tick = 0
+            override fun run() {
+                val rp = rowPanel
+                if (!rowApiActive || rp == null || !rp.isShowing()) {
+                    rowGeomRunnable = null
+                    return
+                }
+                val y = hostPanelY()
+                val w = hostPanelWidth()
+                // 只在落点真的变了才动窗：面板在屏期间大胶囊随时会新增一行 / 让位 / 收起，
+                // 以前只盯 32 拍就收工，3.8s 后大胶囊长高面板就不再跟随，直接叠上去
+                if (y != lastRowGeomY || w != lastRowGeomW) {
+                    // 第一次落点修正直接从错误位置跳到最终位置：点花瞬间大胶囊还没量完高，
+                    // 面板先按 134px 建窗、随后才变 316px；这段如果也走 210ms 补位动画，
+                    // 手指按在 316px 时窗还在半路，表现就是“点不动”。首帧直接落位，之后再平滑。
+                    val settling = android.os.SystemClock.elapsedRealtime() - rowPanelShownAt < 320L
+                    val firstGeom = lastRowGeomY == -1 || settling
+                    rp.setGeometry(y, w, repositionNow = firstGeom)
+                    if (!firstGeom) rp.reposition(animated = true)
+                    if (y != lastRowGeomY) {
+                        val live = runCatching { DockBus.liveBigBottomPx() }.getOrDefault(0)
+                        IslandTapDiag.recordEvent(
+                            this@IslandOverlayService, "GEOM", "小面板", "AppRowPanel",
+                            "顶=${y}px 宽=${w} 大胶囊高=${DockBus.bigPanelHeightDp}dp " +
+                                "记录底=${DockBus.bigPanelBottomPx} 实测底=$live"
+                        )
+                    }
+                    lastRowGeomY = y
+                    lastRowGeomW = w
+                }
+                tick++
+                // 点花后音乐岛常常 1.5~2s 才真正展开：前 32 拍密跟，之后 200ms 长盯
+                handler.postDelayed(this, if (tick < 32) 120L else 200L)
+            }
+        }
+        rowGeomRunnable = r
+        lastRowGeomY = -1
+        lastRowGeomW = -1
+        handler.postDelayed(r, 80L)
+    }
+
+    /** 面板在宿主里时，App 这边的整组计时仍要管着：到点让宿主收 */
+    private fun resumeSharedTimerForHost(fresh: Boolean = false) {
+        val p = panel
+        if (p != null && (p.isShowing() || p.hasWindowLeft())) {
+            // 上一轮本地面板（或它漏下的窗）必须先摘干净：普通 hide 会被撤回保护期挡住，
+            // 留在屏上的就是一整块没有内容的浅色玻璃板，正好压在面板第一条位置。
+            runCatching { p.forceHide("交给宿主") }
+        }
+        val action = {
+            IslandBridge.panelHide(this)
+            hostPanelActive = false
+        }
+        val duration = IslandPrefs.load(this).messageDwellMs
+        if (fresh) {
+            CapsuleCountdown.showPanelFresh(hostPanelOwner, action, duration)
+        } else {
+            CapsuleCountdown.showPanel(hostPanelOwner, action, duration)
+        }
+    }
+
+    /** 宿主面板的计时归属标记：CapsuleCountdown 只认 owner 身份，不需要真的面板实例 */
+    private val hostPanelOwner = Any()
+
+    /** 宿主面板事件：真正改数据的还是 App */
+    private fun onHostPanelEvent(intent: Intent) {
+        val event = intent.getStringExtra(IslandBridge.EXTRA_PANEL_EVENT).orEmpty()
+        val key = intent.getStringExtra(IslandBridge.EXTRA_PANEL_KEY).orEmpty()
+        val layer = intent.getIntExtra(IslandBridge.EXTRA_PANEL_LAYER, 1)
+        val pkg = intent.getStringExtra(IslandBridge.EXTRA_PANEL_PKG).orEmpty()
+        val user = intent.getIntExtra(IslandBridge.EXTRA_PANEL_USER, 0)
+        IslandTapDiag.recordEvent(this, "CLICK", "宿主面板", "HostInboxPanel", "event=$event key=${key.take(24)} 层=$layer")
+        when (event) {
+            "tap_app" -> {
+                val f = key.split("\u0001")
+                val p = f.getOrNull(0).orEmpty()
+                val u = f.getOrNull(1)?.toIntOrNull() ?: 0
+                val convs = IslandInbox.conversationsOf(p, u)
+                if (convs.size == 1) {
+                    openConversation(convs.first(), "宿主应用行直达")
+                } else {
+                    showContactLayerOnHost(p, u)
+                }
+            }
+            "tap_contact" -> {
+                val f = key.split("\u0001")
+                val p = f.getOrNull(0).orEmpty()
+                val u = f.getOrNull(1)?.toIntOrNull() ?: 0
+                val contact = f.getOrNull(2).orEmpty()
+                val conv = IslandInbox.conversationsOf(p, u).firstOrNull { it.contact == contact }
+                if (conv != null) openConversation(conv, "宿主联系人行")
+            }
+            "del_app" -> {
+                val f = key.split("\u0001")
+                val p = f.getOrNull(0).orEmpty()
+                val u = f.getOrNull(1)?.toIntOrNull() ?: 0
+                // 宿主里划掉一行也要有撤回胶囊：删之前先留一份快照
+                val snap = IslandInbox.all().filter { it.pkg == p && it.user == u }
+                IslandInbox.removeApp(p, u)
+                IslandInbox.persist(this)
+                afterHostPanelChange()
+                if (snap.isNotEmpty()) showHostUndo(snap, 1)
+            }
+            "del_contact" -> {
+                val f = key.split("\u0001")
+                val p = f.getOrNull(0).orEmpty()
+                val u = f.getOrNull(1)?.toIntOrNull() ?: 0
+                val contact = f.getOrNull(2).orEmpty()
+                val conv = IslandInbox.conversationsOf(p, u).firstOrNull { it.contact == contact }
+                if (conv != null) {
+                    val snap = conv.messages.toList()
+                    clearSourceNotifications(conv)
+                    IslandInbox.removeConversation(p, contact, u)
+                    if (contact.isBlank()) IslandInbox.removeMessage(conv.last)
+                    IslandInbox.persist(this)
+                    afterHostPanelChange()
+                    if (snap.isNotEmpty()) showHostUndo(snap, 2)
+                } else {
+                    afterHostPanelChange()
+                }
+            }
+            "clear" -> clearAllMessages()
+            "hide" -> {
+                IslandBridge.panelHide(this)
+                hostPanelActive = false
+            }
+        }
+    }
+
+    /** 队列变了但面板还在：按当前层重推一份，让宿主原地刷新 */
+    private fun afterHostPanelChange() {
+        val left = IslandInbox.size
+        island.setBadge(left)
+        DockBus.setBadge(left)
+        if (left == 0) {
+            IslandBridge.panelHide(this)
+            hostPanelActive = false
+            afterInboxChanged()
+            return
+        }
+        val ok = when (panelMode) {
+            2 -> showContactLayerOnHost(panelPkg, panelUser)
+            else -> showAppLayerOnHost()
+        }
+        if (!ok) IslandBridge.panelHide(this)
+        syncHostFlower()
+    }
+
+    private fun showAppLayer(p: InboxPanelView) {        panelMode = 1
         p.bindSharedTimer()
         p.showApps(
             groups = IslandInbox.appGroups(),
@@ -310,6 +797,7 @@ class IslandOverlayService : Service() {
         }
         if (snapshot.isEmpty()) return
         lastCleared = snapshot
+        lastClearedAt = android.os.SystemClock.uptimeMillis()
         lastScopeLayer = panelMode
         lastScopePkg = panelPkg
         lastScopeUser = panelUser
@@ -325,14 +813,64 @@ class IslandOverlayService : Service() {
             "层=$panelMode 清=${snapshot.size} 剩=$left"
         )
         syncHostFlower()
-        panel?.showUndo(snapshot.size, { undoClearAll() }, panelMode)
+        val apiWasVisible = rowApiActive || rowPanel?.isShowing() == true
+        if (apiWasVisible) hideApiPanel("清空")
+        // 宿主路径：先把宿主面板收掉（空了），但绝不能走 afterInboxChanged —— 那里会 panel.hide()，
+        // 刚弹出来的撤回胶囊会被自己顺手摘掉，看起来就是「清空后没有撤回胶囊」
+        if (hostPanelActive) {
+            IslandBridge.panelHide(this)
+            hostPanelActive = false
+            // 只收窗不够：整组计时里可能还挂着 hostPanelOwner 的旧 action。
+            // 撤回后 showPanel 会因为 owner 相同而走“原地刷新”，沿用已经到点的旧 deadline。
+            CapsuleCountdown.hidePanel(hostPanelOwner)
+        }
+        // 宿主模式下面板一直由宿主画，App 这边 panel 可能压根没建过 —— 撤回胶囊还是得在 App 画
+        val undoPanel = panel ?: InboxPanelView(this).also { panel = it }
+        // API 面板的行是逐扇窗右出的，等它们走完再露撤回，避免两层叠在同一格
+        handler.postDelayed({
+            undoPanel.showUndo(snapshot.size, { undoClearAll() }, panelMode)
+        }, if (apiWasVisible) 280L else 0L)
+    }
+
+    /** 宿主面板上删掉一层：撤回胶囊仍由 App 侧画（宿主只负责行，不碰数据） */
+    private fun showHostUndo(snapshot: List<IslandMessage>, layer: Int) {
+        val p = panel ?: InboxPanelView(this).also { panel = it }
+        p.showUndo(snapshot.size, {
+            IslandInbox.restoreAll(snapshot)
+            IslandInbox.persist(this)
+            val left = IslandInbox.size
+            island.setBadge(left)
+            DockBus.setBadge(left)
+            syncHostFlower()
+            IslandTapDiag.recordEvent(this, "CLICK", "撤回（宿主删除）", "InboxPanel", "恢复 $left 条")
+            if (useApiPanel()) {
+                runCatching { p.forceHide("撤回后换 API 面板") }
+                if (layer == 2 && panelPkg.isNotEmpty()) showContactLayerApi(panelPkg, panelUser)
+                else showAppLayerApi()
+            } else if (IslandPrefs.hostInjected(this)) {
+                // 宿主还在画花：撤回后把面板重新推回宿主，别在 App 侧留一块孤窗
+                if (layer == 2 && panelPkg.isNotEmpty()) showContactLayerOnHost(panelPkg, panelUser)
+                else showAppLayerOnHost()
+            } else {
+                showAppLayer(p)
+            }
+        }, layer)
     }
 
     /** 撤回：把清空前的消息塞回收纳，回到清空前那一层，角标和花跟着回来 */
     private fun undoClearAll() {
         val snapshot = lastCleared
-        if (snapshot.isEmpty()) return
+        // 撤回胶囊 5 秒超时后，快照必须一起作废；否则迟到的点击/第二次清空
+        // 会拿旧快照把已经删掉的消息又塞回来。
+        if (snapshot.isEmpty() ||
+            android.os.SystemClock.uptimeMillis() - lastClearedAt > 6000L
+        ) {
+            lastCleared = emptyList()
+            lastClearedAt = 0L
+            return
+        }
         lastCleared = emptyList()
+        lastClearedAt = 0L
         val scopeLayer = lastScopeLayer
         val scopePkg = lastScopePkg
         val scopeUser = lastScopeUser
@@ -346,6 +884,24 @@ class IslandOverlayService : Service() {
         DockBus.setBadge(left)
         IslandTapDiag.recordEvent(this, "CLICK", "撤回", "InboxPanel", "恢复 $left 条")
         syncHostFlower()
+        if (useApiPanel()) {
+            runCatching { panel?.forceHide("撤回后换 API 面板") }
+            val ok = when (scopeLayer) {
+                2 -> showContactLayerApi(scopePkg, scopeUser)
+                else -> showAppLayerApi()
+            }
+            if (ok) return
+        }
+        // 宿主在画面板：撤回后把面板交回宿主，App 这边一块窗都不留
+        if (IslandPrefs.hostInjected(this)) {
+            runCatching { panel?.forceHide("撤回后交给宿主") }
+            hostPanelActive = false
+            val ok = when (scopeLayer) {
+                2 -> showContactLayerOnHost(scopePkg, scopeUser)
+                else -> showAppLayerOnHost()
+            }
+            if (ok) return
+        }
         panel?.let { p ->
             if (!p.isShowing()) return@let
             when (scopeLayer) {
@@ -379,6 +935,8 @@ class IslandOverlayService : Service() {
         IslandInbox.removeConversation(conv.pkg, conv.contact, conv.user)
         if (conv.contact.isBlank()) IslandInbox.removeMessage(conv.last)
         IslandInbox.persist(this)
+        // 跳走之后面板该跟着收：宿主面板不在 App 这棵视图树里，只能广播过去
+        if (IslandPrefs.hostInjected(this)) runCatching { IslandBridge.panelHide(this) }
         afterInboxChanged()
     }
 
@@ -430,6 +988,10 @@ class IslandOverlayService : Service() {
         pendingRefresh = true
         handler.postDelayed({
             pendingRefresh = false
+            if (rowApiActive) {
+                refreshApiPanel()
+                return@postDelayed
+            }
             val p = panel ?: return@postDelayed
             if (!p.isShowing()) return@postDelayed
             when (panelMode) {
@@ -461,6 +1023,7 @@ class IslandOverlayService : Service() {
         island.setBadge(left)
         DockBus.setBadge(left)
         panel?.hide()
+        if (rowApiActive || rowPanel?.isShowing() == true) hideApiPanel("队列变化")
         abandonLocalWindow()
         syncHostFlower()
     }
@@ -496,7 +1059,10 @@ class IslandOverlayService : Service() {
         if (IslandPrefs.systemUiHost(this)) IslandBridge.hostFlower(this, -1, false, false)
         if (want) {
             island.setBadge(count)
-            island.showFlower(count, DockBus.mediaDocked || DockBus.musicLive, force = true)
+            // 岛窗按设置让位（回落到 App 花窗）时会返回 false：这里补开本地花窗，别让花没了
+            if (!island.showFlower(count, DockBus.mediaDocked || DockBus.musicLive, force = true)) {
+                DockBus.dock(this, IslandPrefs.load(this).dockDp, count, useSystemWindow = false)
+            }
         } else {
             island.setBadge(0)
             island.dismissQuietly()
@@ -555,7 +1121,8 @@ class IslandOverlayService : Service() {
         val gap = (8 * resources.displayMetrics.density).toInt()
         fun applyNow() {
             if (island.isFlowerMode()) return
-            val below = panel?.bottomPx() ?: return
+            val below = rowPanel?.takeIf { it.isShowing() }?.bottomPx()
+                ?: panel?.bottomPx() ?: return
             island.placeAtY(below + gap)
         }
         applyNow()
@@ -571,6 +1138,13 @@ class IslandOverlayService : Service() {
         message: IslandMessage,
         onEntered: (() -> Unit)? = null
     ): Boolean {
+        if (!IslandPrefs.capsulesUseApi(this)) {
+            IslandTapDiag.recordEvent(
+                this, "FALLBACK", "大胶囊", "App",
+                "公开 API 开关关闭，消息大胶囊回落旧岛窗 pkg=${message.pkg}"
+            )
+            return false
+        }
         // 大胶囊面板是进程级唯一实例：监听器没连上也能由服务建，
         // 之后监听器接入音乐时复用同一块 rootStack，不再另开一扇消息窗。
         val bigPanel = BigCapsulePanelHost.obtain(this)
@@ -685,39 +1259,62 @@ class IslandOverlayService : Service() {
                     // 等这一帧量完新高度，再把新消息大胶囊放到面板下面，避免它按旧底边落位后
                     // 被新补上来的那一行叠住。
                     val p = panel
-                    if (p?.isShowing() == true && !preview) {
+                    val hostShowing = p?.isShowing() == true
+                    val apiShowing = rowApiActive && rowPanel?.isShowing() == true
+                    if ((hostShowing || apiShowing) && !preview) {
                         island.setBadge(IslandInbox.size)
                         DockBus.setBadge(IslandInbox.size)
                         // 已经在下移/收起的途中又来了新消息：先把收起撤掉，
                         // 否则会看到「小胶囊先右出、大胶囊后左入」。
-                        p.cancelHideForNewMessage()
+                        if (hostShowing) p?.cancelHideForNewMessage()
                         // 已展开时的口径：小胶囊先下移让位 → 大胶囊入场 → 最后补这一行。
                         // 大胶囊窗口先建好停在屏外（deferEnter），等让位动画结束再放行。
                         val bigPanel = BigCapsulePanelHost.obtain(this)
                         val newWindow = !bigPanel.hasWindow()
                         if (newWindow) DockBus.deferEnter = true
+                        // API 面板没有 InboxPanelView 的 holdPanel 标记，手动把让位锁住；
+                        // 大胶囊入场的 watchdog 会等这个锁，避免面板还没下移就压上来。
+                        if (apiShowing && newWindow) DockBus.holdPanelYield = true
                         val entered = showBigMessage(message) {
-                            if (p.isShowing()) {
-                                // 大胶囊已经落位：最后才把这一行刷新进列表。
-                                // 原地更新自己做「新增行」动画，这里不再重复播一次。
-                                when (panelMode) {
-                                    2 -> showContactLayer(p, panelPkg, panelUser)
-                                    else -> showAppLayer(p)
+                            when {
+                                hostShowing && p?.isShowing() == true -> {
+                                    // 大胶囊已经落位：最后才把这一行刷新进列表。
+                                    // 原地更新自己做「新增行」动画，这里不再重复播一次。
+                                    when (panelMode) {
+                                        2 -> showContactLayer(p, panelPkg, panelUser)
+                                        else -> showAppLayer(p)
+                                    }
+                                    p.postAfterLayout { if (p.isShowing()) p.reposition() }
                                 }
-                                p.postAfterLayout { if (p.isShowing()) p.reposition() }
+                                apiShowing && rowPanel?.isShowing() == true -> {
+                                    // API 面板同理：大胶囊落位后再补新行，避免先补行把面板撑高
+                                    refreshApiPanel()
+                                    rowPanel?.setGeometry(hostPanelY(), hostPanelWidth(), repositionNow = false)
+                                    rowPanel?.reposition(animated = true)
+                                    scheduleRowPanelGeometry()
+                                }
                             }
                         }
                         if (entered) {
                             if (newWindow) {
-                                p.reposition(animated = true) {
-                                    bigPanel.startDeferredEnter()
+                                when {
+                                    apiShowing -> {
+                                        rowPanel?.let { rp ->
+                                            rp.setGeometry(hostPanelY(), hostPanelWidth(), repositionNow = false)
+                                            rp.reposition(animated = true) { bigPanel.startDeferredEnter() }
+                                        } ?: bigPanel.startDeferredEnter()
+                                    }
+                                    hostShowing -> p?.reposition(animated = true) {
+                                        bigPanel.startDeferredEnter()
+                                    }
+                                    else -> bigPanel.startDeferredEnter()
                                 }
                             }
                             return START_STICKY
                         }
                         DockBus.deferEnter = false
                         DockBus.holdPanelYield = false
-                        p.postAfterLayout {
+                        p?.postAfterLayout {
                             if (!p.isShowing()) return@postAfterLayout
                             val below = p.bottomPx()?.plus((8 * resources.displayMetrics.density).toInt()) ?: -1
                             val prefs = IslandPrefs.load(this)
@@ -865,6 +1462,9 @@ class IslandOverlayService : Service() {
 
     private var controlPanel: ControlPanelView? = null
 
+    /** 宿主广播过来的游戏/视频隐藏态：只在 0→1 的那一刻收窗，重复广播不动 */
+    private var gameSuppressExternal = false
+
     /** 点状态栏时间 → 弹出控制面板（消息 + 状态栏开关） */
     fun toggleControlPanel() {
         if (!IslandPrefs.controlPanelEnabled(this)) {
@@ -898,6 +1498,14 @@ class IslandOverlayService : Service() {
                     onRemoteCapsuleTimer(intent)
                     return
                 }
+                if (action == IslandBridge.ACTION_HOST_BLUR_PROBE) {
+                    val text = intent.getStringExtra(IslandBridge.EXTRA_HOST_BLUR_PROBE)
+                    if (!text.isNullOrBlank()) {
+                        getSharedPreferences(IslandPrefs.PREFS_NAME, MODE_PRIVATE).edit()
+                            .putString(IslandPrefs.KEY_HOST_BLUR_PROBE, text).apply()
+                    }
+                    return
+                }
                 if (action == IslandBridge.ACTION_STACK_PROBE) {
                     val text = intent.getStringExtra(IslandBridge.EXTRA_STACK_PROBE)
                     if (!text.isNullOrBlank()) {
@@ -906,6 +1514,40 @@ class IslandOverlayService : Service() {
                         val editor = getSharedPreferences(IslandPrefs.PREFS_NAME, MODE_PRIVATE).edit()
                             .putString(key, text)
                         editor.apply()
+                    }
+                    return
+                }
+                if (action == IslandBridge.ACTION_CONFIG) {
+                    // 底色/亮度在屏上被改：大胶囊和小面板都重刷一遍背景与文字对比度
+                    handler.post {
+                        runCatching { BigCapsulePanelHost.peek()?.refreshMaterials() }
+                        runCatching { panel?.refreshMaterials() }
+                        runCatching { rowPanel?.refreshMaterials() }
+                    }
+                    return
+                }
+                if (action == IslandBridge.ACTION_PANEL_EVENT) {
+                    onHostPanelEvent(intent)
+                    return
+                }
+                if (action == IslandBridge.ACTION_PANEL_ACK) {
+                    val svc = this@IslandOverlayService
+                    val shown = intent.getBooleanExtra(IslandBridge.EXTRA_PANEL_SHOWN, false)
+                    IslandTapDiag.recordEvent(
+                        svc, "GLASS", "宿主小面板", "HostInboxPanel",
+                        if (shown) "已画出（SystemUI 进程）" else "没画出来，退回本地面板"
+                    )
+                    if (!shown) {
+                        svc.hostPanelActive = false
+                        // 宿主画不出来：退回 App 自己的悬浮窗，别让点花变成没反应
+                        val p = svc.panel ?: InboxPanelView(svc).also { svc.panel = it }
+                        svc.showAppLayer(p)
+                        p.bindSharedTimer()
+                        if (p.isShowing()) {
+                            CapsuleCountdown.showPanel(
+                                p, { p.hide("计时") }, IslandPrefs.load(svc).messageDwellMs
+                            )
+                        }
                     }
                     return
                 }
@@ -959,7 +1601,9 @@ class IslandOverlayService : Service() {
                         IslandTapDiag.record(this@IslandOverlayService, "宿主无活窗且非注入，App 补花")
                         if (want) {
                             island.setBadge(IslandInbox.size)
-                            island.showFlower(IslandInbox.size, DockBus.mediaDocked, force = true)
+                            if (!island.showFlower(IslandInbox.size, DockBus.mediaDocked, force = true)) {
+                                DockBus.dock(this@IslandOverlayService, IslandPrefs.load(this@IslandOverlayService).dockDp, IslandInbox.size, useSystemWindow = false)
+                            }
                         }
                     }
                     Log.d("DynamicIsland", "host ${if (action == IslandBridge.ACTION_PONG) "pong" else "ack"} type=$type")
@@ -968,6 +1612,15 @@ class IslandOverlayService : Service() {
                         this@IslandOverlayService,
                         intent.getBooleanExtra(IslandBridge.EXTRA_HOST_FLOWER, false)
                     )
+                    // 反向图标同步：宿主把它手里那份图标环带回来了。
+                    // 只有 App 自己的队列为空（ringBitmaps 取不到自有图标）时才会真的用上它。
+                    val hostIcons: ArrayList<android.graphics.Bitmap>? =
+                        @Suppress("DEPRECATION")
+                        intent.getParcelableArrayListExtra(IslandBridge.EXTRA_TOP_ICONS)
+                    if (hostIcons != null) {
+                        FlowerIcons.adoptHostFallback(hostIcons)
+                        DockBus.refreshIcons(this@IslandOverlayService)
+                    }
                 } else if (action == IslandBridge.ACTION_CLEAR_INBOX) {
                     // 宿主那边滑删了花：把队列一起清掉，别让角标和内容各说一套
                     IslandInbox.wipe(this@IslandOverlayService)
@@ -979,9 +1632,21 @@ class IslandOverlayService : Service() {
                     // 宿主判定横屏游戏：App 这边的大面板、花、收纳面板一起收，
                     // App 进程自己拿不到前台包名，只能听宿主的
                     val on = intent.getBooleanExtra(IslandBridge.EXTRA_GAME_SUPPRESS, false)
-                    GameGuard.setExternal(on)
-                    IslandTapDiag.record(this@IslandOverlayService, if (on) "横屏游戏：整套收起" else "退出横屏游戏：恢复")
-                    if (on) {
+                    val video = intent.getBooleanExtra(IslandBridge.EXTRA_GAME_SUPPRESS_VIDEO, false)
+                    // 宿主在隐藏期间每 10s 补发一次（给半路起来的 App 进程对口径），
+                    // 重复的 on=true 只更新来源，不能再 hide 一遍——否则视频里那条 30% 胶囊会被打死
+                    val enter = on && !gameSuppressExternal
+                    gameSuppressExternal = on
+                    GameGuard.setExternal(on, video)
+                    IslandTapDiag.record(
+                        this@IslandOverlayService,
+                        when {
+                            !on -> "退出横屏游戏/视频：恢复"
+                            video -> "横屏视频：整套收起，新消息按 30% 透明度弹"
+                            else -> "横屏游戏：整套收起，新消息不弹"
+                        }
+                    )
+                    if (enter) {
                         runCatching { island.hide() }
                         panel?.let { runCatching { it.hide("横屏游戏") } }
                         runCatching { BigCapsulePanelHost.peek()?.hide() }
@@ -1021,6 +1686,9 @@ class IslandOverlayService : Service() {
             addAction(IslandBridge.ACTION_PONG)
             addAction(IslandBridge.ACTION_CAPSULE_TIMER)
             addAction(IslandBridge.ACTION_STACK_PROBE)
+            addAction(IslandBridge.ACTION_HOST_BLUR_PROBE)
+            addAction(IslandBridge.ACTION_PANEL_EVENT)
+            addAction(IslandBridge.ACTION_PANEL_ACK)
             addAction(IslandBridge.ACTION_OPEN_PANEL)
             addAction(IslandBridge.ACTION_OPEN_INBOX)
             addAction(IslandBridge.ACTION_MINI_JUMP_ACK)
@@ -1051,6 +1719,8 @@ class IslandOverlayService : Service() {
         ackReceiver = null
         panel?.destroy()
         panel = null
+        rowPanel?.destroy()
+        rowPanel = null
         controlPanel?.destroy()
         controlPanel = null
         island.destroy()

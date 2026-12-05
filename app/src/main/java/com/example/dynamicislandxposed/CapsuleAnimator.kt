@@ -21,6 +21,15 @@ internal object CapsuleAnimator {
     /** 动画总开关。运行时可变，设置页关掉后所有原语立即到位。 */
     val ENABLED: Boolean get() = CapsuleSwipe.animationsEnabled
 
+    /**
+     * 窗体同步回调：行 View 每帧的位移 / 透明度，原样推给它所属的那扇窗。
+     * 独占一扇窗的行（拆窗后的音乐行 / 消息行）才挂；共用主窗的行返回 null，
+     * 窗体不能跟着某一行飞，否则背景板会和其它行分家。
+     */
+    fun interface RowWindowSync {
+        fun apply(translationX: Float, translationY: Float, alpha: Float)
+    }
+
     /** 立即执行，返回一个不会跑帧的 animator，调用方的 start()/cancel() 仍有对象可接 */
     private fun instant(onUpdate: () -> Unit = {}, onEnd: () -> Unit = {}): ValueAnimator {
         onUpdate()
@@ -172,10 +181,16 @@ internal object CapsuleAnimator {
      * 单条小胶囊的子弹入场（view 级位移，窗口本身不动）：
      * 从左侧屏外滑到原位，alpha 走 0→0.12→0.72→1，和大胶囊同一条曲线。
      */
-    fun rowInX(view: View, fromX: Float, onEnd: () -> Unit = {}): ValueAnimator {
+    fun rowInX(
+        view: View,
+        fromX: Float,
+        sync: RowWindowSync? = null,
+        onEnd: () -> Unit = {}
+    ): ValueAnimator {
         if (!ENABLED) {
             view.translationX = 0f
             view.alpha = 1f
+            sync?.apply(0f, 0f, 1f)
             return instant(onEnd = onEnd)
         }
         return ValueAnimator.ofFloat(0f, 1f).apply {
@@ -189,10 +204,12 @@ internal object CapsuleAnimator {
                     f < 0.78f -> 0.12f + 0.60f * ((f - 0.42f) / 0.36f)
                     else -> 0.72f + 0.28f * ((f - 0.78f) / 0.22f)
                 }.coerceIn(0f, 1f)
+                sync?.apply(view.translationX, view.translationY, view.alpha)
             }
             addListener(endListener {
                 view.translationX = 0f
                 view.alpha = 1f
+                sync?.apply(0f, 0f, 1f)
                 onEnd()
             })
         }
@@ -209,11 +226,13 @@ internal object CapsuleAnimator {
         fromX: Float = view.translationX,
         fromAlpha: Float = view.alpha,
         durationMs: Long = CapsuleSwipe.EXIT_MS,
+        sync: RowWindowSync? = null,
         onEnd: () -> Unit = {}
     ): ValueAnimator {
         if (!ENABLED) {
             view.translationX = toX
             view.alpha = 0f
+            sync?.apply(toX, view.translationY, 0f)
             return instant(onEnd = onEnd)
         }
         return ValueAnimator.ofFloat(0f, 1f).apply {
@@ -229,9 +248,11 @@ internal object CapsuleAnimator {
                     else -> 0.16f * (1f - ((f - 0.72f) / 0.28f))
                 }
                 view.alpha = (fromAlpha * curve).coerceIn(0f, 1f)
+                sync?.apply(view.translationX, view.translationY, view.alpha)
             }
             addListener(endListener {
                 view.alpha = 0f
+                sync?.apply(view.translationX, view.translationY, 0f)
                 onEnd()
             })
         }
@@ -243,11 +264,13 @@ internal object CapsuleAnimator {
         fromX: Float = view.translationX,
         fromAlpha: Float = view.alpha,
         durationMs: Long = CapsuleSwipe.H_SPRING_MS,
+        sync: RowWindowSync? = null,
         onEnd: () -> Unit = {}
     ): ValueAnimator {
         if (!ENABLED) {
             view.translationX = 0f
             view.alpha = 1f
+            sync?.apply(0f, 0f, 1f)
             return instant(onEnd = onEnd)
         }
         return ValueAnimator.ofFloat(0f, 1f).apply {
@@ -257,10 +280,12 @@ internal object CapsuleAnimator {
                 val f = (a.animatedValue as Float).coerceIn(0f, 1f)
                 view.translationX = fromX * (1f - f)
                 view.alpha = fromAlpha + (1f - fromAlpha) * f.coerceIn(0f, 1f)
+                sync?.apply(view.translationX, view.translationY, view.alpha)
             }
             addListener(endListener {
                 view.translationX = 0f
                 view.alpha = 1f
+                sync?.apply(0f, 0f, 1f)
                 onEnd()
             })
         }
@@ -578,12 +603,14 @@ internal object CapsuleAnimator {
         view: View,
         riseDp: Float,
         fromAlpha: Float = view.alpha,
+        sync: RowWindowSync? = null,
         onEnd: () -> Unit = {}
     ): ValueAnimator {
         val fromY = view.translationY
         if (!ENABLED) {
             view.translationY = fromY - riseDp
             view.alpha = 0f
+            sync?.apply(view.translationX, view.translationY, 0f)
             return instant(onEnd = onEnd)
         }
         return ValueAnimator.ofFloat(0f, 1f).apply {
@@ -592,8 +619,12 @@ internal object CapsuleAnimator {
                 val f = a.animatedValue as Float
                 view.translationY = fromY - riseDp * f
                 view.alpha = fromAlpha * (1f - f)
+                sync?.apply(view.translationX, view.translationY, view.alpha)
             }
-            addListener(endListener(onEnd))
+            addListener(endListener {
+                sync?.apply(view.translationX, view.translationY, 0f)
+                onEnd()
+            })
         }
     }
 
@@ -602,34 +633,55 @@ internal object CapsuleAnimator {
      * 以前大胶囊从 -整屏宽起、小面板从 -胶囊宽起，同样 260ms 一个跑 1080px、一个跑 720px，
      * 观感就是「大胶囊嗖一下、小胶囊慢慢挪」。现在两边都按自身宽度算起跑点。
      */
-    fun rowEnter(view: View, gapPx: Float, onEnd: () -> Unit = {}): ValueAnimator {
+    fun rowEnter(
+        view: View,
+        gapPx: Float,
+        sync: RowWindowSync? = null,
+        onEnd: () -> Unit = {}
+    ): ValueAnimator {
         val w = when {
             view.width > 0 -> view.width
             view.measuredWidth > 0 -> view.measuredWidth
             // 还没量过尺寸（刚 addView 就动画）：用整屏宽兜底，别让起跑点缩成 16dp
             else -> view.resources.displayMetrics.widthPixels
         }
-        val fromX = -(w.toFloat() + gapPx)
+        val fromX = -gapPx.coerceAtMost(w * 0.25f)
         view.translationX = fromX
         view.alpha = 0f
-        return rowInX(view, fromX, onEnd)
+        return rowInX(view, fromX, sync, onEnd)
     }
 
     /**
      * 逐行右出（整组收起共用）：rows 自上而下按 stagger 错峰，每行自己跑 EXIT_MS 的右出曲线。
      * 以前大胶囊是「音乐行飞完再飞消息行」串行 460ms，小面板是 70ms 错峰并行，
      * 同一次收起的节奏两边对不上。
+     *
+     * [syncOf] 给「独占一扇窗」的行用：位移和透明度整份交给窗体，行自身保持不动。
+     * 以前只推行的 translationX，窗那层胶囊壳留在原地不跟 —— 观感就是「消息先飞走、
+     * 壳后知后觉地留在原位再消失」。交给窗体后壳和内容是一块走的。
      */
     fun rowsOutRight(
         rows: List<View>,
         baseDelayMs: Long,
         toX: Float,
         staggerMs: Long = CapsuleSwipe.CASCADE_STAGGER_MS,
+        syncOf: ((View) -> RowWindowSync?)? = null,
         onEnd: () -> Unit = {}
     ): ValueAnimator {
         if (rows.isEmpty()) return instant(onEnd = onEnd)
+        val syncs = rows.map { row -> syncOf?.invoke(row) }
         if (!ENABLED) {
-            rows.forEach { it.translationX = toX; it.alpha = 0f }
+            rows.forEachIndexed { i, row ->
+                val sync = syncs[i]
+                if (sync != null) {
+                    row.translationX = 0f
+                    row.alpha = 1f
+                    sync.apply(toX, 0f, 0f)
+                } else {
+                    row.translationX = toX
+                    row.alpha = 0f
+                }
+            }
             return instant(onEnd = onEnd)
         }
         val total = baseDelayMs + (rows.size - 1).coerceAtLeast(0) * staggerMs + CapsuleSwipe.EXIT_MS
@@ -642,12 +694,20 @@ internal object CapsuleAnimator {
                 rows.forEachIndexed { i, row ->
                     val f = ((elapsed - baseDelayMs - i * staggerMs) / CapsuleSwipe.EXIT_MS)
                         .coerceIn(0f, 1f)
-                    row.translationX = toX * f
-                    row.alpha = when {
+                    val alpha = when {
                         f < 0.35f -> 1f - 0.30f * (f / 0.35f)
                         f < 0.72f -> 0.70f - 0.54f * ((f - 0.35f) / 0.37f)
                         else -> 0.16f * (1f - ((f - 0.72f) / 0.28f))
                     }.coerceIn(0f, 1f)
+                    val sync = syncs[i]
+                    if (sync != null) {
+                        row.translationX = 0f
+                        row.alpha = 1f
+                        sync.apply(toX * f, 0f, alpha)
+                    } else {
+                        row.translationX = toX * f
+                        row.alpha = alpha
+                    }
                 }
             }
         }
@@ -673,6 +733,7 @@ internal object CapsuleAnimator {
     fun springBackRow(
         view: View,
         durationMs: Long = CapsuleSwipe.SPRING_BACK_MS,
+        sync: RowWindowSync? = null,
         onEnd: () -> Unit = {}
     ): ValueAnimator {
         val fromX = view.translationX
@@ -682,6 +743,7 @@ internal object CapsuleAnimator {
             view.translationX = 0f
             view.translationY = 0f
             view.alpha = 1f
+            sync?.apply(0f, 0f, 1f)
             return instant(onEnd = onEnd)
         }
         return ValueAnimator.ofFloat(0f, 1f).apply {
@@ -692,11 +754,13 @@ internal object CapsuleAnimator {
                 view.translationX = fromX * (1f - f)
                 view.translationY = fromY * (1f - f)
                 view.alpha = fromAlpha + (1f - fromAlpha) * f
+                sync?.apply(view.translationX, view.translationY, view.alpha)
             }
             addListener(endListener {
                 view.translationX = 0f
                 view.translationY = 0f
                 view.alpha = 1f
+                sync?.apply(0f, 0f, 1f)
                 onEnd()
             })
         }

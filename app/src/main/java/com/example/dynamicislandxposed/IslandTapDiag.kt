@@ -114,36 +114,97 @@ object IslandTapDiag {
     }
 
     /**
-     * 给诊断页用的定宽表。Chinese 字符宽度不完全等宽，但按列看已经足够判断顺序。
+     * 给诊断页用的时间线。
+     *
+     * 以前是等宽表格：中文双宽把列挤断，一条事件能折成三四行；大胶囊连发时
+     * SHOW/HEIGHT/SCHED 每条都重复一遍，一屏全是同样的字。现在改成：
+     * - 连续重复（事件+对象+细节都一样）合成一条，末尾标 `×N` 和起止时间；
+     * - 一行一条，绘制方用短名，细节截到 46 字；
+     * - 不再画表头分隔线，直接按「时间 事件 对象｜绘制｜细节」读。
      */
     fun formatTimeline(context: Context, limit: Int = 24): String {
-        val items = readEvents(context).takeLast(limit)
+        val items = readEvents(context)
         if (items.isEmpty()) return "（暂无链路记录）"
-        val sb = StringBuilder()
-        sb.append("时间          │事件     │对象           │绘制/动作              │备注\n")
+        data class Line(
+            var first: Long,
+            var last: Long,
+            var count: Int,
+            val kind: String,
+            val target: String,
+            val painter: String,
+            val detail: String
+        )
+        val lines = ArrayList<Line>()
         items.forEach { e ->
-            val t = timeFormat.format(Date(e.at))
-            val kind = e.kind.padEnd(8).take(8)
-            val target = e.target.padEnd(14).take(14)
-            val painter = e.painter.padEnd(22).take(22)
-            sb.append(t).append(" │")
-                .append(kind).append(" │")
-                .append(target).append(" │")
-                .append(painter).append(" │")
-                .append(e.detail.take(40))
-                .append('\n')
+            val tail = lines.lastOrNull()
+            if (tail != null && tail.kind == e.kind && tail.target == e.target &&
+                tail.painter == e.painter && tail.detail == e.detail
+            ) {
+                tail.count++
+                tail.last = e.at
+            } else {
+                lines.add(Line(e.at, e.at, 1, e.kind, e.target, e.painter, e.detail))
+            }
         }
-        return sb.toString().trimEnd()
+        return lines.takeLast(limit).joinToString("\n") { l ->
+            val time = timeFormat.format(Date(l.first))
+            val repeat = if (l.count > 1) {
+                " ×${l.count}（${timeFormat.format(Date(l.last))}）"
+            } else ""
+            buildString {
+                append(time).append(' ')
+                append(l.kind.padEnd(6).take(6)).append(' ')
+                append(l.target.take(12)).append('｜')
+                append(shortPainter(l.painter))
+                if (l.detail.isNotBlank()) append("｜").append(l.detail.take(46))
+                append(repeat)
+            }
+        }
     }
 
-    /** 诊断页内嵌用的紧凑格式：一行一条，不用等宽列，避免中文把表格挤断 */
+    /** 绘制方短名：诊断里只关心「谁在画」，全类名会把一行挤满 */
+    private fun shortPainter(painter: String): String = when (painter) {
+        "MediaIslandView" -> "大胶囊"
+        "BigCapsulePanelHost" -> "大胶囊/宿主"
+        "AppRowPanel" -> "API行窗"
+        "InboxPanelView", "InboxPanel" -> "注入面板"
+        "HostInboxPanel" -> "宿主面板"
+        "IslandView" -> "岛窗"
+        "CapsuleCountdown" -> "整组计时"
+        "DockBus" -> "DockBus"
+        else -> painter.take(14)
+    }
+
+    /** 诊断页内嵌用的紧凑格式：一行一条，连续重复合并成 ×N */
     fun formatCompact(context: Context, limit: Int = 8): String {
-        val items = readEvents(context).takeLast(limit)
+        val items = readEvents(context)
         if (items.isEmpty()) return "（暂无链路记录）"
-        return items.joinToString("\n") { e ->
-            val t = timeFormat.format(Date(e.at))
-            "$t ${e.kind} ${e.target}｜${e.painter}" +
-                (if (e.detail.isNotBlank()) "｜${e.detail}" else "")
+        data class Line(
+            var first: Long,
+            var last: Long,
+            var count: Int,
+            val kind: String,
+            val target: String,
+            val painter: String,
+            val detail: String
+        )
+        val lines = ArrayList<Line>()
+        items.forEach { e ->
+            val tail = lines.lastOrNull()
+            if (tail != null && tail.kind == e.kind && tail.target == e.target &&
+                tail.painter == e.painter && tail.detail == e.detail
+            ) {
+                tail.count++
+                tail.last = e.at
+            } else {
+                lines.add(Line(e.at, e.at, 1, e.kind, e.target, e.painter, e.detail))
+            }
+        }
+        return lines.takeLast(limit).joinToString("\n") { e ->
+            val t = timeFormat.format(Date(e.first))
+            val repeat = if (e.count > 1) " ×${e.count}" else ""
+            "$t ${e.kind} ${e.target}｜${shortPainter(e.painter)}" +
+                (if (e.detail.isNotBlank()) "｜${e.detail}" else "") + repeat
         }
     }
 

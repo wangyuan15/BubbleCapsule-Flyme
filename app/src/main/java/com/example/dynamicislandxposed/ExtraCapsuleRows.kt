@@ -32,12 +32,6 @@ internal object ExtraRowStyle {
 private fun Context.dpExtra(v: Number): Int =
     (v.toFloat() * resources.displayMetrics.density).toInt()
 
-private fun capsuleBackground(context: Context): GradientDrawable = GradientDrawable().apply {
-    setColor(Color.parseColor(ExtraRowStyle.BG))
-    cornerRadius = context.dpExtra(ExtraRowStyle.HEIGHT_DP / 2).toFloat()
-    setStroke(context.dpExtra(1), Color.parseColor(ExtraRowStyle.STROKE))
-}
-
 /**
  * 通话行：左侧图标 + 姓名/号码 + 状态（来电 / 通话中 · 计时），右侧 1~2 个圆钮。
  *
@@ -69,7 +63,7 @@ internal class CallCapsuleRow(context: Context) : FrameLayout(context) {
             LinearLayout.LayoutParams.MATCH_PARENT,
             context.dpExtra(ExtraRowStyle.HEIGHT_DP)
         )
-        background = capsuleBackground(context)
+        background = null // 材质由整扇窗承担，行不再各铺一块
         clipToOutline = true
         visibility = View.GONE
         isClickable = false
@@ -293,7 +287,7 @@ internal class DownloadCapsuleRow(context: Context) : FrameLayout(context) {
             LinearLayout.LayoutParams.MATCH_PARENT,
             context.dpExtra(ExtraRowStyle.HEIGHT_DP)
         )
-        background = capsuleBackground(context)
+        background = null // 材质由整扇窗承担，行不再各铺一块
         clipToOutline = true
         visibility = View.GONE
         isClickable = false
@@ -413,7 +407,7 @@ internal class NavCapsuleRow(context: Context) : FrameLayout(context) {
             LinearLayout.LayoutParams.MATCH_PARENT,
             context.dpExtra(ExtraRowStyle.HEIGHT_DP)
         )
-        background = capsuleBackground(context)
+        background = null // 材质由整扇窗承担，行不再各铺一块
         clipToOutline = true
         visibility = View.GONE
         isClickable = false

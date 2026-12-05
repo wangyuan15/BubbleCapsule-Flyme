@@ -96,6 +96,8 @@ object IslandPrefs {
     const val KEY_HOST_DIAG = "host_diag"
     const val KEY_STACK_PROBE = "stack_probe"
     const val KEY_STACK_PROBE_BEST = "stack_probe_best"
+    /** 宿主进程建窗实测的窗口级模糊能力（跨进程只能靠广播落到这里） */
+    const val KEY_HOST_BLUR_PROBE = "host_blur_probe"
     /** root 抓到的窗口列表（谁在画顶部那几颗胶囊，靠它定） */
     const val KEY_WINDOW_DUMP = "window_dump"
 
@@ -121,9 +123,6 @@ object IslandPrefs {
 
     const val KEY_SYSTEM_UI_HOST = "system_ui_host"
 
-    /** 是否用 Flyme 原生实况通知胶囊（实验，只有 Flyme 生效） */
-    const val KEY_FLYME_LIVE = "flyme_live_capsule"
-
     /** 点消息跳应用时用魅族小窗（Flyme WindowManagerExt / freeform），默认开 */
     const val KEY_JUMP_SMALLWINDOW = "jump_smallwindow"
 
@@ -135,6 +134,17 @@ object IslandPrefs {
 
     /** 花朵自动对齐摄像头挖孔：按挖孔矩形居中、按孔宽缩放、底板纯黑 */
     const val KEY_FLOWER_CUTOUT = "flower_in_cutout"
+
+    /**
+     * 注入不可用时胶囊盒的回落承载：
+     * true  = App 花窗（窗口上下各 12dp 透明边，花心与注入侧同一落点）
+     * false = 岛窗 +30dp 触条（花心整体低 15dp，下半朵露到状态栏带子下面）
+     */
+    const val KEY_FLOWER_FALLBACK_APP = "flower_fallback_app"
+
+    fun flowerFallbackApp(context: Context): Boolean =
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .getBoolean(KEY_FLOWER_FALLBACK_APP, true)
     /** 点状态栏时间是否弹出黑色控制面板 */
     const val KEY_CONTROL_PANEL = "control_panel"
 
@@ -150,9 +160,6 @@ object IslandPrefs {
     /** 播放胶囊：上滑回缩 / 左右滑关闭 */
     const val KEY_MEDIA_SWIPE = "media_swipe"
 
-    /** 实验：接管 SystemUI 原生媒体面板（默认关，方案B 预留） */
-    const val KEY_MEDIA_HOST_PANEL = "media_host_panel"
-
     /** 隐藏 Flyme 自己的通知堆叠（顶部那几颗彩色胶囊） */
     /** 电话 / 微信语音视频通话走独立通话胶囊（接听、挂断直接发原通知 Action） */
     const val KEY_CALL_ISLAND = "call_island"
@@ -161,9 +168,6 @@ object IslandPrefs {
 
     /** 状态栏有实况胶囊时，自绘胶囊整体下移多少 dp（按条数乘） */
     const val KEY_LIVE_AVOID_DP = "live_avoid_dp"
-
-    /** 音乐胶囊交给 Flyme 实况通知画（样式跟系统一致，我们不再自绘） */
-    const val KEY_LIVE_MEDIA = "live_media_capsule"
 
     /** 胶囊里点掉/划走一条消息时，顺手把通知栏那条原通知也撤掉（默认关） */
     const val KEY_CLEAR_NOTIF = "clear_notif_on_dismiss"
@@ -248,7 +252,8 @@ object IslandPrefs {
             dockDp = sp.getInt(KEY_DOCK_DP, DEFAULT_DOCK_DP).coerceIn(14, 72),
             dockXDp = sp.getInt(KEY_DOCK_X_DP, DEFAULT_DOCK_X_DP).coerceIn(-300, 300),
             // 允许负值：花朵可以往状态栏上面 / 挖孔里挪
-            dockYDp = sp.getInt(KEY_DOCK_Y_DP, DEFAULT_DOCK_Y_DP).coerceIn(-120, 300),
+            // 花在注入侧只能待在状态栏带子里（±15dp），读旧值时一并收口，三处承载拿到的是同一个数
+            dockYDp = sp.getInt(KEY_DOCK_Y_DP, DEFAULT_DOCK_Y_DP).coerceIn(-15, 15),
             mediaAutoPop = sp.getBoolean(KEY_MEDIA_AUTO_POP, true),
             mediaCollapseMs = sp.getInt(KEY_MEDIA_COLLAPSE_S, 3).coerceIn(1, 10) * 1000L,
             messageDwellMs = sp.getInt(KEY_MESSAGE_DWELL_S, DEFAULT_MESSAGE_DWELL_S)
@@ -267,7 +272,7 @@ object IslandPrefs {
             .putInt(KEY_WIDTH_PERCENT, snapshot.widthPercent.coerceIn(60, 100))
             .putInt(KEY_DOCK_DP, snapshot.dockDp.coerceIn(14, 72))
             .putInt(KEY_DOCK_X_DP, snapshot.dockXDp.coerceIn(-300, 300))
-            .putInt(KEY_DOCK_Y_DP, snapshot.dockYDp.coerceIn(-120, 300))
+            .putInt(KEY_DOCK_Y_DP, snapshot.dockYDp.coerceIn(-15, 15))
             .apply()
     }
 
@@ -317,21 +322,35 @@ object IslandPrefs {
             ?.toSet()
             ?: emptySet()
 
-    /** 默认关闭：消息胶囊用我们自己画的；打开才交给 Flyme 原生实况通知渲染 */
-    fun flymeLive(context: Context): Boolean =
-        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-            .getBoolean(KEY_FLYME_LIVE, false)
-
     /** 接管状态栏依赖 Xposed 注入 SystemUI，鸿蒙上无 LSPosed 可用，一律 false */
+    /**
+     * 大 / 小胶囊统一承载：走 App 进程公开 API。
+     *
+     * 大胶囊是 `MediaIslandView` 主窗 + `CapsuleRowWindow` 拆分行窗，
+     * 小胶囊是 `AppRowPanel` 一行一窗；都靠 Window#setBackgroundBlurRadius 出磨砂。
+     * 关掉后小胶囊回注入面板，大胶囊消息路径回旧岛窗。
+     */
+    const val KEY_ROW_API = "row_panel_api"
+
+    /** 只做一次：老配置里开关是关的，1.03.67 测136 起统一打开，之后仍尊重用户手关 */
+    private const val KEY_CAPSULE_API_MIGRATED = "capsule_api_migrated_v136"
+
+    fun capsulesUseApi(context: Context): Boolean {
+        val sp = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        if (!sp.getBoolean(KEY_CAPSULE_API_MIGRATED, false)) {
+            sp.edit()
+                .putBoolean(KEY_ROW_API, true)
+                .putBoolean(KEY_CAPSULE_API_MIGRATED, true)
+                .apply()
+        }
+        return sp.getBoolean(KEY_ROW_API, true)
+    }
+
     fun systemUiHost(context: Context): Boolean {
         if (RomCompat.isHarmonyOS) return false
         return context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
             .getBoolean(KEY_SYSTEM_UI_HOST, false)
     }
-
-    fun mediaHostPanel(context: Context): Boolean =
-        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-            .getBoolean(KEY_MEDIA_HOST_PANEL, false)
 
     fun controlPanelEnabled(context: Context): Boolean =
         context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)

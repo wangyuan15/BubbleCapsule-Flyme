@@ -33,7 +33,9 @@ class IslandPositionActivity : AppCompatActivity() {
     private val widthMinPercent = 60
     private val dockMinDp = 14
     private val dockMaxDp = 72
-    private val dockYMinDp = -60
+    /** 注入侧把花锁在状态栏带子里，竖向只能 ±15dp；位置页跟着收口，免得滑杆拖了不动 */
+    private val dockYMinDp = -FlowerSlot.OFFSET_Y_DP
+    private val dockYMaxDp = FlowerSlot.OFFSET_Y_DP
 
     private val handler = android.os.Handler(android.os.Looper.getMainLooper())
     private var previewPending = false
@@ -113,10 +115,10 @@ class IslandPositionActivity : AppCompatActivity() {
             "水平偏移 ${snapshot.dockXDp}dp"
         }
         addSlider(
-            parent, "胶囊盒垂直偏移", yMaxDp - dockYMinDp,
-            (snapshot.dockYDp - dockYMinDp).coerceIn(0, yMaxDp - dockYMinDp)
+            parent, "胶囊盒垂直偏移", dockYMaxDp - dockYMinDp,
+            (snapshot.dockYDp - dockYMinDp).coerceIn(0, dockYMaxDp - dockYMinDp)
         ) { v ->
-            snapshot = snapshot.copy(dockYDp = (v + dockYMinDp).coerceIn(dockYMinDp, yMaxDp))
+            snapshot = snapshot.copy(dockYDp = (v + dockYMinDp).coerceIn(dockYMinDp, dockYMaxDp))
             "垂直偏移 ${snapshot.dockYDp}dp"
         }
     }

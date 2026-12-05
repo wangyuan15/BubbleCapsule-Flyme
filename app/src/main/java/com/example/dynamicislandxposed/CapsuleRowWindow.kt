@@ -1,0 +1,796 @@
+package com.example.dynamicislandxposed
+
+import android.animation.Animator
+import android.animation.AnimatorListenerAdapter
+import android.animation.ValueAnimator
+import android.app.Dialog
+import android.content.Context
+import android.graphics.PixelFormat
+import android.os.Build
+import android.view.Gravity
+import android.view.MotionEvent
+import android.view.View
+import android.view.ViewConfiguration
+import android.view.ViewGroup
+import android.view.Window
+import android.view.WindowManager
+import android.widget.FrameLayout
+
+/**
+ * 单独一行的胶囊窗（dev-49）。
+ *
+ * 系统的窗级模糊只能糊「这一扇窗」的整块表面，所以「每行各一枚胶囊」只能真拆成多扇窗：
+ * 一扇窗就是一行，窗高 = 行高（58dp），圆角用 `Window#setRoundedCorners` 交回系统裁，
+ * 模糊盘就跟着窗变成一枚胶囊，而不是一块矩形板。
+ *
+ * 只做「一行一窗」这件小事：不碰行内容、不碰让位，位置由 MediaIslandView 给。
+ * 按住/松手通过 [show] 的 onTouchDown/onTouchUp 交给 MediaIslandView 的整组计时。
+ */
+class CapsuleRowWindow(private val context: Context) {
+
+    /** 这扇窗是否走公开的 Window#setBackgroundBlurRadius（小面板 API 版会显式传 true） */
+    private var windowBlurBacked = false
+
+    private var dialog: Dialog? = null
+    private var host: FrameLayout? = null
+    private var row: View? = null
+    private var baseX = 0
+    private var baseY = 0
+    /** 窗初始透明度（回弹要回到这个值，不能只回 1） */
+    private var baseAlpha = 1f
+    /** 这扇窗正被手指按着 */
+    private var touching = false
+    /** 这扇窗按住期间是否已经接管整组计时（API 大胶囊拆出的行窗也必须暂停 CapsuleCountdown） */
+    private var timerHeld = false
+    private var timerUp: (() -> Unit)? = null
+    /** 手指还按着时收到的撤窗请求：先透明留着，等 UP/CANCEL 再真撤 */
+    private var pendingDismiss = false
+    /** 未过阈值回弹动画 */
+    private var backAnimator: ValueAnimator? = null
+    /** 新建行窗的入场动画 */
+    private var enterAnimator: ValueAnimator? = null
+
+    fun window(): Window? = dialog?.window
+
+    /** 入场 alpha 曲线：和 CapsuleAnimator.rowEnter 同一条 0.12 → 0.72 → 1 */
+    private fun enterCurve(f: Float): Float = when {
+        f < 0.42f -> 0.12f * (f / 0.42f)
+        f < 0.78f -> 0.12f + 0.60f * ((f - 0.42f) / 0.36f)
+        else -> 0.72f + 0.28f * ((f - 0.78f) / 0.22f)
+    }.coerceIn(0f, 1f)
+
+    /** 退场 alpha 曲线：和 CapsuleAnimator.rowsOutRight / rowSwipeOut 同一条 1 → 0.7 → 0.16 → 0 */
+    private fun exitCurve(f: Float): Float = when {
+        f < 0.35f -> 1f - 0.30f * (f / 0.35f)
+        f < 0.72f -> 0.70f - 0.54f * ((f - 0.35f) / 0.37f)
+        else -> 0.16f * (1f - ((f - 0.72f) / 0.28f))
+    }.coerceIn(0f, 1f)
+
+    /** 诊断：独立窗几何 / 透明度 / 背景类，用来和主窗核对材质口径是否一致 */
+    fun diag(): String {
+        val w = dialog?.window ?: return "消息窗=无"
+        val a = w.attributes
+        val bg = w.decorView.background?.javaClass?.simpleName ?: "无"
+        val rootAttached = host?.isAttachedToWindow == true
+        return "消息窗=(${a.x},${a.y}) ${a.width}x${a.height} a=${"%.2f".format(a.alpha)} type=${a.type} flags=0x${Integer.toHexString(a.flags)} root=$rootAttached 背景=$bg"
+    }
+
+    /**
+     * 把一行挂进自己的一扇窗。
+     *
+     * @param p   主窗的 LayoutParams（类型/flag/重力/x 直接沿用，保证横向对齐）
+     * @param y   这扇窗的绝对 y（和主窗同一套屏幕坐标）
+     */
+    fun show(
+        row: View,
+        p: WindowManager.LayoutParams,
+        y: Int,
+        onTap: (() -> Unit)? = null,
+        onSwipeUp: (() -> Unit)? = null,
+        onSwipeHorizontal: (() -> Unit)? = null,
+        buttonHit: ((Float, Float) -> Boolean)? = null,
+        onTouchDown: (() -> Unit)? = null,
+        onTouchUp: (() -> Unit)? = null,
+        useWindowBlur: Boolean = GlassStyle.nativeBlur
+    ): Boolean {
+        windowBlurBacked = useWindowBlur
+        // 复用同一实例时先无条件拆掉上一扇（哪怕它还在等手势结束）：
+        // 推迟撤窗只能有一扇，不能把旧窗留成透明幽灵吃触摸
+        forceDismiss()
+        (row.parent as? ViewGroup)?.removeView(row)
+        row.layoutParams = FrameLayout.LayoutParams(
+            FrameLayout.LayoutParams.MATCH_PARENT,
+            FrameLayout.LayoutParams.MATCH_PARENT
+        )
+        row.visibility = View.VISIBLE
+        row.translationX = 0f
+        row.translationY = 0f
+        row.alpha = 1f
+
+        val content = FrameLayout(context).apply {
+            // 和主窗 container 同一口径：圆角裁剪交给窗背景 Drawable 的 outline，
+            // 这里不另套一层默认矩形裁剪，避免独立窗和主窗圆角观感不一致。
+            clipChildren = false
+            addView(row)
+        }
+        // 一行一窗：这扇窗的模糊区域就是这一枚胶囊，所以圆角固定按行高一半，
+        // 模糊强度才用设置里的滑杆值（两者解耦，滑杆调小不会把胶囊调成方角）。
+        val density = context.resources.displayMetrics.density
+        val blurPx = GlassStyle.radiusDp(context) * density
+        val cornerPx = dp(MediaIslandView.HEIGHT_DP) / 2f
+        val glassOn = GlassStyle.enabled(context)
+        // 关键：这扇窗只有一行，材质只允许画一层。
+        // 以前「行快照玻璃 + 窗快照玻璃」叠在一起，消息行会比音乐岛黑一档；
+        // 现在材质统一交给窗背景：真模糊→实时 tint，兜底→快照玻璃；
+        // 只有磨砂整个关掉时才给行一块纯色，因为此时窗背景是透明的。
+        row.background = null
+        if (!glassOn) {
+            GlassStyle.applyPillBackground(row, cornerPx, blurBacked = false)
+        }
+
+        val wm = context.getSystemService(WindowManager::class.java)
+        val crossBlur = runCatching {
+            Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && wm.isCrossWindowBlurEnabled()
+        }.getOrElse { false }
+        // 和主窗同一条判据：只有「磨砂开 + 系统跨窗模糊真的启用 + 主窗实测有效」才走窗级真模糊。
+        // 少任何一个条件，这扇独立窗都会只剩一层薄 tint，看起来就是一块黑板。
+        val realBlur = glassOn && windowBlurBacked && crossBlur && GlassStyle.nativeBlur
+        windowBlurBacked = realBlur
+        var radiusFailed = false
+        val ok = runCatching {
+            val dlg = Dialog(context, R.style.CapsuleDialog)
+            val w = dlg.window ?: return@runCatching false
+            w.setType(p.type)
+            w.addFlags(p.flags)
+            w.clearFlags(WindowManager.LayoutParams.FLAG_DIM_BEHIND)
+            w.setDimAmount(0f)
+            w.setGravity(Gravity.TOP or Gravity.CENTER_HORIZONTAL)
+            w.setBackgroundDrawable(
+                if (glassOn) GlassStyle.windowPill(
+                    content, cornerPx,
+                    blurBacked = realBlur,
+                    trackSnapshot = !realBlur
+                )
+                else android.graphics.drawable.ColorDrawable(android.graphics.Color.TRANSPARENT)
+            )
+            dlg.setContentView(content)
+            // 完整沿用主窗的关键字段（type / flags / format / x / rotation / 边距等），
+            // 只覆盖这扇独立窗需要改的高度 / y / 重力，避免重建漏字段导致两扇窗外形不一致。
+            w.attributes = WindowManager.LayoutParams(
+                p.width,
+                dp(MediaIslandView.HEIGHT_DP),
+                p.type,
+                p.flags,
+                p.format
+            ).apply {
+                gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
+                x = p.x
+                this.y = y
+                alpha = p.alpha
+                horizontalMargin = p.horizontalMargin
+                verticalMargin = p.verticalMargin
+            }
+            if (realBlur && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                // show 前 ViewRootImpl 还没建，NPE 是预期；只看 show 后那一次
+                runCatching { w.setBackgroundBlurRadius(blurPx.toInt()) }
+            }
+            dlg.show()
+            if (realBlur && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                runCatching { w.setBackgroundBlurRadius(blurPx.toInt()) }
+                    .onFailure { radiusFailed = true }
+            }
+            if (realBlur && radiusFailed) {
+                // 半径没设上就别硬撑真模糊：立刻切回快照玻璃，避免窗里只剩 36% 近黑 tint
+                windowBlurBacked = false
+                w.setBackgroundDrawable(
+                    GlassStyle.windowPill(content, cornerPx, blurBacked = false, trackSnapshot = true)
+                )
+            }
+            baseX = w.attributes.x
+            baseY = w.attributes.y
+            baseAlpha = w.attributes.alpha
+            dialog = dlg
+            host = content
+            this.row = row
+            attachTouch(content, row, onTap, onSwipeUp, onSwipeHorizontal, buttonHit, onTouchDown, onTouchUp)
+            // 独立窗同样按胶囊形状收触摸（两侧透明区不挡下面应用），口径和主窗一致
+            IslandTouchRegion.attach(content)
+            IslandTapDiag.recordEvent(
+                context, "GLASS", "消息行独立窗", "CapsuleRowWindow",
+                "realBlur=$realBlur cross=$crossBlur native=${GlassStyle.nativeBlur} radiusFail=$radiusFailed"
+            )
+            true
+        }.getOrElse { false }
+
+        if (!ok) {
+            // 建不起来就把行还回去，别让行悬空消失
+            (content.parent as? ViewGroup)?.removeView(content)
+            content.removeView(row)
+            GlassStyle.attachFail = "行窗建不起来（${row.javaClass.simpleName}）"
+            return false
+        }
+        return true
+    }
+
+    /** 整组拖动：只挪窗，不改回弹基准（baseY 留给松开后归位） */
+    /**
+     * 新建行窗入场：从左侧 16dp 处滑到落点 + 同一条 0.12→0.72→1 的 alpha 曲线，
+     * 和主窗里新增一行（CapsuleAnimator.rowEnter）同一口径。
+     * 以前独立窗 show 完就硬出现，新消息比主窗那条少了一整段入场。
+     */
+    fun enterIn() {
+        if (!CapsuleAnimator.ENABLED) return
+        val w = dialog?.window ?: return
+        val a = w.attributes ?: return
+        enterAnimator?.cancel()
+        val toX = a.x
+        val fromX = toX - dp(CapsuleSwipe.ENTER_FROM_GAP_DP)
+        a.x = fromX
+        a.alpha = 0f
+        runCatching { w.attributes = a }
+        enterAnimator = ValueAnimator.ofFloat(0f, 1f).apply {
+            duration = CapsuleSwipe.ENTER_MS
+            interpolator = android.view.animation.DecelerateInterpolator(1.55f)
+            addUpdateListener { anim ->
+                val f = (anim.animatedValue as Float).coerceIn(0f, 1f)
+                val p = w.attributes ?: return@addUpdateListener
+                p.x = (fromX + (toX - fromX) * f).toInt()
+                p.alpha = (baseAlpha * enterCurve(f)).coerceIn(0f, 1f)
+                host?.alpha = 1f
+                runCatching { w.attributes = p }
+            }
+            addListener(object : AnimatorListenerAdapter() {
+                override fun onAnimationEnd(animation: Animator) {
+                    enterAnimator = null
+                    val p = w.attributes ?: return
+                    p.x = toX
+                    p.alpha = baseAlpha
+                    runCatching { w.attributes = p }
+                }
+            })
+        }
+        enterAnimator?.start()
+    }
+
+    fun offsetY(y: Int) {
+        val w = dialog?.window ?: return
+        val p = w.attributes ?: return
+        if (p.y == y) return
+        p.y = y
+        runCatching { w.attributes = p }
+        row?.invalidate()
+    }
+
+    /** 只动 y：窗口位置跟着主窗让位/回弹 */
+    fun moveTo(y: Int) {
+        // 正在朝这个目标做补位动画：别硬落位把它打断（主窗高度动画每帧都会
+        // 调 relayout → moveTo，不拦的话补位永远是瞬移）
+        if (moveAnimator?.isRunning == true && moveTargetY == y) return
+        moveAnimator?.cancel()
+        moveAnimator = null
+        moveTargetY = -1
+        val w = dialog?.window ?: return
+        val p = w.attributes ?: return
+        if (p.y == y) return
+        p.y = y
+        baseY = y
+        runCatching { w.attributes = p }
+        // 窗挪了，行在屏幕上的位置也跟着变：自绘玻璃必须重采样，否则糊影会粘在原处
+        row?.invalidate()
+    }
+
+    private var upAnimator: ValueAnimator? = null
+
+    /** 上滑收起：整扇窗上浮 28dp 淡出（和主窗 fadeUpRow / fadeUp 同一口径），结束后回调收行 */
+    fun fadeUpOut(dpUp: Float = 28f, onEnd: () -> Unit) {
+        val w = dialog?.window ?: run { onEnd(); return }
+        val fromY = w.attributes?.y ?: run { onEnd(); return }
+        val fromA = w.attributes?.alpha ?: 1f
+        val upPx = dpUp * context.resources.displayMetrics.density
+        moveAnimator?.cancel()
+        moveAnimator = null
+        moveTargetY = -1
+        enterAnimator?.cancel()
+        enterAnimator = null
+        upAnimator?.cancel()
+        val anim = ValueAnimator.ofFloat(0f, 1f).apply {
+            // 以前是 200ms Decelerate(1.2)：比主窗行短 30ms、曲线也不同，
+            // 同一场收起里独立行先到黑。改成和 fadeUpRow 完全一致的 230ms 默认加减速。
+            duration = CapsuleSwipe.COLLAPSE_MS
+            addUpdateListener { a ->
+                val f = a.animatedValue as Float
+                val p = w.attributes ?: return@addUpdateListener
+                p.y = (fromY - upPx * f).toInt()
+                p.alpha = (fromA * (1f - f)).coerceIn(0f, 1f)
+                runCatching { w.attributes = p }
+            }
+            addListener(object : AnimatorListenerAdapter() {
+                override fun onAnimationEnd(animation: Animator) {
+                    upAnimator = null
+                    onEnd()
+                }
+            })
+        }
+        upAnimator = anim
+        anim.start()
+    }
+
+    /**
+     * 手动上滑 / 横滑收起整块：和主窗 [MediaIslandView.fadeOutPanel] 同一条 230ms Accelerate(1.4)，
+     * 只动窗口 alpha、不做位移。以前主窗淡出时独立窗原地不动，最后一起被摘掉，
+     * 观感是「主胶囊没了，下面几枚还亮着突然消失」。
+     */
+    fun fadeOutWithPanel(onEnd: (() -> Unit)? = null) {
+        val w = dialog?.window ?: run { onEnd?.invoke(); return }
+        val a = w.attributes ?: run { onEnd?.invoke(); return }
+        val fromA = a.alpha.coerceIn(0f, 1f)
+        if (fromA <= 0.01f) {
+            onEnd?.invoke()
+            return
+        }
+        enterAnimator?.cancel()
+        enterAnimator = null
+        upAnimator?.cancel()
+        upAnimator = null
+        backAnimator?.cancel()
+        backAnimator = null
+        val anim = ValueAnimator.ofFloat(fromA, 0f).apply {
+            duration = CapsuleSwipe.COLLAPSE_MS
+            interpolator = android.view.animation.AccelerateInterpolator(1.4f)
+            addUpdateListener { va ->
+                val p = w.attributes ?: return@addUpdateListener
+                p.alpha = (va.animatedValue as Float).coerceIn(0f, 1f)
+                runCatching { w.attributes = p }
+            }
+            addListener(object : AnimatorListenerAdapter() {
+                override fun onAnimationEnd(animation: Animator) {
+                    onEnd?.invoke()
+                }
+            })
+        }
+        anim.start()
+    }
+
+    private var moveAnimator: ValueAnimator? = null
+    private var moveTargetY = -1
+
+    /** 补位：整扇窗按行高平滑上移（和主窗收缩同一条 190ms 减速曲线） */
+    fun moveToAnimated(y: Int, durationMs: Long = 190L) {
+        val w = dialog?.window ?: return
+        val from = w.attributes?.y ?: return
+        if (from == y) return
+        if (moveAnimator?.isRunning == true && moveTargetY == y) return
+        if (!CapsuleAnimator.ENABLED) { moveTo(y); return }
+        moveAnimator?.cancel()
+        val anim = ValueAnimator.ofFloat(from.toFloat(), y.toFloat()).apply {
+            this.duration = durationMs
+            interpolator = android.view.animation.DecelerateInterpolator(1.5f)
+            addUpdateListener { a ->
+                val yy = (a.animatedValue as Float).toInt()
+                val p = w.attributes ?: return@addUpdateListener
+                p.y = yy
+                baseY = yy
+                runCatching { w.attributes = p }
+                row?.invalidate()
+            }
+            addListener(object : AnimatorListenerAdapter() {
+                override fun onAnimationEnd(animation: Animator) {
+                    moveAnimator = null
+                    moveTargetY = -1
+                    baseY = y
+                }
+            })
+        }
+        moveTargetY = y
+        moveAnimator = anim
+        anim.start()
+    }
+
+    /** 行级动画每帧：窗体跟手平移到 base + 行位移，透明度和行一致 */
+    fun follow(tx: Float, ty: Float, alpha: Float) {
+        val w = dialog?.window ?: return
+        val a = w.attributes ?: return
+        a.x = (baseX + tx).toInt()
+        a.y = (baseY + ty).toInt()
+        // 乘上窗的基准透明度（横屏视频 30%）：直接写 a 会让暗窗在动画第一帧跳亮
+        a.alpha = (baseAlpha * alpha).coerceIn(0f, 1f)
+        host?.alpha = 1f
+        runCatching { w.attributes = a }
+        row?.invalidate()
+    }
+
+    fun setAlpha(a: Float) {
+        val w = dialog?.window ?: return
+        val p = w.attributes ?: return
+        if (p.alpha == a) return
+        p.alpha = a
+        runCatching { w.attributes = p }
+    }
+
+    /**
+     * 整块自动回缩 / 点按跳转时，这扇独立窗跟着主窗逐行右出：
+     * 窗 x 滑出屏右缘 + alpha 走到 0，结束后真撤窗。不走原地淡出。
+     */
+    fun exitRight(onEnd: () -> Unit, delayMs: Long = 0L) {
+        val w = dialog?.window
+        val a = w?.attributes
+        if (w == null || a == null) {
+            onEnd()
+            return
+        }
+        backAnimator?.cancel()
+        backAnimator = null
+        if (!CapsuleAnimator.ENABLED) {
+            a.x = context.resources.displayMetrics.widthPixels
+            a.alpha = 0f
+            host?.alpha = 0f
+            runCatching { w.attributes = a }
+            // 不在这里撤窗：交给随后的 hide() 统一摘（退场途中可能被新消息撤销，
+            // 提前撤窗会把这一行摘出窗，撤销后主窗就留一条空槽）
+            onEnd()
+            return
+        }
+        val fromX = a.x
+        val startA = a.alpha.coerceIn(0f, 1f)
+        val toX = context.resources.displayMetrics.widthPixels.toFloat()
+        backAnimator = ValueAnimator.ofFloat(0f, 1f).apply {
+            duration = CapsuleSwipe.EXIT_MS
+            startDelay = delayMs.coerceAtLeast(0L)
+            // 和 CapsuleAnimator.rowsOutRight 完全同一条：时间线性，alpha 走 1→0.7→0.16→0 三段。
+            // 以前这里是 Accelerate(1.2) + 单段线性淡，还在窗口和 host 上各写一次 alpha（α²），
+            // 同一场收起里独立行比主窗行黑得快一截。
+            addUpdateListener { anim ->
+                val f = (anim.animatedValue as Float).coerceIn(0f, 1f)
+                a.x = (fromX + (toX - fromX) * f).toInt()
+                a.alpha = (startA * exitCurve(f)).coerceIn(0f, 1f)
+                host?.alpha = 1f
+                runCatching { w.attributes = a }
+            }
+            addListener(object : AnimatorListenerAdapter() {
+                override fun onAnimationEnd(animation: Animator) {
+                    backAnimator = null
+                    a.alpha = 0f
+                    host?.alpha = 1f
+                    runCatching { w.attributes = a }
+                    onEnd()
+                }
+            })
+        }
+        backAnimator?.start()
+    }
+
+    /**
+     * 单行横滑划走：从手指带到的位置继续飞出屏右缘。
+     * 和 CapsuleAnimator.rowSwipeOut 同一条（Accelerate(1.15) + 三段 alpha × 当前透明度），
+     * 不再「松手即摘窗」硬切。
+     */
+    fun swipeOut(onEnd: () -> Unit) {
+        val w = dialog?.window ?: run { onEnd(); return }
+        val a = w.attributes ?: run { onEnd(); return }
+        backAnimator?.cancel()
+        backAnimator = null
+        enterAnimator?.cancel()
+        enterAnimator = null
+        val fromX = a.x
+        val fromA = a.alpha.coerceIn(0f, 1f)
+        val toX = context.resources.displayMetrics.widthPixels.toFloat()
+        if (!CapsuleAnimator.ENABLED) {
+            a.x = toX.toInt()
+            a.alpha = 0f
+            runCatching { w.attributes = a }
+            onEnd()
+            return
+        }
+        backAnimator = ValueAnimator.ofFloat(0f, 1f).apply {
+            duration = CapsuleSwipe.EXIT_MS
+            interpolator = android.view.animation.AccelerateInterpolator(1.15f)
+            addUpdateListener { anim ->
+                val f = (anim.animatedValue as Float).coerceIn(0f, 1f)
+                a.x = (fromX + (toX - fromX) * f).toInt()
+                a.alpha = (fromA * exitCurve(f)).coerceIn(0f, 1f)
+                host?.alpha = 1f
+                runCatching { w.attributes = a }
+            }
+            addListener(object : AnimatorListenerAdapter() {
+                override fun onAnimationEnd(animation: Animator) {
+                    backAnimator = null
+                    a.alpha = 0f
+                    runCatching { w.attributes = a }
+                    onEnd()
+                }
+            })
+        }
+        backAnimator?.start()
+    }
+
+    /** 退场途中被撤销（新消息到达）：把已飞出/已透明的窗拉回静止位 */
+    fun cancelExit() {
+        backAnimator?.cancel()
+        backAnimator = null
+        val w = dialog?.window ?: return
+        val a = w.attributes ?: return
+        a.x = baseX
+        a.y = baseY
+        a.alpha = baseAlpha
+        host?.alpha = 1f
+        runCatching { w.attributes = a }
+    }
+
+    /** 设置里改了亮度/磨砂、或系统模糊通道中途变脸：把窗背景 + 行背景按当前判定重刷 */
+    fun refreshBackground() {
+        val w = dialog?.window ?: return
+        val h = host ?: return
+        val cornerPx = dp(MediaIslandView.HEIGHT_DP) / 2f
+        // 行背景跟着一起刷：真模糊时行透明，回退快照时必须补上，否则拆窗行只剩一层窗玻璃
+        row?.let { r ->
+            if (windowBlurBacked) r.background = null
+            else GlassStyle.applyPillBackground(r, cornerPx, blurBacked = false)
+            r.invalidate()
+        }
+        runCatching {
+            w.setBackgroundDrawable(
+                if (GlassStyle.enabled(context))
+                    GlassStyle.windowPill(
+                        h, cornerPx,
+                        blurBacked = windowBlurBacked,
+                        trackSnapshot = !windowBlurBacked
+                    )
+                else android.graphics.drawable.ColorDrawable(android.graphics.Color.TRANSPARENT)
+            )
+        }
+    }
+
+    /** 窗被强摘时手指可能还没收到 UP：补一次解除整组暂停，避免计时永久停住 */
+    private fun releaseTimerIfHeld() {
+        if (!timerHeld) return
+        timerHeld = false
+        val up = timerUp
+        timerUp = null
+        up?.invoke()
+    }
+
+    fun dismiss() {
+        upAnimator?.cancel()
+        upAnimator = null
+        enterAnimator?.cancel()
+        enterAnimator = null
+        moveAnimator?.cancel()
+        moveAnimator = null
+        moveTargetY = -1
+        row?.let { r -> (r.parent as? ViewGroup)?.removeView(r) }
+        row = null
+        // 手指还按在屏上时先不撤窗：窗一消失，系统会把余下的手势重新分发成
+        // 主窗（音乐岛）的一个新 DOWN，表现就是「上滑消息胶囊把音乐岛一起带走」。
+        // 这里先把窗透明留着，等这一轮手势结束（UP/CANCEL）再真正撤掉。
+        if (touching) {
+            pendingDismiss = true
+            host?.alpha = 0f
+            runCatching {
+                val w = dialog?.window ?: return@runCatching
+                val a = w.attributes ?: return@runCatching
+                a.alpha = 0f
+                w.attributes = a
+            }
+            return
+        }
+        runCatching { dialog?.dismiss() }
+        dialog = null
+        host = null
+    }
+
+    /** 手势结束后补撤被推迟的窗 */
+    private fun finishPendingDismiss() {
+        if (!pendingDismiss) return
+        pendingDismiss = false
+        releaseTimerIfHeld()
+        runCatching { dialog?.dismiss() }
+        dialog = null
+        host = null
+    }
+
+    /** 无条件撤窗（show 复用实例前用）：不能用会推迟的那条路，否则旧窗留成透明幽灵 */
+    private fun forceDismiss() {
+        releaseTimerIfHeld()
+        upAnimator?.cancel()
+        upAnimator = null
+        enterAnimator?.cancel()
+        enterAnimator = null
+        moveAnimator?.cancel()
+        moveAnimator = null
+        moveTargetY = -1
+        backAnimator?.cancel()
+        backAnimator = null
+        row?.let { r -> (r.parent as? ViewGroup)?.removeView(r) }
+        row = null
+        pendingDismiss = false
+        touching = false
+        runCatching { dialog?.dismiss() }
+        dialog = null
+        host = null
+    }
+
+    /** 未过阈值：窗带着行平滑回到拖拽起点（x/y/透明度一起收），和主窗同一口径 */
+    private fun springBack(toX: Int, toY: Int, horizontal: Boolean) {
+        backAnimator?.cancel()
+        val w = dialog?.window ?: return
+        val a = w.attributes ?: return
+        val fromX = a.x
+        val fromY = a.y
+        val fromA = a.alpha.coerceIn(0f, 1f)
+        val targetA = baseAlpha.coerceIn(0f, 1f)
+        if (!CapsuleAnimator.ENABLED) {
+            a.x = toX
+            a.y = toY
+            a.alpha = targetA
+            host?.alpha = 1f
+            runCatching { w.attributes = a }
+            return
+        }
+        backAnimator = ValueAnimator.ofFloat(0f, 1f).apply {
+            // 横滑回弹对齐 rowSwipeBack：220ms + Overshoot(1.1)，收尾有一点点过冲；
+            // 上滑回弹对齐 springRowBack：140ms + Decelerate(1.2)。以前一律 190ms Decelerate(1.4)，
+            // 横滑松手比主窗「硬」、上滑松手又比主窗「拖」。
+            duration = if (horizontal) CapsuleSwipe.H_SPRING_MS else CapsuleSwipe.SPRING_BACK_MS
+            interpolator = if (horizontal) {
+                android.view.animation.OvershootInterpolator(1.1f)
+            } else {
+                android.view.animation.DecelerateInterpolator(1.2f)
+            }
+            addUpdateListener { anim ->
+                val f = (anim.animatedValue as Float).coerceIn(0f, 1f)
+                a.x = (fromX + (toX - fromX) * f).toInt()
+                a.y = (fromY + (toY - fromY) * f).toInt()
+                a.alpha = (fromA + (targetA - fromA) * f).coerceIn(0f, 1f)
+                host?.alpha = 1f
+                runCatching { w.attributes = a }
+            }
+            addListener(object : AnimatorListenerAdapter() {
+                override fun onAnimationEnd(animation: Animator) {
+                    backAnimator = null
+                    a.x = toX
+                    a.y = toY
+                    a.alpha = targetA
+                    host?.alpha = 1f
+                    runCatching { w.attributes = a }
+                }
+            })
+        }
+        backAnimator?.start()
+    }
+
+    fun hasRow(): Boolean = row != null
+
+    /** 一行一窗时手势只认这一行：点一下（打开应用）、横滑/上滑（收起这一行），窗体跟手。 */
+    private fun attachTouch(
+        content: View,
+        row: View,
+        onTap: (() -> Unit)?,
+        onSwipeUp: (() -> Unit)?,
+        onSwipeHorizontal: (() -> Unit)? = null,
+        buttonHit: ((Float, Float) -> Boolean)? = null,
+        onTouchDown: (() -> Unit)? = null,
+        onTouchUp: (() -> Unit)? = null
+    ) {
+        val density = context.resources.displayMetrics.density
+        val slop = ViewConfiguration.get(context).scaledTouchSlop
+        val gesture = BigCapsuleGesture(density, slop.toFloat())
+        var baseX = 0
+        var baseY = 0
+        content.isClickable = true
+        content.setOnTouchListener { _, e ->
+            val w = dialog?.window ?: return@setOnTouchListener true
+            val attr = w.attributes ?: return@setOnTouchListener true
+            when (e.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    // 正在上浮淡出（这一行已经在走退场）：别再把它拉回手势
+                    if (upAnimator?.isRunning == true) return@setOnTouchListener true
+                    // 通话行的接听/挂断圆钮：命中就把手势让给按钮自己点，不抢横滑
+                    if (buttonHit != null && buttonHit(e.rawX, e.rawY)) return@setOnTouchListener false
+                    backAnimator?.cancel()
+                    backAnimator = null
+                    // 入场还没跑完就按住：立刻停，别让两种动画同时改 x
+                    enterAnimator?.cancel()
+                    enterAnimator = null
+                    touching = true
+                    timerUp = onTouchUp
+                    if (onTouchDown != null || onTouchUp != null) {
+                        timerHeld = true
+                        onTouchDown?.invoke()
+                    }
+                    gesture.down(e)
+                    baseX = attr.x
+                    baseY = attr.y
+                    DockBus.panelGroupDrag?.invoke(0)
+                    IslandTapDiag.recordEvent(
+                        context, "TOUCH", "消息行独立窗", "CapsuleRowWindow",
+                        "DOWN (${e.rawX.toInt()},${e.rawY.toInt()})"
+                    )
+                }
+                MotionEvent.ACTION_MOVE -> {
+                    if (!gesture.move(e)) return@setOnTouchListener true
+                    val dx = gesture.dx(e)
+                    val dy = gesture.dy(e)
+                    if (gesture.horizontal) {
+                        // 横滑：窗体跟手平移 + 淡出
+                        // 透明度必须压在**窗口**这一层：以前只淡 content，窗玻璃一直不透明，
+                        // 观感是「内容没了、胶囊壳还钉在屏上」。
+                        attr.x = (baseX + dx).toInt()
+                        attr.alpha = (baseAlpha * CapsuleSwipe.horizontalAlpha(density, dx)).coerceIn(0f, 1f)
+                    } else if (dy < 0f) {
+                        // 上滑：窗体跟手上浮 + 淡出
+                        attr.y = (baseY + dy).toInt()
+                        attr.alpha = (baseAlpha * CapsuleSwipe.upAlpha(density, dy)).coerceIn(0f, 1f)
+                    } else {
+                        // 下划：0.7 阻尼跟随（和主窗同一口径），偏移同步给小面板一起下移；不淡出
+                        attr.y = (baseY + CapsuleSwipe.downOffset(dy)).toInt()
+                        attr.alpha = baseAlpha
+                        DockBus.panelGroupDrag?.invoke(attr.y - baseY)
+                    }
+                    content.alpha = 1f
+                    runCatching { w.attributes = attr }
+                }
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                    if (timerHeld) {
+                        timerHeld = false
+                        val up = timerUp
+                        timerUp = null
+                        up?.invoke()
+                    }
+                    val dx = gesture.dx(e)
+                    val dy = gesture.dy(e)
+                    val cancel = e.actionMasked == MotionEvent.ACTION_CANCEL
+                    // 坐标 (0,0) 的“UP”是窗被撤掉后系统补发的清理事件，不是真松手：
+                    // 以前它把链路刷成「UP dx=-311 dy=-394」，掩盖了“窗在手势中途被移除”。
+                    val phantom = cancel || (e.rawX == 0f && e.rawY == 0f && gesture.moved)
+                    IslandTapDiag.recordEvent(
+                        context, "TOUCH", "消息行独立窗", "CapsuleRowWindow",
+                        "${if (cancel) "CANCEL" else "UP"} dx=${dx.toInt()} dy=${dy.toInt()} moved=${gesture.moved}" +
+                            if (phantom && cancel) "（手势被系统中断）" else ""
+                    )
+                    touching = false
+                    DockBus.panelGroupRelease?.invoke()
+                    if (gesture.moved && !cancel && !phantom) {
+                        val horizontalAction = onSwipeHorizontal ?: onSwipeUp
+                        val upOk = gesture.upReached(e) && onSwipeUp != null
+                        val horizontalOk = gesture.horizontalReached(e) && horizontalAction != null
+                        if (upOk) {
+                            if (!gesture.swipeFired) {
+                                gesture.markSwipeFired()
+                                IslandTapDiag.recordEvent(
+                                    context, "SWIPE", "消息行独立窗", "CapsuleRowWindow",
+                                    "上滑 dx=${dx.toInt()} dy=${dy.toInt()}"
+                                )
+                                onSwipeUp?.invoke()
+                            }
+                        } else if (horizontalOk) {
+                            if (!gesture.swipeFired) {
+                                gesture.markSwipeFired()
+                                IslandTapDiag.recordEvent(
+                                    context, "SWIPE", "消息行独立窗", "CapsuleRowWindow",
+                                    "横滑 dx=${dx.toInt()} dy=${dy.toInt()}"
+                                )
+                                horizontalAction?.invoke()
+                            }
+                        } else {
+                            // 没过阈值：整窗（x/y/透明度）平滑回拖拽起点，不能硬落——
+                            // 上划后回下划时硬复位会显得卡在半空
+                            springBack(baseX, baseY, gesture.horizontal)
+                        }
+                    } else if (!gesture.moved && !cancel) {
+                        IslandTapDiag.recordEvent(
+                            context, "TAP", "消息行独立窗", "CapsuleRowWindow", "点按打开应用"
+                        )
+                        onTap?.invoke()
+                    }
+                    // 推迟到这一轮事件分发之后再真撤窗：在 UP 回调里同步 dismiss，
+                    // 系统会把它当“手势中断”再给主窗补一个 DOWN。
+                    content.post { finishPendingDismiss() }
+                }
+            }
+            true
+        }
+        row.isClickable = false
+    }
+
+    private fun dp(v: Int): Int = (v * context.resources.displayMetrics.density).toInt()
+}
