@@ -543,7 +543,9 @@ class IslandOverlayService : Service() {
         // 实测底边优先：拆窗/让位后 dp 估算会滞后一帧，面板就会压到消息胶囊上。
         // 三个来源取最大：窗口实时底边（最准）、改高时记录的底边、旧 dp 估算
         val live = runCatching { DockBus.liveBigBottomPx() }.getOrDefault(0)
-        val bottom = maxOf(DockBus.bigPanelBottomPx, live)
+        // 实测优先，记录值只当兜底：拆窗收掉一行时，记录底边是「上一拍」的值（比实际大），
+        // 取 max 会把面板钉在原地，大胶囊和小面板之间空出一整行（22:10:43 实测底 758 / 记录底 934）
+        val bottom = if (live > 0) live else DockBus.bigPanelBottomPx
         val byBottom = if (bottom > 0) bottom + dp(8) else 0
         // 实测底边优先：dp 估算（设置里的 y + 高度）在拆窗/收行那一拍必然滞后，
         // 以前取 max，滞后值反而把面板顶到更低处 → 大胶囊和小面板之间空出一大截。

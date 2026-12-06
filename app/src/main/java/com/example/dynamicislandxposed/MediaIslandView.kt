@@ -2491,6 +2491,7 @@ class MediaIslandView(private val context: Context) {
         val removedTop = row?.top ?: 0
         val before = topsBeforeHidden(row)
         flyExtraRowOut(row) {
+            IslandTapDiag.recordEvent(context, "STACK", "下载行", "MediaIslandView", "收起完成，重排高度")
             downloadShowing = false
             downloadKey = null
             DockBus.downloadExpanded = false
