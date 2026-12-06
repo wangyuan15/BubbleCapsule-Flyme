@@ -544,8 +544,14 @@ class MediaIslandView(private val context: Context) {
     /** 退场途中又来了新的收尾回调：排队，等这一行真的飞走再依次执行 */
     private val leavingAfters = HashMap<View, MutableList<() -> Unit>>()
 
+    /** 这行的退场动画已经起跑（和「不再占槽」的 leavingRows 分开记） */
+    private val exitInFlight = java.util.Collections.newSetFromMap(
+        java.util.WeakHashMap<View, Boolean>()
+    )
+
     /** 一次退场真正结束：摘行、跑本条回调，再把排队等它的回调依次跑掉 */
     private fun finishExit(row: View, then: () -> Unit) {
+        exitInFlight.remove(row)
         leavingRows.remove(row)
         then()
         leavingAfters.remove(row)?.forEach { cb -> runCatching { cb() } }
@@ -2989,17 +2995,15 @@ class MediaIslandView(private val context: Context) {
             then()
             return
         }
-        // 同一拍里到点的行可能不止一颗（音乐 5s 和消息 5s 常常正好撞在一起）。
-        // 先收进一个 48ms 的小批次，再按槽位顺序错开 EXIT_STEP_MS 起跑 ——
-        // 否则两颗会在同一帧一起飞出屏右，看着像一坨东西甩出去，而不是依次收走。
-        leavingRows.add(row)
-        // 第一个走的立刻走（单颗退场不该多等半个批次），48ms 内跟上的后几颗才错开。
-        // 以前一律先攒 48ms 再放行：日志里音乐行 `HIDE 07.500 → EXIT 07.549` 那 49ms
-        // 差值就是白等 —— 它明明是这一拍唯一要走的一颗。
         // 一行只能有一条退场动画。06:39 日志里下载行先因超时、1ms 后又因「横滑取消」
         // 被要求退场两次：第二条 exitRight 把第一条 cancel 掉，第一条的 onEnd 就永远不会来，
         // 收尾回调（收栈、重排高度）随之丢失。这里把重复请求并进当前退场，收尾时才一起跑。
-        if (leavingRows.contains(row)) {
+        //
+        // 判据必须是**这条退场是否已经起跑**（exitInFlight），不能复用 leavingRows：
+        // leavingRows 的语义是「this row 不再占槽」，横滑/上滑那条路在调用 hide 之前
+        // 就已经把它加进去了 —— 拿它当判据会把同一次退场的第一条请求也并掉，
+        // 行就永远不飞、收尾也永远不来（06:50 那份日志里四行全都没飞出去）。
+        if (exitInFlight.contains(row)) {
             leavingAfters.getOrPut(row) { mutableListOf() }.add(then)
             IslandTapDiag.recordEvent(
                 context, "EXIT", splitSlots.firstOrNull { it.row === row }?.label ?: "行",
@@ -3007,6 +3011,14 @@ class MediaIslandView(private val context: Context) {
             )
             return
         }
+        exitInFlight.add(row)
+        // 同一拍里到点的行可能不止一颗（音乐 5s 和消息 5s 常常正好撞在一起）。
+        // 先收进一个 48ms 的小批次，再按槽位顺序错开 EXIT_STEP_MS 起跑 ——
+        // 否则两颗会在同一帧一起飞出屏右，看着像一坨东西甩出去，而不是依次收走。
+        leavingRows.add(row)
+        // 第一个走的立刻走（单颗退场不该多等半个批次），48ms 内跟上的后几颗才错开。
+        // 以前一律先攒 48ms 再放行：日志里音乐行 `HIDE 07.500 → EXIT 07.549` 那 49ms
+        // 差值就是白等 —— 它明明是这一拍唯一要走的一颗。
         val now = SystemClock.uptimeMillis()
         if (now - exitWaveAt > 48L) {
             exitWaveAt = now
