@@ -155,11 +155,55 @@ object BlurSweep {
             log.append(" vri=").append(if (vri == null) "无" else vri.javaClass.simpleName)
             val sc2 = vri?.let { surfaceControlOf(it) }
             log.append(" vriSc=").append(if (sc2 == null) "无" else "成功")
+            if (sc2 != null) {
+                lastScProbe = log.toString()
+                return sc2
+            }
+            // 最后一条：从 VRI 的对象图里捞一个 isValid 的 SurfaceControl
+            // （Flyme 16 把字段改名/挪进内部类，按名字找必然落空，只能按类型找）
+            val hit = vri?.let { scanSurfaceControl(it, 3) }
+            log.append(" 扫描=").append(hit?.first ?: "无")
             lastScProbe = log.toString()
-            return sc2
+            return hit?.second
         } finally {
             if (lastScProbe.isEmpty()) lastScProbe = log.toString()
         }
+    }
+
+    /**
+     * 在对象图里按「类型」找 SurfaceControl。
+     *
+     * 按字段名找（mSurfaceControl / mSurface）在 Flyme 16 上全落空 —— 字段要么改名、
+     * 要么被挪进内部类。按类型递归找能绕开命名，找到带回去就是窗口那层。
+     */
+    fun scanSurfaceControl(root: Any?, depth: Int = 3): Pair<String, Any?>? {
+        val seen = java.util.Collections.newSetFromMap(
+            java.util.IdentityHashMap<Any, Boolean>()
+        )
+        fun walk(o: Any?, path: String, d: Int): Pair<String, Any?>? {
+            if (o == null || d < 0) return null
+            if (!seen.add(o)) return null
+            val cls = o.javaClass
+            if (cls.simpleName == "SurfaceControl") {
+                val valid = runCatching {
+                    cls.getMethod("isValid").invoke(o) as? Boolean
+                }.getOrNull()
+                return if (valid == false) null else path to o
+            }
+            if (o is CharSequence || o is Number || o is Boolean || o is java.lang.reflect.Member) return null
+            var c: Class<*>? = cls
+            while (c != null && c != Any::class.java) {
+                for (f in c.declaredFields) {
+                    if (java.lang.reflect.Modifier.isStatic(f.modifiers)) continue
+                    if (f.type.isPrimitive) continue
+                    val v = runCatching { f.isAccessible = true; f.get(o) }.getOrNull() ?: continue
+                    walk(v, "$path${c.simpleName}.${f.name}->", d - 1)?.let { return it }
+                }
+                c = c.superclass
+            }
+            return null
+        }
+        return walk(root, "", depth)
     }
 
     /** 最近一次「窗口 SC 取不到」的逐环节结论，写进诊断，避免反复猜 */

@@ -1,3 +1,13 @@
+## dev-267（测267，未发布）— 按类型捞 SurfaceControl（Flyme 16 字段改名）
+
+测266 的探针把两条路都判死了：`api31=ViewRootImpl`（`View#getRootSurfaceControl()`
+在 Flyme 16 上返回的不是 SurfaceControl）、`vriSc=无`（VRI 里只有 `mSurface`）。
+
+那就别按名字找了，按类型找：`BlurSweep.scanSurfaceControl(vri, 3)` 递归遍历对象图
+（最多 3 层、用 IdentityHashMap 防环、每个字段单独 runCatching 兜隐藏 API 拒绝），
+碰到 `isValid()` 不为 false 的 SurfaceControl 就带回来，并把命中的字段路径
+（`ViewRootImpl.mSurfaceControl->`）写进 `lastScProbe`，诊断里能直接看到是从哪捞到的。
+
 ## dev-266（测266，未发布）— SC 探针：逐环节记「取不到」到底卡在哪
 
 上一版换成 `getRootSurfaceControl()` 后诊断仍写 `SC 取不到`，但那份诊断是胶囊
