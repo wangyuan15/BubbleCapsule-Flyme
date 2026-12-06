@@ -537,19 +537,29 @@ class MediaIslandView(private val context: Context) {
         splitSwipeGuardAt = SystemClock.uptimeMillis()
     }
 
+    /**
+     * 本轮对账用的槽位顺序快照：`[主行, 其余行按面板顺序…]`。
+     * 必须在 `reconcileSplitSlots()` 开头算一次并冻住 —— 逐槽挂窗的过程中，
+     * 行会被搬出主窗、`musicRowVisible()` 会短暂变 false，`mainRow()` 就会在
+     * 音乐/下载之间来回翻，`splitYFor()` 每次重算都得到不同的主行，
+     * 两扇窗都落到第 1 槽（日志 y=423 重叠）—— 这就是「点了 4 大 4 小 却少一行」。
+     */
+    private var splitOrder: List<View> = emptyList()
+
+    private fun buildSplitOrder(occupant: View?): List<View> {
+        val base = panelRows().filter { !isLeaving(it) }
+        return if (occupant != null && base.contains(occupant)) {
+            listOf(occupant) + base.filter { it !== occupant }
+        } else base
+    }
+
     /** 拆窗行在主窗下方的堆叠 y：主行占第 0 槽，其余行按面板顺序排在后面累计行高 + 行距。 */
     private fun splitYFor(row: View): Int {
         val p = params ?: return 0
-        // 槽位顺序必须是**稳定的一份**：通话 → 音乐 → 下载 → 消息 → 导航。
-        // 以前用「主行 + rest.indexOf」，而 rest 每次调用都重算、mainRow() 又会随
-        // 谁先挂窗而变 —— 4 行同时拆窗时，音乐以为下载是主行、下载以为音乐是主行，
-        // 两扇窗都算到第 1 槽（日志里 y=423 两扇重叠），后挂的那扇把前一张盖住。
-        val all = panelRows().filter { !isLeaving(it) }
-        val main = mainRow()
-        val ordered = if (main != null && all.contains(main)) {
-            listOf(main) + all.filter { it !== main }
-        } else all
-        val index = ordered.indexOf(row).coerceAtLeast(0)
+        val ordered = splitOrder.ifEmpty { buildSplitOrder(mainRow()) }
+        val index = ordered.indexOf(row).let {
+            if (it >= 0) it else ordered.size
+        }
         return p.y + index * dp(HEIGHT_DP + gapDp())
     }
 
@@ -563,7 +573,7 @@ class MediaIslandView(private val context: Context) {
         if (win.hasRow()) {
             // 已有窗只是换位置（音乐让位 / 消息上移）：走补位动画，别瞬移
             win.moveToAnimated(y)
-            win.setAlpha(p.alpha)
+            win.setAlpha(if (DockBus.bigCapsuleEntering) windowBaseAlpha else p.alpha)
             return
         }
         val ok = win.show(
@@ -586,7 +596,12 @@ class MediaIslandView(private val context: Context) {
         // 拆窗是从主窗参数克隆出来的，alpha 也跟着 `p.alpha` 一起克隆。
         // 主窗正在做整窗入场时 p.alpha 还在 0 附近，克隆出来就是一扇**永久透明窗**：
         // 看不见、但占着槽位，让位按它算 → 大小胶囊之间空出一大块（测247 截图）。
-        if (DockBus.bigCapsuleEntering) win.setAlpha(windowBaseAlpha)
+        if (DockBus.bigCapsuleEntering) {
+            win.setAlpha(windowBaseAlpha)
+        } else if (abs(p.alpha - windowBaseAlpha) > 0.01f || p.alpha < 0.99f) {
+            // 主窗此刻可能正处在上一次退场的残留透明度里，克隆过来就是半透明壳
+            win.setAlpha(windowBaseAlpha)
+        }
         // 新建的独立窗也要有入场：主窗里新增一行走 rowEnter（左入 260ms），
         // 独立窗以前 show 完就硬出现，新消息只有一半的入场感。
         // 整块胶囊正在入场（整窗从屏左飞入）时不重播，免得两种位移叠在一起。
@@ -656,6 +671,8 @@ class MediaIslandView(private val context: Context) {
         // 但拆窗里还有行，就把第一枚收回主窗 —— 否则主窗留一条 58dp 空壳，
         // 那一行孤零零挂在第二行，就是用户看到的「上划后空开一个位置」。
         if (main == null) main = layoutRows().firstOrNull()
+        // 槽位顺序在本轮开始就定死，中途谁挂窗都不再改口，否则槽位会互相错位
+        splitOrder = buildSplitOrder(main)
         // 本轮拆窗的入场序号：每轮重排从 0 开始，只有本轮新开的窗才排队
         splitEnterSeq = 0
         val occupant = main
@@ -5118,6 +5135,8 @@ class MediaIslandView(private val context: Context) {
         if (abs(p.alpha - want) > 0.01f) {
             p.alpha = want
             runCatching { relayout(r, p) }
+            // 拆出去的独立窗是各自的窗口，不跟主窗的 relayout，必须单独压
+            if (!DockBus.bigCapsuleEntering) splitWins.forEach { runCatching { it.setAlpha(want) } }
             IslandTapDiag.recordEvent(
                 context, "ALPHA", "大胶囊", "MediaIslandView",
                 "场景透明度 → ${"%.2f".format(want)}（视频=${GameGuard.isVideoScene()}）"
@@ -5147,6 +5166,9 @@ class MediaIslandView(private val context: Context) {
     private fun selfHealCountdown() {
         if (docked || messageShowing || root == null) return
         if (!musicRowVisible()) return
+        // 通话行常驻时整组本来就不回缩（设计如此），补排也只会被立刻 PAUSE 掉，
+        // 之前每 2 秒刷一对 SCHED/PAUSE 把日志刷满，这里直接不补。
+        if (callShowing) return
         if (CapsuleCountdown.isPaused() || CapsuleCountdown.isPending()) return
         val now = SystemClock.uptimeMillis()
         if (now - lastCountdownCheckAt < 2000L) return
