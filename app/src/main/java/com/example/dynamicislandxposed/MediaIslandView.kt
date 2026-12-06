@@ -580,6 +580,8 @@ class MediaIslandView(private val context: Context) {
      * 两扇窗都落到第 1 槽（日志 y=423 重叠）—— 这就是「点了 4 大 4 小 却少一行」。
      */
     private var splitOrder: List<View> = emptyList()
+    /** 上一次新建拆窗的时刻：用来判断「这批」是不是新的一批（别拿隔了十几秒的旧序号错开） */
+    private var lastSplitAttachAt = 0L
 
     /**
      * 主窗此刻是不是已经站在落点上了。
@@ -690,7 +692,13 @@ class MediaIslandView(private val context: Context) {
         // 新建的独立窗也要有入场：主窗里新增一行走 rowEnter（左入 260ms），
         // 独立窗以前 show 完就硬出现，新消息只有一半的入场感。
         if (!groupEntering) {
-            // 拆窗也走「依次左入」：第 N 扇延后 N×80ms，和主窗逐行入场同一个步长
+            // 拆窗也走「依次左入」：第 N 扇延后 N×80ms，和主窗逐行入场同一个步长。
+            // 但序号必须按「这一批」算：面板早在屏上时，隔十几秒来一条新消息，
+            // splitEnterSeq 已经攒到 4，就会给这颗孤零零的新行 320ms 延迟
+            //（06:14:40.919 `LinearLayout 起跑=320ms`）。超过 300ms 没建过窗就当新一批。
+            val nowMs = SystemClock.uptimeMillis()
+            if (nowMs - lastSplitAttachAt > 300L) splitEnterSeq = 0
+            lastSplitAttachAt = nowMs
             win.enterIn(
                 (splitEnterSeq * CapsuleEntry.ROW_STAGGER_MS).toInt(),
                 toXOverride = finalX

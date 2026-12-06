@@ -356,6 +356,21 @@ open class RowWindowCore(private val context: Context) {
         runCatching { w.attributes = p }
         // 窗挪了，行在屏幕上的位置也跟着变：自绘玻璃必须重采样，否则糊影会粘在原处
         row?.invalidate()
+        // 回读校验：通话刚摘窗那一拍，系统正在重新布局这批窗，写入偶尔不生效
+        //（06:14 日志 `槽位重排 第0槽 423 → 247（回读=423 未生效）`）。
+        // 这一拍丢了就意味着消息行永远停在通话的槽位上，所以下一帧补一次，只补一次。
+        if (runCatching { w.attributes.y }.getOrNull() != y) {
+            host?.post {
+                val w2 = dialog?.window ?: return@post
+                val a2 = w2.attributes ?: return@post
+                if (a2.y != y) {
+                    a2.y = y
+                    baseY = y
+                    runCatching { w2.attributes = a2 }
+                    row?.invalidate()
+                }
+            }
+        }
     }
 
     private var upAnimator: ValueAnimator? = null
