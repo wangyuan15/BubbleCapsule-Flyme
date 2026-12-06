@@ -1238,11 +1238,9 @@ class InboxPanelView(private val context: Context, private val systemWindow: Boo
                 rowMs = CapsuleSwipe.EXIT_MS,
                 onRow = { row, f ->
                     row.translationX = toX * f
-                    row.alpha = when {
-                        f < 0.35f -> 1f - 0.30f * (f / 0.35f)
-                        f < 0.72f -> 0.70f - 0.54f * ((f - 0.35f) / 0.37f)
-                        else -> 0.16f * (1f - ((f - 0.72f) / 0.28f))
-                    }.coerceIn(0f, 1f)
+                    // 退场曲线统一到 CapsuleAnimator.exitAlpha（前 30% 不淡、再二次缓出）：
+                    // 以前这里是手写的 1→0.70→0.16→0 三段直线，和拆窗行同屏就是两套淡法。
+                    row.alpha = CapsuleAnimator.exitAlpha(f)
                 },
                 onEnd = { runCatching { r.removeView(c) } }
             )
@@ -1250,6 +1248,7 @@ class InboxPanelView(private val context: Context, private val systemWindow: Boo
                 rows = newRows,
                 baseDelay = CapsuleSwipe.EXIT_MS / 2,
                 rowMs = CapsuleSwipe.ENTER_MS,
+                staggerMs = CapsuleSwipe.CASCADE_STAGGER_MS,
                 onRow = { row, f ->
                     row.translationX = fromX * (1f - f)
                     row.alpha = CapsuleAnimator.enterAlpha(f)
@@ -1728,6 +1727,7 @@ class InboxPanelView(private val context: Context, private val systemWindow: Boo
             rows = rows,
             baseDelay = lead,
             rowMs = CapsuleSwipe.ENTER_MS,
+            staggerMs = CapsuleSwipe.CASCADE_STAGGER_MS,
             onRow = { row, f ->
                 row.translationX = fromX * (1f - f)
                 row.alpha = CapsuleAnimator.enterAlpha(f)
@@ -1777,11 +1777,7 @@ class InboxPanelView(private val context: Context, private val systemWindow: Boo
             rowMs = CapsuleSwipe.EXIT_MS,
             onRow = { row, f ->
                 row.translationX = toX * f
-                row.alpha = when {
-                    f < 0.35f -> 1f - 0.30f * (f / 0.35f)
-                    f < 0.72f -> 0.70f - 0.54f * ((f - 0.35f) / 0.37f)
-                    else -> 0.16f * (1f - ((f - 0.72f) / 0.28f))
-                }.coerceIn(0f, 1f)
+                row.alpha = CapsuleAnimator.exitAlpha(f)
             },
             onEnd = { hideNow() }
         )
@@ -1797,9 +1793,12 @@ class InboxPanelView(private val context: Context, private val systemWindow: Boo
         baseDelay: Long,
         rowMs: Long,
         onRow: (View, Float) -> Unit,
-        onEnd: () -> Unit
+        onEnd: () -> Unit,
+        // 入场 80ms（CASCADE_STAGGER_MS）、退场 40ms（EXIT_STEP_MS）：以前内部写死 80，
+        // 注入面板的退场比拆窗行慢一倍
+        staggerMs: Long = CapsuleSwipe.EXIT_STEP_MS
     ): android.animation.ValueAnimator {
-        val stagger = CapsuleSwipe.CASCADE_STAGGER_MS
+        val stagger = staggerMs
         val total = baseDelay + (rows.size - 1).coerceAtLeast(0) * stagger + rowMs
         val anim = android.animation.ValueAnimator.ofFloat(0f, 1f).apply {
             duration = total
@@ -1919,8 +1918,8 @@ class InboxPanelView(private val context: Context, private val systemWindow: Boo
                         noteRowsMotion()
                         // 跟手：位置跟随手指，透明度按 160dp 参照最多淡一半（大小胶囊同一口径）
                         v.translationX = dx
-                        v.alpha = 1f -
-                            (abs(dx) / dp(CapsuleSwipe.H_FOLLOW_FADE_DP)).coerceIn(0f, 1f) * 0.5f
+                        // 比例在 RowGesture（和大胶囊/小面板同一份），别再手写一遍 160dp × 0.5
+                        v.alpha = RowGesture.followAlpha(true, context.resources.displayMetrics.density, dx)
                     } else if (moved && vertical && p != null && r != null) {
                         // 下划加阻尼，上划完整跟手；淡出比例和位移一起走，和大胶囊一致
                         val eff = if (dy > 0f) dy * 0.7f else dy
@@ -1954,7 +1953,7 @@ class InboxPanelView(private val context: Context, private val systemWindow: Boo
                             }
                             1f - f * 0.35f
                         } else {
-                            1f - (-up / dp(VERTICAL_FADE_DP).toFloat()).coerceIn(0f, 1f) * 0.9f
+                            RowGesture.followAlpha(false, context.resources.displayMetrics.density, up)
                         }
                         runCatching { relayout() }
                     }

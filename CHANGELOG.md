@@ -1,3 +1,43 @@
+## dev-300（测300，未发布）— 手势层合并：跟手/门槛/回弹只剩一份
+
+第三层（手势）合并完成。以前同一件事写了三份，各自演化出了偏差：
+
+- 大胶囊拆窗行：`baseAlpha × upAlpha/horizontalAlpha` 写在窗 alpha 上（对的）
+- 大胶囊主窗：只淡 `root.alpha`，胶囊壳和磨砂一动不动 —— 同一颗音乐岛拆出去能淡、
+  落回主窗就不淡，就是这个
+- 小面板 / 注入面板：又各写一遍同样的比例，注入版的退场曲线还是手写的三段直线
+
+新增 `RowGesture` 作为唯一出处：
+
+1. **跟手比例**：`followAlpha(horizontal, density, delta)` —— 上滑 110dp 参照淡到 0.1、
+   横滑 160dp 参照淡到 0.5，主窗/拆窗/小面板/注入四处同一份。
+2. **窗级跟手**：`followWindow(p, baseX, baseY, baseAlpha, ...)` —— x/y 和 alpha 一起写进
+   窗口参数。主窗那条从 `root.alpha` 改成 `p.alpha`，壳和磨砂终于跟着淡。
+3. **门槛**：`upReached` / `horizontalReached` 收在一处（44dp / 96dp）。
+4. **回弹**：`springWindow(...)` 一份实现（上滑 140ms Decelerate(1.2)、横滑 220ms
+   Overshoot(1.1)、带取消保护），拆窗行 `springBack` 和主窗 `springWindowBack` /
+   `springWindowFollowBack` 全部改成调它。
+
+顺带修掉两处口径偏差：
+
+- `CapsuleAnimator.springUp` 原来借的是横滑的 `H_SPRING_MS`（220ms）而且没设插值器 ——
+  主窗上滑松手比拆窗行慢一档。改成 140ms + Decelerate(1.2)。
+- 退场错峰统一到 `EXIT_STEP_MS`（40ms）：`rowsOutRight` 默认值、`exitRowsThenFinish`
+  给拆窗行的偏移、小面板整组退场、注入面板 `cascade` 内部写死的 80ms，全部改齐。
+  入场仍是 80ms，两档不再互相借。
+- 注入面板退场 alpha 换成 `CapsuleAnimator.exitAlpha`（前 30% 不淡 + 二次缓出），
+  删掉手写的 1→0.70→0.16→0 两处。
+- 跟手淡出的复位收成 `resetFollowAlpha()`：内容层和窗口层一起回，避免「淡到一半回不去」。
+
+---
+验收要点（重点看音乐岛）：
+
+1. 音乐岛上滑：**壳和磨砂一起淡**，不再是「内容淡了、玻璃还在」。
+2. 音乐岛横滑：同上，划 96dp 松手从当前位置右出。
+3. 没过门槛松手：140ms 平滑回位（上滑）/ 220ms 轻微过冲（横滑），不再有一档慢半拍。
+4. 四行整组收起：0/40/80/120，自上而下不再出现 80ms 的大间隔。
+5. 小面板收起：四行间隔从 80ms 变 40ms，比上一版紧凑一半。
+
 ## dev-299（测299，未发布）— 大胶囊行为复查：补三处拆窗后漏接的
 
 把主窗时代的行为逐项对照全拆窗实现，补上三处真缺口：

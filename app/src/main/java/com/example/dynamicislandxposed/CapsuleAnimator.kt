@@ -532,7 +532,10 @@ internal object CapsuleAnimator {
             return instant(onEnd = onEnd)
         }
         return ValueAnimator.ofFloat(0f, 1f).apply {
-            duration = CapsuleSwipe.H_SPRING_MS
+            // 上滑没到门槛的回弹：140ms Decelerate(1.2)，和 rowSwipeBack/springBackRow 同一口径。
+            // 以前这里借的是横滑的 H_SPRING_MS（220ms）而且没设插值器，主窗松手比拆窗行慢一档。
+            duration = CapsuleSwipe.SPRING_BACK_MS
+            interpolator = DecelerateInterpolator(1.2f)
             addUpdateListener { a ->
                 val f = a.animatedValue as Float
                 p.y = (fromY + (toY - fromY) * f).toInt()
@@ -769,7 +772,8 @@ internal object CapsuleAnimator {
         rows: List<View>,
         baseDelayMs: Long,
         toX: Float,
-        staggerMs: Long = CapsuleSwipe.CASCADE_STAGGER_MS,
+        // 退场步长是 EXIT_STEP_MS（40ms）：以前默认拿入场的 80ms 顶替，主窗多行退场比拆窗行慢一倍
+        staggerMs: Long = CapsuleSwipe.EXIT_STEP_MS,
         syncOf: ((View) -> RowWindowSync?)? = null,
         onEnd: () -> Unit = {}
     ): ValueAnimator {

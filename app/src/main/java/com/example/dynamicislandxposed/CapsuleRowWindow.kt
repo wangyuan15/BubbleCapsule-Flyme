@@ -734,47 +734,18 @@ open class RowWindowCore(private val context: Context) {
         backAnimator?.cancel()
         val w = dialog?.window ?: return
         val a = w.attributes ?: return
-        val fromX = a.x
-        val fromY = a.y
-        val fromA = a.alpha.coerceIn(0f, 1f)
-        val targetA = baseAlpha.coerceIn(0f, 1f)
-        if (!CapsuleAnimator.ENABLED) {
-            a.x = toX
-            a.y = toY
-            a.alpha = targetA
-            host?.alpha = 1f
-            runCatching { w.attributes = a }
-            return
-        }
-        backAnimator = ValueAnimator.ofFloat(0f, 1f).apply {
-            // 横滑回弹对齐 rowSwipeBack：220ms + Overshoot(1.1)，收尾有一点点过冲；
-            // 上滑回弹对齐 springRowBack：140ms + Decelerate(1.2)。以前一律 190ms Decelerate(1.4)，
-            // 横滑松手比主窗「硬」、上滑松手又比主窗「拖」。
-            duration = if (horizontal) CapsuleSwipe.H_SPRING_MS else CapsuleSwipe.SPRING_BACK_MS
-            interpolator = if (horizontal) {
-                android.view.animation.OvershootInterpolator(1.1f)
-            } else {
-                android.view.animation.DecelerateInterpolator(1.2f)
-            }
-            addUpdateListener { anim ->
-                val f = (anim.animatedValue as Float).coerceIn(0f, 1f)
-                a.x = (fromX + (toX - fromX) * f).toInt()
-                a.y = (fromY + (toY - fromY) * f).toInt()
-                a.alpha = (fromA + (targetA - fromA) * f).coerceIn(0f, 1f)
-                host?.alpha = 1f
-                runCatching { w.attributes = a }
-            }
-            addListener(object : AnimatorListenerAdapter() {
-                override fun onAnimationEnd(animation: Animator) {
-                    backAnimator = null
-                    a.x = toX
-                    a.y = toY
-                    a.alpha = targetA
-                    host?.alpha = 1f
-                    runCatching { w.attributes = a }
-                }
-            })
-        }
+        host?.alpha = 1f
+        // 时长/插值器/收尾全在 RowGesture：和主窗 springWindowBack 是同一份实现
+        backAnimator = RowGesture.springWindow(
+            window = w,
+            p = a,
+            toX = toX,
+            toY = toY,
+            toAlpha = baseAlpha.coerceIn(0f, 1f),
+            horizontal = horizontal,
+            onFrame = { row?.invalidate() },
+            onEnd = { backAnimator = null }
+        )
         backAnimator?.start()
     }
 
@@ -845,16 +816,13 @@ open class RowWindowCore(private val context: Context) {
                     if (!gesture.move(e)) return@setOnTouchListener true
                     val dx = gesture.dx(e)
                     val dy = gesture.dy(e)
-                    if (gesture.horizontal) {
-                        // 横滑：窗体跟手平移 + 淡出
-                        // 透明度必须压在**窗口**这一层：以前只淡 content，窗玻璃一直不透明，
-                        // 观感是「内容没了、胶囊壳还钉在屏上」。
-                        attr.x = (baseX + dx).toInt()
-                        attr.alpha = (baseAlpha * CapsuleSwipe.horizontalAlpha(density, dx)).coerceIn(0f, 1f)
-                    } else if (dy < 0f) {
-                        // 上滑：窗体跟手上浮 + 淡出
-                        attr.y = (baseY + dy).toInt()
-                        attr.alpha = (baseAlpha * CapsuleSwipe.upAlpha(density, dy)).coerceIn(0f, 1f)
+                    if (gesture.horizontal || dy < 0f) {
+                        // 横滑 / 上滑：窗体跟手平移 + 淡出。比例和门槛的唯一出处是 RowGesture，
+                        // 主窗、拆窗、小面板共用同一份（以前三处各乘一遍，改一处漏两处）。
+                        // 透明度压在**窗口**这一层：只淡 content 的话，窗玻璃会钉在屏上。
+                        RowGesture.followWindow(
+                            attr, baseX, baseY, baseAlpha, gesture.horizontal, dx, dy, density
+                        )
                     } else {
                         // 下划：0.7 阻尼跟随（和主窗同一口径），整组一起下移；不淡出。
                         // 交给宿主统一挪主窗 p.y，再靠 followSplit 把每扇拆窗按槽位带走，

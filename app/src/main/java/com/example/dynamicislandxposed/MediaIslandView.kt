@@ -1944,7 +1944,7 @@ class MediaIslandView(private val context: Context) {
             // 直接用最终透明度。以前这里拆窗情形先置 0f 再淡入 140ms，
             // 和 190ms 的窗高收缩叠在一起，观感就是「音乐一走，整块跟着没了一下」。
             p.alpha = windowBaseAlpha
-            root?.alpha = 1f
+            resetFollowAlpha()
             root?.let { runCatching { relayout(it, p, followSplit = false) } }
         }
         afterExtraRowChanged(shrink = true)
@@ -3239,7 +3239,7 @@ class MediaIslandView(private val context: Context) {
         collapsed = false
         manuallyCollapsed = false
         root?.animate()?.cancel()
-        root?.alpha = 1f
+        resetFollowAlpha()
         root?.translationX = 0f
         root?.translationY = 0f
         visibleRowList().forEach { v ->
@@ -4585,7 +4585,7 @@ class MediaIslandView(private val context: Context) {
         }
         // 各拆窗行排在主窗各行之后飞（每行 70ms 错峰），保持「主岛先出、附加行后出」
         activeSplit.forEachIndexed { idx, slot ->
-            slot.win?.exitRight(done, delayMs = (mainRows.size + idx) * CapsuleSwipe.CASCADE_STAGGER_MS)
+            slot.win?.exitRight(done, delayMs = (mainRows.size + idx) * CapsuleSwipe.EXIT_STEP_MS)
         }
     }
 
@@ -4777,7 +4777,7 @@ class MediaIslandView(private val context: Context) {
                 row.translationX = 0f
                 row.translationY = 0f
                 row.alpha = 1f
-                root?.alpha = 1f
+                resetFollowAlpha()
                 splitWin.follow(tx, ty, a)
             }
         }
@@ -4790,7 +4790,7 @@ class MediaIslandView(private val context: Context) {
                 row.alpha = 1f
                 // 跟手阶段根 View 的 alpha 被压低过；同步一旦接管，透明度只由窗口承担，
                 // 否则 View 和窗口两层各压一次，第一帧会先暗一截
-                root?.alpha = 1f
+                resetFollowAlpha()
                 p.x = (baseX + tx).toInt()
                 p.y = (baseY + ty).toInt()
                 // 窗自身的静止透明度（横屏视频 30%）要乘进来：直接写 a 会让暗窗在动画第一帧跳亮
@@ -4920,7 +4920,10 @@ class MediaIslandView(private val context: Context) {
                         if (windowFollow) {
                             p.x = (dragStartX + dx).toInt()
                             root?.translationX = 0f
-                            root?.alpha = CapsuleSwipe.horizontalAlpha(density, dx)
+                            // 跟手淡出压在窗口这一层（和拆窗行、小面板同一份 RowGesture）：
+                            // 以前只写 root.alpha，壳和磨砂纹丝不动，看着就是「没淡出」。
+                            p.alpha = (windowBaseAlpha * RowGesture.followAlpha(true, density, dx))
+                                .coerceIn(0f, 1f)
                             runCatching { relayout(v, p) }
                         } else {
                             row.translationX = dx
@@ -4933,13 +4936,14 @@ class MediaIslandView(private val context: Context) {
                             if (windowFollow) {
                                 p.y = (dragStartY + dy).toInt()
                                 root?.translationY = 0f
-                                root?.alpha = CapsuleSwipe.upAlpha(density, dy)
+                                p.alpha = (windowBaseAlpha * RowGesture.followAlpha(false, density, dy))
+                                    .coerceIn(0f, 1f)
                                 // 上滑音乐岛时消息独立窗原地不动，不被一起带上浮
                                 runCatching { relayout(v, p, followSplit = false) }
                             } else {
                                 if (p.y != dragStartY) {
                                     p.y = dragStartY
-                                    root?.alpha = 1f
+                                    resetFollowAlpha()
                                     runCatching { relayout(v, p) }
                                     DockBus.panelGroupRelease?.invoke()
                                 } else if (DockBus.panelGroupDrag != null) {
@@ -5057,7 +5061,7 @@ class MediaIslandView(private val context: Context) {
                             if (!cancel && gesture.upReached(event)) {
                                 if (p.y != dragStartY) {
                                     p.y = dragStartY
-                                    root?.alpha = 1f
+                                    resetFollowAlpha()
                                     runCatching { relayout(v, p) }
                                 }
                                 rowFlyAnimator?.cancel()
@@ -5084,7 +5088,7 @@ class MediaIslandView(private val context: Context) {
                             if (extraTap == EXTRA_CALL && !cancel && gesture.upReached(event)) {
                                 if (!windowFollow && p.y != dragStartY) {
                                     p.y = dragStartY
-                                    root?.alpha = 1f
+                                    resetFollowAlpha()
                                     runCatching { relayout(v, p) }
                                 }
                                 dismissed = true
@@ -5105,12 +5109,12 @@ class MediaIslandView(private val context: Context) {
                                 // 观感就是「二次上划」。跟手时就从当前位置接着上浮。
                                 if (!windowFollow && p.y != dragStartY) {
                                     p.y = dragStartY
-                                    root?.alpha = 1f
+                                    resetFollowAlpha()
                                     runCatching { relayout(v, p) }
                                 }
                                 // 起点透明度取屏幕上的真实值：跟手时根 alpha 已被压低，
                                 // 从 1 重新起淡会先亮一下
-                                val fromA = if (windowFollow) (root?.alpha ?: 1f) else row.alpha
+                                val fromA = if (windowFollow) p.alpha else row.alpha
                                 rowFlyAnimator?.cancel()
                                 dismissed = true
                                 leavingRows.add(row)
@@ -5304,23 +5308,26 @@ class MediaIslandView(private val context: Context) {
         animator?.cancel()
         // 拖拽期间实况条数变了：回弹直接落到新落位，别先回旧位再挪一次
         val targetY = if (pendingReflow) restY(lastSnapshot.yDp) else toY
-        val fromY = p.y
-        val fromAlpha = v.alpha
-        if (!CapsuleAnimator.ENABLED) {
-            p.y = targetY
-            v.alpha = 1f
-            runCatching { relayout(v, p) }
-            return
-        }
-        animator = CapsuleAnimator.springUp(
-            view = v,
+        resetFollowAlpha()
+        animator = RowGesture.springWindow(
+            window = dialog?.window,
             p = p,
-            fromY = fromY,
+            toX = p.x,
             toY = targetY,
-            fromAlpha = fromAlpha,
+            toAlpha = windowBaseAlpha,
+            horizontal = false,
             onFrame = { runCatching { relayout(v, p) } }
         )
         animator?.start()
+    }
+
+    /**
+     * 跟手淡出可能同时压过内容层和窗口层（老路径只压前者）：复位必须两层一起回，
+     * 只回一层就留下「淡到一半回不去」。
+     */
+    private fun resetFollowAlpha() {
+        root?.alpha = 1f
+        params?.let { if (it.alpha != windowBaseAlpha) it.alpha = windowBaseAlpha }
     }
 
     /** 独占窗体手势没到临界点：把窗体 x/y、透明度一次性落回拖拽起点 */
@@ -5350,46 +5357,16 @@ class MediaIslandView(private val context: Context) {
         horizontal: Boolean = true
     ) {
         animator?.cancel()
-        val fromX = p.x
-        val fromY = p.y
-        val fromA = v.alpha.coerceIn(0f, 1f)
-        if (!CapsuleAnimator.ENABLED || (fromX == toX && fromY == toY && fromA >= 0.99f)) {
-            p.x = toX
-            p.y = toY
-            p.alpha = windowBaseAlpha
-            v.alpha = 1f
-            runCatching { relayout(v, p) }
-            return
-        }
-        animator = android.animation.ValueAnimator.ofFloat(0f, 1f).apply {
-            // 和行级回弹同一口径：横滑 220ms Overshoot(1.1)，上滑 140ms Decelerate(1.2)。
-            // 以前整窗一律 190ms Decelerate(1.4)，横向收得比行级「硬」、纵向又比行级「拖」。
-            duration = if (horizontal) CapsuleSwipe.H_SPRING_MS else CapsuleSwipe.SPRING_BACK_MS
-            interpolator = if (horizontal) {
-                android.view.animation.OvershootInterpolator(1.1f)
-            } else {
-                android.view.animation.DecelerateInterpolator(1.2f)
-            }
-            addUpdateListener { a ->
-                val f = (a.animatedValue as Float).coerceIn(0f, 1f)
-                p.x = (fromX + (toX - fromX) * f).toInt()
-                p.y = (fromY + (toY - fromY) * f).toInt()
-                p.alpha = windowBaseAlpha
-                v.alpha = (fromA + (1f - fromA) * f).coerceIn(0f, 1f)
-                runCatching { relayout(v, p) }
-            }
-            addListener(object : android.animation.AnimatorListenerAdapter() {
-                override fun onAnimationEnd(animation: android.animation.Animator) {
-                    p.x = toX
-                    p.y = toY
-                    p.alpha = windowBaseAlpha
-                    v.translationX = 0f
-                    v.translationY = 0f
-                    v.alpha = 1f
-                    runCatching { relayout(v, p) }
-                }
-            })
-        }
+        resetFollowAlpha()
+        animator = RowGesture.springWindow(
+            window = dialog?.window,
+            p = p,
+            toX = toX,
+            toY = toY,
+            toAlpha = windowBaseAlpha,
+            horizontal = horizontal,
+            onFrame = { runCatching { relayout(v, p) } }
+        )
         animator?.start()
     }
 

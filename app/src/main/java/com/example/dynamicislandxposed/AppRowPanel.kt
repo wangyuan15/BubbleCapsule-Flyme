@@ -1934,11 +1934,11 @@ class AppRowPanel(private val context: Context) {
         snapshot.forEachIndexed { i, it ->
             // 碎纸中的行不参与右出：让它把自己的碎片放完，收尾时自己摘窗
             if (it.win.shredding) return@forEachIndexed
-            val delay = baseExit + i * CapsuleSwipe.CASCADE_STAGGER_MS
+            val delay = baseExit + i * CapsuleSwipe.EXIT_STEP_MS
             it.win.exitRight(onEnd = { it.win.dismiss() }, delayMs = delay)
         }
         // 按行数算收尾时刻：固定 420ms 会把第 4 行以后的退场从中间掐断
-        val last = baseExit + (snapshot.size - 1).coerceAtLeast(0) * CapsuleSwipe.CASCADE_STAGGER_MS +
+        val last = baseExit + (snapshot.size - 1).coerceAtLeast(0) * CapsuleSwipe.EXIT_STEP_MS +
             CapsuleSwipe.EXIT_MS + 120L
         handler.postDelayed({
             snapshot.forEach { runCatching { it.win.dismiss() } }
