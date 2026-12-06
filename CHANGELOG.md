@@ -1,3 +1,23 @@
+## dev-252（测252，未发布）— 监听器重连不再重放旧通知
+
+16:34 那段：`RESTOR 进程启动恢复 8 条旧消息` 之后 40ms，`STAGE 建窗开始 count=1` +
+`SHOW 消息 pkg=com.android.alarmclock` —— 弹的是一条**早就收在队列里**的旧闹钟。
+
+成因：监听器（重新）连上时，系统会为当前所有「活着的」通知回调一遍 `onNotificationPosted`。
+这些不是新消息，是重连重放。以前没有任何闸门，于是每次进程重建都会把某条常驻通知当新消息弹一次。
+
+修法（`IslandNotificationListener.isReplayAfterConnect()`，放在 handle 最前面，通话/音乐/导航/消息四条分支之前）：
+
+- `onListenerConnected()` 记 `connectedWallAt`；
+- 三条同时成立才判重放：① 在连接后 3 秒窗口内 ② `sbn.postTime` 比连接时刻早 800ms 以上
+  ③ `IslandInbox.contains(pkg, title, text)` 已经有它；
+- 第三条是关键：断线期间积压、还没进队列的真实消息不会被吞，照常收纳弹窗；
+- 命中时只记一行 `重连重放（Ns 前发布，队列里已有），不重弹`，不进队列、不建窗、不动计时。
+
+配套：`IslandInbox.contains()` 按 包名 + 标题/正文 认（进程重启后 `notifKey` 不落盘，只能这样认）。
+
+签名同前：SHA-256 `58f60ad7…e9ac28`。MD5 `d02b9611ad372fd4527fae46fcf20575`。
+
 ## dev-251（测251，未发布）— 拆窗 x 跟随不再依赖动画回调 + 面板不再"刚露头就收"
 
 14:24 日志出现两条新指纹：

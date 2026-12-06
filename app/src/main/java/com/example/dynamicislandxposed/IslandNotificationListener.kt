@@ -280,6 +280,8 @@ class IslandNotificationListener : NotificationListenerService() {
         super.onListenerConnected()
         instance = this
         connected = true
+        // 每次连上都记时刻：系统会在连上后把「当前所有活通知」重放一遍
+        connectedWallAt = System.currentTimeMillis()
         record("监听器已连接")
         refreshLiveReserve()
         if (sessionWatcher == null) registerSessionWatcher()
@@ -412,6 +414,34 @@ class IslandNotificationListener : NotificationListenerService() {
     }
 
     // ---------------------------------------------------------------- 媒体会话判定
+
+    /** 本次连上的墙钟时刻（0=还没连过） */
+    private var connectedWallAt = 0L
+
+    /** 重连后的重放窗口：系统把活通知重放完通常只要几百毫秒，3 秒足够覆盖 */
+    private val REPLAY_WINDOW_MS = 3000L
+
+    /** 判定余量：postTime 比连接时刻早这么多，才可能是「旧通知」 */
+    private val REPLAY_SLACK_MS = 800L
+
+    /**
+     * 监听器（重新）连上时，系统会为**当前所有活着的通知**回调一遍 onNotificationPosted ——
+     * 它们不是新消息，只是「重连重放」。实测：进程重建后 40ms 就弹了一条旧闹钟胶囊，
+     * 而那条早就收在队列里了（日志里 RESTORE 8 条之后紧接着 STAGE 建窗 ×1）。
+     *
+     * 判据三条同时成立才算重放：在重放窗口内 + postTime 早于本次连接 + 队列里已经有它。
+     * 第三条是为了不吞「断线期间积压、但还没收进队列」的真实消息。
+     */
+    private fun isReplayAfterConnect(pkg: String, sbn: StatusBarNotification): Boolean {
+        if (connectedWallAt <= 0L) return false
+        val since = System.currentTimeMillis() - connectedWallAt
+        if (since < 0L || since > REPLAY_WINDOW_MS) return false
+        if (sbn.postTime >= connectedWallAt - REPLAY_SLACK_MS) return false
+        val ex = sbn.notification?.extras
+        val t = ex?.getCharSequence(Notification.EXTRA_TITLE)?.toString()?.trim().orEmpty()
+        val b = ex?.getCharSequence(Notification.EXTRA_TEXT)?.toString()?.trim().orEmpty()
+        return IslandInbox.contains(pkg, t, b)
+    }
 
     private var mediaPkgs: Set<String> = emptySet()
     private var mediaCheckedAt = 0L
@@ -741,6 +771,13 @@ class IslandNotificationListener : NotificationListenerService() {
         if (pkg in IslandPrefs.blockedPackages(this)) {
             record("$pkg 在黑名单，忽略")
             Log.d(TAG, "blocked: $pkg")
+            return
+        }
+
+        // 重连重放：老通知又被回调一遍，队列里已经有了，只是不该再弹一次
+        if (isReplayAfterConnect(pkg, sbn)) {
+            val age = (System.currentTimeMillis() - sbn.postTime) / 1000
+            record("$pkg 重连重放（${age}s 前发布，队列里已有），不重弹")
             return
         }
 

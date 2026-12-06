@@ -283,6 +283,14 @@ object IslandInbox {
         return items.size
     }
 
+    /**
+     * 队列里是否已经有这条。
+     * 给「监听器重连重放」用：进程重启后 notifKey/pending 都不落盘，只能按 包名 + 标题/正文 认。
+     */
+    fun contains(pkg: String, title: String, text: String): Boolean = items.any {
+        it.pkg == pkg && (it.title == title || (text.isNotBlank() && it.text == text))
+    }
+
     /** 某应用当前最新的一条（没有就返回 null） */
     fun newestOf(pkg: String): IslandMessage? = items.lastOrNull { it.pkg == pkg }
 
