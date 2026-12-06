@@ -1,3 +1,10 @@
+## dev-285（测285，未发布）— 行窗后端抽成一份（统一后端 第一步）
+
+- 背景：`CapsuleRowWindow`（888 行）和 `AppRowPanel.RowWindow`（约 750 行）在做同一件事 —— 建 Dialog、设窗级真模糊、左入右出、补位、按住跟手。两份实现各自演化，动效常量靠人工对齐，「两个写入方抢同一个 y」这类 bug 就是双实现的结构性后果。
+- 本版把大胶囊那份抽成 `RowWindowCore`：建窗、窗级模糊、`enterIn` / `parkOffscreen` / `exitRight` / `fadeUpOut` / `moveTo` / `moveToAnimated` / `setWindowX` / `setAlpha` / 补位曲线 / 触摸全部在这一份里；`CapsuleRowWindow` 退化成一行子类。
+- 为小面板接入做参数化：`rowHeightDp`（默认 58dp）/ `rowHeightPxOverride` 决定窗高与圆角；`tagLabel` 决定日志里怎么称呼这扇窗（现在打 `RowWindowCore`，`GLASS/TOUCH/SWIPE/TAP` 四类日志的标签位不变）。
+- 行为零变化：圆角、窗高、模糊判定、动效时长与曲线、日志字段全部沿用原值。这一版的意义是把「后端」独立成一份，下一版小面板直接挂上来。
+
 ## dev-284（测284，未发布）— 单颗退场不再白等 48ms
 
 - 05:59 日志入场全对了：四扇窗全部 `拆窗待跑 停在屏外`（音乐行不再一个人先飞），`行窗放行 第1/2/3/4颗 起跑=0/80/160/240` 四条齐全，`行窗入场` 顺序 Call→音乐→下载→消息 与序号一一对上。入场段一条 `槽位重排` 都没有。

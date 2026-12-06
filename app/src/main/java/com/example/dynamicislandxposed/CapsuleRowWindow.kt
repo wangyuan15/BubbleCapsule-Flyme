@@ -26,7 +26,26 @@ import android.widget.FrameLayout
  * 只做「一行一窗」这件小事：不碰行内容、不碰让位，位置由 MediaIslandView 给。
  * 按住/松手通过 [show] 的 onTouchDown/onTouchUp 交给 MediaIslandView 的整组计时。
  */
-class CapsuleRowWindow(private val context: Context) {
+open class RowWindowCore(private val context: Context) {
+
+    /**
+     * 这扇窗在日志里怎么称呼自己（大胶囊的行 / 小面板的行）。
+     * 两个面板共用同一套窗后端，日志里靠这个字段区分是谁家的窗。
+     */
+    protected open val tagLabel: String = "消息行独立窗"
+
+    /**
+     * 这扇窗装一行时的高度（dp）。
+     * 大胶囊的行是 58dp；小面板的行更高（图标 + 两行字），由子类或 [rowHeightPxDp] 指定。
+     */
+    protected open val rowHeightDp: Int = MediaIslandView.HEIGHT_DP
+
+    /** 显式覆盖行高（px）；<= 0 表示用 [rowHeightDp] */
+    var rowHeightPxOverride: Int = -1
+
+    /** 这扇窗装一行时实际用的高度（px） */
+    private fun rowHPx(): Int =
+        if (rowHeightPxOverride > 0) rowHeightPxOverride else dp(rowHeightDp)
 
     /** 这扇窗是否走公开的 Window#setBackgroundBlurRadius（小面板 API 版会显式传 true） */
     private var windowBlurBacked = false
@@ -119,7 +138,7 @@ class CapsuleRowWindow(private val context: Context) {
         // 模糊强度才用设置里的滑杆值（两者解耦，滑杆调小不会把胶囊调成方角）。
         val density = context.resources.displayMetrics.density
         val blurPx = GlassStyle.radiusDp(context) * density
-        val cornerPx = dp(MediaIslandView.HEIGHT_DP) / 2f
+        val cornerPx = rowHPx() / 2f
         val glassOn = GlassStyle.enabled(context)
         // 关键：这扇窗只有一行，材质只允许画一层。
         // 以前「行快照玻璃 + 窗快照玻璃」叠在一起，消息行会比音乐岛黑一档；
@@ -160,7 +179,7 @@ class CapsuleRowWindow(private val context: Context) {
             // 只覆盖这扇独立窗需要改的高度 / y / 重力，避免重建漏字段导致两扇窗外形不一致。
             w.attributes = WindowManager.LayoutParams(
                 p.width,
-                dp(MediaIslandView.HEIGHT_DP),
+                rowHPx(),
                 p.type,
                 p.flags,
                 p.format
@@ -198,7 +217,7 @@ class CapsuleRowWindow(private val context: Context) {
             // 独立窗同样按胶囊形状收触摸（两侧透明区不挡下面应用），口径和主窗一致
             IslandTouchRegion.attach(content)
             IslandTapDiag.recordEvent(
-                context, "GLASS", "消息行独立窗", "CapsuleRowWindow",
+                context, "GLASS", tagLabel, "RowWindowCore",
                 "realBlur=$realBlur cross=$crossBlur native=${GlassStyle.nativeBlur} radiusFail=$radiusFailed"
             )
             true
@@ -612,7 +631,7 @@ class CapsuleRowWindow(private val context: Context) {
     fun refreshBackground() {
         val w = dialog?.window ?: return
         val h = host ?: return
-        val cornerPx = dp(MediaIslandView.HEIGHT_DP) / 2f
+        val cornerPx = rowHPx() / 2f
         // 行背景跟着一起刷：真模糊时行透明，回退快照时必须补上，否则拆窗行只剩一层窗玻璃
         row?.let { r ->
             if (windowBlurBacked) r.background = null
@@ -794,7 +813,7 @@ class CapsuleRowWindow(private val context: Context) {
                     baseY = attr.y
                     DockBus.panelGroupDrag?.invoke(0)
                     IslandTapDiag.recordEvent(
-                        context, "TOUCH", "消息行独立窗", "CapsuleRowWindow",
+                        context, "TOUCH", tagLabel, "RowWindowCore",
                         "DOWN (${e.rawX.toInt()},${e.rawY.toInt()})"
                     )
                 }
@@ -835,7 +854,7 @@ class CapsuleRowWindow(private val context: Context) {
                     // 以前它把链路刷成「UP dx=-311 dy=-394」，掩盖了“窗在手势中途被移除”。
                     val phantom = cancel || (e.rawX == 0f && e.rawY == 0f && gesture.moved)
                     IslandTapDiag.recordEvent(
-                        context, "TOUCH", "消息行独立窗", "CapsuleRowWindow",
+                        context, "TOUCH", tagLabel, "RowWindowCore",
                         "${if (cancel) "CANCEL" else "UP"} dx=${dx.toInt()} dy=${dy.toInt()} moved=${gesture.moved}" +
                             if (phantom && cancel) "（手势被系统中断）" else ""
                     )
@@ -849,7 +868,7 @@ class CapsuleRowWindow(private val context: Context) {
                             if (!gesture.swipeFired) {
                                 gesture.markSwipeFired()
                                 IslandTapDiag.recordEvent(
-                                    context, "SWIPE", "消息行独立窗", "CapsuleRowWindow",
+                                    context, "SWIPE", tagLabel, "RowWindowCore",
                                     "上滑 dx=${dx.toInt()} dy=${dy.toInt()}"
                                 )
                                 onSwipeUp?.invoke()
@@ -858,7 +877,7 @@ class CapsuleRowWindow(private val context: Context) {
                             if (!gesture.swipeFired) {
                                 gesture.markSwipeFired()
                                 IslandTapDiag.recordEvent(
-                                    context, "SWIPE", "消息行独立窗", "CapsuleRowWindow",
+                                    context, "SWIPE", tagLabel, "RowWindowCore",
                                     "横滑 dx=${dx.toInt()} dy=${dy.toInt()}"
                                 )
                                 horizontalAction?.invoke()
@@ -870,7 +889,7 @@ class CapsuleRowWindow(private val context: Context) {
                         }
                     } else if (!gesture.moved && !cancel) {
                         IslandTapDiag.recordEvent(
-                            context, "TAP", "消息行独立窗", "CapsuleRowWindow", "点按打开应用"
+                            context, "TAP", tagLabel, "RowWindowCore", "点按打开应用"
                         )
                         onTap?.invoke()
                     }
@@ -886,3 +905,13 @@ class CapsuleRowWindow(private val context: Context) {
 
     private fun dp(v: Int): Int = (v * context.resources.displayMetrics.density).toInt()
 }
+
+/**
+ * 大胶囊的一行一扇窗。
+ *
+ * 结构上它现在只是一层壳：[RowWindowCore] 是**两个面板共用的行窗后端**（建窗、窗级真模糊、
+ * 左入 / 泊位放行 / 右出 / 上滑淡出 / 补位 / 跟手全部在里面），大胶囊和小面板都挂这一份。
+ * 以前小面板另有一套 `AppRowPanel.RowWindow`，两边各自实现同一件事，动效一改就要改两处，
+ * 「两个写入方抢同一个 y」那类 bug 也是这么来的。
+ */
+class CapsuleRowWindow(context: Context) : RowWindowCore(context)
