@@ -4219,17 +4219,25 @@ class MediaIslandView(private val context: Context) {
                             val dir = if (dx > 0f) 1 else -1
                             if (gesture.horizontalReached(event)) {
                                 dismissed = true
+                                // **必须当场把行类型抓成常量**：动画要跑 230ms，跑完才改业务，
+                                // 而下面几行就把 extraTap 清成 NONE 了。以前这个 lambda 读的是可变变量，
+                                // 到点看见 NONE 就落进 else —— 于是「横滑通话」变成「取消下载」。
+                                val tapNow = extraTap
                                 flyRowOutScreen(row, dir) {
-                                    when (extraTap) {
+                                    when (tapNow) {
                                         EXTRA_CALL -> {
                                             callEndAction?.invoke()
                                             hideCall("横滑挂断")
                                         }
                                         EXTRA_NAV -> hideNav("横滑收起")
-                                        else -> {
+                                        EXTRA_DOWNLOAD -> {
                                             downloadCancelAction?.invoke()
                                             hideDownload("横滑取消")
                                         }
+                                        else -> IslandTapDiag.recordEvent(
+                                            context, "SWIPE", "大胶囊面板", "MediaIslandView",
+                                            "横滑飞出但没有行类型，未改任何业务"
+                                        )
                                     }
                                 }
                             } else {
