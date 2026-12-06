@@ -794,7 +794,9 @@ class MediaIslandView(private val context: Context) {
         val sig = rows.joinToString("|") { "${it.top},${it.height}" } + "@${rows.size}"
         if (sig == lastRegionSig) return
         val result = RowBlurRegions.applyOn(root, rows, 1f, ROW_REGION_RADIUS_MAX_DP)
-        if (result.startsWith("失败") || result.startsWith("已下发 0")) {
+        if (result.startsWith("失败") || result.startsWith("已下发 0") ||
+            !result.startsWith("已下发")
+        ) {
             regionFailed = true
             applyRowRegionMode(false)
             runCatching {
@@ -811,9 +813,11 @@ class MediaIslandView(private val context: Context) {
         }
         lastRegionSig = sig
         if (!rowRegionsActive) {
-            applyRowRegionMode(true)
+            val err = applyRowRegionMode(true)
             IslandTapDiag.recordEvent(
-                context, "GLASS", "逐行区域生效", "MediaIslandView", "$result 行=${rows.size}"
+                context, "GLASS", "逐行区域生效", "MediaIslandView",
+                "$result 行=${rows.size} 半径=${ROW_REGION_RADIUS_MAX_DP.toInt()}dp" +
+                    if (err.isEmpty()) "" else " 切材质异常=$err"
             )
         }
     }
@@ -825,9 +829,11 @@ class MediaIslandView(private val context: Context) {
      *       每行自己画一枚胶囊底 —— 视觉上就是「四颗分开」，但只花一次合成。
      * 回退：窗口级模糊交回调用方，行透明，回到「一条长胶囊」。
      */
-    private fun applyRowRegionMode(on: Boolean) {
-        if (rowRegionsActive == on) return
+    private fun applyRowRegionMode(on: Boolean): String {
+        if (rowRegionsActive == on) return "已是该模式"
         rowRegionsActive = on
+        var err = ""
+        try {
         val d = dialog
         if (d != null) {
             runCatching {
@@ -846,10 +852,14 @@ class MediaIslandView(private val context: Context) {
                 )
             }
         }
-        refreshRowMaterials()
+        } catch (t: Throwable) {
+            err = t.javaClass.simpleName + ":" + (t.message ?: "")
+        }
+        runCatching { refreshRowMaterials() }
         // 行间缝：分开是 6dp，连成一条是 1dp
-        applyRowGaps()
-        syncWindowHeight()
+        runCatching { applyRowGaps() }
+        runCatching { syncWindowHeight() }
+        return err
     }
 
     private fun detachWindow(view: View) {
