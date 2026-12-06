@@ -33,6 +33,10 @@ object RowMetrics {
     /** 副标题 / 次字号（sp） */
     const val SUB_SP = 12.5f
 
+    /** 大胶囊消息行口径（比自己那一档略大一点，主内容要醒目） */
+    const val CAPSULE_MSG_TITLE_SP = 16f
+    const val CAPSULE_MSG_SUB_SP = 12.5f
+
     /** 胶囊圆角：行高一半，两个面板同一口径（模糊盘跟窗走，圆角必须一致） */
     const val CORNER_DP = ROW_H_DP / 2
 

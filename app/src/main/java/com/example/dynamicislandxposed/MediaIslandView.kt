@@ -3516,11 +3516,8 @@ class MediaIslandView(private val context: Context) {
     }
 
     private fun buildMessageRow(): LinearLayout {
-        val row = LinearLayout(context).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            // 和音乐岛同一套内边距：左侧图/封面对齐，右侧留一个轻量箭头
-            setPadding(dp(10), dp(7), dp(6), dp(7))
+        // 和大胶囊其余一样，排版交给共用行内容（Preset.CAPSULE = 消息行口径）
+        val row = RowContent(context, RowContent.Preset.CAPSULE).apply {
             clipToOutline = true
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
@@ -3533,53 +3530,16 @@ class MediaIslandView(private val context: Context) {
         }
         applyCapsuleBackground(row, dp(HEIGHT_DP) / 2f)
 
-        val icon = ImageView(context).apply {
-            layoutParams = LinearLayout.LayoutParams(dp(32), dp(32)).apply { rightMargin = dp(10) }
-            scaleType = ImageView.ScaleType.CENTER_CROP
-            background = GradientDrawable().apply {
-                setColor(Color.parseColor("#1FFFFFFF"))
-                cornerRadius = dp(32) / 2f
-            }
-            clipToOutline = true
-        }
-        val texts = LinearLayout(context).apply {
-            orientation = LinearLayout.VERTICAL
-            gravity = Gravity.CENTER_VERTICAL
-            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
-        }
-        val msgTitle = TextView(context).apply {
-            setTextColor(Color.WHITE)
-            textSize = MSG_TITLE_SP
-            setTypeface(typeface, android.graphics.Typeface.BOLD)
-            maxLines = 1
-            ellipsize = TextUtils.TruncateAt.END
-        }
-        val msgSub = TextView(context).apply {
-            setTextColor(Color.parseColor("#B3FFFFFF"))
-            textSize = MSG_SUB_SP
-            maxLines = 1
-            ellipsize = TextUtils.TruncateAt.END
-            setPadding(0, dp(2), 0, 0)
-        }
-        texts.addView(msgTitle)
-        texts.addView(msgSub)
+        val icon = row.capsuleIcon()
+        // 大胶囊不是队列，只展示最新一条；不再显示 ×N
+        row.setTitle("")
+        row.subtitle.text = ""
+        row.trailing.visibility = View.GONE
 
-        val count = TextView(context).apply {
-            setTextColor(Color.parseColor("#C3D0DF"))
-            textSize = 12f
-            setPadding(dp(4), 0, dp(3), 0)
-            // 大胶囊不是队列，只展示最新一条；不再显示 ×N
-            visibility = View.GONE
-        }
-        // 右侧不再画 › 箭头
-
-        row.addView(icon)
-        row.addView(texts)
-        row.addView(count)
         messageIcon = icon
-        messageTitle = msgTitle
-        messageSub = msgSub
-        messageCount = count
+        messageTitle = row.title
+        messageSub = row.subtitle
+        messageCount = row.trailing
         return row
     }
 

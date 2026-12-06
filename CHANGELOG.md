@@ -1,3 +1,13 @@
+## dev-292（测292，未发布）— 渲染层第三步：大胶囊消息行也走 RowContent
+
+`RowContent` 加了 `Preset`：`PANEL`（小面板 58dp 行，图标 22dp / 标题 15sp / 副标题 #99FFFFFF）
+与 `CAPSULE`（消息行，图标 32dp 圆底 / 标题 16sp / 副标题 #B3FFFFFF / 内边距 10,7,6,7）。
+大胶囊消息行 `buildMessageRow()` 由约 45 行手摆改成一次 `RowContent(Preset.CAPSULE)`，
+图标 32dp 由 `capsuleIcon()` 提供。
+
+至此三处行内容（小面板应用行、联系人行、大胶囊消息行）共用同一个实现，
+字号/内边距/颜色只在 `RowMetrics` 一处定义。观感与测291 一致。
+
 ## dev-291（测291，未发布）— 渲染层第二步：共用行内容 RowContent
 
 小面板的应用行、联系人行原来各自手摆一遍「色条/头像 + 标题 + 副标题 + 尾数」，
