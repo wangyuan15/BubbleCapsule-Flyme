@@ -411,15 +411,18 @@ class AppRowPanel(private val context: Context) {
         }
 
         /**
-         * 淡入淡出只走 View 这一层。
+         * 透明度统一走**窗口 alpha**（和大胶囊的行、拆窗行同一个口径）。
          *
-         * 以前每帧同时写 `lp.alpha` 和 `container.alpha`，两者在合成时相乘 → 实际是 α²：
-         * 曲线上 0.25 的位置屏上只有 0.06，看起来就是「闪一下才出现」「淡出忽然没了」。
-         * 窗口 alpha 固定 1，透明度全部交给容器。
+         * 以前这里用的是容器 alpha：内容淡了、玻璃壳不动；而入场那条路径写的是 `lp.alpha`（整窗）。
+         * 结果同一行在入场时是整窗淡、退场时是内容淡，观感不一致；
+         * 更糟的是退场读 `container.alpha`（入场期间它一直是 1），
+         * 入场没跑完就被收起时，透明度会先跳到全不透明再飞出去 —— 屏上就是「顿一下」。
+         *
+         * 现在只写 `lp.alpha`，容器恒为 1；两处同时非 1 才会出现 α²，这里从根上避免。
          */
         private fun setAlpha(a: Float) {
-            container.alpha = a.coerceIn(0f, 1f)
-            if (lp.alpha != 1f) lp.alpha = 1f
+            lp.alpha = a.coerceIn(0f, 1f)
+            if (container.alpha != 1f) container.alpha = 1f
         }
 
         /**
@@ -440,7 +443,7 @@ class AppRowPanel(private val context: Context) {
 
         fun yNow(): Int = lp.y
 
-        fun alphaNow(): Float = container.alpha.coerceIn(0f, 1f)
+        fun alphaNow(): Float = lp.alpha.coerceIn(0f, 1f)
 
         fun applyRestY(y: Int) {
             restY = y
@@ -566,7 +569,7 @@ class AppRowPanel(private val context: Context) {
                     context, "API", "小面板行窗", "AppRowPanel",
                     "$label row=${row.width}x${row.height} loc=(${loc[0]},${loc[1]}) " +
                         "vis=${row.isShown} click=${row.isClickable}/${container.isClickable} " +
-                        "a=${"%.2f".format(container.alpha)} " +
+                        "a=${"%.2f".format(alphaNow())} " +
                         "tx=${row.translationX.toInt()} " +
                         "rest=${restY} win=${lp.width}x${lp.height}@${lp.x},${lp.y}"
                 )
@@ -766,7 +769,8 @@ class AppRowPanel(private val context: Context) {
             lp.flags = lp.flags or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
             update()
             val fromX = lp.x
-            val fromA = container.alpha.coerceIn(0f, 1f)
+            // 读窗口 alpha：入场没跑完就退场时，这里才是屏上真正的透明度
+            val fromA = alphaNow()
             val toX = context.resources.displayMetrics.widthPixels
             if (!CapsuleAnimator.ENABLED) {
                 lp.x = toX
@@ -890,7 +894,7 @@ class AppRowPanel(private val context: Context) {
             shredFinished = false
             pendingShredEnd = onEnd
             // 横滑到阈值时容器已经淡了一半，碎片首帧要接着这个透明度，不能先跳回实心
-            val startAlpha = container.alpha.coerceIn(0f, 1f)
+            val startAlpha = alphaNow()
             moveAnimator?.cancel()
             backAnimator?.cancel()
             enterAnimator?.cancel()
@@ -1255,6 +1259,7 @@ class AppRowPanel(private val context: Context) {
                     lp.x = 0
                     row.translationX = 0f
                     setAlpha(1f)
+                    update()
                     touching = true
                     touchStart(this)
                     clearPending = false
@@ -1334,6 +1339,7 @@ class AppRowPanel(private val context: Context) {
                         // 跟手过一小段也要先归位：不能让下一次点花时面板还半透明地悬着
                         if (verticalHandled) snapGroupToRest()
                         setAlpha(1f)
+                        update()
                         IslandTapDiag.recordEvent(
                             context, "TAP", "小面板行窗", "AppRowPanel",
                             "点按打开 dx=${dx.toInt()} dy=${dy.toInt()}"
@@ -1364,7 +1370,7 @@ class AppRowPanel(private val context: Context) {
             backAnimator?.cancel()
             val fromX = lp.x
             val fromY = lp.y
-            val fromA = container.alpha.coerceIn(0f, 1f)
+            val fromA = alphaNow()
             if (!CapsuleAnimator.ENABLED) {
                 lp.x = toX
                 lp.y = toY

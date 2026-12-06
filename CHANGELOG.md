@@ -1,3 +1,18 @@
+## dev-293（测293，未发布）— 小面板透明度口径统一到窗口 alpha
+
+最后一块两套实现：小面板的行用容器 alpha（内容淡、玻璃壳不动），
+大胶囊的行与拆窗行用窗口 alpha（整窗一起淡）。同一屏上两套口径并存，
+而且小面板入场那条路径写的是 `lp.alpha`、退场读的却是 `container.alpha`
+（入场期间恒为 1）——入场没跑完就被收起时，透明度会先跳到全不透明再飞出去。
+
+- `RowWindow.setAlpha()`：改只写 `lp.alpha`，容器恒为 1（两处同时非 1 才是 α²）。
+- `alphaNow()` 改读 `lp.alpha`；退场 `fromA`、碎纸 `startAlpha`、回转 `fromA` 全部跟着改，
+  退场从屏上真实透明度接续。
+- 点按归位、按下起手两处补 `update()`（`setAlpha` 不再自动刷新窗口）。
+- 日志里的 `a=` 也改读 `alphaNow()`，看到的就是屏上真实值。
+
+大胶囊侧本来就读 `a.alpha`，未改。
+
 ## dev-292（测292，未发布）— 渲染层第三步：大胶囊消息行也走 RowContent
 
 `RowContent` 加了 `Preset`：`PANEL`（小面板 58dp 行，图标 22dp / 标题 15sp / 副标题 #99FFFFFF）
