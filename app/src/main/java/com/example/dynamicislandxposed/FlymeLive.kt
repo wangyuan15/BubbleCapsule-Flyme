@@ -56,24 +56,106 @@ object FlymeLive {
         val drawn: Boolean get() = isLive && capsuleStatus == 1
     }
 
+    /**
+     * 内层胶囊 Bundle 的候选键。
+     *
+     * 参考工程用的是 `notification.live.capsule`，但不同 Flyme 版本 / 不同 App 发出来的
+     * 实况，内层可能直接平铺在外层 extras 上（键名去掉 `notification.live.capsule` 前缀），
+     * 也可能挂在 `notification.live` 里。所以这里按候选表逐层找，不认死一个键名。
+     */
+    private val CAPSULE_BUNDLE_KEYS = arrayOf(
+        "notification.live.capsule",
+        "notification.live",
+        "android.live.capsule",
+        "live_capsule"
+    )
+
+    private val STATUS_KEYS = arrayOf(
+        "notification.live.capsuleStatus", "capsuleStatus", "capsule_status", "status"
+    )
+    private val TYPE_KEYS = arrayOf(
+        "notification.live.capsuleType", "capsuleType", "capsule_type", "type"
+    )
+    private val CONTENT_KEYS = arrayOf(
+        "notification.live.capsuleContent", "capsuleContent", "capsule_content", "content", "text"
+    )
+    private val BG_KEYS = arrayOf(
+        "notification.live.capsuleBgColor", "capsuleBgColor", "bgColor", "background_color"
+    )
+    private val CONTENT_COLOR_KEYS = arrayOf(
+        "notification.live.capsuleContentColor", "capsuleContentColor", "contentColor", "content_color"
+    )
+    private val REMOTE_VIEW_KEYS = arrayOf(
+        "notification.live.capsule.content.remote.view",
+        "notification.live.capsuleContentRemoteView",
+        "capsule.content.remote.view",
+        "remoteViews",
+        "remote_view"
+    )
+    private val LIVE_TYPE_KEYS = arrayOf(
+        "notification.live.type", "live.type", "liveType"
+    )
+    private val OPERATION_KEYS = arrayOf(
+        "notification.live.operation", "live.operation", "liveOperation"
+    )
+
+    /**
+     * 实况解析（容错版）。
+     *
+     * 判定顺序：外层 `is_live` → 候选 Bundle 里的 status==1 → 任何一个键名带 live 且
+     * 带胶囊内容。以前只认单一键名，Flyme 16 换名后就直接 `rows=0`、胶囊不让位。
+     */
     fun parse(n: Notification?): Info? {
         val ex = n?.extras ?: return null
-        val capsule: Bundle? = runCatching { ex.getBundle(KEY_CAPSULE) }.getOrNull()
+        // 候选 Bundle：先看约定键，再看「任何一个值本身是 Bundle 且带 status/content」的键
+        var capsule: Bundle? = null
+        var capsuleKey: String? = null
+        for (k in CAPSULE_BUNDLE_KEYS) {
+            val b = runCatching { ex.getBundle(k) }.getOrNull()
+            if (b != null && (b.intAny(STATUS_KEYS) != null || b.strAny(CONTENT_KEYS) != null)) {
+                capsule = b; capsuleKey = k; break
+            }
+        }
+        if (capsule == null) {
+            for (k in ex.keySet()) {
+                if (runCatching { ex.get(k) }.getOrNull() !is Bundle) continue
+                val b = runCatching { ex.getBundle(k) }.getOrNull() ?: continue
+                if (b.intAny(STATUS_KEYS) == null && b.strAny(CONTENT_KEYS) == null) continue
+                capsule = b; capsuleKey = k; break
+            }
+        }
+
+        val status = capsule?.intAny(STATUS_KEYS) ?: ex.intAny(STATUS_KEYS)
+        val content = capsule?.strAny(CONTENT_KEYS) ?: ex.strAny(CONTENT_KEYS)
+        val hasLiveKey = ex.keySet().any { it.contains("live", true) }
         val isLive = ex.getBoolean(KEY_IS_LIVE, false) ||
-            runCatching { capsule?.getInt(KEY_CAPSULE_STATUS, 0) == 1 }.getOrDefault(false)
-        if (!isLive && capsule == null) return null
+            runCatching { ex.getBoolean("isLive", false) }.getOrDefault(false) ||
+            status == 1 ||
+            (hasLiveKey && (content != null || capsule != null))
+        if (!isLive) return null
         return Info(
             isLive = isLive,
-            liveType = ex.intOrNull(KEY_LIVE_TYPE),
-            operation = ex.intOrNull(KEY_OPERATION),
-            capsuleStatus = capsule?.intOrNull(KEY_CAPSULE_STATUS),
-            capsuleType = capsule?.intOrNull(KEY_CAPSULE_TYPE),
-            bgColor = capsule?.intOrNull(KEY_CAPSULE_BG),
-            contentColor = capsule?.intOrNull(KEY_CAPSULE_CONTENT_COLOR),
-            content = runCatching { capsule?.getCharSequence(KEY_CAPSULE_CONTENT)?.toString() }.getOrNull(),
-            hasRemoteView = runCatching { capsule?.containsKey(KEY_CAPSULE_REMOTE_VIEW) }.getOrNull() == true
-        )
+            liveType = ex.intAny(LIVE_TYPE_KEYS),
+            operation = ex.intAny(OPERATION_KEYS),
+            capsuleStatus = status,
+            capsuleType = capsule?.intAny(TYPE_KEYS) ?: ex.intAny(TYPE_KEYS),
+            bgColor = capsule?.intAny(BG_KEYS) ?: ex.intAny(BG_KEYS),
+            contentColor = capsule?.intAny(CONTENT_COLOR_KEYS) ?: ex.intAny(CONTENT_COLOR_KEYS),
+            content = content,
+            hasRemoteView = runCatching {
+                val b = capsule
+                if (b != null) REMOTE_VIEW_KEYS.any { b.containsKey(it) }
+                else REMOTE_VIEW_KEYS.any { ex.containsKey(it) }
+            }.getOrDefault(false)
+        ).also {
+            // 命中的内层键名进诊断：键名换过一次，下次一眼看出当前是哪种布局
+            lastCapsuleKey = capsuleKey ?: "外层平铺"
+        }
     }
+
+    /** 最近一次解析命中的内层 Bundle 键名（诊断用） */
+    @Volatile
+    var lastCapsuleKey: String = "还没跑"
 
     /** 诊断用的一行；不是实况通知返回 null */
     fun describe(n: Notification?): String? {
@@ -94,4 +176,29 @@ object FlymeLive {
 
     private fun Bundle.intOrNull(key: String): Int? =
         runCatching { if (containsKey(key)) getInt(key) else null }.getOrNull()
+
+    /** 按候选键取第一个能转成 Int 的值 */
+    private fun Bundle.intAny(keys: Array<String>): Int? {
+        for (k in keys) {
+            val v = runCatching { get(k) }.getOrNull() ?: continue
+            val i = when (v) {
+                is Int -> v
+                is Number -> v.toInt()
+                is String -> v.trim().toIntOrNull()
+                else -> null
+            }
+            if (i != null) return i
+        }
+        return null
+    }
+
+    /** 按候选键取第一个非空文本 */
+    private fun Bundle.strAny(keys: Array<String>): String? {
+        for (k in keys) {
+            val v = runCatching { get(k) }.getOrNull() ?: continue
+            val t = (v as? CharSequence)?.toString() ?: continue
+            if (t.isNotBlank()) return t
+        }
+        return null
+    }
 }

@@ -221,8 +221,8 @@ object LiveReserve {
     /** 诊断：当前是谁在占实况位（逐条包名 + 位数 + 文案），没有就写无 */
     fun diagText(): String {
         val list = lastLive
-        if (list.isEmpty()) return "无实况占用"
-        return list.joinToString(" ｜ ")
+        if (list.isEmpty()) return "无实况占用（命中键=${FlymeLive.lastCapsuleKey}）"
+        return "命中键=${FlymeLive.lastCapsuleKey} ｜ " + list.joinToString(" ｜ ")
     }
 
     /** 按当前活动通知重算条数；条数变了才回调（避免每秒 notify 触发无意义重排） */

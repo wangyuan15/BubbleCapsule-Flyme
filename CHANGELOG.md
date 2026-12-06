@@ -1,3 +1,16 @@
+## dev-273（测273，未发布）— 实况解析不再认死键名
+
+`状态栏实况 0 位` 一直修不动的根因可能在键名：参考工程那套 `notification.live.*`
+是某版本的写法，Flyme 16 或不同 App 发出来的实况，内层可能平铺在外层、也可能挂在
+`notification.live` 里。这一版把 `FlymeLive.parse` 改成容错解析：
+
+- 内层 Bundle：按 `notification.live.capsule / notification.live / android.live.capsule /
+  live_capsule` 逐个试；都不中就把「值本身是 Bundle 且带 status/content」的键捞出来用。
+- 字段：status / type / content / bgColor / contentColor / remoteView / liveType /
+  operation 各有候选键表，`intAny` / `strAny` 取第一个能用的（兼容 String 数字、Number）。
+- 判定放宽：`is_live` 为真、或 status==1、或「键名带 live 且有内容」都算实况。
+- `lastCapsuleKey`：记下这次命中的内层键名，诊断里能看到当前是哪种布局。
+
 ## dev-272（测272，未发布）— 拆窗槽位重叠：两行抢同一个 y
 
 22:17:10 的日志里，四行只占了三槽：
