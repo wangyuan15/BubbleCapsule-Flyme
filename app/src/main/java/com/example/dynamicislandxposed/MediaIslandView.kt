@@ -1139,6 +1139,9 @@ class MediaIslandView(private val context: Context) {
      * 各扇按自己的 0/80/160 从同一个时间基准起步。
      */
     private val pendingSplitEnters = ArrayList<Triple<CapsuleRowWindow, View, Int>>()
+    /** 同拍到点的退场行：攒 48ms 一起按槽位顺序错开起飞 */
+    private val exitQueue = ArrayList<Pair<View, () -> Unit>>()
+    private var exitQueueScheduled = false
     /** 消息行新增时的左入动画：换一条消息要能被打断 */
     private var messageRowAnimator: android.animation.ValueAnimator? = null
     /** 音乐行新增（窗口里原本只有消息）时的左入动画 */
@@ -2915,13 +2918,37 @@ class MediaIslandView(private val context: Context) {
             then()
             return
         }
+        // 同一拍里到点的行可能不止一颗（音乐 5s 和消息 5s 常常正好撞在一起）。
+        // 先收进一个 48ms 的小批次，再按槽位顺序错开 EXIT_STEP_MS 起跑 ——
+        // 否则两颗会在同一帧一起飞出屏右，看着像一坨东西甩出去，而不是依次收走。
+        leavingRows.add(row)
+        exitQueue.add(row to then)
+        if (exitQueueScheduled) return
+        exitQueueScheduled = true
+        handler.postDelayed({ flushRowExits() }, 48L)
+    }
+
+    private fun flushRowExits() {
+        exitQueueScheduled = false
+        if (exitQueue.isEmpty()) return
+        val batch = ArrayList(exitQueue)
+        exitQueue.clear()
+        // 退场顺序和入场相反：槽位大的（下面那颗）先走
+        val ordered = batch.sortedByDescending { pair ->
+            splitOrder.indexOf(pair.first).let { if (it >= 0) it else -1 }
+        }
+        ordered.forEachIndexed { i, pair ->
+            startRowExit(pair.first, i * CapsuleSwipe.EXIT_STEP_MS.toLong(), pair.second)
+        }
+    }
+
+    private fun startRowExit(row: View, delayMs: Long, then: () -> Unit) {
         val slot = splitSlots.firstOrNull { it.row === row }
         val win = slot?.win
         if (slot != null && win != null) {
-            leavingRows.add(row)
             IslandTapDiag.recordEvent(
                 context, "EXIT", slot.label, "MediaIslandView",
-                "整窗右出 时长=${CapsuleSwipe.EXIT_MS}ms"
+                "整窗右出 延迟=${delayMs}ms 时长=${CapsuleSwipe.EXIT_MS}ms"
             )
             win.exitRight(onEnd = {
                 leavingRows.remove(row)
@@ -2929,9 +2956,10 @@ class MediaIslandView(private val context: Context) {
                 // 顺便重算整块高度。直接 dismiss 的话行会变成没爹的孤儿。
                 detachSlot(slot, returnToStack = true)
                 then()
-            })
+            }, delayMs = delayMs)
         } else {
-            flyExtraRowOut(row, then)
+            if (delayMs > 0L) handler.postDelayed({ flyExtraRowOut(row, then) }, delayMs)
+            else flyExtraRowOut(row, then)
         }
     }
 
