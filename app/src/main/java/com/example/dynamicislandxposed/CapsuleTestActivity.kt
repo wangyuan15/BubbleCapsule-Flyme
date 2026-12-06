@@ -169,6 +169,12 @@ class CapsuleTestActivity : AppCompatActivity() {
                 "4 大 + 4 小 同拍" to "burst"
             ), primary = "burst"
         ), rowParams(extraTop = dp(10)))
+        root.addView(buttonRow(
+            listOf(
+                "发一条实况" to "live",
+                "收掉实况" to "live_off"
+            )
+        ), rowParams(extraTop = dp(10)))
         return root
     }
 

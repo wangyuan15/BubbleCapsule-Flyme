@@ -112,12 +112,21 @@ class IslandNotificationListener : NotificationListenerService() {
          * 诊断要「此刻」是谁在占实况位：把监听器手里的活动通知重新过一遍再出文字。
          * 只读 [LiveReserve] 的缓存不够 —— 缓存只在通知变化时刷新，开诊断页时可能已经过期。
          */
+        /** 实况字段全量 dump（识别不到实况时看这个，别猜键名） */
+        fun liveDumpText(context: Context): String {
+            val svc = instance ?: return "监听器没连着"
+            val list = runCatching { svc.activeNotifications }.getOrNull()
+                ?: return "活动通知读不到"
+            return LiveReserve.dumpActive(list)
+        }
+
         fun liveDiagText(context: Context): String {
             val svc = instance
                 ?: return "监听器没连着（只能看缓存）｜${LiveReserve.diagText()}"
             val list = runCatching { svc.activeNotifications }.getOrNull()
                 ?: return "活动通知读不到（只能看缓存）｜${LiveReserve.diagText()}"
             runCatching { LiveReserve.refresh(context, list) }
+            runCatching { LiveReserve.sampleInsets(context) }
             return LiveReserve.diagText()
         }
 
@@ -415,6 +424,8 @@ class IslandNotificationListener : NotificationListenerService() {
     /** 数一下状态栏上画着几条实况，交给自绘胶囊让位（自己发的实况不会回调 posted，也在各处手动补一次） */
     private fun refreshLiveReserve() {
         runCatching { LiveReserve.refresh(this, activeNotifications) }
+        // 实况条数变了才需要重采：状态栏高度就是「实况真占了多少」的实测值
+        runCatching { LiveReserve.sampleInsets(this) }
     }
 
     // ---------------------------------------------------------------- 媒体会话判定

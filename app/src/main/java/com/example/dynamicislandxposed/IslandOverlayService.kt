@@ -1728,6 +1728,21 @@ class IslandOverlayService : Service() {
                 openTestPanel(layer = 2, pkg = pool.firstOrNull()?.first.orEmpty())
             }
             "burst" -> testBurst()
+            "live" -> {
+                val ok = runCatching {
+                    FlymeLiveCapsule.post(
+                        this, "实况自测", "让位探针 ${CapsuleTest.digits5()}", packageName, null
+                    )
+                }.getOrDefault(false)
+                IslandTapDiag.recordEvent(this, "TEST", "实况自测", "CapsuleTest", "发=$ok")
+                handler.postDelayed({
+                    runCatching { LiveReserve.sampleInsets(this) }
+                    IslandTapDiag.recordEvent(
+                        this, "TEST", "实况自测", "CapsuleTest", "2s后 ${LiveReserve.heightDiag(this)}"
+                    )
+                }, 2000L)
+            }
+            "live_off" -> runCatching { FlymeLiveCapsule.cancel(this) }
         }
     }
 

@@ -2,6 +2,10 @@ package com.example.dynamicislandxposed
 
 import android.app.Notification
 import android.content.Context
+import android.os.Build
+import android.os.Bundle
+import android.view.WindowInsets
+import android.view.WindowManager
 import android.service.notification.StatusBarNotification
 import android.util.Log
 import java.util.concurrent.CopyOnWriteArrayList
@@ -38,13 +42,147 @@ object LiveReserve {
         listeners.remove(block)
     }
 
-    /** 让位高度：条数 × 单条让位 dp（设置里可调，0 表示不让位） */
+    /** 最近一次状态栏实测高度（px）= `currentWindowMetrics` 的 statusBars inset */
+    @Volatile
+    var insetsPx: Int = -1
+        private set
+
+    /** 最近一次采样时间，诊断里标「什么时候量的」 */
+    @Volatile
+    var insetsAt: Long = 0L
+        private set
+
+    /** 最近一次让位实际取了哪个值 / 从哪来（诊断用） */
+    @Volatile
+    var lastSource: String = "还没算"
+        private set
+
+    @Volatile
+    var lastPx: Int = 0
+        private set
+
+    /** `status_bar_height` 基线缓存：这是「没有实况时」状态栏该有的高度 */
+    private var basePx = -1
+
+    /** 状态栏基线高度（px） */
+    fun baseStatusBarPx(context: Context): Int {
+        if (basePx > 0) return basePx
+        val id = context.resources.getIdentifier("status_bar_height", "dimen", "android")
+        val px = if (id > 0) {
+            runCatching { context.resources.getDimensionPixelSize(id) }.getOrDefault(0)
+        } else 0
+        if (px > 0) basePx = px
+        return px
+    }
+
+    /**
+     * 采一次状态栏实测高度。
+     *
+     * 纯 API 能拿到的「系统实况到底占了多高」只有这一条：实况胶囊画在状态栏那条里，
+     * 它一旦变高，`WindowMetrics` 的 statusBars inset 会跟着变。拿它减基线就是实测让位。
+     * 取不到（老系统 / 拿不到 WindowMetrics）就保持 -1，让位退回「按条数 × 设置 dp」。
+     */
+    fun sampleInsets(context: Context) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return
+        val wm = runCatching {
+            context.getSystemService(WindowManager::class.java)
+        }.getOrNull() ?: return
+        val px = runCatching {
+            wm.currentWindowMetrics.windowInsets
+                .getInsets(WindowInsets.Type.statusBars()).top
+        }.getOrNull() ?: return
+        insetsPx = px
+        insetsAt = System.currentTimeMillis()
+    }
+
+    /**
+     * 让位高度：实测优先，猜兜底。
+     *
+     * 1) 状态栏实测比基线高出来 → 那就是系统实况真占掉的高度，直接采用；
+     * 2) 否则按「条数 × 单条让位 dp」（设置里可调，0 表示不让位）。
+     *
+     * 实测只在「比基线高 2px 以上」才认，避免状态栏高度取整误差把胶囊多推一格。
+     */
     fun px(context: Context): Int {
         val n = rows
-        if (n <= 0) return 0
+        if (n <= 0) {
+            lastPx = 0
+            lastSource = "无实况"
+            return 0
+        }
+        val base = baseStatusBarPx(context)
+        val ins = insetsPx
+        if (base > 0 && ins > base + 2) {
+            lastPx = ins - base
+            lastSource = "实测 insets ${ins}px − 基线 ${base}px"
+            return lastPx
+        }
         val perDp = IslandPrefs.liveAvoidDp(context)
-        if (perDp <= 0) return 0
-        return (perDp * n * context.resources.displayMetrics.density).toInt()
+        if (perDp <= 0) {
+            lastPx = 0
+            lastSource = "按条数 ${n}×${perDp}dp（设置 0 = 不让位）"
+            return 0
+        }
+        val px = (perDp * n * context.resources.displayMetrics.density).toInt()
+        lastPx = px
+        lastSource = "按条数 ${n}×${perDp}dp"
+        return px
+    }
+
+    /** 诊断：让位高度到底怎么来的 */
+    fun heightDiag(context: Context): String {
+        val base = baseStatusBarPx(context)
+        val at = if (insetsAt > 0L) {
+            java.text.SimpleDateFormat("HH:mm:ss", java.util.Locale.US)
+                .format(java.util.Date(insetsAt))
+        } else "未采"
+        return "insets=${if (insetsPx < 0) "未取到" else "${insetsPx}px"} ｜ 基线=${base}px ｜ " +
+            "采样=$at ｜ 采用=${lastPx}px（${lastSource}）"
+    }
+
+    /**
+     * 实况字段全量快照。
+     *
+     * Flyme 16 上 `LiveReserve.rows` 一直是 0，两种可能：系统真没画实况，或者键名变了。
+     * 这条 dump 直接摊开「通知里到底给了什么键、什么值」，一次就能分清是哪种 ——
+     * 不用再靠猜键名改 `FlymeLive.parse`。
+     */
+    fun dumpActive(active: Array<StatusBarNotification>?): String {
+        val list = active ?: return "拿不到 activeNotifications"
+        val out = ArrayList<String>(3)
+        for (sbn in list) {
+            val n = sbn.notification ?: continue
+            val ex = n.extras ?: continue
+            val keys = ex.keySet()
+            val liveLike = keys.any { it.contains("live", true) } ||
+                sbn.packageName in DOUBLE_ROW_PKGS
+            if (!liveLike) continue
+            val sb = StringBuilder()
+            sb.append(sbn.packageName).append(" id=").append(sbn.id)
+            sb.append(" flags=0x").append(Integer.toHexString(n.flags))
+            for (k in keys) {
+                val v = runCatching { ex.get(k) }.getOrNull()
+                if (v is Bundle) {
+                    sb.append(" 【").append(k).append("={")
+                    v.keySet().forEach { k2 ->
+                        sb.append(k2).append('=')
+                            .append(shortVal(runCatching { v.get(k2) }.getOrNull())).append(' ')
+                    }
+                    sb.append("}】")
+                } else {
+                    sb.append(' ').append(k).append('=').append(shortVal(v))
+                }
+            }
+            out.add(sb.toString())
+            if (out.size >= 3) break
+        }
+        return if (out.isEmpty()) "没有带 live 字段的通知" else out.joinToString("\n")
+    }
+
+    /** 值太长会撑爆诊断页，截断到 46 字 */
+    private fun shortVal(v: Any?): String {
+        val one = (v?.toString() ?: "null").replace('\n', ' ')
+        return if (one.length <= 46) one else one.take(46) + "…"
     }
 
     /** 位置设置变了（用户拖动 y 或改让位 dp）：只通知，不改条数 */
