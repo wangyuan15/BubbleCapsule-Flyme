@@ -495,6 +495,9 @@ class MediaIslandView(private val context: Context) {
         set(value) { messageSlot.win = value }
     private val splitWins: List<CapsuleRowWindow> get() = splitSlots.mapNotNull { it.win }
 
+    /** 本轮重排里第几扇新开的拆窗（决定它左入延迟几步） */
+    private var splitEnterSeq = 0
+
     /**
      * 正在退场（已飞走 / 正在淡出）的行。布尔量（callShowing / downloadShowing）要到
      * 退场回调才置 false，那 230ms 里这行其实已经不在屏上了；如果它还被当成「主行」，
@@ -582,7 +585,11 @@ class MediaIslandView(private val context: Context) {
         // 新建的独立窗也要有入场：主窗里新增一行走 rowEnter（左入 260ms），
         // 独立窗以前 show 完就硬出现，新消息只有一半的入场感。
         // 整块胶囊正在入场（整窗从屏左飞入）时不重播，免得两种位移叠在一起。
-        if (!DockBus.bigCapsuleEntering) win.enterIn()
+        if (!DockBus.bigCapsuleEntering) {
+            // 拆窗也走「依次左入」：第 N 扇延后 N×80ms，和主窗逐行入场同一个步长
+            win.enterIn((splitEnterSeq * CapsuleEntry.ROW_STAGGER_MS).toInt())
+            splitEnterSeq++
+        }
         IslandTapDiag.recordEvent(
             context, "SPLIT", slot.label, "MediaIslandView",
             "y=$y 宽=${p.width} 行高=${HEIGHT_DP}dp"
@@ -633,6 +640,8 @@ class MediaIslandView(private val context: Context) {
         // 但拆窗里还有行，就把第一枚收回主窗 —— 否则主窗留一条 58dp 空壳，
         // 那一行孤零零挂在第二行，就是用户看到的「上划后空开一个位置」。
         if (main == null) main = layoutRows().firstOrNull()
+        // 本轮拆窗的入场序号：每轮重排从 0 开始，只有本轮新开的窗才排队
+        splitEnterSeq = 0
         val occupant = main
         splitSlots.forEach { slot ->
             val row = slot.row

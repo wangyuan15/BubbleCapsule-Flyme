@@ -472,31 +472,6 @@ object IslandBridge {
         )
     }
 
-    /** 请求 SystemUI 弹一次预览（停留在小圆状态，不自动收起） */
-    fun preview(context: Context, title: String, text: String, pkg: String, snapshot: IslandPrefs.Snapshot) {
-        broadcast(
-            context,
-            Intent(ACTION_PREVIEW).apply {
-                putExtra(EXTRA_TITLE, title)
-                putExtra(EXTRA_TEXT, text)
-                putExtra(EXTRA_PKG, pkg)
-                putExtra(EXTRA_Y_DP, snapshot.yDp)
-                putExtra(EXTRA_X_DP, snapshot.xDp)
-                putExtra(EXTRA_WIDTH_PERCENT, snapshot.widthPercent)
-                putExtra(EXTRA_DOCK_DP, snapshot.dockDp)
-                putExtra(EXTRA_DOCK_X_DP, snapshot.dockXDp.roundToInt())
-                putExtra(EXTRA_DOCK_Y_DP, snapshot.dockYDp.roundToInt())
-                putExtra(EXTRA_DOCK_X_HALF, (snapshot.dockXDp * 2).roundToInt())
-                putExtra(EXTRA_DOCK_Y_HALF, (snapshot.dockYDp * 2).roundToInt())
-                putExtra(EXTRA_FLOWER_CUTOUT, snapshot.flowerInCutout)
-                putExtra(EXTRA_ANIMATIONS_ENABLED, snapshot.animationsEnabled)
-                putExtra(EXTRA_MESSAGE_DWELL_MS, snapshot.messageDwellMs)
-                putExtra(EXTRA_MEDIA_COLLAPSE_MS, snapshot.mediaCollapseMs)
-                putExtra(EXTRA_TOP_PKGS, IslandInbox.groups().take(6).map { it.pkg }.toTypedArray())
-            }
-        )
-    }
-
     /** 请求 SystemUI 进程渲染（接管状态栏模式） */
     fun showToHost(
         context: Context,

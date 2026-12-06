@@ -1654,6 +1654,16 @@ class IslandOverlayService : Service() {
         config: IslandPrefs.Snapshot,
         preview: Boolean
     ) {
+        // 旧岛窗总闸关着时，这里不再造那扇实心 #0A0A0C 窗：
+        // 走不到公开 API、也没有宿主，就是「没有胶囊」而不是「换一种胶囊」。
+        // 留着这条日志，是为了以后再看链路时能认出「不是丢了，是这条兜底被关掉了」。
+        if (!IslandPrefs.legacyIsland(this)) {
+            IslandTapDiag.recordEvent(
+                this, "SHOW", "本地兜底胶囊", "IslandView(旧)",
+                "已停用，跳过建窗 pkg=$pkg preview=$preview"
+            )
+            return
+        }
         island.setBadge(IslandInbox.size)
         island.show(
             title = title,

@@ -1,5 +1,12 @@
 # 气泡胶囊 · 变更记录
 
+## dev-242（测242，未发布）— 旧岛窗停用收口；拆窗入场错峰；让位时长统一
+
+- 旧岛窗（`IslandView` 那扇实心 #0A0A0C 窗）加总闸 `IslandPrefs.legacyIsland()`（key `legacy_island_window`，默认关）。三条建窗路径全部受它管：`showLatestMessageForFlower()` 的"API 关 + 无宿主"分支、`renderLocal()` 的本地兜底、`showFlower()` 的花兜底。关着时只写一条链路 `已停用，跳过建窗`，不再造窗。
+- 删掉没有任何调用方的 `IslandBridge.preview()`（23 行）。预览胶囊早就由大胶囊面板自己画，这个入口是上一版重构留下的死代码。
+- 拆出的独立行窗以前同帧硬出现：现在 `CapsuleRowWindow.enterIn(delayMs)` 支持延后起跑，`reconcileSplitSlots()` 每轮从 0 计数，第 N 扇延后 `N × 80ms`，和主窗逐行左入同一个步长。
+- `CapsuleRowWindow.moveToAnimated()` 的默认时长从写死的 `190L` 改回 `CapsuleSwipe.Y_SHIFT_MS`（数值一样，但以后调一档就是全局面板、拆窗、旧岛窗一起变）。
+
 ## dev-241（测241，未发布）— 下载行上滑不再"淡完再右飞"；exiting 标记不再卡死
 
 - 下载行 / 消息行 / 音乐行上滑过门槛后，`fadeUpRow` 已经把行（独占时整扇窗）淡到 0，随后的 `hide()` 又走了一遍整窗右出 —— 视觉上"先淡没、再有一颗空壳滑走"。三处 onEnd 回调前补 `exitAnimatedBeforeHide = true`。

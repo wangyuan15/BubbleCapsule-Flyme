@@ -211,8 +211,14 @@ class CapsuleRowWindow(private val context: Context) {
      * 和主窗里新增一行（CapsuleAnimator.rowEnter）同一口径。
      * 以前独立窗 show 完就硬出现，新消息比主窗那条少了一整段入场。
      */
-    fun enterIn() {
+    fun enterIn(delayMs: Int = 0) {
         if (!CapsuleAnimator.ENABLED) return
+        // 多扇拆窗同一次刷里新建（通话 + 下载 + 消息同时拆）时，统一按 80ms 依次左入；
+        // 同一帧一起起跑会看成「整块一起闪进来」，和主窗逐行入场节奏对不上。
+        if (delayMs > 0) {
+            host?.postDelayed({ if (hasRow()) enterIn(0) }, delayMs.toLong())
+            return
+        }
         val w = dialog?.window ?: return
         val a = w.attributes ?: return
         enterAnimator?.cancel()
@@ -349,7 +355,7 @@ class CapsuleRowWindow(private val context: Context) {
     private var moveTargetY = -1
 
     /** 补位：整扇窗按行高平滑上移（和主窗收缩同一条 190ms 减速曲线） */
-    fun moveToAnimated(y: Int, durationMs: Long = 190L) {
+    fun moveToAnimated(y: Int, durationMs: Long = CapsuleSwipe.Y_SHIFT_MS.toLong()) {
         val w = dialog?.window ?: return
         val from = w.attributes?.y ?: return
         if (from == y) return
