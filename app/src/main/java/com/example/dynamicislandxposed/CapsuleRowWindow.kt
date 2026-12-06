@@ -356,20 +356,48 @@ open class RowWindowCore(private val context: Context) {
         // 窗挪了，行在屏幕上的位置也跟着变：自绘玻璃必须重采样，否则糊影会粘在原处
         row?.invalidate()
         // 回读校验：通话刚摘窗那一拍，系统正在重新布局这批窗，写入偶尔不生效
-        //（06:14 日志 `槽位重排 第0槽 423 → 247（回读=423 未生效）`）。
-        // 这一拍丢了就意味着消息行永远停在通话的槽位上，所以下一帧补一次，只补一次。
+        //（06:14 / 06:36 两次日志都撞到 `槽位重排 第0槽 423 → 247（回读=423 未生效）`）。
+        // 这一拍丢了就意味着消息行永远停在通话的槽位上，所以补写，最多补 4 次、逐帧退避，
+        // 每次补完都回读，成功/放弃都写日志——不再有「补了但不知道有没有补上」。
         if (runCatching { w.attributes.y }.getOrNull() != y) {
-            host?.post {
-                val w2 = dialog?.window ?: return@post
-                val a2 = w2.attributes ?: return@post
-                if (a2.y != y) {
-                    a2.y = y
-                    baseY = y
-                    runCatching { w2.attributes = a2 }
-                    row?.invalidate()
-                }
-            }
+            moveToken++
+            retryMoveY(y, moveToken, attempt = 1)
         }
+    }
+
+    /**
+     * 槽位 y 补写：系统正在重排这批窗时，第一次写入可能被吞。
+     * 逐帧重试（16ms 起，第 n 次退避 n 帧），每次写完回读；目标变了就立刻放弃，避免和新目标打架。
+     */
+    private fun retryMoveY(targetY: Int, token: Int, attempt: Int) {
+        if (attempt > 4) {
+            IslandTapDiag.recordEvent(
+                context, "STACK", tagLabel, "RowWindowCore",
+                "槽位重排 补写放弃 y=$targetY 回读=${runCatching { dialog?.window?.attributes?.y }.getOrNull()}"
+            )
+            return
+        }
+        host?.postDelayed({
+            if (token != moveToken) return@postDelayed
+            val w2 = dialog?.window
+            val a2 = w2?.attributes
+            if (w2 == null || a2 == null) {
+                retryMoveY(targetY, token, attempt + 1)
+                return@postDelayed
+            }
+            if (a2.y == targetY) {
+                IslandTapDiag.recordEvent(
+                    context, "STACK", tagLabel, "RowWindowCore",
+                    "槽位重排 补写生效 y=$targetY 第${attempt}次"
+                )
+                return@postDelayed
+            }
+            a2.y = targetY
+            baseY = targetY
+            runCatching { w2.attributes = a2 }
+            row?.invalidate()
+            retryMoveY(targetY, token, attempt + 1)
+        }, 16L * attempt)
     }
 
     private var upAnimator: ValueAnimator? = null
@@ -446,6 +474,9 @@ open class RowWindowCore(private val context: Context) {
 
     private var moveAnimator: ValueAnimator? = null
     private var moveTargetY = -1
+
+    /** 槽位补写令牌：每次新的 moveTo 自增，旧的补写任务看到令牌变了就退出 */
+    private var moveToken = 0
 
     /** 补位：整扇窗按行高平滑上移（和主窗收缩同一条 190ms 减速曲线） */
     fun moveToAnimated(y: Int, durationMs: Long = CapsuleSwipe.Y_SHIFT_MS.toLong()) {
