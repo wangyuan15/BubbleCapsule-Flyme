@@ -1659,6 +1659,23 @@ class IslandOverlayService : Service() {
     // 六个键 + 一个「4 大 + 4 小同拍」：全部调真实渲染器（MediaIslandView /
     // AppRowPanel / DockBus），不另造一套测试窗 —— 要测的就是线上那一套。
 
+    /** 测试通话的自动挂断：常驻行=通话会把整组回缩全挡住，测别的胶囊时就成了死结 */
+    private var testCallHangup: Runnable? = null
+
+    private fun scheduleTestCallHangup(ms: Long = 12_000L) {
+        testCallHangup?.let { handler.removeCallbacks(it) }
+        val r = Runnable {
+            testCallHangup = null
+            val shown = runCatching { BigCapsulePanelHost.peek()?.hideCall("测试自动挂断") }.getOrDefault(null)
+            IslandTapDiag.recordEvent(
+                this, "TEST", "电话胶囊", "CapsuleTest",
+                "12s 自动挂断 callShowing=${shown != null}"
+            )
+        }
+        testCallHangup = r
+        handler.postDelayed(r, ms)
+    }
+
     private fun handleTestCapsule(kind: String) {
         val snap = IslandPrefs.load(this)
         val big = runCatching { BigCapsulePanelHost.obtain(this) }.getOrNull()
@@ -1698,6 +1715,7 @@ class IslandOverlayService : Service() {
                     onOpen = null,
                     onSpeaker = null
                 )
+                scheduleTestCallHangup()
             }
             "app_rows" -> {
                 CapsuleTest.seedApps(this, apps = 4, perApp = 4)
@@ -1771,6 +1789,7 @@ class IslandOverlayService : Service() {
                 onOpen = null,
                 onSpeaker = null
             )
+            scheduleTestCallHangup(15_000L)
             val (dlPkg, dlName) = CapsuleTest.appPool(this).random()
             big?.showDownload(
                 key = "test-dl-${System.currentTimeMillis()}",

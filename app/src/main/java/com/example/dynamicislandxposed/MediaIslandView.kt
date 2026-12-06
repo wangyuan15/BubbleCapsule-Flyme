@@ -3918,6 +3918,50 @@ class MediaIslandView(private val context: Context) {
      * 上滑 → 收回迷你图标；点主体 → 跳应用。落在控制键上把事件让给按钮。
      */
     /** 触摸点是否落在某一行内（附加行命中用） */
+    /**
+     * 命中哪一行：按「固定竖排槽位」算，不信每行 View 自己的 top/bottom。
+     *
+     * 行是等高的（HEIGHT_DP）、行距固定（gapDp），竖排顺序恒为
+     * 通话 → 音乐 → 下载 → 消息 → 导航（GONE 的跳过）。
+     * 以前用 getLocationOnScreen 逐行判：整窗高度从 58dp 拉到 250dp 的那几帧里，
+     * 行的 top/bottom 还是旧值，手指按在通话上会命中下载行 —— 于是「点通话、删下载」。
+     * 落点在两行之间的缝里时，就近归给最近的一行（超过一整行才算没命中）。
+     */
+    private fun resolveRowAt(rawY: Float): Pair<View?, Int> {
+        val rows = ArrayList<Pair<View, Int>>(5)
+        callRow?.takeIf { callShowing }?.let { rows.add(it to EXTRA_CALL) }
+        musicBlock?.takeIf { it.visibility == View.VISIBLE }?.let { rows.add(it to EXTRA_NONE) }
+        downloadRow?.takeIf { downloadShowing }?.let { rows.add(it to EXTRA_DOWNLOAD) }
+        messageRow?.takeIf { messageShowing }?.let { rows.add(it to EXTRA_NONE) }
+        navRow?.takeIf { navShowing }?.let { rows.add(it to EXTRA_NAV) }
+        val st = stack ?: return null to EXTRA_NONE
+        if (rows.isEmpty()) return null to EXTRA_NONE
+        val loc = IntArray(2)
+        st.getLocationOnScreen(loc)
+        val rowH = dp(HEIGHT_DP).toFloat()
+        val step = rowH + dp(gapDp()).toFloat()
+        var best: View? = null
+        var bestTap = EXTRA_NONE
+        var bestDist = Float.MAX_VALUE
+        rows.forEachIndexed { i, (row, tap) ->
+            // 行自己还在做入场/补位位移时把它算进来，但只用 translationY，不用旧 top
+            val top = loc[1] + i * step + row.translationY
+            val d = when {
+                rawY < top -> top - rawY
+                rawY > top + rowH -> rawY - (top + rowH)
+                else -> 0f
+            }
+            if (d < bestDist) {
+                bestDist = d
+                best = row
+                bestTap = tap
+            }
+        }
+        // 离得再远（超过一整行）就不算命中：留给窗口拖拽，别硬塞给某一行
+        if (best == null || bestDist > rowH) return null to EXTRA_NONE
+        return best to bestTap
+    }
+
     private fun isPointOnRow(rowView: View?, rawX: Float, rawY: Float): Boolean {
         val r = rowView ?: return false
         if (r.visibility != View.VISIBLE) return false
@@ -4029,7 +4073,7 @@ class MediaIslandView(private val context: Context) {
                 swallowGesture = true
                 IslandTapDiag.recordEvent(
                     context, "GUARD", "大胶囊面板", "MediaIslandView",
-                    "消息窗上滑后的幽灵手势已吞掉 ${SystemClock.uptimeMillis() - splitSwipeGuardAt}ms"
+                    "拆窗滑走后的幽灵手势已吞掉 ${SystemClock.uptimeMillis() - splitSwipeGuardAt}ms"
                 )
                 return@setOnTouchListener true
             }
@@ -4045,18 +4089,20 @@ class MediaIslandView(private val context: Context) {
                         tapOnMessage = false
                         return@setOnTouchListener false
                     }
-                    tapOnMessage = messageShowing && isPointOnMessageRow(event.rawX, event.rawY)
-                    extraTap = when {
-                        callShowing && isPointOnRow(callRow, event.rawX, event.rawY) -> EXTRA_CALL
-                        navShowing && isPointOnRow(navRow, event.rawX, event.rawY) -> EXTRA_NAV
-                        downloadShowing && isPointOnRow(downloadRow, event.rawX, event.rawY) -> EXTRA_DOWNLOAD
-                        else -> EXTRA_NONE
-                    }
-                    gestureRow = when (extraTap) {
-                        EXTRA_CALL -> callRow
-                        EXTRA_NAV -> navRow
-                        EXTRA_DOWNLOAD -> downloadRow
-                        else -> if (tapOnMessage) messageRow else musicBlock
+                    // 命中按槽位算：不信行自己的 top/bottom（整窗改高那几帧它们是旧值）
+                    val (hitRow, hitTap) = resolveRowAt(event.rawY)
+                    extraTap = hitTap
+                    // 离所有行都远（比如按在整窗上方那条留白）：仍然归音乐行，
+                    // 这样整窗拖拽/上滑的手感不会被"按空"打断；但不动任何附加行的业务
+                    gestureRow = hitRow
+                        ?: musicBlock?.takeIf { it.visibility == View.VISIBLE }
+                    tapOnMessage = hitRow != null && hitRow === messageRow && messageShowing
+                    if (hitRow == null && event.rawY > 0f) {
+                        // 落点离所有行都远：等会儿窗口拖拽接手，先把这条记下来
+                        IslandTapDiag.recordEvent(
+                            context, "HIT", "大胶囊面板", "MediaIslandView",
+                            "落点不在任何行 y=${event.rawY.toInt()} 行数=${panelRows().size}"
+                        )
                     }
                     val row = gestureRow
                     if (row == null || row.visibility != View.VISIBLE) {

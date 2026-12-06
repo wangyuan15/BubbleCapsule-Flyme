@@ -735,8 +735,8 @@ class AppRowPanel(private val context: Context) {
             // 以前只有"对账 n=5 新=5"，看不出一行是左入还是硬出现、是依次还是齐发。
             IslandTapDiag.recordEvent(
                 context, "ENTRY", "行入场", "RowWindow",
-                "第${order}行 y=${lp.y} 起跑=${leadMs + order * CapsuleSwipe.CASCADE_STAGGER_MS}ms " +
-                    "方向=左入 位移=窗口内 ${if (offScreen) "整窗飞入" else "${lp.width}px"} " +
+                "第${order + 1}行 y=${lp.y} 起跑=${leadMs + order * CapsuleSwipe.CASCADE_STAGGER_MS}ms " +
+                    "方向=左入 位移=整窗 ${if (offScreen) "整窗飞入" else "${lp.width + dp(CapsuleSwipe.ENTER_FROM_GAP_DP)}px"} " +
                     "时长=${CapsuleSwipe.ENTER_MS}ms" +
                     if (CapsuleAnimator.ENABLED) "" else "（动画已关：直接到位）"
             )
