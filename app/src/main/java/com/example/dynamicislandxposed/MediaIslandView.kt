@@ -444,7 +444,9 @@ class MediaIslandView(private val context: Context) {
             // 音乐岛也可以拆窗：通话在屏时它要让出第一行（通话 > 音乐 > 下载 / 消息）
             SplitSlot(
                 "音乐行独立窗", { musicBlock }, { musicRowVisible() },
-                {},
+                // 点音乐岛 = 跳进播放器（原来靠主窗 container 的 OnClick 兜着；
+                // 拆窗后音乐行不在主窗里，那条永远不触发，这里必须自己接住）
+                { launchApp() },
                 {
                     markSplitGuard()
                     // 已在独立窗里：整窗上浮淡出再收，和主窗那条上滑同一个手感
@@ -630,7 +632,7 @@ class MediaIslandView(private val context: Context) {
         val row = slot.row ?: return
         val p = params ?: return
         val y = splitYFor(row)
-        val win = slot.win ?: CapsuleRowWindow(context).also { slot.win = it }
+        val win = slot.win ?: CapsuleRowWindow(context, slot.label).also { slot.win = it }
         if (win.hasRow()) {
             // 这扇窗正停在屏外等主窗起跑：位置会在放行那一刻统一落一次。
             // 这里再 moveToAnimated 一次，就会和 relayoutSplitWindows 抢同一个 y，

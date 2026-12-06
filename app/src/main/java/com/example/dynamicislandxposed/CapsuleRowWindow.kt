@@ -798,8 +798,17 @@ open class RowWindowCore(private val context: Context) {
                 MotionEvent.ACTION_DOWN -> {
                     // 正在上浮淡出（这一行已经在走退场）：别再把它拉回手势
                     if (upAnimator?.isRunning == true) return@setOnTouchListener true
-                    // 通话行的接听/挂断圆钮：命中就把手势让给按钮自己点，不抢横滑
-                    if (buttonHit != null && buttonHit(e.rawX, e.rawY)) return@setOnTouchListener false
+                    // 通话行的接听/挂断圆钮：命中就把手势让给按钮自己点，不抢横滑。
+                    // 注意「让出去」意味着这一整条手势都不再归这扇窗 —— 如果按钮其实在
+                    // 另一扇窗里/已经不可见，事件就没人接，表现是「点了完全没反应」。
+                    // 所以命中时记一条，别让它变成静默丢事件。
+                    if (buttonHit != null && buttonHit(e.rawX, e.rawY)) {
+                        IslandTapDiag.recordEvent(
+                            context, "TOUCH", tagLabel, "RowWindowCore",
+                            "DOWN (${e.rawX.toInt()},${e.rawY.toInt()}) 命中按钮→让出"
+                        )
+                        return@setOnTouchListener false
+                    }
                     backAnimator?.cancel()
                     backAnimator = null
                     // 入场还没跑完就按住：立刻停，别让两种动画同时改 x
@@ -991,4 +1000,13 @@ open class RowWindowCore(private val context: Context) {
  * 以前小面板另有一套 `AppRowPanel.RowWindow`，两边各自实现同一件事，动效一改就要改两处，
  * 「两个写入方抢同一个 y」那类 bug 也是这么来的。
  */
-class CapsuleRowWindow(context: Context) : RowWindowCore(context)
+/**
+ * 大胶囊的一行一窗。
+ *
+ * [label] 是这扇窗在日志里的名字（音乐行独立窗 / 通话行独立窗 / 下载行独立窗 / 消息行独立窗）。
+ * 以前不传，全部落回基类默认值「消息行独立窗」—— 日志里四扇窗长得一模一样，
+ * 排查「点音乐岛没反应」时看不出那条 TOUCH 到底是谁收到的。
+ */
+class CapsuleRowWindow(context: Context, private val label: String = "行独立窗") : RowWindowCore(context) {
+    override val tagLabel: String get() = label
+}

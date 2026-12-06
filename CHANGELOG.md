@@ -1,3 +1,21 @@
+## dev-297（测297，未发布）— 音乐行独立窗接住点击跳转；四扇行窗日志各自有名
+
+「音乐岛除了入场退场，其它手势/点击/跳转全丢」的根因：
+拆窗时 `SplitSlot("音乐行独立窗")` 的 `onTap` 传的是空 lambda `{}`。
+主窗时代点音乐岛靠的是主窗 `container.setOnClickListener { launchApp() }`，
+全拆窗后音乐行已经不在主窗里，那条永远不会触发 —— 于是点下去只剩一条 TAP 日志，什么也不做。
+
+- 音乐行 `onTap` 改为 `launchApp()`（跳进对应播放器，和原来主窗同一动作）。
+- `CapsuleRowWindow` 增加 `label` 构造参数并 override `tagLabel`；
+  `attachSlot` 传 `slot.label`。以前四扇行窗全部落回基类默认值「消息行独立窗」，
+  日志里根本分不出这条 TOUCH 是音乐、通话、下载还是消息收到的。
+- `RowWindowCore.attachTouch` 的 DOWN 分支：`buttonHit` 命中时记
+  `DOWN (x,y) 命中按钮→让出`。让出意味着这条手势整条不归这扇窗，
+  若按钮其实在别处，事件就静默消失 —— 以后一眼能看出是「被让出去了」而不是「没收到」。
+
+另：诊断里 `宿主代码=338 / App=337`，宿主跑的还是旧代码，
+以上改动要等作用域重启后宿主同步到 337 才完整生效。
+
 ## dev-296（测296，未发布）— 取消动画前先快照，去掉 ConcurrentModificationException
 
 诊断里的上次崩溃：`main / java.util.ConcurrentModificationException / HashMap$ValueIterator.nextNode`。
