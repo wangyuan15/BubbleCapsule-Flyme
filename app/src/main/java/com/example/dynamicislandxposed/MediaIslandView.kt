@@ -2346,7 +2346,39 @@ class MediaIslandView(private val context: Context) {
     /** shrink = true：行离场后窗口变矮，用和补位同一条曲线一起收，别让行被底边裁掉 */
     private fun afterExtraRowChanged(shrink: Boolean = false) {
         syncWindowHeight(animated = shrink)
+        relayoutSplitWindows()
         DockBus.onMediaLayoutChanged?.invoke()
+    }
+
+    /**
+     * 按当前真实行序重排所有拆窗的槽位。
+     *
+     * 以前只有「新开的那扇窗」按当时的 `splitOrder` 落位，而 `splitOrder` 是在本轮
+     * reconcile 开头算的 —— 一轮里连着加两行（下载 + 音乐），第二扇就会拿到和第一扇
+     * 相同的 y：22:17:10 日志里 `下载行 y=423` 和 `音乐行 y=423` 就是叠在一起，
+     * 599 槽空着、775 直接给了消息行。
+     */
+    private fun relayoutSplitWindows() {
+        if (SINGLE_WINDOW) return
+        val p = params ?: return
+        val main = mainRow()
+        val ordered = buildSplitOrder(main)
+        if (ordered.isEmpty()) return
+        splitOrder = ordered
+        var moved = false
+        splitSlots.forEach { slot ->
+            val row = slot.row ?: return@forEach
+            val win = slot.win ?: return@forEach
+            if (!slot.isShowing() || row === main || isLeaving(row)) return@forEach
+            val index = ordered.indexOf(row).let { if (it >= 0) it else return@forEach }
+            val y = p.y + index * dp(HEIGHT_DP + gapDp())
+            val now = runCatching { win.yNow() }.getOrDefault(Int.MIN_VALUE)
+            if (now != Int.MIN_VALUE && kotlin.math.abs(now - y) > 2) {
+                win.moveTo(y)
+                moved = true
+            }
+        }
+        if (moved) applyRowGaps()
     }
 
     /** 下载任务：作为大胶囊的一行显示；回缩口径与音乐/消息一致，跟整块一起收 */
@@ -2491,7 +2523,11 @@ class MediaIslandView(private val context: Context) {
         val removedTop = row?.top ?: 0
         val before = topsBeforeHidden(row)
         flyExtraRowOut(row) {
-            IslandTapDiag.recordEvent(context, "STACK", "下载行", "MediaIslandView", "收起完成，重排高度")
+            IslandTapDiag.recordEvent(
+                context, "STACK", "下载行", "MediaIslandView",
+                "收起完成，重排高度 实测底=${runCatching { DockBus.liveBigBottomPx() }.getOrDefault(0)}" +
+                    " 记录底=${DockBus.bigPanelBottomPx}"
+            )
             downloadShowing = false
             downloadKey = null
             DockBus.downloadExpanded = false

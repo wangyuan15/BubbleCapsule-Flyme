@@ -288,6 +288,9 @@ class CapsuleRowWindow(private val context: Context) {
 
     fun windowX(): Int = dialog?.window?.attributes?.x ?: 0
 
+    /** 当前落位 y（屏幕 px）；没窗返回 Int.MIN_VALUE */
+    fun yNow(): Int = dialog?.window?.attributes?.y ?: Int.MIN_VALUE
+
     fun offsetY(y: Int) {
         val w = dialog?.window ?: return
         val p = w.attributes ?: return
