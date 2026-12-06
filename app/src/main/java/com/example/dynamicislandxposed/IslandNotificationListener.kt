@@ -282,6 +282,10 @@ class IslandNotificationListener : NotificationListenerService() {
         connected = true
         // 每次连上都记时刻：系统会在连上后把「当前所有活通知」重放一遍
         connectedWallAt = System.currentTimeMillis()
+        // 重连时先自己把队列读回来：服务要等 startService 才 onCreate，
+        // 而监听器往往先一步被系统叫醒，这时候队列还是空的 —— 下面「有消息就别让音乐抢镜」
+        // 和花朵角标都会判成 0。restore() 里已有内容时直接返回，重复调用无副作用。
+        runCatching { IslandInbox.restore(this) }
         record("监听器已连接")
         refreshLiveReserve()
         if (sessionWatcher == null) registerSessionWatcher()
@@ -567,6 +571,17 @@ class IslandNotificationListener : NotificationListenerService() {
             return
         }
         if (mediaIsland?.isDismissed(active.packageName) == true) return
+        // 冷启动 / 进程重建后，监听器一连上就会收到「有会话在播」，于是抢在消息前面弹一次音乐盘：
+        // 用户看到的是「消息胶囊在屏，音乐盘又弹了一遍，整组计时被重置」。
+        // 队列里已经有消息时，音乐盘这一次不抢镜 —— 用户点花时会照常把播放器展开（走 force 通路）。
+        if (current == null && IslandInbox.size > 0) {
+            record("会话监听：${active.packageName} 在播，但队列有 ${IslandInbox.size} 条消息，音乐盘不抢镜")
+            IslandTapDiag.recordEvent(
+                this, "SHOW", "音乐盘", "会话监听",
+                "${active.packageName} 在播但队列有 ${IslandInbox.size} 条消息，冷启动不抢弹"
+            )
+            return
+        }
         val island = mediaIsland ?: BigCapsulePanelHost.obtain(this).also { mediaIsland = it }
         record("会话监听：${active.packageName} 活跃")
         island.showFromSession(active, active.packageName, snapshot)
