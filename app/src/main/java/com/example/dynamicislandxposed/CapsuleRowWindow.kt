@@ -904,6 +904,80 @@ open class RowWindowCore(private val context: Context) {
     }
 
     private fun dp(v: Int): Int = (v * context.resources.displayMetrics.density).toInt()
+
+    /** 一扇已经铺好材质的胶囊窗 */
+    class PillWindow(
+        val dialog: Dialog,
+        val realBlur: Boolean,
+        val crossBlur: Boolean,
+        val radiusFail: Throwable?
+    )
+
+    companion object {
+        /**
+         * 建一扇「胶囊窗」：Dialog 承载 + 窗级背景 Drawable + 真实时模糊半径。
+         *
+         * 这是两个面板里最容易走偏的一段 —— 半径什么时候设（show 前 ViewRootImpl 还没建，
+         * 抛 NPE 是预期）、设失败怎么回退（立刻换回快照玻璃，否则窗里只剩一层薄 tint）、
+         * 圆角给谁（窗背景的 outline）—— 以前大胶囊和小面板各写一遍，
+         * 修了一边另一边就悄悄落后。现在只有这一份。
+         *
+         * @param params 调用方自己算好的最终 LayoutParams（宽/高/x/y/type/flags 全部以它为准）
+         * @param wantBlur 调用方按自己的判据算出的「这扇窗配不配走真模糊」
+         */
+        fun openPillWindow(
+            context: Context,
+            params: WindowManager.LayoutParams,
+            content: View,
+            cornerPx: Float,
+            wantBlur: Boolean
+        ): PillWindow? {
+            val glassOn = GlassStyle.enabled(context)
+            val density = context.resources.displayMetrics.density
+            val blurPx = (GlassStyle.radiusDp(context) * density).toInt()
+            val wm = context.getSystemService(WindowManager::class.java)
+            val crossBlur = runCatching {
+                Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && wm.isCrossWindowBlurEnabled()
+            }.getOrElse { false }
+            val realBlur = glassOn && wantBlur && crossBlur
+            return runCatching {
+                val dlg = Dialog(context, R.style.CapsuleDialog)
+                dlg.setCancelable(false)
+                dlg.setCanceledOnTouchOutside(false)
+                val w = dlg.window ?: return@runCatching null
+                w.setType(params.type)
+                w.addFlags(params.flags)
+                w.clearFlags(WindowManager.LayoutParams.FLAG_DIM_BEHIND)
+                w.setDimAmount(0f)
+                w.setGravity(Gravity.TOP or Gravity.CENTER_HORIZONTAL)
+                w.setBackgroundDrawable(
+                    if (glassOn) GlassStyle.windowPill(
+                        content, cornerPx,
+                        blurBacked = realBlur,
+                        trackSnapshot = !realBlur
+                    ) else android.graphics.drawable.ColorDrawable(android.graphics.Color.TRANSPARENT)
+                )
+                dlg.setContentView(content)
+                w.attributes = params
+                if (realBlur && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                    // show 前 ViewRootImpl 还没建，NPE 是预期；只看 show 后那一次
+                    runCatching { w.setBackgroundBlurRadius(blurPx) }
+                }
+                dlg.show()
+                var radiusFail: Throwable? = null
+                if (realBlur && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                    runCatching { w.setBackgroundBlurRadius(blurPx) }.onFailure { radiusFail = it }
+                }
+                if (radiusFail != null) {
+                    // 半径没设上就别硬撑真模糊：立刻切回快照玻璃
+                    w.setBackgroundDrawable(
+                        GlassStyle.windowPill(content, cornerPx, blurBacked = false, trackSnapshot = true)
+                    )
+                }
+                PillWindow(dlg, realBlur && radiusFail == null, crossBlur, radiusFail)
+            }.getOrElse { null }
+        }
+    }
 }
 
 /**

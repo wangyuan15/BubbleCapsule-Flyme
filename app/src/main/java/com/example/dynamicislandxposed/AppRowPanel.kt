@@ -510,68 +510,23 @@ class AppRowPanel(private val context: Context) {
 
         fun add(): Boolean {
             return runCatching {
-                // 换 Dialog 承载的原因只有一个：**只有 Window 能设真实时的窗口级模糊**。
-                // 以前用 wm.addView 直接挂 overlay 窗，拿不到 Window 对象，
-                // Window#setBackgroundBlurRadius（唯一的公开入口）就永远调不到，
-                // 小胶囊只能吃 root screencap 出来的秒级快照——看起来就是一张贴上去的旧图。
-                val dlg = Dialog(context, R.style.CapsuleDialog)
-                // 点窗外 / 返回键都不许收这扇窗：收窗只走面板的 hide/rebuild，不能由系统代劳
-                dlg.setCancelable(false)
-                dlg.setCanceledOnTouchOutside(false)
-                val w = dlg.window ?: return@runCatching false
-                w.setType(lp.type)
-                w.addFlags(lp.flags)
-                w.clearFlags(WindowManager.LayoutParams.FLAG_DIM_BEHIND)
-                w.setDimAmount(0f)
-                w.setGravity(Gravity.TOP or Gravity.CENTER_HORIZONTAL)
-                val glassOn = GlassStyle.enabled(context)
+                // 建窗这段现在走共用后端：Dialog 承载 + 胶囊窗背景 + 真实时模糊半径 + 设失败回退，
+                // 两个面板只有这一份实现（以前大胶囊和小面板各写一遍，修一边另一边会悄悄落后）。
+                val cornerPx = dp(CAPSULE_H) / 2f
                 val density = context.resources.displayMetrics.density
                 val blurPx = (GlassStyle.radiusDp(context) * density).toInt()
-                val cornerPx = dp(CAPSULE_H) / 2f
-                val crossBlur = Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
-                    runCatching { wm.isCrossWindowBlurEnabled() }.getOrDefault(false)
-                // 小面板没有主窗的 attach 结果可借：磨砂开 + 系统跨窗模糊在开 + 实测没判死就按真模糊建。
-                // 半径设失败会当场回退到快照玻璃（下面 setBackgroundDrawable 那一次）。
-                val realBlur = glassOn && crossBlur && BlurProbe.state != BlurProbe.BROKEN
-                windowBlur = realBlur
-                if (glassOn) {
-                    w.setBackgroundDrawable(
-                        GlassStyle.windowPill(
-                            container, cornerPx,
-                            blurBacked = realBlur,
-                            trackSnapshot = !realBlur
-                        )
-                    )
-                } else {
-                    w.setBackgroundDrawable(ColorDrawable(Color.TRANSPARENT))
-                }
-                if (realBlur) {
-                    // show 前 ViewRootImpl 还没建，抛 NPE 是预期；show 后这一次才算数
-                    runCatching { w.setBackgroundBlurRadius(blurPx) }
-                }
-                dlg.setContentView(container)
-                w.attributes = lp
-                dlg.show()
-                var radiusFail: Throwable? = null
-                if (realBlur) {
-                    runCatching { w.setBackgroundBlurRadius(blurPx) }.onFailure { radiusFail = it }
-                }
-                if (radiusFail != null) {
-                    // 半径没设上就别硬撑真模糊：立刻切回快照玻璃，否则窗里只剩一层薄 tint
-                    windowBlur = false
-                    w.setBackgroundDrawable(
-                        GlassStyle.windowPill(
-                            container, cornerPx,
-                            blurBacked = false,
-                            trackSnapshot = true
-                        )
-                    )
-                }
+                val wantBlur = BlurProbe.state != BlurProbe.BROKEN
+                val opened = RowWindowCore.openPillWindow(
+                    context, lp, container, cornerPx, wantBlur
+                ) ?: return@runCatching false
+                val dlg = opened.dialog
+                val w = dlg.window ?: return@runCatching false
+                windowBlur = opened.realBlur
                 dialog = dlg
                 added = true
                 // 还没全局结论（UNKNOWN）时，在本扇行窗上顺手实测一次；已有 WORKS/BROKEN
                 // 结论则沿用，不重复截屏。实测判死就当场切回快照玻璃，别只留一层薄 tint。
-                if (realBlur && BlurProbe.state == BlurProbe.UNKNOWN) {
+                if (opened.realBlur && BlurProbe.state == BlurProbe.UNKNOWN) {
                     BlurProbe.ensure(context, w, container, blurPx) { works ->
                         if (!added) return@ensure
                         if (!works) {
@@ -588,8 +543,8 @@ class AppRowPanel(private val context: Context) {
                 }
                 IslandTapDiag.recordEvent(
                     context, "GLASS", "小面板行窗", "AppRowPanel",
-                    "realBlur=$realBlur cross=$crossBlur probe=${BlurProbe.state} " +
-                        "radiusFail=${radiusFail?.let { it.javaClass.simpleName + ":" + it.message?.take(40) } ?: "无"}"
+                    "realBlur=${opened.realBlur} cross=${opened.crossBlur} probe=${BlurProbe.state} " +
+                        "radiusFail=${opened.radiusFail?.let { it.javaClass.simpleName + ":" + it.message?.take(40) } ?: "无"}"
                 )
                 true
             }.getOrElse { t ->
