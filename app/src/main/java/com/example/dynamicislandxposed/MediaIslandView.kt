@@ -60,6 +60,8 @@ class MediaIslandView(private val context: Context) {
          * 想回滚老结构：把它改成 false，拆窗那条路原样还在。
          */
         const val SINGLE_WINDOW = true
+        /** 同一批行到达的收批窗口：见 scheduleEnterStart() */
+        private const val ENTER_BATCH_MS = 32L
         private const val DOCK_DP = 26
         /** 音乐岛和新消息大胶囊共用同一套外壳，避免两行看起来像两个年代的控件 */
         private const val CAPSULE_BG = "#F20A0A0C"
@@ -767,6 +769,8 @@ class MediaIslandView(private val context: Context) {
 
     /** 区域下发失败过一次就退回整窗模糊，别让胶囊变成一块没磨砂的黑板 */
     private var regionFailed = false
+    private var lastHeightLoggedDp = -1
+    private var lastHeightLoggedRows = -1
 
     /** 把当前可见行各自糊成一枚胶囊；关掉开关就什么都不做（走整窗模糊那条路） */
     private fun pumpRowRegions() {
@@ -2892,10 +2896,17 @@ class MediaIslandView(private val context: Context) {
         val targetDp = if (splitWins.isNotEmpty()) {
             if (visibleRowList().isEmpty()) 0 else HEIGHT_DP
         } else fullDp
-        IslandTapDiag.recordEvent(
-            context, "HEIGHT", "大胶囊面板", "MediaIslandView",
-            "目标=${targetDp}dp 主窗行=${visibleRowList().size} 拆窗=${splitWins.size}"
-        )
+        // 同一个目标值不重复记：一次 burst 里 syncWindowHeight 会被叫好几次，
+        // 日志里 117/117、176/176 这种重复条目会把真正的变化埋掉。
+        val rowsNow = visibleRowList().size
+        if (targetDp != lastHeightLoggedDp || rowsNow != lastHeightLoggedRows) {
+            lastHeightLoggedDp = targetDp
+            lastHeightLoggedRows = rowsNow
+            IslandTapDiag.recordEvent(
+                context, "HEIGHT", "大胶囊面板", "MediaIslandView",
+                "目标=${targetDp}dp 主窗行=$rowsNow 拆窗=${splitWins.size}"
+            )
+        }
         val target = dp(targetDp) + 2 * slackPx()
         applyRowGaps()
         // 关键：这个值是给下面小胶囊面板让位用的，必须包含拆出去的消息行，
@@ -3568,7 +3579,25 @@ class MediaIslandView(private val context: Context) {
             handler.postDelayed(enterWatchdog, 420L)
             return
         }
-        start()
+        scheduleEnterStart(start)
+    }
+
+    /**
+     * 同一批胶囊往往隔 5～7ms 陆续到达（4 大 4 小同拍、消息 + 音乐一起醒）。
+     * 立刻起跑的话窗口一边往右飞一边长高（117→176→235dp 三跳），看着就是「边飞边抽条」。
+     * 起跑前等 32ms 收批：期间又来一行就重新计时，等这波行齐了再一起飞。
+     * 窗口这时还停在屏外（x=-1080），长高全发生在看不见的地方。
+     */
+    private var enterStartDebounce: Runnable? = null
+
+    private fun scheduleEnterStart(start: () -> Unit) {
+        enterStartDebounce?.let { handler.removeCallbacks(it) }
+        val r = Runnable {
+            enterStartDebounce = null
+            start()
+        }
+        enterStartDebounce = r
+        handler.postDelayed(r, ENTER_BATCH_MS)
     }
 
     /** 入场落位兜底：320ms 的位移万一被打断/掉帧停在半路，到点直接压到最终 x */
