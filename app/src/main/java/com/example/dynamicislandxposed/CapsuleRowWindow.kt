@@ -136,8 +136,6 @@ open class RowWindowCore(private val context: Context) {
         }
         // 一行一窗：这扇窗的模糊区域就是这一枚胶囊，所以圆角固定按行高一半，
         // 模糊强度才用设置里的滑杆值（两者解耦，滑杆调小不会把胶囊调成方角）。
-        val density = context.resources.displayMetrics.density
-        val blurPx = GlassStyle.radiusDp(context) * density
         val cornerPx = rowHPx() / 2f
         val glassOn = GlassStyle.enabled(context)
         // 关键：这扇窗只有一行，材质只允许画一层。
@@ -149,67 +147,39 @@ open class RowWindowCore(private val context: Context) {
             GlassStyle.applyPillBackground(row, cornerPx, blurBacked = false)
         }
 
-        val wm = context.getSystemService(WindowManager::class.java)
-        val crossBlur = runCatching {
-            Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && wm.isCrossWindowBlurEnabled()
-        }.getOrElse { false }
         // 和主窗同一条判据：只有「磨砂开 + 系统跨窗模糊真的启用 + 主窗实测有效」才走窗级真模糊。
         // 少任何一个条件，这扇独立窗都会只剩一层薄 tint，看起来就是一块黑板。
-        val realBlur = glassOn && windowBlurBacked && crossBlur && GlassStyle.nativeBlur
-        windowBlurBacked = realBlur
-        var radiusFailed = false
-        val ok = runCatching {
-            val dlg = Dialog(context, R.style.CapsuleDialog)
-            val w = dlg.window ?: return@runCatching false
-            w.setType(p.type)
-            w.addFlags(p.flags)
-            w.clearFlags(WindowManager.LayoutParams.FLAG_DIM_BEHIND)
-            w.setDimAmount(0f)
-            w.setGravity(Gravity.TOP or Gravity.CENTER_HORIZONTAL)
-            w.setBackgroundDrawable(
-                if (glassOn) GlassStyle.windowPill(
-                    content, cornerPx,
-                    blurBacked = realBlur,
-                    trackSnapshot = !realBlur
-                )
-                else android.graphics.drawable.ColorDrawable(android.graphics.Color.TRANSPARENT)
-            )
-            dlg.setContentView(content)
-            // 完整沿用主窗的关键字段（type / flags / format / x / rotation / 边距等），
-            // 只覆盖这扇独立窗需要改的高度 / y / 重力，避免重建漏字段导致两扇窗外形不一致。
-            w.attributes = WindowManager.LayoutParams(
-                p.width,
-                rowHPx(),
-                p.type,
-                p.flags,
-                p.format
-            ).apply {
-                gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
-                x = p.x
-                this.y = y
-                alpha = p.alpha
-                horizontalMargin = p.horizontalMargin
-                verticalMargin = p.verticalMargin
+        // 这个判据现在收在 openPillWindow 里：这里只把「主窗实测有效 + 原生模糊开」两个前提交进去，
+        // 真正的 realBlur 由它回传（含半径是否真的设上去了）。
+        // 建窗走共用后端（和大胶囊/小面板同一份实现）：Dialog + 胶囊窗背景 + 真实时模糊 + 失败回退
+        val lp = WindowManager.LayoutParams(
+            p.width,
+            rowHPx(),
+            p.type,
+            p.flags,
+            p.format
+        ).apply {
+            gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
+            x = p.x
+            this.y = y
+            alpha = p.alpha
+            horizontalMargin = p.horizontalMargin
+            verticalMargin = p.verticalMargin
+        }
+        val opened = openPillWindow(
+            context, lp, content, cornerPx,
+            wantBlur = windowBlurBacked && GlassStyle.nativeBlur
+        )
+        val ok = opened != null
+        if (ok) {
+            val dlg = opened!!.dialog
+            val w = dlg.window
+            windowBlurBacked = opened.realBlur
+            if (w != null) {
+                baseX = w.attributes.x
+                baseY = w.attributes.y
+                baseAlpha = w.attributes.alpha
             }
-            if (realBlur && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                // show 前 ViewRootImpl 还没建，NPE 是预期；只看 show 后那一次
-                runCatching { w.setBackgroundBlurRadius(blurPx.toInt()) }
-            }
-            dlg.show()
-            if (realBlur && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                runCatching { w.setBackgroundBlurRadius(blurPx.toInt()) }
-                    .onFailure { radiusFailed = true }
-            }
-            if (realBlur && radiusFailed) {
-                // 半径没设上就别硬撑真模糊：立刻切回快照玻璃，避免窗里只剩 36% 近黑 tint
-                windowBlurBacked = false
-                w.setBackgroundDrawable(
-                    GlassStyle.windowPill(content, cornerPx, blurBacked = false, trackSnapshot = true)
-                )
-            }
-            baseX = w.attributes.x
-            baseY = w.attributes.y
-            baseAlpha = w.attributes.alpha
             dialog = dlg
             host = content
             this.row = row
@@ -218,10 +188,10 @@ open class RowWindowCore(private val context: Context) {
             IslandTouchRegion.attach(content)
             IslandTapDiag.recordEvent(
                 context, "GLASS", tagLabel, "RowWindowCore",
-                "realBlur=$realBlur cross=$crossBlur native=${GlassStyle.nativeBlur} radiusFail=$radiusFailed"
+                "realBlur=${opened.realBlur} cross=${opened.crossBlur} " +
+                    "native=${GlassStyle.nativeBlur} radiusFail=${opened.radiusFail != null}"
             )
-            true
-        }.getOrElse { false }
+        }
 
         if (!ok) {
             // 建不起来就把行还回去，别让行悬空消失
