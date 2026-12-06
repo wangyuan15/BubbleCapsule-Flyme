@@ -67,6 +67,10 @@ class IslandOverlayService : Service() {
         /** 只收位置页预览；真实消息和收纳面板保持不动 */
         const val ACTION_HIDE_PREVIEW = "com.example.dynamicislandxposed.HIDE_PREVIEW_FALLBACK"
 
+        /** 测试台：一个 kind 一步，全部走真实渲染链路，不另铺一套假窗 */
+        const val ACTION_TEST_CAPSULE = "com.example.dynamicislandxposed.TEST_CAPSULE"
+        const val EXTRA_TEST_KIND = "test_kind"
+
         const val EXTRA_TITLE = "extra_title"
         const val EXTRA_TEXT = "extra_text"
         const val EXTRA_PKG = "extra_pkg"
@@ -1585,6 +1589,10 @@ class IslandOverlayService : Service() {
             ACTION_HIDE_PREVIEW -> {
                 island.hidePreviewIfShowing()
             }
+            ACTION_TEST_CAPSULE -> {
+                runCatching { handleTestCapsule(intent.getStringExtra(EXTRA_TEST_KIND).orEmpty()) }
+                return START_STICKY
+            }
             ACTION_HIDE_ISLAND -> {
                 panel?.hide()
                 island.hide()
@@ -1644,6 +1652,154 @@ class IslandOverlayService : Service() {
                 android.widget.Toast.LENGTH_SHORT
             ).show()
         }
+    }
+
+    // ------------------------------------------------------------- 测试台
+    //
+    // 六个键 + 一个「4 大 + 4 小同拍」：全部调真实渲染器（MediaIslandView /
+    // AppRowPanel / DockBus），不另造一套测试窗 —— 要测的就是线上那一套。
+
+    private fun handleTestCapsule(kind: String) {
+        val snap = IslandPrefs.load(this)
+        val big = runCatching { BigCapsulePanelHost.obtain(this) }.getOrNull()
+        IslandTapDiag.recordEvent(this, "TEST", "测试台", "CapsuleTest", "kind=$kind")
+        when (kind) {
+            "music" -> {
+                val ctrl = CapsuleTest.startMusic(this)
+                val ok = ctrl != null && big?.showBest(
+                    ctrl, null, ctrl.packageName ?: packageName, snap, force = true
+                ) == true
+                if (!ok) testBigMessage()
+            }
+            "download" -> {
+                val (pkg, name) = CapsuleTest.appPool(this).random()
+                big?.showDownload(
+                    key = "test-dl-${System.currentTimeMillis()}",
+                    pkg = pkg,
+                    line1 = "$name 正在下载",
+                    line2 = "${CapsuleTest.TAG}${CapsuleTest.digits5()}",
+                    pct = (5..95).random(),
+                    onOpen = null
+                )
+            }
+            "message" -> testBigMessage()
+            "call" -> {
+                val (pkg, name) = CapsuleTest.appPool(this).random()
+                big?.showCall(
+                    key = "test-call-${System.currentTimeMillis()}",
+                    pkg = pkg,
+                    caller = "$name · ${CapsuleTest.randomContact()}",
+                    status = "来电",
+                    canAnswer = true,
+                    canEnd = true,
+                    answered = false,
+                    onAnswer = null,
+                    onEnd = { runCatching { big.hideCall("测试挂断") } },
+                    onOpen = null,
+                    onSpeaker = null
+                )
+            }
+            "app_rows" -> {
+                CapsuleTest.seedApps(this, apps = 4, perApp = 4)
+                openTestPanel(layer = 1)
+            }
+            "contact_rows" -> {
+                val pool = CapsuleTest.seedContacts(this, apps = 1, perApp = 4)
+                openTestPanel(layer = 2, pkg = pool.firstOrNull()?.first.orEmpty())
+            }
+            "burst" -> testBurst()
+        }
+    }
+
+    private fun testBigMessage() {
+        val msg = CapsuleTest.newBigMessage(this)
+        shown = msg
+        IslandInbox.add(msg)
+        IslandInbox.persist(this)
+        island.setBadge(IslandInbox.size)
+        DockBus.setBadge(IslandInbox.size)
+        val big = runCatching { BigCapsulePanelHost.obtain(this) }.getOrNull()
+        val ok = big?.showMessage(
+            msg, IslandInbox.size, {}, IslandPrefs.load(this).messageDwellMs
+        ) == true
+        if (!ok) showLatestMessageForFlower()
+    }
+
+    /** 只开小面板，不动大胶囊（单键测应用行 / 联系人行） */
+    private fun openTestPanel(layer: Int, pkg: String = "") {
+        val n = IslandInbox.size
+        island.setBadge(n)
+        DockBus.setBadge(n)
+        val ok = if (useApiPanel()) {
+            if (layer == 2) showContactLayerApi(pkg) else showAppLayerApi()
+        } else {
+            val p = panel ?: InboxPanelView(this).also { panel = it }
+            if (layer == 2) showContactLayer(p, pkg) else showAppLayer(p)
+            true
+        }
+        if (!ok) {
+            // 层是空的（测试数据被上一条清掉了）：把状态写清楚，别静默
+            IslandTapDiag.recordEvent(
+                this, "TEST", "小面板", "App",
+                "层开不出来 layer=$layer pkg=$pkg 队列=$n"
+            )
+        }
+    }
+
+    /**
+     * 一屏满载：音乐 / 通话 / 下载 / 消息 四行大胶囊 + 4 个应用行小胶囊，
+     * 同一次调用里全部触发起跑，用来验「所有胶囊统一左入」。
+     */
+    private fun testBurst() {
+        val snap = IslandPrefs.load(this)
+        val big = runCatching { BigCapsulePanelHost.obtain(this) }.getOrNull()
+        runCatching {
+            CapsuleTest.startMusic(this)?.let { ctrl ->
+                big?.showBest(ctrl, null, ctrl.packageName ?: packageName, snap, force = true)
+            }
+            val (callPkg, callName) = CapsuleTest.appPool(this).random()
+            big?.showCall(
+                key = "test-call-${System.currentTimeMillis()}",
+                pkg = callPkg,
+                caller = "$callName · ${CapsuleTest.randomContact()}",
+                status = "来电",
+                canAnswer = true,
+                canEnd = true,
+                answered = false,
+                onAnswer = null,
+                onEnd = { runCatching { big.hideCall("测试挂断") } },
+                onOpen = null,
+                onSpeaker = null
+            )
+            val (dlPkg, dlName) = CapsuleTest.appPool(this).random()
+            big?.showDownload(
+                key = "test-dl-${System.currentTimeMillis()}",
+                pkg = dlPkg,
+                line1 = "$dlName 正在下载",
+                line2 = "${CapsuleTest.TAG}${CapsuleTest.digits5()}",
+                pct = 37,
+                onOpen = null
+            )
+            val msg = CapsuleTest.newBigMessage(this)
+            IslandInbox.add(msg)
+            IslandInbox.persist(this)
+            big?.showMessage(msg, IslandInbox.size, {}, snap.messageDwellMs)
+        }
+        // 小面板：4 个应用 × 每个 4 个联系人，行的入场延迟压到 0 —— 和大胶囊同拍起跑
+        val pool = CapsuleTest.seedApps(this, apps = 4, perApp = 4)
+        val n = IslandInbox.size
+        island.setBadge(n)
+        DockBus.setBadge(n)
+        DockBus.panelEntryDelayMs = 0L
+        val ok = if (useApiPanel()) showAppLayerApi() else {
+            val p = panel ?: InboxPanelView(this).also { panel = it }
+            showAppLayer(p)
+            true
+        }
+        IslandTapDiag.recordEvent(
+            this, "TEST", "满载", "CapsuleTest",
+            "4 大 + 4 小同拍 应用数=${pool.size} 队列=$n 面板=$ok"
+        )
     }
 
     private fun renderLocal(

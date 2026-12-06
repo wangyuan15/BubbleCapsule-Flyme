@@ -1,5 +1,14 @@
 # 气泡胶囊 · 变更记录
 
+## dev-243（测243，未发布）— 胶囊测试台：六种胶囊各一键，外加「4 大 + 4 小同拍」
+
+- 新增「胶囊测试台」页面（设置 → 工具 → 🧪 胶囊测试台），底部七个键：音乐岛胶囊、下载胶囊、新消息大胶囊、电话胶囊、应用小胶囊、联系人小胶囊、4 大 + 4 小 同拍。
+- 所有按键都发给 `IslandOverlayService` 的 `ACTION_TEST_CAPSULE`，由服务端调真实渲染器（`MediaIslandView` / `AppRowPanel` / `DockBus`），测的就是线上那套窗和动画，不另造测试窗。
+- 音乐岛用模块自己进程里的真 `MediaSession`（假歌名 + 随机歌手 + PLAYING），从 `MediaSessionManager` 取回控制器后走 `showBest`，与真机播放同一条链路；通知使用权没开时自动退回消息胶囊。
+- 假数据统一带 `【测】` 前缀，正文是 5 位随机数字；`IslandInbox.removeTagged()` 只清这些，真实通知一条不动（页面右上角「清空测试数据」）。
+- 「4 大 + 4 小 同拍」：音乐 / 通话 / 下载 / 消息四行大胶囊进同一扇窗，同时铺 4 个应用 × 每个 4 个联系人，`DockBus.panelEntryDelayMs = 0` 让小面板行与大胶囊同拍起跑，专门验「所有胶囊统一左入」。
+- 测试假消息也按标题分人（`IslandMessage.isTest()`）：淘宝、美团这种非聊天包在测试台上也能拆出 4 个联系人胶囊，不影响真实通知的会话归并。
+
 ## dev-242（测242，未发布）— 旧岛窗停用收口；拆窗入场错峰；让位时长统一
 
 - 旧岛窗（`IslandView` 那扇实心 #0A0A0C 窗）加总闸 `IslandPrefs.legacyIsland()`（key `legacy_island_window`，默认关）。三条建窗路径全部受它管：`showLatestMessageForFlower()` 的"API 关 + 无宿主"分支、`renderLocal()` 的本地兜底、`showFlower()` 的花兜底。关着时只写一条链路 `已停用，跳过建窗`，不再造窗。

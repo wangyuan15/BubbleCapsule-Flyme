@@ -44,6 +44,11 @@
         </activity>
 
         <activity
+            android:name=".CapsuleTestActivity"
+            android:exported="false"
+            android:label="胶囊测试台" />
+
+        <activity
             android:name=".IslandPositionActivity"
             android:exported="false"
             android:label="气泡胶囊位置" />

@@ -29,6 +29,9 @@ data class IslandMessage(
     val push: Boolean = false
 ) {
     val key: String get() = "$pkg|$user|$title|$text"
+
+    /** 测试台造的假消息：靠正文前缀认，分组/清理都用它 */
+    fun isTest(): Boolean = text.startsWith(CapsuleTest.TAG)
 }
 
 object IslandInbox {
@@ -136,7 +139,9 @@ object IslandInbox {
     fun conversations(): List<IslandConversation> {
         val buckets = LinkedHashMap<String, MutableList<IslandMessage>>()
         for (msg in items) {
-            val chat = msg.pkg in CHAT_PACKAGES && msg.title.isNotBlank()
+            // 测试台塞进来的假消息带 tag：非聊天应用也按标题分人，
+            // 否则「4 个应用各 4 个联系人」在淘宝/美团这种包上会被并成 1 个会话
+            val chat = (msg.pkg in CHAT_PACKAGES || msg.isTest()) && msg.title.isNotBlank()
             // 非聊天应用没有「人」：同一应用的多条就是一组，全并进一个会话
             val key = if (chat) "${msg.pkg}|${msg.user}|${msg.title}"
             else "${msg.pkg}|${msg.user}|#app"
@@ -147,7 +152,7 @@ object IslandInbox {
                 val first = list.first()
                 IslandConversation(
                     pkg = first.pkg,
-                    contact = if (first.pkg in CHAT_PACKAGES) first.title else "",
+                    contact = if (first.pkg in CHAT_PACKAGES || first.isTest()) first.title else "",
                     messages = list.toList(),
                     user = first.user
                 )
@@ -177,7 +182,8 @@ object IslandInbox {
                 // conversationsOf() 完全一致：聊天应用按通知标题分人，标题空的和
                 // 非聊天应用都落进同一个 #app 会话，各算 1 个。
                 val contacts = it.map { m ->
-                    if (m.pkg in CHAT_PACKAGES && m.title.isNotBlank()) "c:${m.title}" else "#app"
+                    if ((m.pkg in CHAT_PACKAGES || m.isTest()) && m.title.isNotBlank()) "c:${m.title}"
+                    else "#app"
                 }.distinct().size
                 AppGroupInfo(
                     pkg = last.pkg,
@@ -264,6 +270,12 @@ object IslandInbox {
     }
 
     fun clear() = items.clear()
+
+    /** 只删测试台塞进来的假消息（正文带 tag），真实通知一条都不动 */
+    fun removeTagged(prefix: String): Int {
+        items.removeAll { it.text.startsWith(prefix) }
+        return items.size
+    }
 
     /** 点开具体消息后删掉这一条，返回剩余条数 */
     fun removeMessage(message: IslandMessage): Int {

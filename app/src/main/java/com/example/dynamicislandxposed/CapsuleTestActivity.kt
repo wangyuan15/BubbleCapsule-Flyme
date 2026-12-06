@@ -1,0 +1,182 @@
+package com.example.dynamicislandxposed
+
+import android.content.Intent
+import android.graphics.drawable.GradientDrawable
+import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
+import android.view.Gravity
+import android.view.View
+import android.widget.LinearLayout
+import android.widget.TextView
+import androidx.appcompat.app.AppCompatActivity
+
+/**
+ * 胶囊测试台。
+ *
+ * 六个键对应六种胶囊，再加一个「4 大 + 4 小同拍」用来验统一左入。
+ * 全部通过 [IslandOverlayService] 调真实渲染器，所以看到的动画就是线上那一套，
+ * 不存在「测试页好看、真机不一样」。
+ *
+ * 数据全带 `【测】` 前缀，清空只清这些，真实通知一条不动。
+ */
+class CapsuleTestActivity : AppCompatActivity() {
+
+    private lateinit var info: TextView
+    private val handler = Handler(Looper.getMainLooper())
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        setContentView(buildUi())
+    }
+
+    override fun onResume() {
+        super.onResume()
+        refreshInfo()
+    }
+
+    private fun buildUi(): View {
+        val root = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(0xFFF4F5F9.toInt())
+            setPadding(dp(16), dp(10), dp(16), dp(14))
+        }
+
+        // 顶栏
+        val header = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(0, dp(22), 0, dp(6))
+        }
+        header.addView(TextView(this).apply {
+            text = "‹"
+            textSize = 30f
+            setTextColor(0xFF17181C.toInt())
+            setPadding(0, 0, dp(8), dp(6))
+            setOnClickListener { finish() }
+        })
+        header.addView(TextView(this).apply {
+            text = "胶囊测试台"
+            textSize = 19f
+            setTextColor(0xFF17181C.toInt())
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+        })
+        header.addView(TextView(this).apply {
+            text = "清空测试数据"
+            textSize = 13f
+            setTextColor(0xFF6B7280.toInt())
+            setPadding(dp(10), dp(6), dp(4), dp(6))
+            setOnClickListener {
+                CapsuleTest.clearSeed(this@CapsuleTestActivity)
+                CapsuleTest.stopMusic()
+                toast("测试数据已清空")
+                refreshInfo()
+            }
+        })
+        root.addView(header)
+
+        // 说明 + 当前状态
+        val card = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = rounded(0xFFFFFFFF.toInt(), 18f)
+            setPadding(dp(16), dp(14), dp(16), dp(14))
+        }
+        card.addView(TextView(this).apply {
+            text = "点下面任意一键，胶囊会直接弹在屏幕顶部；用的就是 App 自绘那一套渲染器。"
+            textSize = 13.5f
+            setTextColor(0xFF4B5563.toInt())
+            setLineSpacing(dp(4).toFloat(), 1f)
+        })
+        info = TextView(this).apply {
+            textSize = 12.5f
+            setTextColor(0xFF8A8F9C.toInt())
+            setPadding(0, dp(8), 0, 0)
+            setLineSpacing(dp(4).toFloat(), 1f)
+        }
+        card.addView(info)
+        root.addView(card)
+
+        // 中间留白，把按键压到底部
+        root.addView(View(this), LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f
+        ))
+
+        // 底部两排按键
+        root.addView(buttonRow(
+            listOf(
+                "音乐岛胶囊" to "music",
+                "下载胶囊" to "download",
+                "新消息大胶囊" to "message",
+                "电话胶囊" to "call"
+            )
+        ), rowParams())
+        root.addView(buttonRow(
+            listOf(
+                "应用小胶囊" to "app_rows",
+                "联系人小胶囊" to "contact_rows",
+                "4 大 + 4 小 同拍" to "burst"
+            ), primary = "burst"
+        ), rowParams(extraTop = dp(10)))
+        return root
+    }
+
+    private fun rowParams(extraTop: Int = 0): LinearLayout.LayoutParams =
+        LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(56)).apply {
+            topMargin = extraTop
+        }
+
+    private fun buttonRow(items: List<Pair<String, String>>, primary: String? = null): View {
+        val row = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+        }
+        items.forEachIndexed { index, (label, kind) ->
+            val isPrimary = kind == primary
+            row.addView(TextView(this).apply {
+                text = label
+                textSize = if (isPrimary) 14f else 13.5f
+                gravity = Gravity.CENTER
+                setTextColor(if (isPrimary) 0xFFFFFFFF.toInt() else 0xFF17181C.toInt())
+                background = rounded(if (isPrimary) 0xFF17181C.toInt() else 0xFFFFFFFF.toInt(), 16f)
+                setOnClickListener { fire(kind, label) }
+                layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 1f).apply {
+                    if (index > 0) marginStart = dp(8)
+                }
+            })
+        }
+        return row
+    }
+
+    private fun fire(kind: String, label: String) {
+        startService(Intent(this, IslandOverlayService::class.java).apply {
+            action = IslandOverlayService.ACTION_TEST_CAPSULE
+            putExtra(IslandOverlayService.EXTRA_TEST_KIND, kind)
+        })
+        toast("已发送：$label")
+        handler.postDelayed({ refreshInfo() }, 700L)
+    }
+
+    private fun refreshInfo() {
+        val api = IslandPrefs.capsulesUseApi(this)
+        val host = IslandPrefs.systemUiHost(this) && IslandPrefs.hostInjected(this)
+        val carrier = when {
+            api -> "公开 API 面板（App 自绘）"
+            host -> "宿主注入"
+            else -> "App 悬浮窗"
+        }
+        info.text = "承载：$carrier\n队列：${IslandInbox.size} 条（含测试）" +
+            "\n旧岛窗：${if (IslandPrefs.legacyIsland(this)) "已启用" else "已停用"}"
+    }
+
+    private fun rounded(color: Int, radiusDp: Float): GradientDrawable =
+        GradientDrawable().apply {
+            shape = GradientDrawable.RECTANGLE
+            cornerRadius = dp(radiusDp.toInt()).toFloat()
+            setColor(color)
+        }
+
+    private fun dp(value: Int): Int = Ui.dp(this, value)
+
+    private fun toast(text: String) {
+        android.widget.Toast.makeText(this, text, android.widget.Toast.LENGTH_SHORT).show()
+    }
+}

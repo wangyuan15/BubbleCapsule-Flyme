@@ -1403,6 +1403,10 @@ class MainActivity : AppCompatActivity() {
         })
         addView(sectionTitle("工具"))
         addView(card {
+            addView(settingRow("🧪", "胶囊测试台", "六种胶囊各来一发，外加 4 大 + 4 小同拍", chevron()) {
+                startActivity(android.content.Intent(this@MainActivity, CapsuleTestActivity::class.java))
+            })
+            addView(divider())
             addView(settingRow("💊", "测试气泡胶囊", null, chevron()) {
                 showLocalIsland(
                     this@MainActivity,
