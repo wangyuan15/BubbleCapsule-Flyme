@@ -3542,12 +3542,18 @@ class MediaIslandView(private val context: Context) {
             p.alpha = 1f
             view.alpha = 1f
         }
-        IslandTapDiag.recordEvent(
-            context, "ENTRY", "大胶囊", "MediaIslandView",
-            "整窗入场 fromX=$fromX → ${targetX} 方向=左入 " +
-                "让位锁=${if (DockBus.deferEnter) "压住等面板" else "直接起跑"}"
-        )
+        val enterQueuedAt = SystemClock.uptimeMillis()
         val start: () -> Unit = {
+            // 这条日志要打在「真的起跑」那一刻，不能打在准备阶段：
+            // 准备阶段打的话，收批的 32ms 和随后陆续到达的行全在它后面，
+            // 日志看着像「边飞边长高」，其实那时候窗口还在屏外没动。
+            IslandTapDiag.recordEvent(
+                context, "ENTRY", "大胶囊", "MediaIslandView",
+                "整窗入场 fromX=$fromX → $targetX 方向=左入 " +
+                    "让位锁=${if (DockBus.deferEnter) "压住等面板" else "直接起跑"} " +
+                    "收批=${SystemClock.uptimeMillis() - enterQueuedAt}ms " +
+                    "行=${visibleRowList().size} 窗高=${params?.height ?: -1}px"
+            )
             if (root !== view || view.parent == null) {
                 DockBus.holdPanelYield = false
                 DockBus.bigCapsuleEntering = false

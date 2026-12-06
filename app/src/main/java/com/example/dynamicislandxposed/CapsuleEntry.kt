@@ -50,6 +50,8 @@ object CapsuleEntry {
     private val stepHandler = Handler(Looper.getMainLooper())
     private val gateHandler = Handler(Looper.getMainLooper())
     private var gen = 0
+    /** 时间轴上还有没跑完的步骤（用来滤掉重复的收起回调刷出的「作废」日志） */
+    private var active = false
 
     @Volatile
     private var ctx: Context? = null
@@ -117,9 +119,12 @@ object CapsuleEntry {
     /** 作废正在进行的那条时间轴（收起、再点一次、换内容都要先 cancel） */
     fun cancel(reason: String = "") {
         gen++
+        // 时间轴本来就没在跑：这是「重复的收起回调」，不用记一条作废（日志里会成对出现）
+        val wasActive = active
+        active = false
         // 只清步进，不动闸门超时
         stepHandler.removeCallbacksAndMessages(null)
-        if (reason.isNotEmpty()) {
+        if (reason.isNotEmpty() && wasActive) {
             IslandTapDiag.recordEvent(ctx, "ENTRY", "入场", "CapsuleEntry", "作废：$reason")
         }
     }
@@ -131,6 +136,7 @@ object CapsuleEntry {
         if (context != null) ctx = context.applicationContext ?: context
         cancel("新的入场：$tag")
         val my = gen
+        active = true
         IslandTapDiag.recordEvent(ctx, "ENTRY", "入场", "CapsuleEntry", "$tag 共 ${steps.size} 步")
         step(tag, steps, 0, my)
     }
@@ -138,6 +144,7 @@ object CapsuleEntry {
     private fun step(tag: String, steps: Array<out Step>, i: Int, my: Int) {
         if (my != gen) return
         if (i >= steps.size) {
+            active = false
             IslandTapDiag.recordEvent(ctx, "ENTRY", "入场", "CapsuleEntry", "$tag 完成")
             return
         }
