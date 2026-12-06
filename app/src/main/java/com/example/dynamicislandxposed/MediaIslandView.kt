@@ -53,6 +53,13 @@ class MediaIslandView(private val context: Context) {
     companion object {
         private const val TAG = "DynamicIsland"
         const val HEIGHT_DP = 58
+        /**
+         * 单窗模式：大胶囊的所有行都留在主窗 stack 里，不再把行拆成独立窗口。
+         * 一行一窗的结构每加一行就是一次窗口事务 + 一次底边重算，多个窗口叠起来必然差一拍
+         * （4 大 4 小同拍时 17 秒里窗口变了 6 次）。
+         * 想回滚老结构：把它改成 false，拆窗那条路原样还在。
+         */
+        const val SINGLE_WINDOW = true
         private const val DOCK_DP = 26
         /** 音乐岛和新消息大胶囊共用同一套外壳，避免两行看起来像两个年代的控件 */
         private const val CAPSULE_BG = "#F20A0A0C"
@@ -675,6 +682,19 @@ class MediaIslandView(private val context: Context) {
      * 主窗只留一行，其余在屏行各自拆进自己那扇窗；主 occupant 让位时再回栈。
      */
     private fun reconcileSplitSlots() {
+        if (SINGLE_WINDOW) {
+            // 单窗：行一律回主窗，只维护 stack 里的顺序、间距和可见性。
+            // 拆窗那条路（attachSlot / splitYFor / syncSplitWindowX）整条不再进入。
+            splitOrder = buildSplitOrder(mainRow())
+            splitEnterSeq = 0
+            splitSlots.forEach { slot ->
+                val row = slot.row
+                if (row != null && isLeaving(row)) return@forEach
+                if (slot.win != null) detachSlot(slot, returnToStack = true)
+            }
+            arrangeSingleWindow()
+            return
+        }
         var main = mainRow()
         // 兜底：主窗必须有一行占位。若没有任何「还在屏上」的行被选成主行，
         // 但拆窗里还有行，就把第一枚收回主窗 —— 否则主窗留一条 58dp 空壳，
@@ -692,6 +712,39 @@ class MediaIslandView(private val context: Context) {
             if (row != null && isLeaving(row)) return@forEach
             val should = slot.isShowing() && row != null && row !== occupant
             if (should) attachSlot(slot) else detachSlot(slot, returnToStack = true)
+        }
+    }
+
+    /**
+     * 单窗模式的排列：按 通话 → 音乐 → 下载 → 消息 → 导航 把行摆回 stack，
+     * 顺序错了（detachSlot 回栈是插在 navRow 前面）就把孩子挪到正确下标。
+     * 只动顺序，不动可见性、不动业务标记。
+     */
+    private fun arrangeSingleWindow() {
+        val st = stack ?: return
+        val order = ArrayList<View>(5)
+        callRow?.takeIf { callShowing && it.visibility == View.VISIBLE }?.let { order.add(it) }
+        musicBlock?.takeIf { it.visibility == View.VISIBLE }?.let { order.add(it) }
+        downloadRow?.takeIf { downloadShowing && it.visibility == View.VISIBLE }?.let { order.add(it) }
+        messageRow?.takeIf { messageShowing && it.visibility == View.VISIBLE }?.let { order.add(it) }
+        navRow?.takeIf { navShowing && it.visibility == View.VISIBLE }?.let { order.add(it) }
+        if (order.isEmpty()) return
+        var moved = false
+        order.forEachIndexed { i, v ->
+            if (v.parent !== st || st.indexOfChild(v) != i) {
+                (v.parent as? android.view.ViewGroup)?.removeView(v)
+                st.addView(v, i.coerceAtMost(st.childCount))
+                moved = true
+            }
+        }
+        if (moved) {
+            applyRowGaps()
+            st.requestLayout()
+            IslandTapDiag.recordEvent(
+                context, "LAYOUT", "大胶囊面板", "MediaIslandView",
+                "单窗重排 行=${order.size} 顺序=" +
+                    order.joinToString("/") { it.javaClass.simpleName }
+            )
         }
     }
 
@@ -1965,7 +2018,8 @@ class MediaIslandView(private val context: Context) {
 
     /** 行尾缝：区域模糊时各行分开（6dp），整窗连续时缩到 1dp 连成一条长胶囊 */
     private fun gapDp(): Int =
-        if (GlassStyle.rowRegions(context)) ROW_GAP_REGION_DP else MESSAGE_GAP_DP
+        if (SINGLE_WINDOW) MESSAGE_GAP_DP
+        else if (GlassStyle.rowRegions(context)) ROW_GAP_REGION_DP else MESSAGE_GAP_DP
 
     /** n 行 = n×58dp + (n-1)×行尾缝 */
     private fun stackHeightDp(): Int {
