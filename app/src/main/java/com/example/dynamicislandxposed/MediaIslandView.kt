@@ -2594,6 +2594,14 @@ class MediaIslandView(private val context: Context) {
 
     fun hideCall(reason: String = "结束") {
         if (!callShowing) return
+        // 已经在飞出去了（callShowing 要等 230ms 动画结束才落 false）：
+        // 「横滑挂断」和「对方挂断 / 测试挂断」同时到，会各起一次退场、各记一条 HIDE。
+        if (callRow?.let { extraOutAnimators.containsKey(it) } == true) {
+            IslandTapDiag.recordEvent(
+                context, "HIDE", "通话行", "MediaIslandView", "原因=$reason（已在退场，忽略）"
+            )
+            return
+        }
         IslandTapDiag.recordEvent(context, "HIDE", "通话行", "MediaIslandView", "原因=$reason")
         val row = callRow
         val removedTop = row?.top ?: 0
@@ -3547,6 +3555,7 @@ class MediaIslandView(private val context: Context) {
             // 这条日志要打在「真的起跑」那一刻，不能打在准备阶段：
             // 准备阶段打的话，收批的 32ms 和随后陆续到达的行全在它后面，
             // 日志看着像「边飞边长高」，其实那时候窗口还在屏外没动。
+            DockBus.bigCapsuleEnterQueued = false
             IslandTapDiag.recordEvent(
                 context, "ENTRY", "大胶囊", "MediaIslandView",
                 "整窗入场 fromX=$fromX → $targetX 方向=左入 " +
@@ -3614,6 +3623,8 @@ class MediaIslandView(private val context: Context) {
     private var enterStartDebounce: Runnable? = null
 
     private fun scheduleEnterStart(start: () -> Unit) {
+        // 排队期间告诉小面板「大胶囊还没落位」，新增行等它落地再动
+        DockBus.bigCapsuleEnterQueued = true
         enterStartDebounce?.let { handler.removeCallbacks(it) }
         val r = Runnable {
             enterStartDebounce = null
@@ -4305,6 +4316,7 @@ class MediaIslandView(private val context: Context) {
         // 拆出去的行用整 slop，同一组 4 条行「主窗那行轻轻一碰就跟着走、拆出去的要拖更远」。
         val gesture = BigCapsuleGesture(density, touchSlop.toFloat(), touchSlop.toFloat())
         var gestureRow: View? = null
+        var gestureDownAt = 0L
         var extraTap = EXTRA_NONE
         var dragStartY = 0
         var dragStartX = 0
@@ -4383,6 +4395,7 @@ class MediaIslandView(private val context: Context) {
                     row.translationX = 0f
                     row.translationY = 0f
                     gesture.down(event)
+                    gestureDownAt = SystemClock.uptimeMillis()
                     gestureActive = true
                     dragStartY = p.y
                     dragStartX = p.x
@@ -4456,14 +4469,15 @@ class MediaIslandView(private val context: Context) {
                     // 手离开：不管有没有进入滑动态、窗口还在不在，都要解除整组暂停并重数；
                     // 之前滑走分支漏了这一步，paused 会一直留在 true，之后音乐岛再也不自动收
                     capsuleTouchUp()
+                    // 字段尽量短：这条日志太长会被系统按宽度截断，dx/dy 正好落在被截的位置上
                     IslandTapDiag.recordEvent(
                         context, "TOUCH", "大胶囊面板", "MediaIslandView",
-                        "UP row=${gestureRow?.javaClass?.simpleName} moved=${gesture.moved} " +
-                            "cancel=${event.actionMasked == MotionEvent.ACTION_CANCEL} " +
-                            "dx=${gesture.dx(event).toInt()} dy=${gesture.dy(event).toInt()} " +
-                            "横门槛=${CapsuleSwipe.horizontalDismissPx(density).toInt()} " +
-                            "竖门槛=${CapsuleSwipe.upDismissPx(density).toInt()} " +
-                            "方向=${if (gesture.horizontal) "横" else if (gesture.vertical) "竖" else "未定"}"
+                        "UP ${gestureRow?.javaClass?.simpleName} mv=${if (gesture.moved) 1 else 0} " +
+                            "d=${gesture.dx(event).toInt()},${gesture.dy(event).toInt()} " +
+                            "门=${CapsuleSwipe.horizontalDismissPx(density).toInt()}/" +
+                            "${CapsuleSwipe.upDismissPx(density).toInt()} " +
+                            "向=${if (gesture.horizontal) "横" else if (gesture.vertical) "竖" else "无"} " +
+                            "t=${SystemClock.uptimeMillis() - gestureDownAt}ms"
                     )
                     val row = gestureRow
                     val onMessage = tapOnMessage

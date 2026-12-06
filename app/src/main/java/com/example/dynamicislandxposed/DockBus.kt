@@ -93,6 +93,14 @@ object DockBus {
     @Volatile
     var panelEntryDelayMs: Long = 0L
 
+    /**
+     * 大胶囊正在排队入场（收批 32ms 窗口里，窗口已建、还没起跑）。
+     * 小面板新增行要靠它决定「等大胶囊落位再进来」，否则下排会抢在上排前面动
+     * （21:18 日志：小面板 45.404 起跑，大胶囊 45.521 才起跑）。
+     */
+    @Volatile
+    var bigCapsuleEnterQueued: Boolean = false
+
     var holdPanelYield: Boolean
         get() = CapsuleEntry.holdPanelYield
         set(value) { CapsuleEntry.holdPanelYield = value }

@@ -1731,8 +1731,15 @@ class AppRowPanel(private val context: Context) {
                     // 面板本来就在屏上：新行自己滑进来，别把整组重播一遍。
                     // 层切换（应用↔联系人）：旧行右出飞出，新行晚半拍从屏外左入，轻微叠化。
                     if (wasVisible) {
+                        // 面板已经在屏上、又正好赶上大胶囊在排队/在飞：下排要等上排落位，
+                        // 否则「先动的是下面那排」——和「大胶囊先落位，随后小胶囊」的口径相反。
+                        val bigWait = when {
+                            DockBus.bigCapsuleEnterQueued -> CapsuleSwipe.ENTER_MS + CapsuleSwipe.CASCADE_LEAD_MS
+                            DockBus.bigCapsuleEntering -> CapsuleSwipe.CASCADE_LEAD_MS.toLong()
+                            else -> 0L
+                        }
                         win.enterIn(
-                            leadMs = if (layerSwitch) CapsuleSwipe.EXIT_MS / 2 else 0L,
+                            leadMs = if (layerSwitch) CapsuleSwipe.EXIT_MS / 2 else bigWait,
                             order = freshOrder,
                             offScreen = layerSwitch
                         )
