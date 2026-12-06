@@ -1,3 +1,15 @@
+## dev-265（测265，未发布）— 逐行区域换 SC 来源：View#getRootSurfaceControl
+
+测264 的实测结论把原因钉死了：App 进程 `SC 取不到`。诊断里 VRI 能取到，但
+`VRI surface 字段=[mSurface]`、`ViewRootImpl SC=无` —— 隐藏 API 把 `mSurfaceControl`
+和 `getSurfaceControl()` 都挡了，`mSurface` 又不是 SC。
+
+改用公开 API：`View#getRootSurfaceControl()`（API 31 起公开，不走隐藏 API），
+拿到的正是窗口根 surface 的那层 SC，也就是要下发模糊区域的那一层。
+
+- `BlurSweep.surfaceControlOfWindow(view)`：`getRootSurfaceControl()` → 老路子兜底。
+- `RowBlurRegions.apply/applyOn` 改用它，不再先卡在 VRI 上。
+
 ## dev-264（测264，未发布）— 逐行区域：补状态回执 + 归类修错
 
 测263 的实测行为是「四颗分开真的出来了」（行距自己切到 6dp），但日志里没有

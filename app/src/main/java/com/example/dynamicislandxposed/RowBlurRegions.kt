@@ -52,8 +52,7 @@ object RowBlurRegions {
         val decor = window.decorView
         if (decor.width <= 0 || decor.height <= 0) return done("窗还没量出尺寸")
 
-        val vri = BlurSweep.viewRootImplOf(decor) ?: return done("VRI 取不到")
-        val sc = BlurSweep.surfaceControlOf(vri) ?: return done("SC 取不到")
+        val sc = BlurSweep.surfaceControlOfWindow(decor) ?: return done("SC 取不到")
 
         // 统一换算到 decorView 坐标：不同 ROM 的窗内边距不一样，用绝对屏幕坐标会偏
         val origin = IntArray(2)
@@ -108,8 +107,7 @@ object RowBlurRegions {
         if (rows.isEmpty()) return done("无行")
         if (root.width <= 0 || root.height <= 0) return done("窗还没量出尺寸")
 
-        val vri = BlurSweep.viewRootImplOf(root) ?: return done("VRI 取不到")
-        val sc = BlurSweep.surfaceControlOf(vri) ?: return done("SC 取不到")
+        val sc = BlurSweep.surfaceControlOfWindow(root) ?: return done("SC 取不到")
 
         val origin = IntArray(2)
         root.getLocationInWindow(origin)

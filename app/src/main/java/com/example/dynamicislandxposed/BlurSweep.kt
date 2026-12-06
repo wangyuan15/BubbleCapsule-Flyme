@@ -1,5 +1,6 @@
 package com.example.dynamicislandxposed
 
+import android.os.Build
 import android.view.SurfaceControl
 import android.view.View
 import android.view.Window
@@ -113,6 +114,30 @@ object BlurSweep {
             ai.javaClass.getDeclaredField("mViewRootImpl").apply { isAccessible = true }.get(ai)
         }.getOrNull()?.let { return it }
         return null
+    }
+
+    /**
+     * 从一根挂在窗上的 View 直接取窗口层的 SurfaceControl。
+     *
+     * App 进程（Flyme 12 / Android 16）实测：ViewRootImpl 里只有 `mSurface`，
+     * `mSurfaceControl` 被隐藏 API 挡掉，`getSurfaceControl()` 也拿不到 —— 于是
+     * 「SC 取不到」把逐行区域堵死。API 31 起 `View#getRootSurfaceControl()` 是公开
+     * 方法，不碰隐藏 API，直接拿到根 surface 的 SC，正好是要下发区域的那一层。
+     */
+    fun surfaceControlOfWindow(view: View?): Any? {
+        if (view == null) return null
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            runCatching { view.rootSurfaceControl }
+                .getOrNull()
+                ?.takeIf { it.javaClass.simpleName == "SurfaceControl" }
+                ?.let { return it }
+        }
+        runCatching {
+            View::class.java.getMethod("getRootSurfaceControl").invoke(view)
+        }.getOrNull()?.takeIf { it.javaClass.simpleName == "SurfaceControl" }?.let { return it }
+        // 老路子兜底：根 View → VRI → 字段
+        val vri = viewRootImplOf(view) ?: return null
+        return surfaceControlOf(vri)
     }
 
     /**
