@@ -653,14 +653,14 @@ class MediaIslandView(private val context: Context) {
                 // 记一笔等主窗真跑起来再按同一个基准起跑。
                 // 否则它比主窗还早飞完 —— 四颗就是「一起冒出来」，不是依次左入。
                 win.parkOffscreen(finalX)
-                pendingSplitEnters.add {
-                    if (win.hasRow()) {
-                        win.enterIn(stagger, alphaOverride = windowBaseAlpha, toXOverride = finalX)
-                    }
-                }
+                // 只记「哪扇窗、装的哪一行、落点多少」，序号留到放行那一刻再算：
+                // 四行是陆续到达的，早到的那颗当时还排在第 0 槽，等通话插到它前面时
+                // 序号已经变了 —— 这一轮日志里 `音乐行 起跑=0ms` / `通话行 起跑=0ms`
+                // 两颗同时起跑，就是拿建窗那一刻的旧序号算的。
+                pendingSplitEnters.add(Triple(win, row, finalX))
                 IslandTapDiag.recordEvent(
                     context, "ENTRY", "拆窗待跑", "MediaIslandView",
-                    "${slot.label} 停在屏外 起跑=${stagger}ms 等主窗起跑"
+                    "${slot.label} 停在屏外 等主窗起跑（序号放行时再定）"
                 )
             }
         } else if (abs(p.alpha - windowBaseAlpha) > 0.01f || p.alpha < 0.99f) {
@@ -1138,7 +1138,7 @@ class MediaIslandView(private val context: Context) {
      * 整窗入场还在收批时建出来的拆窗入场动作：全部攒着，等主窗真起跑那一刻统一放行，
      * 各扇按自己的 0/80/160 从同一个时间基准起步。
      */
-    private val pendingSplitEnters = ArrayList<() -> Unit>()
+    private val pendingSplitEnters = ArrayList<Triple<CapsuleRowWindow, View, Int>>()
     /** 消息行新增时的左入动画：换一条消息要能被打断 */
     private var messageRowAnimator: android.animation.ValueAnimator? = null
     /** 音乐行新增（窗口里原本只有消息）时的左入动画 */
@@ -2144,6 +2144,12 @@ class MediaIslandView(private val context: Context) {
             }, CapsuleSwipe.EXIT_MS + CapsuleSwipe.EXIT_STEP_MS * groupExitSlots.size + 260L)
             return
         }
+        // 全拆窗 + 屏上一行不剩：主窗只剩 0 高锚点，飞它 230ms 纯属浪费，
+        // 直接摘窗（否则最后一行收完还要空等 230ms 才落花）。
+        if (SPLIT_ALL && visibleRowList().isEmpty() && splitWins.isEmpty()) {
+            safeTeardown()
+            return
+        }
         if (CapsuleAnimator.ENABLED && exitParams != null && !preAnimated && !invisible) {
             exiting = true
             windowExitAnimator?.cancel()
@@ -2533,6 +2539,10 @@ class MediaIslandView(private val context: Context) {
             val now = runCatching { win.yNow() }.getOrDefault(Int.MIN_VALUE)
             if (now != Int.MIN_VALUE && kotlin.math.abs(now - y) > 2) {
                 win.moveTo(y)
+                IslandTapDiag.recordEvent(
+                    context, "STACK", slot.label, "MediaIslandView",
+                    "槽位重排 第${index}槽 $now → $y"
+                )
                 moved = true
             }
         }
@@ -4065,7 +4075,21 @@ class MediaIslandView(private val context: Context) {
         if (pendingSplitEnters.isEmpty()) return
         val list = ArrayList(pendingSplitEnters)
         pendingSplitEnters.clear()
-        list.forEach { runCatching { it() } }
+        // 放行这一刻按「当前真实槽位」重新排号，再从同一个时间基准（现在）依次起跑：
+        // 0/80/160/240 严格对应屏幕从上到下，和哪颗先建出来无关。
+        val ordered = list.sortedBy { t ->
+            splitOrder.indexOf(t.second).let { if (it >= 0) it else 99 }
+        }
+        ordered.forEachIndexed { i, t ->
+            val (win, _, finalX) = t
+            if (!win.hasRow()) return@forEachIndexed
+            val delay = (i * CapsuleEntry.ROW_STAGGER_MS).toInt()
+            IslandTapDiag.recordEvent(
+                context, "ENTRY", "行窗放行", "MediaIslandView",
+                "第${i + 1}颗 起跑=${delay}ms 落点=$finalX"
+            )
+            win.enterIn(delay, alphaOverride = windowBaseAlpha, toXOverride = finalX)
+        }
     }
 
     /**
