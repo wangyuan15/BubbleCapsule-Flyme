@@ -466,7 +466,9 @@ class MediaIslandView(private val context: Context) {
                 // 全拆窗之后每颗胶囊自己收自己的手势，必须显式接住这一条。
                 {
                     markSplitGuard()
+                    // 手动上滑 = 用户自己收掉整块（不挂断），属于「显式结束」，放行 hide()
                     leaveSplitRow(callRow, splitWinOf(callRow), up = true) {
+                        callEndRequested = true
                         hide(keepMessage = false)
                     }
                 },
@@ -1034,6 +1036,12 @@ class MediaIslandView(private val context: Context) {
     private var callSpeakerOn = false
     /** 通话通知自带的「免提」动作：有它就直接点，最可靠 */
     private var callSpeakerAction: (() -> Unit)? = null
+    /**
+     * 通话行是否被「显式结束」（挂断 / 通知被撤 / 用户手动收起）。
+     * 只有为 true 时 hide() 才允许把通话一起带走 —— 其余一切自动收起路径
+     * （计时到点、宿主兜底、整组中继）都在通话在屏时被挡回去。
+     */
+    private var callEndRequested = false
     /** 最后一次消息行内容更新的时刻：收起时用它判断「刚出来就要被收」 */
     private var lastMessageShownAt = 0L
     /** 整块收起开始的时刻：退场动画期间来的新消息可以把收起撤回去 */
@@ -1843,6 +1851,7 @@ class MediaIslandView(private val context: Context) {
                 slot.row?.let { before[it] = dp(HEIGHT_DP + gapDp()) }
             }
         }
+        fun finishMusicHide() {
         musicBlock?.visibility = View.GONE
         IslandTapDiag.recordEvent(context, "HIDE", "音乐行", "MediaIslandView", "原因=$reason 消息=${messageShowing}")
         // 音乐行走了但整块再没有别的行：整扇窗必须撤掉，不能留下 58dp 空壳。
@@ -1874,6 +1883,11 @@ class MediaIslandView(private val context: Context) {
         callback?.let { cb -> runCatching { controller?.unregisterCallback(cb) } }
         callback = null
         controller = null
+        }
+        // 统一退场：在独立窗里就整扇窗右出 230ms 再收行（和通话/下载/消息一个口径），
+        // 还在主窗里就直接收。以前这里是无条件置 GONE，音乐是唯一「瞬间消失」的行。
+        if (musicInSplitWindow) exitRowUnified(musicBlock) { finishMusicHide() }
+        else finishMusicHide()
     }
 
     /** 只动窗口透明度（不动行）：拆窗消息回栈后用它把整扇窗快速淡回来 */
@@ -1913,6 +1927,16 @@ class MediaIslandView(private val context: Context) {
         // 否则后面每一条 hide() 都会被挡掉 —— 表现就是"点花不弹、也收不掉"。
         if (exiting) {
             if (root == null) exiting = false else return
+        }
+        // 通话胶囊不自动收：只要通话还在屏上、又不是「显式结束」这条路来的，
+        // 任何自动收起（计时到点 / 宿主兜底 / 整组中继 / 上游 hide）都在这里挡掉。
+        if (callShowing && !callEndRequested) {
+            IslandTapDiag.recordEvent(
+                context, "HIDE", "大胶囊面板", "MediaIslandView",
+                "通话常驻，忽略本次自动收起 keepMessage=$keepMessage " +
+                    "消息=$messageShowing 音乐=${musicRowVisible()}"
+            )
+            return
         }
         IslandTapDiag.recordEvent(
             context, "HIDE", "大胶囊面板", "MediaIslandView",
@@ -2075,8 +2099,13 @@ class MediaIslandView(private val context: Context) {
             CapsuleAnimator.ENABLED
         ) {
             exiting = true
-            val exitWins = groupExitSlots.mapNotNull { it.win }
-            var left = groupExitSlots.size
+            // 退场顺序 = 入场顺序的反向：入场自上而下（0/80/160/240），
+            // 退场自下而上（0/40/80/120）—— 最后出现的那颗先走，顶上的收在最后。
+            val ordered = groupExitSlots.sortedByDescending { slot ->
+                splitOrder.indexOf(slot.row).let { if (it >= 0) it else -1 }
+            }
+            val exitWins = ordered.mapNotNull { it.win }
+            var left = ordered.size
             val finishOne: () -> Unit = {
                 left--
                 if (left <= 0) {
@@ -2084,20 +2113,21 @@ class MediaIslandView(private val context: Context) {
                     safeTeardown()
                 }
             }
-            groupExitSlots.forEachIndexed { i, slot ->
+            ordered.forEachIndexed { i, slot ->
                 val win = slot.win
                 slot.win = null
                 if (win == null) {
                     finishOne()
                 } else {
+                    val delay = i * CapsuleSwipe.EXIT_STEP_MS
                     IslandTapDiag.recordEvent(
                         context, "HIDE", slot.label, "MediaIslandView",
-                        "分组右出 第${i}颗 延迟=${i * 40}ms"
+                        "分组右出 第${i}颗 延迟=${delay}ms 时长=${CapsuleSwipe.EXIT_MS}ms"
                     )
                     win.exitRight(onEnd = {
                         runCatching { win.dismiss() }
                         finishOne()
-                    }, delayMs = (i * 40).toLong())
+                    }, delayMs = delay)
                 }
             }
             // 动画没回调也不能把窗永远留在屏上
@@ -2111,7 +2141,7 @@ class MediaIslandView(private val context: Context) {
                     exitWins.forEach { runCatching { it.dismiss() } }
                     safeTeardown()
                 }
-            }, CapsuleSwipe.EXIT_MS + 40L * groupExitSlots.size + 260L)
+            }, CapsuleSwipe.EXIT_MS + CapsuleSwipe.EXIT_STEP_MS * groupExitSlots.size + 260L)
             return
         }
         if (CapsuleAnimator.ENABLED && exitParams != null && !preAnimated && !invisible) {
@@ -2650,7 +2680,7 @@ class MediaIslandView(private val context: Context) {
         val row = downloadRow
         val removedTop = row?.top ?: 0
         val before = topsBeforeHidden(row)
-        flyExtraRowOut(row) {
+        exitRowUnified(row) {
             IslandTapDiag.recordEvent(
                 context, "STACK", "下载行", "MediaIslandView",
                 "收起完成，重排高度 实测底=${runCatching { DockBus.liveBigBottomPx() }.getOrDefault(0)}" +
@@ -2822,6 +2852,8 @@ class MediaIslandView(private val context: Context) {
 
     fun hideCall(reason: String = "结束") {
         if (!callShowing) return
+        // 这是「显式结束」：放行 hide() 把通话带走（挂断后若没别的行，整块要收）
+        callEndRequested = true
         // 已经在飞出去了（callShowing 要等 230ms 动画结束才落 false）：
         // 「横滑挂断」和「对方挂断 / 测试挂断」同时到，会各起一次退场、各记一条 HIDE。
         if (callRow?.let { extraOutAnimators.containsKey(it) } == true) {
@@ -2834,8 +2866,9 @@ class MediaIslandView(private val context: Context) {
         val row = callRow
         val removedTop = row?.top ?: 0
         val before = topsBeforeHidden(row)
-        flyExtraRowOut(row) {
+        exitRowUnified(row) {
             callShowing = false
+            callEndRequested = false
             callKey = null
             callSpeakerOn = false
             callSpeakerAction = null
@@ -2855,6 +2888,40 @@ class MediaIslandView(private val context: Context) {
                 // 得重新排一轮回缩。挂断后播放器自动恢复时 PLAYING 回调会再排一次，幂等。
                 if (musicRowVisible()) scheduleAutoCollapse()
             }
+        }
+    }
+
+    /**
+     * **退场统一入口**：不管这行是业务超时、通知被撤、还是手动划走，一律右出
+     * [CapsuleSwipe.EXIT_MS] 再收行。
+     *
+     * 行在独立窗里 → 整扇窗带着玻璃右出（窗里的胶囊和壳一起走，不会出现
+     * 「内容飞了、磨砂盘还在」）；行还在主窗里 → 走行级右出。
+     * 以前音乐/消息超时是直接置 GONE 硬消失，通话/下载才有 230ms，同一组胶囊
+     * 两种退场节奏，看着像有的卡了一下、有的没有。
+     */
+    private fun exitRowUnified(row: View?, then: () -> Unit) {
+        if (row == null) {
+            then()
+            return
+        }
+        val slot = splitSlots.firstOrNull { it.row === row }
+        val win = slot?.win
+        if (slot != null && win != null) {
+            leavingRows.add(row)
+            IslandTapDiag.recordEvent(
+                context, "EXIT", slot.label, "MediaIslandView",
+                "整窗右出 时长=${CapsuleSwipe.EXIT_MS}ms"
+            )
+            win.exitRight(onEnd = {
+                leavingRows.remove(row)
+                // 交回 detachSlot：它会撤窗、把行还进栈（全拆窗下是 GONE），
+                // 顺便重算整块高度。直接 dismiss 的话行会变成没爹的孤儿。
+                detachSlot(slot, returnToStack = true)
+                then()
+            })
+        } else {
+            flyExtraRowOut(row, then)
         }
     }
 
@@ -3080,26 +3147,32 @@ class MediaIslandView(private val context: Context) {
         )
         val removedTop = messageRow?.top ?: 0
         val before = topsBeforeHidden(messageRow)
-        detachSlot(messageSlot, returnToStack = true)
-        messageShowing = false
-        tapOnMessage = false
-        messageTap = null
-        resetRow(messageRow)
-        messageRow?.visibility = View.GONE
-        CapsuleCountdown.hideMessage(this)
-        // 没有音乐：只剩空壳才撤窗。通话/下载这类行还在时绝不能整块撤
-        //（以前这里只判「有没有音乐」，音乐一收就把通话一起带走）。
-        if (!musicRowVisible() && panelRows().isEmpty()) {
-            hide(keepMessage = false)
-            return
+        val inSplit = messageSlot.win != null
+        fun finishMessageHide() {
+            if (!inSplit) detachSlot(messageSlot, returnToStack = true)
+            messageShowing = false
+            tapOnMessage = false
+            messageTap = null
+            resetRow(messageRow)
+            messageRow?.visibility = View.GONE
+            CapsuleCountdown.hideMessage(this)
+            // 没有音乐：只剩空壳才撤窗。通话/下载这类行还在时绝不能整块撤
+            //（以前这里只判「有没有音乐」，音乐一收就把通话一起带走）。
+            if (!musicRowVisible() && panelRows().isEmpty()) {
+                hide(keepMessage = false)
+                return
+            }
+            afterExtraRowChanged(shrink = true)
+            DockBus.mediaMessageExpanded = false
+            animateRowReflow(before, removedTop)
+            // 兜底：收缩动画被打断时把窗高强制落位，别留消息行那条空槽
+            root?.post { syncWindowHeight(animated = false) }
+            // 手动删掉消息后音乐不能永久停在 58dp：重新给音乐排一轮回缩
+            scheduleAutoCollapse()
         }
-        afterExtraRowChanged(shrink = true)
-        DockBus.mediaMessageExpanded = false
-        animateRowReflow(before, removedTop)
-        // 兜底：收缩动画被打断时把窗高强制落位，别留消息行那条空槽
-        root?.post { syncWindowHeight(animated = false) }
-        // 手动删掉消息后音乐不能永久停在 58dp：重新给音乐排一轮回缩
-        scheduleAutoCollapse()
+        // 统一退场：在独立窗里就让整扇窗右出 230ms 再落状态（和通话/下载/音乐一个口径）
+        if (inSplit) exitRowUnified(messageRow) { finishMessageHide() }
+        else finishMessageHide()
     }
 
     fun isMessageShowing(): Boolean = messageShowing

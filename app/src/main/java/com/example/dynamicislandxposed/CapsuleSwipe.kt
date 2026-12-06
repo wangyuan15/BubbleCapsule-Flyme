@@ -29,6 +29,14 @@ internal object CapsuleSwipe {
     const val ENTER_MS = 320L
     /** 右出退场横向位移 */
     const val EXIT_MS = 230L
+    /**
+     * 整组退场时相邻两颗的起跑间隔。
+     *
+     * 入场 80ms（[CapsuleEntry.ENTRY_STEP_MS]）、退场 40ms，是刻意不对称的：
+     * 入场要「一颗一颗长出来」，退场要「一起收走但仍看得出先后」，间隔太大就像卡顿。
+     * 顺序也和入场相反 —— 入场自上而下（顶上一颗先出现），退场自下而上（最后出现的先走）。
+     */
+    const val EXIT_STEP_MS = 40L
     /** 花朵展开（胶囊从中间往两边长） */
     const val FLOWER_REVEAL_MS = 240L
 
