@@ -1,3 +1,10 @@
+## dev-290（测290，未发布）— 行几何收到一份 RowMetrics（渲染层第一步）
+
+- 06:22 日志确认测289 动效层换掉后零变化：小面板四行仍是 0/80/160/240 分四拍、位置 956/1131/1306/1481，退场仍是 `下载 延迟=0ms` → `消息 延迟=40ms` 错开。
+- 新文件 `RowMetrics.kt`：行高 58dp、行缝 6dp、左右内边距 10/14dp、图标 24dp、标题 15sp / 副标题 12.5sp、圆角=行高一半。这些数字以前散在两个文件里各写一遍（`MediaIslandView.HEIGHT_DP`、`AppRowPanel.CAPSULE_H`、各处 `textSize` / `setPadding`），改一处忘一处。
+- `MediaIslandView.HEIGHT_DP` 与 `AppRowPanel.CAPSULE_H` 都改成引用它；小面板行的字号与内边距同步改读常量。观感不变（值全是原值）。
+- 下一步是渲染层真正的合并：抽一个「图标 + 标题 + 副标题」的共用行 View，小面板的 app/联系人行和大胶囊的消息行都用它，面板只决定塞什么内容。
+
 ## dev-289（测289，未发布）— 动效层收成一份 RowMotion（统一后端 第三步）
 
 - 新文件 `RowMotion.kt`：入场（320ms、每颗 80ms、Decelerate(1.55)、起点=落点-窗宽-16dp、alpha 走 enterAlpha）和退场（230ms、线性时间、alpha 前 30% 不淡、走 exitAlpha）只在这里定义一次。调用方只负责把算好的 (x, alpha) 写进自己的窗。

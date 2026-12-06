@@ -52,7 +52,7 @@ class MediaIslandView(private val context: Context) {
 
     companion object {
         private const val TAG = "DynamicIsland"
-        const val HEIGHT_DP = 58
+        const val HEIGHT_DP = RowMetrics.ROW_H_DP
         /**
          * 单窗模式：大胶囊的所有行都留在主窗 stack 里，不再把行拆成独立窗口。
          * 一行一窗的结构每加一行就是一次窗口事务 + 一次底边重算，多个窗口叠起来必然差一拍

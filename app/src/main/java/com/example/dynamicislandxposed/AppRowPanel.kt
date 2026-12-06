@@ -41,7 +41,7 @@ import kotlin.math.abs
 class AppRowPanel(private val context: Context) {
 
     private companion object {
-        const val CAPSULE_H = 58
+        const val CAPSULE_H = RowMetrics.ROW_H_DP
         const val GAP = 6
         const val APP_STRIP = "#FF5AC8FA"
         const val CONTACT_STRIP = "#FFFF7A8C"
@@ -1970,7 +1970,7 @@ class AppRowPanel(private val context: Context) {
         val row = LinearLayout(context).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(dp(10), 0, dp(14), 0)
+            setPadding(dp(RowMetrics.PAD_LEFT_DP), 0, dp(RowMetrics.PAD_RIGHT_DP), 0)
         }
         row.addView(strip(APP_STRIP))
         row.addView(iconView(g.pkg))
@@ -1992,7 +1992,7 @@ class AppRowPanel(private val context: Context) {
         val row = LinearLayout(context).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(dp(10), 0, dp(14), 0)
+            setPadding(dp(RowMetrics.PAD_LEFT_DP), 0, dp(RowMetrics.PAD_RIGHT_DP), 0)
         }
         row.addView(strip(CONTACT_STRIP))
         row.addView(avatarView(name, c))
@@ -2041,7 +2041,7 @@ class AppRowPanel(private val context: Context) {
         return TextView(context).apply {
             text = name.take(1).ifBlank { "?" }
             setTextColor(Color.WHITE)
-            textSize = 12.5f
+            textSize = RowMetrics.SUB_SP
             gravity = Gravity.CENTER
             layoutParams = LinearLayout.LayoutParams(dp(26), dp(26)).apply { rightMargin = dp(8) }
             background = GradientDrawable().apply {
