@@ -220,7 +220,7 @@ class CapsuleRowWindow(private val context: Context) {
      * 和主窗里新增一行（CapsuleAnimator.rowEnter）同一口径。
      * 以前独立窗 show 完就硬出现，新消息比主窗那条少了一整段入场。
      */
-    fun enterIn(delayMs: Int = 0, alphaOverride: Float = -1f) {
+    fun enterIn(delayMs: Int = 0, alphaOverride: Float = -1f, toXOverride: Int = Int.MIN_VALUE) {
         if (!CapsuleAnimator.ENABLED) {
             if (alphaOverride >= 0f) setAlpha(alphaOverride)
             return
@@ -231,7 +231,7 @@ class CapsuleRowWindow(private val context: Context) {
         // 多扇拆窗同一次刷里新建（通话 + 下载 + 消息同时拆）时，统一按 80ms 依次左入；
         // 同一帧一起起跑会看成「整块一起闪进来」，和主窗逐行入场节奏对不上。
         if (delayMs > 0) {
-            host?.postDelayed({ if (hasRow()) enterIn(0, alphaOverride) }, delayMs.toLong())
+            host?.postDelayed({ if (hasRow()) enterIn(0, alphaOverride, toXOverride) }, delayMs.toLong())
             return
         }
         val w = dialog?.window ?: return
@@ -240,7 +240,16 @@ class CapsuleRowWindow(private val context: Context) {
         // 整窗入场期间建出来的拆窗，show() 那一刻主窗 alpha 还是 0，克隆出来的 baseAlpha 是 0：
         // 直接用它做淡入就是「0 → 0」，看得见窗、看不见东西。这里允许显式给一个基准透明度。
         val baseAlphaUsed = if (alphaOverride >= 0f) alphaOverride else baseAlpha
-        val toX = a.x
+        // 落点 x 必须由调用方按「当前布局位置」显式给出。建窗是从主窗 LayoutParams 克隆的，
+        // 主窗整窗入场准备阶段（p.x 已被写成屏外 fromX，但还没真正起跑）克隆出来就是 -1080：
+        // 这扇窗于是「从屏外飞到屏外」，320ms 里一点看不见，动画一结束又被 syncSplitWindowX
+        // 一把拽到主窗 x 上 —— 就是用户看到的「除了音乐岛其他都闪现」。
+        val toX = if (toXOverride != Int.MIN_VALUE) toXOverride else a.x
+        if (a.x != toX) {
+            a.x = toX
+            baseX = toX
+            runCatching { w.attributes = a }
+        }
         // 从窗口左边界外起跑（整条宽度 + 16dp）：只挪 16dp 的话这 320ms 等于没动
         val fromX = toX - (a.width + dp(CapsuleSwipe.ENTER_FROM_GAP_DP))
         a.x = fromX
@@ -269,6 +278,17 @@ class CapsuleRowWindow(private val context: Context) {
             })
         }
         enterAnimator?.start()
+        IslandTapDiag.recordEvent(
+            context, "ENTRY", "行窗入场", "CapsuleRowWindow",
+            "${rowLabel()} 起跑=0ms from=$fromX → $toX 时长=${CapsuleSwipe.ENTER_MS} " +
+                "alpha=$baseAlphaUsed y=$(w.attributes?.y ?: -1)"
+        )
+    }
+
+    /** 日志里认人用：这扇窗装的是哪一行 */
+    private fun rowLabel(): String {
+        val r = row ?: return "无行"
+        return r.javaClass.simpleName
     }
 
     /**

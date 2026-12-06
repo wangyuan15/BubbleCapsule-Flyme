@@ -1,3 +1,51 @@
+## dev-275（测275，未发布）— 四颗大胶囊都真的左入；通话在屏时音乐岛照样按点收
+
+两个用户实测问题，根因都不是动画参数，而是「从主窗克隆的参数」和「常驻行把计时整个挡住」。
+
+### 1. 除音乐岛外三颗胶囊「闪现」
+
+日志里拆窗是这样建起来的：`55.610 SPLIT 下载行 x=-1080` / `55.619 SPLIT 音乐行` /
+`55.630 SPLIT 消息行`，而主窗 `55.767 ENTRY 整窗入场 fromX=-1080 → 0`。
+也就是**先建拆窗、后起跑整窗入场**：`startEnterAnimation` 已经把主窗 `p.x` 写成屏外
+`fromX`，拆窗是从 `p` 克隆 `x/alpha` 建出来的，克隆到 `x=-1080`。
+
+`CapsuleRowWindow.enterIn()` 以前拿 `toX = a.x`（克隆值）当落点，于是这几扇窗是
+「从屏外 → 屏外」，320ms 里完全看不见；动画一结束 `syncSplitWindowX()` 把 x 一把
+抄成主窗的 0 —— 屏幕上的效果就是**凭空闪现**。音乐岛之所以有动画，是因为它建得晚，
+走的是 `bigCapsuleEntering` 那条分支，那条分支恰好先 `setWindowX(finalX)` 再入场。
+
+修法：
+
+- `enterIn()` 新增 `toXOverride`，落点由调用方按布局真值给（`layoutX(snapshot.xDp)`），
+  不再信任克隆来的 `p.x`；延迟分支把 `toXOverride` 一并透传。
+- `attachSlot()` 统一定义 `groupEntering = bigCapsuleEntering || hasPendingEnter() ||
+  bigCapsuleEnterQueued`，覆盖「正在飞 / 已排好还没起跑（收批那 100~200ms）/ 已入场」
+  三种时刻，前两种都按 0/80/160 依次左入，落点一律传 `finalX`。
+- `splitEnterSeq` 不再每次 reconcile 清零（4 行同拍进来时会各触发一次 reconcile，
+  清零就等于 4 扇窗都 seq=0、同帧一起闪进来）；改成「屏上一扇拆窗都没有」才清零。
+
+### 2. 通话 + 音乐同时在场，音乐岛到点不收
+
+`scheduleAutoCollapse()` 在 `blocksAutoCollapse()`（通话常驻）为真时直接 `return`，
+音乐连 deadline 都没排；而 `showMusic` 的回调里还写着 `if (!blocksAutoCollapse())
+hideMusicOnly(...)` —— 就算早先排过，通话一出现这一枪也永远打不响。结果是通话在屏
+期间音乐岛一直挂着，直到整块被手动划走。
+
+修法：
+
+- 常驻行在场时不再整个跳过：`musicRowVisible()` 为真就 `showMusic(...)` 单独计时，
+  到点只 `hideMusicOnly("超时")`，通话行原地不动（整块撤窗由 `hideMusicOnly` 内部
+  `panelRows().isEmpty()` 判空兜底，本来就带这层保护）。
+- 去掉音乐回调里的 `blocksAutoCollapse` 闸门。
+
+### 诊断
+
+`CapsuleRowWindow.enterIn()` 起跑时打一条 `ENTRY 行窗入场 <行> 起跑=0ms from=… → …
+时长=320 alpha=… y=…`；常驻行在场时的计时改成 `PAUSE 大胶囊面板 常驻行=通话，整块
+不收，音乐单独计时 3000ms`。下一版看这两条就知道四扇窗是不是各自从屏外滑到落点。
+
+MD5 `ffe05b3a4d7d6c33fe3363ad937bb55c`
+
 ## dev-274（测274，未发布）— 实况自检：绕开监听器直接看自己发出去的那条
 
 测273 的容错解析上机后 `采用=0` 没变，但缺一条关键证据：到底是「解析不出来」，

@@ -604,18 +604,24 @@ class MediaIslandView(private val context: Context) {
             slot.win = null
             return
         }
-        // 拆窗是从主窗参数克隆出来的，alpha 也跟着 `p.alpha` 一起克隆。
-        // 主窗正在做整窗入场时 p.alpha 还在 0 附近，克隆出来就是一扇**永久透明窗**：
-        // 看不见、但占着槽位，让位按它算 → 大小胶囊之间空出一大块（测247 截图）。
-        if (DockBus.bigCapsuleEntering) {
-            // 整窗入场期间建出来的拆窗：不再逐帧抄主窗 x（那样三扇窗同一帧一起到位，
-            // 等于零步进），改成各窗自己走 320ms 左入，按第 N 扇延后 N×80ms，
+        // 拆窗是从主窗参数克隆出来的，alpha / x 都跟着主窗克隆。
+        // 主窗整窗入场时 p.alpha 还在 0 附近、p.x 已被写成屏外 fromX：
+        // 克隆出来就是一扇「永久透明、且朝屏外滑」的窗 —— 看不见内容，
+        // 320ms 动画结束后又被 syncSplitWindowX 一把拽到主窗位置，观感就是闪现。
+        // 所以落点一律用布局真值 finalX 显式传下去，绝不信任克隆来的 p.x。
+        val finalX = layoutX(lastSnapshot.xDp)
+        // 「整组入场」包含三种时刻：主窗正在飞、入场已排好还没起跑（收批那 100~200ms）、
+        // 已经入过场。第三种不该重播，前两种必须按同一套 stagger 起跑。
+        val groupEntering = DockBus.bigCapsuleEntering || hasPendingEnter() ||
+            DockBus.bigCapsuleEnterQueued
+        if (groupEntering) {
+            // 拆窗各窗自己走 320ms 左入，按第 N 扇延后 N×80ms，
             // 和小面板 0/80/160/240 的节奏同一口径。
-            val finalX = layoutX(lastSnapshot.xDp)
             win.setWindowX(finalX)
             win.enterIn(
                 (splitEnterSeq * CapsuleEntry.ROW_STAGGER_MS).toInt(),
-                alphaOverride = windowBaseAlpha
+                alphaOverride = windowBaseAlpha,
+                toXOverride = finalX
             )
             splitEnterSeq++
         } else if (abs(p.alpha - windowBaseAlpha) > 0.01f || p.alpha < 0.99f) {
@@ -624,10 +630,12 @@ class MediaIslandView(private val context: Context) {
         }
         // 新建的独立窗也要有入场：主窗里新增一行走 rowEnter（左入 260ms），
         // 独立窗以前 show 完就硬出现，新消息只有一半的入场感。
-        // 整块胶囊正在入场（整窗从屏左飞入）时不重播，免得两种位移叠在一起。
-        if (!DockBus.bigCapsuleEntering) {
+        if (!groupEntering) {
             // 拆窗也走「依次左入」：第 N 扇延后 N×80ms，和主窗逐行入场同一个步长
-            win.enterIn((splitEnterSeq * CapsuleEntry.ROW_STAGGER_MS).toInt())
+            win.enterIn(
+                (splitEnterSeq * CapsuleEntry.ROW_STAGGER_MS).toInt(),
+                toXOverride = finalX
+            )
             splitEnterSeq++
         }
         IslandTapDiag.recordEvent(
@@ -706,8 +714,11 @@ class MediaIslandView(private val context: Context) {
         if (main == null) main = layoutRows().firstOrNull()
         // 槽位顺序在本轮开始就定死，中途谁挂窗都不再改口，否则槽位会互相错位
         splitOrder = buildSplitOrder(main)
-        // 本轮拆窗的入场序号：每轮重排从 0 开始，只有本轮新开的窗才排队
-        splitEnterSeq = 0
+        // 本轮拆窗的入场序号：整组从零开始数。但「一轮」不能按 reconcile 次数算 ——
+        // 4 行同拍进来时，通话/音乐/下载/消息 会各自触发一次 reconcile，
+        // 每次清零就变成 4 扇窗都 seq=0，同帧一起起跑 = 整块一起闪进来。
+        // 只有当前屏上一扇拆窗都没有（真正的新一轮）才清零。
+        if (splitSlots.none { it.win != null }) splitEnterSeq = 0
         val occupant = main
         splitSlots.forEach { slot ->
             val row = slot.row
@@ -5315,10 +5326,24 @@ class MediaIslandView(private val context: Context) {
         // 「自动弹出」开关只管弹不弹，不该管收不收：一旦岛已经显示了，到点就必须收。
         if (docked) return
         if (blocksAutoCollapse()) {
-            IslandTapDiag.recordEvent(
-                context, "PAUSE", "大胶囊面板", "MediaIslandView",
-                "常驻行=${blockingLabels()}，不排回缩"
-            )
+            // 通话这类常驻行在场：整块不撤，但音乐岛自己的回缩计时必须照常走完。
+            // 以前这里直接 return，音乐就永远没有 deadline —— 通话在屏时音乐岛一直不收，
+            // 用户说的「电话胶囊和音乐岛一起时，音乐岛收起时间不对」就是这个。
+            if (musicRowVisible()) {
+                CapsuleCountdown.showMusic({
+                    // 到点只收音乐这一行：通话常驻不动，整块撤窗由 hideMusicOnly 内部判空处理
+                    hideMusicOnly("超时", manual = false)
+                }, lastSnapshot.mediaCollapseMs)
+                IslandTapDiag.recordEvent(
+                    context, "PAUSE", "大胶囊面板", "MediaIslandView",
+                    "常驻行=${blockingLabels()}，整块不收，音乐单独计时 ${lastSnapshot.mediaCollapseMs}ms"
+                )
+            } else {
+                IslandTapDiag.recordEvent(
+                    context, "PAUSE", "大胶囊面板", "MediaIslandView",
+                    "常驻行=${blockingLabels()}，不排回缩"
+                )
+            }
             return
         }
         // 消息行有自己的 5s 计时；消息在时一律不让音乐再起一轮计时，
@@ -5336,7 +5361,9 @@ class MediaIslandView(private val context: Context) {
         CapsuleCountdown.showMusic({
             // 到点只收音乐行，不整块带走还在的通话/下载/消息；整块撤走由
             // hideMusicOnly 内部判空处理（真没别的行了才撤窗）。
-            if (!blocksAutoCollapse()) hideMusicOnly("超时", manual = false)
+            // 这里不能再判 blocksAutoCollapse：通话在屏时那个判断会让音乐永远收不掉，
+            // 而「别把通话一起带走」本来就已经由 hideMusicOnly 的 panelRows 判空保证了。
+            hideMusicOnly("超时", manual = false)
         }, lastSnapshot.mediaCollapseMs)
         // 音乐岛在 App、消息胶囊可能在 SystemUI：把同一个截止时间广播过去，
         // 不能在这里重新 now+duration，否则面板晚 120ms 开就会把宿主拖后 120ms
