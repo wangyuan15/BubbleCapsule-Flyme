@@ -1,3 +1,14 @@
+## dev-266（测266，未发布）— SC 探针：逐环节记「取不到」到底卡在哪
+
+上一版换成 `getRootSurfaceControl()` 后诊断仍写 `SC 取不到`，但那份诊断是胶囊
+收起后抓的（大胶囊面板=无窗口），看不出是新失败还是旧结论残留。这一版把取 SC 的
+每一步都记下来，一次就能定位：
+
+- `BlurSweep.lastScProbe`：`attach=true/false`、`api31=成功/null/抛X/低版本`、
+  `refl=`、`vri=`、`vriSc=`。
+- `RowBlurRegions` 失败串改成 `SC 取不到（attach=true api31=抛NoSuchMethod …）`，
+  直接出现在诊断「逐行区域」那一行和 `GLASS` 日志里。
+
 ## dev-265（测265，未发布）— 逐行区域换 SC 来源：View#getRootSurfaceControl
 
 测264 的实测结论把原因钉死了：App 进程 `SC 取不到`。诊断里 VRI 能取到，但

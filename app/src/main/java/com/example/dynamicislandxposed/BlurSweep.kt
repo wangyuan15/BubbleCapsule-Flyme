@@ -125,20 +125,46 @@ object BlurSweep {
      * 方法，不碰隐藏 API，直接拿到根 surface 的 SC，正好是要下发区域的那一层。
      */
     fun surfaceControlOfWindow(view: View?): Any? {
-        if (view == null) return null
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-            runCatching { view.rootSurfaceControl }
-                .getOrNull()
-                ?.takeIf { it.javaClass.simpleName == "SurfaceControl" }
-                ?.let { return it }
+        val log = StringBuilder()
+        try {
+            if (view == null) return null.also { lastScProbe = "view=null" }
+            log.append("attach=").append(view.isAttachedToWindow)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                val r = runCatching { view.rootSurfaceControl }
+                val sc = r.getOrNull()
+                log.append(" api31=").append(
+                    when {
+                        r.isFailure -> "抛" + (r.exceptionOrNull()?.javaClass?.simpleName ?: "?")
+                        sc == null -> "null"
+                        sc.javaClass.simpleName != "SurfaceControl" -> sc.javaClass.simpleName
+                        else -> "成功"
+                    }
+                )
+                if (sc != null && sc.javaClass.simpleName == "SurfaceControl") {
+                    lastScProbe = log.toString()
+                    return sc
+                }
+            } else log.append(" api31=低版本")
+            val m = runCatching { View::class.java.getMethod("getRootSurfaceControl").invoke(view) }
+            log.append(" refl=").append(if (m.getOrNull() != null) "成功" else "无")
+            m.getOrNull()?.takeIf { it.javaClass.simpleName == "SurfaceControl" }?.let {
+                lastScProbe = log.toString(); return it
+            }
+            // 老路子兜底：根 View → VRI → 字段
+            val vri = viewRootImplOf(view)
+            log.append(" vri=").append(if (vri == null) "无" else vri.javaClass.simpleName)
+            val sc2 = vri?.let { surfaceControlOf(it) }
+            log.append(" vriSc=").append(if (sc2 == null) "无" else "成功")
+            lastScProbe = log.toString()
+            return sc2
+        } finally {
+            if (lastScProbe.isEmpty()) lastScProbe = log.toString()
         }
-        runCatching {
-            View::class.java.getMethod("getRootSurfaceControl").invoke(view)
-        }.getOrNull()?.takeIf { it.javaClass.simpleName == "SurfaceControl" }?.let { return it }
-        // 老路子兜底：根 View → VRI → 字段
-        val vri = viewRootImplOf(view) ?: return null
-        return surfaceControlOf(vri)
     }
+
+    /** 最近一次「窗口 SC 取不到」的逐环节结论，写进诊断，避免反复猜 */
+    @Volatile
+    var lastScProbe: String = "还没跑"
 
     /**
      * ViewRootImpl → SurfaceControl。
