@@ -787,12 +787,19 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun showMedia() = openPage("音乐与播放") {
-        val delaySec = sp.getInt(IslandPrefs.KEY_MEDIA_COLLAPSE_S, 3).coerceIn(1, 10)
+        // 和「通知处理 → 大胶囊停留」同一个键：两处入口、一个值，不会再出现
+        // 「音乐 3 秒飞走、消息 5 秒还在」这种同屏两个节奏
+        val delaySec = sp.getInt(IslandPrefs.KEY_MESSAGE_DWELL_S, IslandPrefs.DEFAULT_MESSAGE_DWELL_S)
+            .coerceIn(1, 20)
         val delayRow = Ui.SliderRow(
-            this@MainActivity, "回缩延时", 9, delaySec - 1
+            this@MainActivity, "大胶囊停留", 19, delaySec - 1
         ) { v -> "${v + 1} 秒" }
         delayRow.onValueChanged = { v ->
-            sp.edit().putInt(IslandPrefs.KEY_MEDIA_COLLAPSE_S, v + 1).apply()
+            sp.edit()
+                .putInt(IslandPrefs.KEY_MESSAGE_DWELL_S, v + 1)
+                .putInt(IslandPrefs.KEY_MEDIA_COLLAPSE_S, v + 1)
+                .apply()
+            IslandBridge.updateConfig(this@MainActivity, IslandPrefs.load(this@MainActivity))
         }
         addView(sectionTitle("播放胶囊"))
         addView(card {
@@ -845,10 +852,13 @@ class MainActivity : AppCompatActivity() {
         val dwellSec = sp.getInt(IslandPrefs.KEY_MESSAGE_DWELL_S, IslandPrefs.DEFAULT_MESSAGE_DWELL_S)
             .coerceIn(1, 20)
         val dwellRow = Ui.SliderRow(
-            this@MainActivity, "消息停留", 19, dwellSec - 1
+            this@MainActivity, "大胶囊停留", 19, dwellSec - 1
         ) { v -> "${v + 1} 秒" }
         dwellRow.onValueChanged = { v ->
-            sp.edit().putInt(IslandPrefs.KEY_MESSAGE_DWELL_S, v + 1).apply()
+            sp.edit()
+                .putInt(IslandPrefs.KEY_MESSAGE_DWELL_S, v + 1)
+                .putInt(IslandPrefs.KEY_MEDIA_COLLAPSE_S, v + 1)
+                .apply()
             // 立刻把新时长推给已在屏上的胶囊/宿主，不用等下一次弹出
             IslandBridge.updateConfig(this@MainActivity, IslandPrefs.load(this@MainActivity))
         }

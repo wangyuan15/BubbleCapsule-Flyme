@@ -160,9 +160,9 @@ object IslandPrefs {
     /** 播放胶囊：开始播放时自动弹出 */
     const val KEY_MEDIA_AUTO_POP = "media_auto_pop"
 
-    /** 播放胶囊：自动回缩延时（秒，1~10） */
+    /** 旧键：播放胶囊回缩延时。现在大胶囊统一读 message_dwell_s，这个键只为兼容旧版本/宿主 */
     const val KEY_MEDIA_COLLAPSE_S = "media_collapse_s"
-    /** 消息胶囊：停留时长（秒，1~20），和音乐回缩分开算 */
+    /** 大胶囊停留时长（秒，1~20）：消息行、音乐行、收纳面板共用这**一个**值 */
     const val KEY_MESSAGE_DWELL_S = "message_dwell_s"
     const val DEFAULT_MESSAGE_DWELL_S = 5
 
@@ -204,7 +204,12 @@ object IslandPrefs {
         /** 花朵垂直偏移，单位 dp，0.5 为一档 */
         val dockYDp: Float = DEFAULT_DOCK_Y_DP.toFloat(),
         val mediaAutoPop: Boolean = true,
-        val mediaCollapseMs: Long = 3000L,
+        /**
+         * 大胶囊停留时长：**和 messageDwellMs 同一个值**。
+         * 以前音乐行单独 3 秒、消息行 5 秒、小面板 5 秒，同一次弹出现场三个节奏，
+         * 用户看到的是「音乐先飞走、消息还在」。现在只保留一个数。
+         */
+        val mediaCollapseMs: Long = DEFAULT_MESSAGE_DWELL_S * 1000L,
         /** 消息（大胶囊里的消息行 / 收纳面板）停留时长，和音乐回缩分开 */
         val messageDwellMs: Long = DEFAULT_MESSAGE_DWELL_S * 1000L,
         val mediaSwipe: Boolean = true,
@@ -283,7 +288,9 @@ object IslandPrefs {
                     FlowerSlot.OFFSET_Y_DOWN_DP.toFloat()
                 ),
             mediaAutoPop = sp.getBoolean(KEY_MEDIA_AUTO_POP, true),
-            mediaCollapseMs = sp.getInt(KEY_MEDIA_COLLAPSE_S, 3).coerceIn(1, 10) * 1000L,
+            // 一个值管到底：消息行 / 音乐行 / 收纳面板都读它；旧的 media_collapse_s 只留作兼容
+            mediaCollapseMs = sp.getInt(KEY_MESSAGE_DWELL_S, DEFAULT_MESSAGE_DWELL_S)
+                .coerceIn(1, 20) * 1000L,
             messageDwellMs = sp.getInt(KEY_MESSAGE_DWELL_S, DEFAULT_MESSAGE_DWELL_S)
                 .coerceIn(1, 20) * 1000L,
             mediaSwipe = sp.getBoolean(KEY_MEDIA_SWIPE, true),

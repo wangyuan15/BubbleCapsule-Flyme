@@ -2257,9 +2257,10 @@ class MediaIslandView(private val context: Context) {
         downloadCancelAction = onCancel
         (rowView as DownloadCapsuleRow).bind(pkg, line1, line2, pct, onOpen)
         downloadSuppressed = false
-        // 下载行单独弹出时走统一回缩计时；进度刷新（fresh=false）不重启倒计时，
-        // 否则 500ms 一次的刷新会把 3s 计时一直顶回去，永远收不掉
-        if (fresh) scheduleAutoCollapse()
+        // 下载行单独弹出时按「大胶囊停留」收一次（内容留存，展开还能挂回）；
+        // 进度刷新（fresh=false）不重启计时，否则 500ms 一次的刷新会把计时一直顶回去。
+        // 以前这里错调了 scheduleAutoCollapse()（那是给音乐行排的），下载行实际从没有自己的回收计时。
+        if (fresh) armDownloadTimer()
         DockBus.downloadExpanded = true
         // 记下落位现场：真机再出现「弹太高」时，能一眼看出是横屏口径还是设置值没生效
         IslandTapDiag.recordEvent(
@@ -2273,6 +2274,46 @@ class MediaIslandView(private val context: Context) {
         )
         afterExtraRowChanged()
         return true
+    }
+
+    /**
+     * 下载行的自动回收：走「大胶囊停留」这一个数（和消息/音乐/面板同值）。
+     * 到点只把下载行收起来（keep=true，内容留在 downloadContent 里），
+     * 真正完成/取消/通知消失时由 hideDownload(reason, keep=false) 彻底清掉。
+     */
+    private var downloadTimerAt = 0L
+    private val downloadTimer: Runnable = object : Runnable {
+        override fun run() {
+            downloadTimerAt = 0L
+            if (!downloadShowing) return
+            // 通话这类常驻行在：整体不收，3 秒后再看一次（它挂了会自己收）
+            if (blocksAutoCollapse()) {
+                IslandTapDiag.recordEvent(
+                    context, "PAUSE", "下载行", "MediaIslandView",
+                    "常驻行=${blockingLabels()} 在，下载行暂不回收"
+                )
+                downloadTimerAt = SystemClock.uptimeMillis() + 3000L
+                handler.postDelayed(this, 3000L)
+                return
+            }
+            hideDownload("超时（内容留存）", keep = true)
+        }
+    }
+
+    private fun armDownloadTimer() {
+        val delay = (lastSnapshot.messageDwellMs).coerceIn(1000L, 20_000L)
+        downloadTimerAt = SystemClock.uptimeMillis() + delay
+        handler.removeCallbacks(downloadTimer)
+        handler.postDelayed(downloadTimer, delay)
+        IslandTapDiag.recordEvent(
+            context, "SCHED", "下载行", "MediaIslandView",
+            "排自动回收 ${delay}ms（与消息/音乐/面板同值）"
+        )
+    }
+
+    private fun disarmDownloadTimer() {
+        downloadTimerAt = 0L
+        handler.removeCallbacks(downloadTimer)
     }
 
     /** 同一个下载的进度刷新：只换文字和进度条，不重建行 */
@@ -2301,7 +2342,7 @@ class MediaIslandView(private val context: Context) {
             "展开后挂回下载行 key=${c.key} pct=${c.pct} 高=${stackHeightDp()}dp"
         )
         afterExtraRowChanged()
-        scheduleAutoCollapse()
+        armDownloadTimer()
     }
 
     /**
@@ -2309,6 +2350,7 @@ class MediaIslandView(private val context: Context) {
      * keep=false：真正结束（完成转消息 / 横滑取消下载 / 通知消失），留存一起清掉。
      */
     fun hideDownload(reason: String = "结束", keep: Boolean = false) {
+        disarmDownloadTimer()
         if (!keep) {
             downloadContent = null
             downloadSuppressed = false

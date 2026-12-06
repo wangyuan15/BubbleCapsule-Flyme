@@ -689,7 +689,7 @@ class DynamicIslandHook {
                     when (action) {
                         IslandBridge.ACTION_CAPSULE_TIMER -> {
                             val event = intent.getIntExtra(IslandBridge.EXTRA_CAPSULE_EVENT, 0)
-                            val duration = intent.getLongExtra(IslandBridge.EXTRA_CAPSULE_DURATION, 3000L)
+                            val duration = intent.getLongExtra(IslandBridge.EXTRA_CAPSULE_DURATION, CapsuleSwipe.AUTO_COLLAPSE_MS)
                             val deadline = intent.getLongExtra(IslandBridge.EXTRA_CAPSULE_DEADLINE, 0L)
                             when (event) {
                                 IslandBridge.CAPSULE_EVENT_SHOW -> CapsuleCountdown.remoteShow(duration, deadline)

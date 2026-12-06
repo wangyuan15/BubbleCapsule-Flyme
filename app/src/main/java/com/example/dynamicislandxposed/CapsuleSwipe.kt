@@ -48,7 +48,11 @@ internal object CapsuleSwipe {
     const val CASCADE_LEAD_MS = 90L
 
     /** 展开后自动回缩的倒计时：默认 3 秒，两边共用同一个配置值 */
-    const val AUTO_COLLAPSE_MS = 3000L
+    /**
+     * 大胶囊默认停留时长：和设置里的「大胶囊停留」默认值同一个数（5 秒）。
+     * 以前这里是 3 秒，于是没带 snapshot 的调用点（宿主兜底、旧岛窗）会比 App 侧早 2 秒收。
+     */
+    const val AUTO_COLLAPSE_MS = 5000L
 
     /** 左右滑统一口径：跟手淡出参照 160dp、划走临界点 96dp（大小胶囊同一套） */
     const val H_FOLLOW_FADE_DP = 160
