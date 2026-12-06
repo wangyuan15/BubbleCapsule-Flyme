@@ -59,7 +59,7 @@ class MediaIslandView(private val context: Context) {
          * （4 大 4 小同拍时 17 秒里窗口变了 6 次）。
          * 想回滚老结构：把它改成 false，拆窗那条路原样还在。
          */
-        const val SINGLE_WINDOW = true
+        const val SINGLE_WINDOW = false
         /** 同一批行到达的收批窗口：见 scheduleEnterStart() */
         private const val ENTER_BATCH_MS = 32L
         /** 逐行模糊区的半径上限：行只有 58dp 高，半径再大就只剩一团平均色 */
@@ -785,7 +785,7 @@ class MediaIslandView(private val context: Context) {
      * 「分开外观」：逐行区域拿不到（Flyme 16 不给 App 进程 SC）时，仍然保留 6dp 行缝 +
      * 每行自己的圆角着色，视觉上仍是四枚胶囊 —— 代价是行缝那一条也在整窗模糊里。
      */
-    @Volatile private var separateLook = true
+    @Volatile private var separateLook = SINGLE_WINDOW
     private var lastHeightLoggedDp = -1
     private var lastHeightLoggedRows = -1
 

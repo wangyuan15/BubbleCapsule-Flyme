@@ -1,3 +1,16 @@
+## dev-270（测270，未发布）— 回到一行一窗：缝里不糊
+
+用户选了一行一窗。理由也清楚：纯 API 下「缝里不糊」只有每个矩形自己一扇窗能做到
+（`Window#setBackgroundBlurRadius` 公开 API，而 `setBlurRegions` 在 App 进程被隐藏 API 拦死）。
+
+- `MediaIslandView.SINGLE_WINDOW = false`：拆窗那条主干（`reconcileSplitSlots` / `attachSlot` /
+  `splitYFor` / `CapsuleRowWindow`）原本一直留着，这次直接启用。
+- 行距按 `ROW_GAP_REGION_DP`（6dp）走：每扇行窗各自 6dp 缝，缝下面是真背景，不糊。
+- `separateLook` 跟着 `SINGLE_WINDOW` 关掉：拆窗下主窗只剩一行，行再叠一层着色就是两层玻璃。
+
+已知代价（用户知情并接受）：多窗合成、入场要逐窗错峰、退场要逐窗收 —— 抖动风险回归，
+需要靠日志 `拆窗=N` 盯住。
+
 ## dev-269（测269，未发布）— 第 2 步开工：实况高度源（实测 insets）+ 字段全量 dump
 
 「实况让位」原来只有一条口径：条数 × 每条 78dp（猜的）。Flyme 16 上还可能
