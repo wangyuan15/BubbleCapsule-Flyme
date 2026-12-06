@@ -409,6 +409,8 @@ class MediaIslandView(private val context: Context) {
     ) {
         var win: CapsuleRowWindow? = null
         val row: View? get() = rowRef()
+        /** 上一次下发过的槽位 y：同值不重复下发，日志也就不会一秒钟记四遍 */
+        var lastTargetY: Int = Int.MIN_VALUE
     }
 
     /**
@@ -579,6 +581,20 @@ class MediaIslandView(private val context: Context) {
      */
     private var splitOrder: List<View> = emptyList()
 
+    /**
+     * 主窗此刻是不是已经站在落点上了。
+     *
+     * 收批（30~210ms）期间主窗还停在 x=-1080，而 `bigCapsuleEnterQueued` 只有在
+     * `scheduleEnterStart` 被调到之后才为真 —— 最早到的那颗行（05:54 的音乐行，
+     * 44.412）就赶在这之前建窗，判不出「整组还没入场」，于是一个人先飞完了。
+     * 用几何真值兜底：主窗没在落点上，就说明这一波还没起跑。
+     */
+    private fun mainAtRestX(): Boolean {
+        val p = params ?: return true
+        val snap = lastSnapshot
+        return kotlin.math.abs(p.x - layoutX(snap.xDp)) <= 2
+    }
+
     private fun buildSplitOrder(occupant: View?): List<View> {
         val base = panelRows().filter { !isLeaving(it) }
         return if (occupant != null && base.contains(occupant)) {
@@ -604,6 +620,10 @@ class MediaIslandView(private val context: Context) {
         val y = splitYFor(row)
         val win = slot.win ?: CapsuleRowWindow(context).also { slot.win = it }
         if (win.hasRow()) {
+            // 这扇窗正停在屏外等主窗起跑：位置会在放行那一刻统一落一次。
+            // 这里再 moveToAnimated 一次，就会和 relayoutSplitWindows 抢同一个 y，
+            // 05:54 日志里音乐行被连着「重排 247 → 423」十几次就是两个写入方在打架。
+            if (win.selfEntering) return
             // 已有窗只是换位置（音乐让位 / 消息上移）：走补位动画，别瞬移
             win.moveToAnimated(y)
             win.setAlpha(if (DockBus.bigCapsuleEntering) windowBaseAlpha else p.alpha)
@@ -635,7 +655,7 @@ class MediaIslandView(private val context: Context) {
         // 「整组入场」包含三种时刻：主窗正在飞、入场已排好还没起跑（收批那 100~200ms）、
         // 已经入过场。第三种不该重播，前两种必须按同一套 stagger 起跑。
         val groupEntering = DockBus.bigCapsuleEntering || hasPendingEnter() ||
-            DockBus.bigCapsuleEnterQueued
+            DockBus.bigCapsuleEnterQueued || !mainAtRestX()
         if (groupEntering) {
             // 拆窗各窗自己走 320ms 左入，按第 N 扇延后 N×80ms，
             // 和小面板 0/80/160/240 的节奏同一口径。
@@ -690,6 +710,8 @@ class MediaIslandView(private val context: Context) {
         // 否则它留在"这扇窗还在"的位置上，下面就是一整条空带
         val hadWindow = true
         slot.win = null
+        // 窗撤了，上一轮的目标值作废：复用这扇窗时要重新下发一次
+        slot.lastTargetY = Int.MIN_VALUE
         win.dismiss()
         val row = slot.row ?: return
         val parentBefore = row.parent
@@ -2554,17 +2576,26 @@ class MediaIslandView(private val context: Context) {
             val row = slot.row ?: return@forEach
             val win = slot.win ?: return@forEach
             if (!slot.isShowing() || row === main || isLeaving(row)) return@forEach
+            // 停在屏外等放行的窗：y 由 flush 那次统一落，别在这里改（改了也看不见，
+            // 只会和 flush 抢）。
+            if (win.selfEntering) return@forEach
             val index = ordered.indexOf(row).let { if (it >= 0) it else return@forEach }
             val y = p.y + index * dp(HEIGHT_DP + gapDp())
+            // 记住上一次下发的目标值：同一个目标不重复下发、也不重复记账。
+            // 以前按 yNow() 判「差 > 2px」，而补位动画每帧都会让 yNow 变一次，
+            // 于是同一条重排被记了四遍（669/617/608 一路 599）。
+            if (slot.lastTargetY == y) return@forEach
             val now = runCatching { win.yNow() }.getOrDefault(Int.MIN_VALUE)
-            if (now != Int.MIN_VALUE && kotlin.math.abs(now - y) > 2) {
-                win.moveTo(y)
-                IslandTapDiag.recordEvent(
-                    context, "STACK", slot.label, "MediaIslandView",
-                    "槽位重排 第${index}槽 $now → $y"
-                )
-                moved = true
-            }
+            slot.lastTargetY = y
+            if (now == Int.MIN_VALUE || kotlin.math.abs(now - y) <= 2) return@forEach
+            win.moveTo(y)
+            val back = runCatching { win.yNow() }.getOrDefault(Int.MIN_VALUE)
+            IslandTapDiag.recordEvent(
+                context, "STACK", slot.label, "MediaIslandView",
+                "槽位重排 第${index}槽 $now → $y" +
+                    if (back != Int.MIN_VALUE && kotlin.math.abs(back - y) > 2) "（回读=$back 未生效）" else ""
+            )
+            moved = true
         }
         if (moved) applyRowGaps()
     }
@@ -4138,8 +4169,13 @@ class MediaIslandView(private val context: Context) {
             splitOrder.indexOf(t.second).let { if (it >= 0) it else 99 }
         }
         ordered.forEachIndexed { i, t ->
-            val (win, _, finalX) = t
+            val (win, row, finalX) = t
             if (!win.hasRow()) return@forEachIndexed
+            // 停在屏外这段时间里槽位可能已经变了（通话插到音乐前面）：起跑前落一次准确 y，
+            // 否则第一颗 0ms 就位时还带着建窗那一刻的旧槽。
+            val wantedY = splitYFor(row)
+            if (win.yNow() != wantedY) win.moveTo(wantedY)
+            splitSlots.firstOrNull { it.row === row }?.let { it.lastTargetY = wantedY }
             val delay = (i * CapsuleEntry.ROW_STAGGER_MS).toInt()
             IslandTapDiag.recordEvent(
                 context, "ENTRY", "行窗放行", "MediaIslandView",
