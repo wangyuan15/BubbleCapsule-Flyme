@@ -174,7 +174,8 @@ class AppRowPanel(private val context: Context) {
         val factor = if (down) {
             1f - (dy / clearDownPx().toFloat()).coerceIn(0f, 1f) * 0.35f
         } else {
-            CapsuleSwipe.upAlpha(context.resources.displayMetrics.density, dy)
+            // 最后一份手写比例也收进 RowGesture（和大胶囊主窗/拆窗、注入面板同一份）
+            RowGesture.followAlpha(false, context.resources.displayMetrics.density, dy)
         }
         g.baseY.forEach { (w, y) ->
             w.dragY((y + offset).toInt(), (g.baseA[w] ?: 1f) * factor)
@@ -1331,7 +1332,10 @@ class AppRowPanel(private val context: Context) {
                         context, "TOUCH", "小面板行窗", "AppRowPanel",
                         "${if (cancel) "CANCEL" else "UP"} dx=${dx.toInt()} dy=${dy.toInt()} " +
                             "moved=${gesture.moved} vHandled=$verticalHandled tap=$tapNow " +
-                            "loc=(${loc[0]},${loc[1]}) a=${"%.2f".format(container.alpha)} " +
+                            // 必须印 lp.alpha：容器 alpha 从 dev-293 起恒 1，只印它的话
+                            // 任何「跟手淡到一半」都会显示成 a=1.00，看着像完全没淡
+                            "loc=(${loc[0]},${loc[1]}) a=${"%.2f".format(lp.alpha)}" +
+                            "/c${"%.2f".format(container.alpha)} " +
                             "flags=0x${Integer.toHexString(lp.flags)} 层=$layer"
                     )
                     if (clearPending) {
