@@ -2026,11 +2026,14 @@ class MediaIslandView(private val context: Context) {
         stopCallTick()
         DockBus.callExpanded = false
         DockBus.downloadExpanded = false
-        extraInAnimators.values.forEach { it.cancel() }
+        // 先拷一份再 cancel：cancel 会同步触发 onEnd，而 onEnd 里可能又往这几张表里写
+        //（补一行、撤一行都会），直接遍历 values 就是 ConcurrentModificationException ——
+        // 12-06 18:30 那次崩溃（main / HashMap$ValueIterator.nextNode）就是这么来的。
+        extraInAnimators.values.toList().forEach { runCatching { it.cancel() } }
         extraInAnimators.clear()
-        extraOutAnimators.values.forEach { it.cancel() }
+        extraOutAnimators.values.toList().forEach { runCatching { it.cancel() } }
         extraOutAnimators.clear()
-        reflowAnimators.values.forEach { it.cancel() }
+        reflowAnimators.values.toList().forEach { runCatching { it.cancel() } }
         reflowAnimators.clear()
         heightAnimator?.cancel()
         heightAnimator = null

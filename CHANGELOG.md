@@ -1,3 +1,17 @@
+## dev-296（测296，未发布）— 取消动画前先快照，去掉 ConcurrentModificationException
+
+诊断里的上次崩溃：`main / java.util.ConcurrentModificationException / HashMap$ValueIterator.nextNode`。
+来源是「遍历动画表同时 cancel」：`cancel()` 会同步触发 `onEnd`，而 `onEnd` 里补一行、撤一行
+都可能往同一张表里写，边遍历边改就是 CME。
+
+- `MediaIslandView` 收起面板时：`extraInAnimators / extraOutAnimators / reflowAnimators`
+  一律 `values.toList()` 后再 cancel。
+- `AppRowPanel` 对账：`kept.values` 先拷再右出；`any { shredding }` 同样先拷。
+- `AppRowPanel.RowWindow.dismiss() / finishShredOnce()`：`shredAnimators` 先拷再 cancel
+  （碎纸片互相 cancel 会嵌套回到清表）。
+
+纯稳定性加固，不改任何动画数值。
+
 ## dev-295（测295，未发布）— 一行只留一条退场动画，重复请求并入
 
 06:39 日志暴露：下载行先因超时要求退场，1ms 后又因「横滑取消」被要求退场一次：

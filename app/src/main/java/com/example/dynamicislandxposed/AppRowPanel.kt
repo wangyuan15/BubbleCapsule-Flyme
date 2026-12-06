@@ -798,7 +798,8 @@ class AppRowPanel(private val context: Context) {
             moveAnimator?.cancel()
             backAnimator?.cancel()
             enterAnimator?.cancel()
-            shredAnimators.forEach { runCatching { it.cancel() } }
+            // 先拷一份：cancel 会同步触发 onEnd，onEnd 里可能又清这张表
+            shredAnimators.toList().forEach { runCatching { it.cancel() } }
             shredAnimators.clear()
             shredFinish?.let { handler.removeCallbacks(it) }
             shredFinish = null
@@ -1003,7 +1004,8 @@ class AppRowPanel(private val context: Context) {
         private fun finishShredOnce(onEnd: () -> Unit) {
             if (shredFinished) return
             shredFinished = true
-            shredAnimators.forEach { runCatching { it.cancel() } }
+            // 先拷一份：cancel 会同步触发 onEnd，onEnd 里可能又清这张表
+            shredAnimators.toList().forEach { runCatching { it.cancel() } }
             shredAnimators.clear()
             shredGuard?.let { handler.removeCallbacks(it) }
             shredGuard = null
@@ -1677,7 +1679,8 @@ class AppRowPanel(private val context: Context) {
             }
         }
         // 这一轮没对上的旧行：各自右出，动画结束自己摘窗；碎纸中的行不动
-        kept.values.forEach { if (!it.win.shredding) it.win.exitRight({ it.win.dismiss() }) }
+        // 同样先拷一份：exitRight 在动画关闭时会同步收尾，收尾里可能再动这张表
+        kept.values.toList().forEach { if (!it.win.shredding) it.win.exitRight({ it.win.dismiss() }) }
         items.clear()
         items.addAll(next)
         if (dragOffset != 0) {
@@ -1696,7 +1699,7 @@ class AppRowPanel(private val context: Context) {
         items.firstOrNull()?.win?.report("挂窗后")
         // 这一轮被摘出 items 的碎纸行要等它自己收尾；收尾没回来就成孤儿窗，
         // 3.6s（碎纸守护之后）清点一次，把没人认领的窗摘掉
-        if (kept.values.any { it.win.shredding }) {
+        if (kept.values.toList().any { it.win.shredding }) {
             handler.postDelayed({ sweepOrphans("对账后碎纸窗", includeShredding = true) }, SHRED_CLEAR_GUARD_MS + 400L)
         }
     }
