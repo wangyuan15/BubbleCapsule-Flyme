@@ -781,6 +781,11 @@ class MediaIslandView(private val context: Context) {
     private var lastRegionSig = ""
     /** 逐行模糊区真的生效了：行各自画胶囊底、行距 6dp、窗口级模糊关掉 */
     @Volatile private var rowRegionsActive = false
+    /**
+     * 「分开外观」：逐行区域拿不到（Flyme 16 不给 App 进程 SC）时，仍然保留 6dp 行缝 +
+     * 每行自己的圆角着色，视觉上仍是四枚胶囊 —— 代价是行缝那一条也在整窗模糊里。
+     */
+    @Volatile private var separateLook = true
     private var lastHeightLoggedDp = -1
     private var lastHeightLoggedRows = -1
 
@@ -2087,7 +2092,7 @@ class MediaIslandView(private val context: Context) {
 
     /** 行尾缝：区域模糊时各行分开（6dp），整窗连续时缩到 1dp 连成一条长胶囊 */
     private fun gapDp(): Int =
-        if (SINGLE_WINDOW) (if (rowRegionsActive) ROW_GAP_REGION_DP else MESSAGE_GAP_DP)
+        if (SINGLE_WINDOW) ROW_GAP_REGION_DP
         else if (GlassStyle.rowRegions(context)) ROW_GAP_REGION_DP else MESSAGE_GAP_DP
 
     /** n 行 = n×58dp + (n-1)×行尾缝 */
@@ -3106,12 +3111,16 @@ class MediaIslandView(private val context: Context) {
      * 才退回行级自绘兜底，别让胶囊变成全透明。
      */
     private fun applyCapsuleBackground(view: View, radiusPx: Float) {
-        if (GlassStyle.nativeBlur && !rowRegionsActive) {
+        if (GlassStyle.nativeBlur && !rowRegionsActive && !separateLook) {
             // 一窗一行：窗玻璃已经把这枚胶囊整块糊好并着好色了，行再挂一层就是
             // 快照玻璃(42% 黑) 叠 窗玻璃(32% 黑)，两枚胶囊深浅必然对不上。
             view.background = null
+        } else if (separateLook && !rowRegionsActive) {
+            // 分开外观但没有逐行区域：整窗那块模糊照旧在，行各自铺一层薄着色 + 圆角，
+            // 于是看起来是四枚独立胶囊，只是行缝里那一条也是糊的（没有区域就切不掉）
+            GlassStyle.applyPillBackground(view, radiusPx, blurBacked = true)
         } else {
-            GlassStyle.applyPillBackground(view, radiusPx, blurBacked = false)
+            GlassStyle.applyPillBackground(view, radiusPx, blurBacked = GlassStyle.nativeBlur)
         }
         GlassStyle.applyTextContrast(view)
     }

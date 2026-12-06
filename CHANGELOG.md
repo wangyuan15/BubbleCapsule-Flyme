@@ -1,3 +1,17 @@
+## dev-268（测268，未发布）— 纯 API 模式下的「四颗分开」：6dp 缝 + 逐行圆角着色
+
+用户明确：现在是 API 方式，不走注入。那就不能指望宿主下发区域。App 进程在
+Flyme 16 上拿不到窗口 SurfaceControl（`getRootSurfaceControl()` 返回的不是 SC、
+VRI 里只剩 `mSurface`），逐行 SF 区域这条路暂时堵着。
+
+这一版把「分开」从「靠区域切」改成「靠画」：
+
+- 单窗行距固定 6dp（原来 1dp，四行连成一块板）。
+- 每行按自己的圆角铺一层薄着色（`blurBacked=true`，真模糊底下只加薄着色 + 高光），
+  于是看起来是四枚独立胶囊；整窗那块模糊还在，行缝那一条也会被糊到。
+- 区域一旦真的下发成功（`rowRegionsActive=true`），行缝立刻变成「没被糊」，
+  无缝升级，不用换一套代码。
+
 ## dev-267（测267，未发布）— 按类型捞 SurfaceControl（Flyme 16 字段改名）
 
 测266 的探针把两条路都判死了：`api31=ViewRootImpl`（`View#getRootSurfaceControl()`
