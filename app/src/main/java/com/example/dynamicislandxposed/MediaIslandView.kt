@@ -60,6 +60,16 @@ class MediaIslandView(private val context: Context) {
          * 想回滚老结构：把它改成 false，拆窗那条路原样还在。
          */
         const val SINGLE_WINDOW = false
+        /**
+         * 全拆窗（和小面板同一套结构）：大胶囊不再留一行在主窗里当「主行」，
+         * 所有可见行一律各占一扇 CapsuleRowWindow，主窗退化成 0 高的布局锚点。
+         *
+         * 好处是去掉「主行优先级 + 回主窗 + 再拆出去」这条搬家链：
+         * 音乐让位给通话、通话挂断后音乐顶上，都不再需要搬行、重建窗，
+         * 每颗胶囊从生到死待在自己那扇窗里，磨砂/入场/退场口径天然一致。
+         * 想回滚：改成 false，主行带货那条路原样还在。
+         */
+        const val SPLIT_ALL = true
         /** 同一批行到达的收批窗口：见 scheduleEnterStart() */
         private const val ENTER_BATCH_MS = 32L
         /** 逐行模糊区的半径上限：行只有 58dp 高，半径再大就只剩一团平均色 */
@@ -451,8 +461,15 @@ class MediaIslandView(private val context: Context) {
             SplitSlot(
                 "通话行独立窗", { callRow }, { callShowing },
                 { callOpenAction?.invoke() },
-                // 通话上滑不划走（误上滑=误挂断），保持主窗旧口径：上滑只回弹
-                null,
+                // 通话上滑：收起整块但**不挂断**（用户明确口径），和当初主窗带货时一致。
+                // 以前这里是 null（上滑只回弹），那是对「通话在主窗里」的说法；
+                // 全拆窗之后每颗胶囊自己收自己的手势，必须显式接住这一条。
+                {
+                    markSplitGuard()
+                    leaveSplitRow(callRow, splitWinOf(callRow), up = true) {
+                        hide(keepMessage = false)
+                    }
+                },
                 {
                     markSplitGuard()
                     leaveSplitRow(callRow, splitWinOf(callRow), up = false) {
@@ -534,6 +551,9 @@ class MediaIslandView(private val context: Context) {
      * 只认「真的还在屏上」的行 —— 正在退场的一律跳过；其余行全部拆到自己的窗。
      */
     private fun mainRow(): View? {
+        // 全拆窗：主窗不再带货，四行各占一扇窗，槽位顺序就是面板顺序（通话→音乐→下载→消息）。
+        // 这样「音乐让位给通话 / 通话挂断后音乐顶上」都不用再搬行、重复建窗。
+        if (SPLIT_ALL) return null
         fun pick(row: View?, showing: Boolean): View? =
             row?.takeIf { showing && !isLeaving(it) }
         return pick(callRow, callShowing)
@@ -725,7 +745,7 @@ class MediaIslandView(private val context: Context) {
         // 兜底：主窗必须有一行占位。若没有任何「还在屏上」的行被选成主行，
         // 但拆窗里还有行，就把第一枚收回主窗 —— 否则主窗留一条 58dp 空壳，
         // 那一行孤零零挂在第二行，就是用户看到的「上划后空开一个位置」。
-        if (main == null) main = layoutRows().firstOrNull()
+        if (main == null && !SPLIT_ALL) main = layoutRows().firstOrNull()
         // 槽位顺序在本轮开始就定死，中途谁挂窗都不再改口，否则槽位会互相错位
         splitOrder = buildSplitOrder(main)
         // 本轮拆窗的入场序号：整组从零开始数。但「一轮」不能按 reconcile 次数算 ——
@@ -1930,14 +1950,21 @@ class MediaIslandView(private val context: Context) {
         heightAnimator = null
         // 拆出去的各扇独立窗必须先撤：整块面板收掉时它们不属于主窗，hide 里以前从不碰它，
         // 结果窗留在屏上变成一枚不再更新的空壳胶囊（就是「收完留一个空位」）。
-        splitSlots.forEach { slot ->
-            if (slot.win != null) {
-                IslandTapDiag.recordEvent(
-                    context, "HIDE", slot.label, "MediaIslandView",
-                    "随大胶囊面板整块撤窗，不留空壳"
-                )
-                detachSlot(slot, returnToStack = false)
+        // 全拆窗模式下不在这里硬摘：主窗是 0 高锚点，没有壳可飞，四颗胶囊要靠自己的
+        // 右出动画依次飞走（见下面的 groupExitSlots），这里只把清单摘出来。
+        val groupExitSlots = if (SPLIT_ALL) {
+            splitSlots.filter { it.win != null }
+        } else {
+            splitSlots.forEach { slot ->
+                if (slot.win != null) {
+                    IslandTapDiag.recordEvent(
+                        context, "HIDE", slot.label, "MediaIslandView",
+                        "随大胶囊面板整块撤窗，不留空壳"
+                    )
+                    detachSlot(slot, returnToStack = false)
+                }
             }
+            emptyList()
         }
         navShowing = false
         navKey = null
@@ -2031,6 +2058,51 @@ class MediaIslandView(private val context: Context) {
                     "摘窗抛异常 ${e.javaClass.simpleName}: ${e.message?.take(60)}"
                 )
             }
+        }
+        // 全拆窗：主窗只剩 0 高锚点，没有壳可以飞。退场交给每颗胶囊自己的右出，
+        // 按槽位顺序错开 40ms —— 一组胶囊依次飞出屏右，而不是同时「啪」一下没了。
+        if (SPLIT_ALL && groupExitSlots.isNotEmpty() && !preAnimated && !invisible &&
+            CapsuleAnimator.ENABLED
+        ) {
+            exiting = true
+            val exitWins = groupExitSlots.mapNotNull { it.win }
+            var left = groupExitSlots.size
+            val finishOne: () -> Unit = {
+                left--
+                if (left <= 0) {
+                    exiting = false
+                    safeTeardown()
+                }
+            }
+            groupExitSlots.forEachIndexed { i, slot ->
+                val win = slot.win
+                slot.win = null
+                if (win == null) {
+                    finishOne()
+                } else {
+                    IslandTapDiag.recordEvent(
+                        context, "HIDE", slot.label, "MediaIslandView",
+                        "分组右出 第${i}颗 延迟=${i * 40}ms"
+                    )
+                    win.exitRight(onEnd = {
+                        runCatching { win.dismiss() }
+                        finishOne()
+                    }, delayMs = (i * 40).toLong())
+                }
+            }
+            // 动画没回调也不能把窗永远留在屏上
+            handler.postDelayed({
+                if (exiting) {
+                    IslandTapDiag.recordEvent(
+                        context, "HIDE", "大胶囊面板", "MediaIslandView",
+                        "分组右出未回调，兜底摘窗"
+                    )
+                    exiting = false
+                    exitWins.forEach { runCatching { it.dismiss() } }
+                    safeTeardown()
+                }
+            }, CapsuleSwipe.EXIT_MS + 40L * groupExitSlots.size + 260L)
+            return
         }
         if (CapsuleAnimator.ENABLED && exitParams != null && !preAnimated && !invisible) {
             exiting = true
