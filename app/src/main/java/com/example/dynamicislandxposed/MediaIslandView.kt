@@ -4584,9 +4584,24 @@ class MediaIslandView(private val context: Context) {
                                 springRowBack(row)
                             }
                         } else if (dy < 0f && extraTap != EXTRA_NONE) {
-                            // 通话/导航行不做上滑划走：通话误上滑=误挂断，导航上滑也不该退出，
-                            // 一律平滑回位，和「没过阈值」一个手感
-                            springRowBack(row)
+                            // 通话行上滑 = 收起整块胶囊，但**绝不挂断**（挂断只有红钮和横滑）。
+                            // 以前这里一律回弹：用户上滑了 287px、早就过了 121px 门槛，屏幕纹丝不动，
+                            // 就是「电话胶囊上划无法收起」。导航行没有这个诉求，仍然只回弹。
+                            if (extraTap == EXTRA_CALL && !cancel && gesture.upReached(event)) {
+                                if (!windowFollow && p.y != dragStartY) {
+                                    p.y = dragStartY
+                                    root?.alpha = 1f
+                                    runCatching { relayout(v, p) }
+                                }
+                                dismissed = true
+                                IslandTapDiag.recordEvent(
+                                    context, "SWIPE", "通话行", "MediaIslandView",
+                                    "上滑收起整块（不挂断）dy=${dy.toInt()}"
+                                )
+                                hide(keepMessage = false)
+                            } else {
+                                springRowBack(row)
+                            }
                         } else if (dy < 0f) {
                             // 上滑：两行各自划走。动画同小面板 fadePanelUp（再上浮 28dp + 淡出），
                             // 但没有回弹——过阈值就走，不过阈值直接归位。
