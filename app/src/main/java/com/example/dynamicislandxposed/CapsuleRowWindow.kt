@@ -52,6 +52,13 @@ class CapsuleRowWindow(private val context: Context) {
 
     fun window(): Window? = dialog?.window
 
+    /** 这扇窗当前在屏上的底边（y + 高）：大胶囊拿它算"最后一行到底在哪" */
+    fun bottomPx(): Int {
+        val a = dialog?.window?.attributes ?: return Int.MIN_VALUE
+        if (a.height <= 0) return Int.MIN_VALUE
+        return a.y + a.height
+    }
+
     /** 入场 alpha 曲线：和 CapsuleAnimator.rowEnter 同一条 0.12 → 0.72 → 1 */
     private fun enterCurve(f: Float): Float = CapsuleAnimator.enterAlpha(f)
 

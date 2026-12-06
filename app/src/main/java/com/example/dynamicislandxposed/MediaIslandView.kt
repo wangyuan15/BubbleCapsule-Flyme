@@ -599,6 +599,9 @@ class MediaIslandView(private val context: Context) {
     /** 拆掉的窗收回来时把行还回 stack，下次复用 */
     private fun detachSlot(slot: SplitSlot, returnToStack: Boolean) {
         val win = slot.win ?: return
+        // 拆窗真的摘掉了一扇：整体让位高度变了，下一帧必须让小面板跟上，
+        // 否则它留在"这扇窗还在"的位置上，下面就是一整条空带
+        val hadWindow = true
         slot.win = null
         win.dismiss()
         val row = slot.row ?: return
@@ -628,6 +631,14 @@ class MediaIslandView(private val context: Context) {
         // 行回到主窗后材质要按主窗重新判一次：窗玻璃在时行必须透明，
         // 否则行还留着独立窗那一层，收回去又变成「一层叠一层」的深色。
         refreshRowMaterials()
+
+        // 有窗真被摘掉：重算窗高并通知小面板（用 post 保证本轮对账先跑完）
+        if (hadWindow) {
+            root?.post {
+                syncWindowHeight(animated = true)
+                DockBus.onMediaLayoutChanged?.invoke()
+            }
+        }
     }
 
     /**
@@ -1910,10 +1921,12 @@ class MediaIslandView(private val context: Context) {
     /** 当前主窗 stack 里真正在显示的行（拆进独立窗的行不计入主窗），顺序：通话 → 音乐 → 下载 → 消息 */
     private fun visibleRowList(): List<View> {
         val list = ArrayList<View>(4)
-        callRow?.takeIf { callShowing }?.let { list.add(it) }
+        // 一句 "Showing" 不够：行可能已经 GONE、但业务标记还没落（退场那一帧），
+        // 只按标记算就会把一条看不见的行也算进窗高 —— 主窗底部就空出一条带状留白。
+        callRow?.takeIf { callShowing && it.visibility == View.VISIBLE }?.let { list.add(it) }
         musicBlock?.takeIf { it.visibility == View.VISIBLE }?.let { list.add(it) }
-        downloadRow?.takeIf { downloadShowing }?.let { list.add(it) }
-        messageRow?.takeIf { messageShowing }?.let { list.add(it) }
+        downloadRow?.takeIf { downloadShowing && it.visibility == View.VISIBLE }?.let { list.add(it) }
+        messageRow?.takeIf { messageShowing && it.visibility == View.VISIBLE }?.let { list.add(it) }
         // 已拆进独立窗的行不占主窗高度，否则主窗会多算一条 58dp，底部留空槽。
         val splitRows = splitSlots.mapNotNull { if (it.win != null) it.row else null }.toSet()
         return list.filter { it !in splitRows }
@@ -2767,12 +2780,20 @@ class MediaIslandView(private val context: Context) {
         applyRowGaps()
         // 关键：这个值是给下面小胶囊面板让位用的，必须包含拆出去的消息行，
         // 否则音乐 + 消息时只上报 58dp，小面板会顶上来压住消息胶囊。
-        DockBus.bigPanelHeightDp = panelHeightDp().coerceAtLeast(
-            if (music || messageShowing) HEIGHT_DP else 0
-        )
-        // 拆窗后主窗只剩一行，但整块面板还占 fullDp：底边按整块算，小面板才不会压在消息行上
-        // （fullDp 是主窗高度，不能拿它当整块底边；拆出去的消息行也要算进去）
-        DockBus.bigPanelBottomPx = (params?.y ?: 0) + dp(panelHeightDp())
+        // 让位数一律按「屏幕上真实的最后一行底边」算：
+        // 主窗自己的底边，和所有还活着的拆窗底边，取最大的那个。
+        // 以前这里用 panelHeightDp()（理论行数 × 58dp）：4 行只醒着 1 行时，
+        // 照样按 4 行让位，中间就空出一大片（测245 截图里那条大缝）。
+        val mainTop = params?.y ?: 0
+        val mainBottom = if (targetDp <= 0) mainTop else mainTop + dp(targetDp)
+        val splitBottom = splitWins.mapNotNull { runCatching { it.bottomPx() }.getOrNull() }
+            .filter { it > 0 }.maxOrNull() ?: Int.MIN_VALUE
+        val realBottom = maxOf(mainBottom, splitBottom)
+        DockBus.bigPanelBottomPx = realBottom
+        val density = context.resources.displayMetrics.density
+        DockBus.bigPanelHeightDp = if (realBottom > mainTop && density > 0f) {
+            ((realBottom - mainTop) / density).toInt()
+        } else 0
         // 只有音乐行在时才算「音乐展开」；纯消息面板不要再让旧宿主消息按 68dp 让位
         DockBus.mediaExpanded = music
         val p = params ?: return

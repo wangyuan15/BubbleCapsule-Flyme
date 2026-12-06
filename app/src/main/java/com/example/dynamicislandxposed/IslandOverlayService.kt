@@ -545,7 +545,9 @@ class IslandOverlayService : Service() {
         val live = runCatching { DockBus.liveBigBottomPx() }.getOrDefault(0)
         val bottom = maxOf(DockBus.bigPanelBottomPx, live)
         val byBottom = if (bottom > 0) bottom + dp(8) else 0
-        return maxOf(byDp, byBottom)
+        // 实测底边优先：dp 估算（设置里的 y + 高度）在拆窗/收行那一拍必然滞后，
+        // 以前取 max，滞后值反而把面板顶到更低处 → 大胶囊和小面板之间空出一大截。
+        return if (byBottom > 0) byBottom else byDp
     }
 
     private fun hostPanelWidth(): Int {

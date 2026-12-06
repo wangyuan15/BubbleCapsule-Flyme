@@ -1,5 +1,13 @@
 # 气泡胶囊 · 变更记录
 
+## dev-246（测246，未发布）— 大胶囊和小面板之间空一大截：让位按"理论行数"算了
+
+- 现象：点「4 大 + 4 小 同拍」后，大胶囊只剩通话一行，小面板却停在 4 行的高度下面，中间空出一条大留白。
+- 根因两处：`DockBus.bigPanelHeightDp` 用 `panelHeightDp()`（可见行数的理论高度）而不是屏幕上的真实底边；`hostPanelY()` 又把 dp 估算和实测底边取 `maxOf` —— 估算滞后时反而把面板顶得更低。
+- 修：`syncWindowHeight()` 改成「主窗真实底边」与「所有还活着的拆窗底边」取最大值，`bigPanelBottomPx` / `bigPanelHeightDp` 都从它来；`hostPanelY()` 改成实测优先（`byBottom` 有值就只用它，dp 估算只作兜底）。
+- `visibleRowList()` 补 `visibility == VISIBLE`：行已经 GONE、业务标记还没落的那一帧，不再把看不见的行算进窗高。
+- `detachSlot()` 真摘掉一扇拆窗后 `post` 一次 `syncWindowHeight` + `onMediaLayoutChanged`，小面板立刻跟上，不会留在"这扇窗还在"的旧位置。
+
 ## dev-245（测245，未发布）— 横滑通话仍然取消下载：真因是可变 extraTap 被 230ms 后才读
 
 - 测244 的槽位命中是对的（日志 `DOWN row=CallCapsuleRow` 证明按对了行），但松手后仍是 `HIDE 下载行 原因=横滑取消`。
