@@ -62,6 +62,8 @@ class MediaIslandView(private val context: Context) {
         const val SINGLE_WINDOW = true
         /** 同一批行到达的收批窗口：见 scheduleEnterStart() */
         private const val ENTER_BATCH_MS = 32L
+        /** 逐行模糊区的半径上限：行只有 58dp 高，半径再大就只剩一团平均色 */
+        private const val ROW_REGION_RADIUS_MAX_DP = 10f
         private const val DOCK_DP = 26
         /** 音乐岛和新消息大胶囊共用同一套外壳，避免两行看起来像两个年代的控件 */
         private const val CAPSULE_BG = "#F20A0A0C"
@@ -776,21 +778,25 @@ class MediaIslandView(private val context: Context) {
 
     /** 区域下发失败过一次就退回整窗模糊，别让胶囊变成一块没磨砂的黑板 */
     private var regionFailed = false
+    private var lastRegionSig = ""
+    /** 逐行模糊区真的生效了：行各自画胶囊底、行距 6dp、窗口级模糊关掉 */
+    @Volatile private var rowRegionsActive = false
     private var lastHeightLoggedDp = -1
     private var lastHeightLoggedRows = -1
 
     /** 把当前可见行各自糊成一枚胶囊；关掉开关就什么都不做（走整窗模糊那条路） */
     private fun pumpRowRegions() {
         val d = dialog ?: return
-        // App 进程反射被隐藏 API 拦死，拿不到 SurfaceControl，区域方案在这里不可用：
-        // 逐行胶囊改走「一行一窗」那条路（CapsuleRowWindow），这里永久停用。
-        if (true) return
         if (!GlassStyle.rowRegions(context) || regionFailed) return
         val rows = visibleRowList()
         if (rows.isEmpty()) return
-        val result = RowBlurRegions.apply(d.window, rows)
-        if (result.startsWith("失败")) {
+        // 几何没变就别重复下发：这是每帧泵，一次 show 里会跑几十次
+        val sig = rows.joinToString("|") { "${it.top},${it.height}" } + "@${rows.size}"
+        if (sig == lastRegionSig) return
+        val result = RowBlurRegions.applyOn(root, rows, 1f, ROW_REGION_RADIUS_MAX_DP)
+        if (result.startsWith("失败") || result.startsWith("已下发 0")) {
             regionFailed = true
+            applyRowRegionMode(false)
             runCatching {
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
                     d.window?.setBackgroundBlurRadius(
@@ -801,7 +807,49 @@ class MediaIslandView(private val context: Context) {
             IslandTapDiag.recordEvent(
                 context, "GLASS", "逐行区域失败，退回整窗", "MediaIslandView", result
             )
+            return
         }
+        lastRegionSig = sig
+        if (!rowRegionsActive) {
+            applyRowRegionMode(true)
+            IslandTapDiag.recordEvent(
+                context, "GLASS", "逐行区域生效", "MediaIslandView", "$result 行=${rows.size}"
+            )
+        }
+    }
+
+    /**
+     * 逐行模糊区生效 / 回退时的材质切换。
+     *
+     * 生效：窗口级模糊关掉（否则整窗一块，行间的缝也被糊平），窗口背景透明，
+     *       每行自己画一枚胶囊底 —— 视觉上就是「四颗分开」，但只花一次合成。
+     * 回退：窗口级模糊交回调用方，行透明，回到「一条长胶囊」。
+     */
+    private fun applyRowRegionMode(on: Boolean) {
+        if (rowRegionsActive == on) return
+        rowRegionsActive = on
+        val d = dialog
+        if (d != null) {
+            runCatching {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                    d.window?.setBackgroundBlurRadius(if (on) 0 else
+                        (GlassStyle.radiusDp(context) * context.resources.displayMetrics.density).toInt())
+                }
+            }
+            runCatching {
+                d.window?.setBackgroundDrawable(
+                    if (on) android.graphics.drawable.ColorDrawable(android.graphics.Color.TRANSPARENT)
+                    else GlassStyle.windowPill(
+                        root ?: d.window!!.decorView, dp(HEIGHT_DP) / 2f,
+                        blurBacked = GlassStyle.nativeBlur, trackSnapshot = !GlassStyle.nativeBlur
+                    )
+                )
+            }
+        }
+        refreshRowMaterials()
+        // 行间缝：分开是 6dp，连成一条是 1dp
+        applyRowGaps()
+        syncWindowHeight()
     }
 
     private fun detachWindow(view: View) {
@@ -2029,7 +2077,7 @@ class MediaIslandView(private val context: Context) {
 
     /** 行尾缝：区域模糊时各行分开（6dp），整窗连续时缩到 1dp 连成一条长胶囊 */
     private fun gapDp(): Int =
-        if (SINGLE_WINDOW) MESSAGE_GAP_DP
+        if (SINGLE_WINDOW) (if (rowRegionsActive) ROW_GAP_REGION_DP else MESSAGE_GAP_DP)
         else if (GlassStyle.rowRegions(context)) ROW_GAP_REGION_DP else MESSAGE_GAP_DP
 
     /** n 行 = n×58dp + (n-1)×行尾缝 */
@@ -3048,7 +3096,7 @@ class MediaIslandView(private val context: Context) {
      * 才退回行级自绘兜底，别让胶囊变成全透明。
      */
     private fun applyCapsuleBackground(view: View, radiusPx: Float) {
-        if (GlassStyle.nativeBlur) {
+        if (GlassStyle.nativeBlur && !rowRegionsActive) {
             // 一窗一行：窗玻璃已经把这枚胶囊整块糊好并着好色了，行再挂一层就是
             // 快照玻璃(42% 黑) 叠 窗玻璃(32% 黑)，两枚胶囊深浅必然对不上。
             view.background = null
