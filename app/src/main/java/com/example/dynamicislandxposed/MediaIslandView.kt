@@ -1165,9 +1165,9 @@ class MediaIslandView(private val context: Context) {
      * 各扇按自己的 0/80/160 从同一个时间基准起步。
      */
     private val pendingSplitEnters = ArrayList<Triple<CapsuleRowWindow, View, Int>>()
-    /** 同拍到点的退场行：攒 48ms 一起按槽位顺序错开起飞 */
-    private val exitQueue = ArrayList<Pair<View, () -> Unit>>()
-    private var exitQueueScheduled = false
+    /** 同一拍退场的错开基准：一次「拍」= 48ms 内先后到点的行 */
+    private var exitWaveAt = 0L
+    private var exitWaveCount = 0
     /** 消息行新增时的左入动画：换一条消息要能被打断 */
     private var messageRowAnimator: android.animation.ValueAnimator? = null
     /** 音乐行新增（窗口里原本只有消息）时的左入动画 */
@@ -2970,24 +2970,17 @@ class MediaIslandView(private val context: Context) {
         // 先收进一个 48ms 的小批次，再按槽位顺序错开 EXIT_STEP_MS 起跑 ——
         // 否则两颗会在同一帧一起飞出屏右，看着像一坨东西甩出去，而不是依次收走。
         leavingRows.add(row)
-        exitQueue.add(row to then)
-        if (exitQueueScheduled) return
-        exitQueueScheduled = true
-        handler.postDelayed({ flushRowExits() }, 48L)
-    }
-
-    private fun flushRowExits() {
-        exitQueueScheduled = false
-        if (exitQueue.isEmpty()) return
-        val batch = ArrayList(exitQueue)
-        exitQueue.clear()
-        // 退场顺序和入场相反：槽位大的（下面那颗）先走
-        val ordered = batch.sortedByDescending { pair ->
-            splitOrder.indexOf(pair.first).let { if (it >= 0) it else -1 }
+        // 第一个走的立刻走（单颗退场不该多等半个批次），48ms 内跟上的后几颗才错开。
+        // 以前一律先攒 48ms 再放行：日志里音乐行 `HIDE 07.500 → EXIT 07.549` 那 49ms
+        // 差值就是白等 —— 它明明是这一拍唯一要走的一颗。
+        val now = SystemClock.uptimeMillis()
+        if (now - exitWaveAt > 48L) {
+            exitWaveAt = now
+            exitWaveCount = 0
         }
-        ordered.forEachIndexed { i, pair ->
-            startRowExit(pair.first, i * CapsuleSwipe.EXIT_STEP_MS.toLong(), pair.second)
-        }
+        val delay = exitWaveCount * CapsuleSwipe.EXIT_STEP_MS.toLong()
+        exitWaveCount++
+        startRowExit(row, delay, then)
     }
 
     private fun startRowExit(row: View, delayMs: Long, then: () -> Unit) {
@@ -4179,7 +4172,7 @@ class MediaIslandView(private val context: Context) {
             val delay = (i * CapsuleEntry.ROW_STAGGER_MS).toInt()
             IslandTapDiag.recordEvent(
                 context, "ENTRY", "行窗放行", "MediaIslandView",
-                "第${i + 1}颗 起跑=${delay}ms 落点=$finalX"
+                "第${i + 1}颗 起跑=${delay}ms 落点=$finalX y=$wantedY"
             )
             win.enterIn(delay, alphaOverride = windowBaseAlpha, toXOverride = finalX)
         }
