@@ -113,6 +113,42 @@ object FlymeLiveCapsule {
         return ok
     }
 
+    /**
+     * 自检：把自己刚发的那条实况从 NotificationManager 里捞出来，逐键打印。
+     *
+     * 这条路完全不依赖监听器 —— 监听器可能因为渠道 importance=none 把通知丢掉，
+     * 但 `getActiveNotifications()` 能看到「到底发出去没有、键名是什么」。
+     */
+    fun selfCheck(context: Context): String {
+        val nm = context.getSystemService(android.app.NotificationManager::class.java)
+            ?: return "拿不到 NotificationManager"
+        val mine = nm.activeNotifications.firstOrNull { it.id == NOTIFICATION_ID }
+            ?: return "系统里没有 id=$NOTIFICATION_ID 的通知（可能被渠道拦了）"
+        val n = mine.notification
+        val ex = n.extras ?: return "通知在，但 extras 空"
+        val keys = ex.keySet()
+        val sb = StringBuilder()
+        sb.append("id=").append(mine.id).append(" 键").append(keys.size).append("：")
+        for (k in keys) {
+            val v = runCatching { ex.get(k) }.getOrNull()
+            if (v is Bundle) {
+                sb.append('【').append(k).append("={")
+                v.keySet().forEach { k2 ->
+                    sb.append(k2).append('=')
+                        .append(runCatching { v.get(k2) }.getOrNull()?.toString()?.take(22)).append(' ')
+                }
+                sb.append("}】")
+            } else {
+                sb.append(k).append('=').append((v?.toString() ?: "null").take(26)).append(' ')
+            }
+        }
+        val parsed = FlymeLive.parse(n)
+        sb.append(" ｜ 解析=").append(
+            if (parsed == null) "null" else "drawn=${parsed.drawn} status=${parsed.capsuleStatus} 键=${FlymeLive.lastCapsuleKey}"
+        )
+        return sb.toString()
+    }
+
     fun cancel(context: Context) {
         runCatching {
             val mgr = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager

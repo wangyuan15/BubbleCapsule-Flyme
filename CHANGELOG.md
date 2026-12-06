@@ -1,3 +1,17 @@
+## dev-274（测274，未发布）— 实况自检：绕开监听器直接看自己发出去的那条
+
+测273 的容错解析上机后 `采用=0` 没变，但缺一条关键证据：到底是「解析不出来」，
+还是「通知根本没发在系统里」。这一版补自检，两条路分开看：
+
+- `FlymeLiveCapsule.selfCheck()`：用 `NotificationManager.getActiveNotifications()`
+  捞出 id=4101 那条，把 extras 全键（含内层 Bundle 的前 22 字）打出来，并附
+  `FlymeLive.parse` 的结论（`drawn` / `capsuleStatus` / 命中的内层键名）。
+- 点「发一条实况」后 2s，日志里直接多一条：
+  `TEST 实况自测 行数=N ｜ 自检 id=4101 键N：…`
+
+这样一次就能分出三种情况：系统里没这条（渠道被拦）、key 名还是不对、或者解析对了但
+监听器把它过滤掉了（那就是 `LiveReserve.refresh` 那条路的判据问题）。
+
 ## dev-273（测273，未发布）— 实况解析不再认死键名
 
 `状态栏实况 0 位` 一直修不动的根因可能在键名：参考工程那套 `notification.live.*`

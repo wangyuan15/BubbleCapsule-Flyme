@@ -1742,6 +1742,10 @@ class IslandOverlayService : Service() {
                     IslandTapDiag.recordEvent(
                         this, "TEST", "实况自测", "CapsuleTest", "2s后 ${LiveReserve.heightDiag(this)}"
                     )
+                    IslandTapDiag.recordEvent(
+                        this, "TEST", "实况自测", "CapsuleTest",
+                        "行数=${LiveReserve.rows} ｜ 自检 ${FlymeLiveCapsule.selfCheck(this)}"
+                    )
                 }, 2000L)
             }
             "live_off" -> runCatching { FlymeLiveCapsule.cancel(this) }
