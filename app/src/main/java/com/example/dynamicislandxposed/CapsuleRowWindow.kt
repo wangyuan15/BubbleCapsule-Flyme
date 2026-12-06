@@ -112,7 +112,10 @@ open class RowWindowCore(private val context: Context) {
         buttonHit: ((Float, Float) -> Boolean)? = null,
         onTouchDown: (() -> Unit)? = null,
         onTouchUp: (() -> Unit)? = null,
-        useWindowBlur: Boolean = GlassStyle.nativeBlur
+        useWindowBlur: Boolean = GlassStyle.nativeBlur,
+        swipeEnabled: Boolean = true,
+        onGroupDrag: ((Int) -> Unit)? = null,
+        onGroupDragEnd: (() -> Unit)? = null
     ): Boolean {
         windowBlurBacked = useWindowBlur
         // 复用同一实例时先无条件拆掉上一扇（哪怕它还在等手势结束）：
@@ -183,7 +186,10 @@ open class RowWindowCore(private val context: Context) {
             dialog = dlg
             host = content
             this.row = row
-            attachTouch(content, row, onTap, onSwipeUp, onSwipeHorizontal, buttonHit, onTouchDown, onTouchUp)
+            attachTouch(
+                content, row, onTap, onSwipeUp, onSwipeHorizontal, buttonHit,
+                onTouchDown, onTouchUp, swipeEnabled, onGroupDrag, onGroupDragEnd
+            )
             // 独立窗同样按胶囊形状收触摸（两侧透明区不挡下面应用），口径和主窗一致
             IslandTouchRegion.attach(content)
             IslandTapDiag.recordEvent(
@@ -783,8 +789,14 @@ open class RowWindowCore(private val context: Context) {
         onSwipeHorizontal: (() -> Unit)? = null,
         buttonHit: ((Float, Float) -> Boolean)? = null,
         onTouchDown: (() -> Unit)? = null,
-        onTouchUp: (() -> Unit)? = null
+        onTouchUp: (() -> Unit)? = null,
+        swipeEnabled: Boolean = true,
+        onGroupDrag: ((Int) -> Unit)? = null,
+        onGroupDragEnd: (() -> Unit)? = null
     ) {
+        // 按住任意一行下划：整组（主窗 + 所有拆窗行 + 小面板）一起走。
+        // 以前这里只改自己那扇窗的 y，其余行按槽位留在原地 —— 四颗胶囊被拖成一串散开的珠子。
+        var groupDragStarted = false
         val density = context.resources.displayMetrics.density
         val slop = ViewConfiguration.get(context).scaledTouchSlop
         val gesture = BigCapsuleGesture(density, slop.toFloat())
@@ -844,7 +856,15 @@ open class RowWindowCore(private val context: Context) {
                         attr.y = (baseY + dy).toInt()
                         attr.alpha = (baseAlpha * CapsuleSwipe.upAlpha(density, dy)).coerceIn(0f, 1f)
                     } else {
-                        // 下划：0.7 阻尼跟随（和主窗同一口径），偏移同步给小面板一起下移；不淡出
+                        // 下划：0.7 阻尼跟随（和主窗同一口径），整组一起下移；不淡出。
+                        // 交给宿主统一挪主窗 p.y，再靠 followSplit 把每扇拆窗按槽位带走，
+                        // 所以这一支**不能**回写 attr（否则会把刚被带走的窗拍回旧 y）。
+                        if (onGroupDrag != null) {
+                            groupDragStarted = true
+                            onGroupDrag.invoke(CapsuleSwipe.downOffset(dy).toInt())
+                            content.alpha = 1f
+                            return@setOnTouchListener true
+                        }
                         attr.y = (baseY + CapsuleSwipe.downOffset(dy)).toInt()
                         attr.alpha = baseAlpha
                         DockBus.panelGroupDrag?.invoke(attr.y - baseY)
@@ -874,8 +894,10 @@ open class RowWindowCore(private val context: Context) {
                     DockBus.panelGroupRelease?.invoke()
                     if (gesture.moved && !cancel && !phantom) {
                         val horizontalAction = onSwipeHorizontal ?: onSwipeUp
-                        val upOk = gesture.upReached(e) && onSwipeUp != null
-                        val horizontalOk = gesture.horizontalReached(e) && horizontalAction != null
+                        // 设置里关掉「允许手势」后，和主窗一样：跟手照旧，但不划走，松手回弹
+                        val upOk = swipeEnabled && gesture.upReached(e) && onSwipeUp != null
+                        val horizontalOk = swipeEnabled && gesture.horizontalReached(e) &&
+                            horizontalAction != null
                         if (upOk) {
                             if (!gesture.swipeFired) {
                                 gesture.markSwipeFired()
@@ -894,6 +916,10 @@ open class RowWindowCore(private val context: Context) {
                                 )
                                 horizontalAction?.invoke()
                             }
+                        } else if (groupDragStarted) {
+                            // 下划没到「划走」的语义：整组回弹到动手前的位置
+                            groupDragStarted = false
+                            onGroupDragEnd?.invoke()
                         } else {
                             // 没过阈值：整窗（x/y/透明度）平滑回拖拽起点，不能硬落——
                             // 上划后回下划时硬复位会显得卡在半空

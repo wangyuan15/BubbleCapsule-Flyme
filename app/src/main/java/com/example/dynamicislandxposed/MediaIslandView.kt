@@ -446,7 +446,7 @@ class MediaIslandView(private val context: Context) {
                 "音乐行独立窗", { musicBlock }, { musicRowVisible() },
                 // 点音乐岛 = 跳进播放器（原来靠主窗 container 的 OnClick 兜着；
                 // 拆窗后音乐行不在主窗里，那条永远不触发，这里必须自己接住）
-                { launchApp() },
+                { if (!docked) launchApp() },
                 {
                     markSplitGuard()
                     // 已在独立窗里：整窗上浮淡出再收，和主窗那条上滑同一个手感
@@ -660,10 +660,29 @@ class MediaIslandView(private val context: Context) {
             // API 大胶囊拆出的行窗也归同一个 CapsuleCountdown：
             // 按住这里的消息/音乐/通话行，主窗和宿主都一起暂停。
             onTouchDown = { capsuleTouchDown() },
-            onTouchUp = { capsuleTouchUp() }
+            onTouchUp = { capsuleTouchUp() },
+            swipeEnabled = lastSnapshot.mediaSwipe,
+            onGroupDrag = { delta -> dragBigGroup(delta) },
+            onGroupDragEnd = { endBigGroupDrag() }
         )
         if (!ok) {
             slot.win = null
+            // 建不起独立窗（窗口数满 / 权限被撤 / Dialog 起不来）：行此刻已经被 show()
+            // 从主窗里摘出来了，不补回去就是**静默消失** —— 屏上少一行，日志里什么都没有。
+            // 这里退回「主窗里的一行」：行高恢复 58dp、放回栈里可见，
+            // 宁可和拆窗行排版不同，也不能让用户觉得通知丢了。
+            IslandTapDiag.recordEvent(
+                context, "SPLIT", slot.label, "MediaIslandView",
+                "拆窗建不起来→回主窗显示 原因=${GlassStyle.attachFail}"
+            )
+            runCatching {
+                row.layoutParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    dp(HEIGHT_DP)
+                ).apply { topMargin = dp(gapDp()) }
+                if (row.parent == null) stack?.addView(row)
+                row.visibility = View.VISIBLE
+            }
             return
         }
         // 拆窗是从主窗参数克隆出来的，alpha / x 都跟着主窗克隆。
@@ -2990,6 +3009,35 @@ class MediaIslandView(private val context: Context) {
      * 以前音乐/消息超时是直接置 GONE 硬消失，通话/下载才有 230ms，同一组胶囊
      * 两种退场节奏，看着像有的卡了一下、有的没有。
      */
+    /** 按住任意一行下划时，整块面板的起点 y（同一个手势里只记一次） */
+    private var bigGroupDragBaseY = Int.MIN_VALUE
+
+    /**
+     * 整组下划跟手：一行被按住往拖，主窗 p.y 跟着走，其余拆窗行由
+     * `relayout(followSplit=true)` 按槽位带走 —— 四颗胶囊始终是一整块，不会被拆散。
+     */
+    private fun dragBigGroup(delta: Int) {
+        val p = params ?: return
+        if (bigGroupDragBaseY == Int.MIN_VALUE) bigGroupDragBaseY = p.y
+        p.y = bigGroupDragBaseY + delta
+        root?.let { v -> runCatching { relayout(v, p, followSplit = true) } }
+            ?: runCatching { relayout(null, p, followSplit = true) }
+        DockBus.panelGroupDrag?.invoke(delta)
+    }
+
+    /** 下划松手没过阈值：整组回弹到动手前的位置 */
+    private fun endBigGroupDrag() {
+        val base = bigGroupDragBaseY
+        bigGroupDragBaseY = Int.MIN_VALUE
+        val p = params ?: return
+        if (base == Int.MIN_VALUE || p.y == base) return
+        val v = root
+        if (v != null) springWindowBack(p, v, base) else {
+            p.y = base
+            runCatching { relayout(null, p, followSplit = true) }
+        }
+    }
+
     private fun exitRowUnified(row: View?, then: () -> Unit) {
         if (row == null) {
             then()
@@ -3571,6 +3619,9 @@ class MediaIslandView(private val context: Context) {
         val icon = row.capsuleIcon()
         // 大胶囊不是队列，只展示最新一条；不再显示 ×N
         row.setTitle("")
+        // 副标题必须显式可见：RowContent 里它默认 GONE（「没有副标题就别占位」），
+        // 消息行是把它当正文用的，漏这一步就只剩联系人名、下面那行字永远不出现。
+        row.subtitle.visibility = View.VISIBLE
         row.subtitle.text = ""
         row.trailing.visibility = View.GONE
 
