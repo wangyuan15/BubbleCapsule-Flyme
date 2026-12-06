@@ -599,6 +599,7 @@ class MediaIslandView(private val context: Context) {
         if (DockBus.bigCapsuleEntering) {
             win.setWindowX(p.x)
             win.setAlpha(windowBaseAlpha)
+            startSplitXSync()
         } else if (abs(p.alpha - windowBaseAlpha) > 0.01f || p.alpha < 0.99f) {
             // 主窗此刻可能正处在上一次退场的残留透明度里，克隆过来就是半透明壳
             win.setAlpha(windowBaseAlpha)
@@ -3525,6 +3526,34 @@ class MediaIslandView(private val context: Context) {
     private fun syncSplitWindowX() {
         val x = params?.x ?: return
         splitWins.forEach { runCatching { it.setWindowX(x) } }
+    }
+
+    /**
+     * 入场期的横向跟随循环：每帧抄一次主窗 p.x 给拆窗。
+     * 不能只挂在入场动画的 onFrame 上 —— 那条回调一旦被取消/没跑到（日志里
+     * 「入场闸门 bigCapsuleEntering 超时强制放行」就是它没跑完），拆窗就永远停在
+     * 建窗那一刻的 x=-1080 上：槽位对、窗也在，就是看不见。
+     */
+    private val splitXSync: Runnable = object : Runnable {
+        override fun run() {
+            syncSplitWindowX()
+            if (DockBus.bigCapsuleEntering && xSyncLeft-- > 0) {
+                handler.postDelayed(this, 16L)
+            } else {
+                syncSplitWindowX()
+                IslandTapDiag.recordEvent(
+                    context, "ENTRY", "拆窗对齐", "MediaIslandView",
+                    "x=${params?.x} 扇=${splitWins.size} 剩余入场=${DockBus.bigCapsuleEntering}"
+                )
+            }
+        }
+    }
+    private var xSyncLeft = 0
+
+    private fun startSplitXSync() {
+        xSyncLeft = 30   // ≈480ms，覆盖 320ms 入场 + 230ms 果冻
+        handler.removeCallbacks(splitXSync)
+        handler.post(splitXSync)
     }
 
     private fun syncSplitWindowAlpha() {

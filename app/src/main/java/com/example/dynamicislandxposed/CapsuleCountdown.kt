@@ -143,7 +143,10 @@ internal object CapsuleCountdown {
 
     /** 收纳面板开始显示：单独占一个 action，不和消息胶囊互相覆盖 */
     fun showPanel(owner: Any? = null, action: () -> Unit, duration: Long) {
-        val had = panelAction != null && (owner == null || panelOwner == owner)
+        // 「上一轮留下的 action」不能算作本轮已排：那条计时器早被 cancelTimer 摘掉了，
+        // 里面的 deadline 已经过期。沿用它会拿一个过期时间重新起跑 —— 面板刚露头就被收
+        // （日志表现：小面板打开 0.8s 就「收起（计时）」）。
+        val had = panelAction != null && (owner == null || panelOwner == owner) && isPending()
         panelAction = action
         panelOwner = owner
         durationMs = duration
