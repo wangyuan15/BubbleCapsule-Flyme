@@ -4191,7 +4191,9 @@ class MediaIslandView(private val context: Context) {
         val density = context.resources.displayMetrics.density
         val touchSlop = android.view.ViewConfiguration.get(context).scaledTouchSlop
         // 横/竖、是否越过 slop、过没过门槛统一走大胶囊状态机；宿主只保留行归属和业务回调
-        val gesture = BigCapsuleGesture(density, touchSlop * 0.5f)
+        // 门槛和其它两处（拆窗行 / 小面板行）保持同一个值：以前主窗用 slop×0.5，
+        // 拆出去的行用整 slop，同一组 4 条行「主窗那行轻轻一碰就跟着走、拆出去的要拖更远」。
+        val gesture = BigCapsuleGesture(density, touchSlop.toFloat(), touchSlop.toFloat())
         var gestureRow: View? = null
         var extraTap = EXTRA_NONE
         var dragStartY = 0
