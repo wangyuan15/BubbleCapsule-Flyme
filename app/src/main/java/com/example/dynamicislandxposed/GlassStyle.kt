@@ -48,6 +48,13 @@ object GlassStyle {
     /** 实时通道：胶囊在屏时每 0.8 秒重拍一次顶部条带（关掉就退回「弹一次拍一张」） */
     const val KEY_LIVE = "glass_live_frames"
 
+    /** 华为/荣耀（EMUI、MagicOS）的窗级模糊通道：只在那些 ROM 上有效，Flyme 上开关不做事 */
+    const val KEY_HW_BLUR = "glass_hw_window_blur"
+
+    fun hwBlurOn(context: Context): Boolean =
+        context.getSharedPreferences(IslandPrefs.PREFS_NAME, Context.MODE_PRIVATE)
+            .getBoolean(KEY_HW_BLUR, true)
+
     /** 这扇胶囊窗自己就是带背景模糊的 Dialog（由 MediaIslandView.attachWindow 置位） */
     @Volatile
     var nativeBlur = false
@@ -488,6 +495,9 @@ object GlassStyle {
             "开（上次实测系统真模糊有效，半径 ${radiusDp(context)}dp）"
         BlurProbe.state == BlurProbe.BROKEN ->
             "开，实测无效，本地窗按快照兜底"
+        HwBlur.available -> "开（${HwBlur.romName} 窗级模糊，${HwBlur.lastResult}）"
+        HwBlur.available && hwBlurOn(context) ->
+            "开（${HwBlur.romName} 窗级模糊通道，${HwBlur.lastResult}，半径 ${radiusDp(context)}dp）"
         !crossBlurEnabled -> "开，系统跨窗模糊未启用，快照兜底"
         GlassSnapshot.unavailable -> "开，但取不到背景快照，已回退纯色"
         else -> "开，还没实测；当前本地窗按快照兜底"

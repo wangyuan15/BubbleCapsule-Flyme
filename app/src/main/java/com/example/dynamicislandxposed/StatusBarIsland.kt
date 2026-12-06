@@ -355,9 +355,11 @@ object StatusBarIsland {
         pill.visibility = View.VISIBLE
         pill.translationX = 0f
         if (!repeatPreview) {
+            // 入场统一"左入"：不再用 0.86 缩放顶替（缩放是形态变化，方向感全无）
             pill.alpha = 0f
-            pill.scaleX = 0.86f
-            pill.scaleY = 0.86f
+            pill.translationX = -(capsuleWidth(ctx, snapshot) + dp(ctx, CapsuleSwipe.ENTER_FROM_GAP_DP)).toFloat()
+            pill.scaleX = 1f
+            pill.scaleY = 1f
         } else {
             pill.alpha = 1f
             pill.scaleX = 1f
@@ -388,13 +390,15 @@ object StatusBarIsland {
         pill.requestLayout()
 
         if (CapsuleAnimator.ENABLED && !repeatPreview) {
-            pill.animate()
-                .alpha(1f).scaleX(1f).scaleY(1f)
-                .setDuration(CapsuleSwipe.EXPAND_MS)
-                .setInterpolator(android.view.animation.OvershootInterpolator(1.15f))
-                .start()
+            // 与大胶囊/小胶囊同一套：自身宽度 + 16dp 起跑、320ms、同一条 alpha 曲线
+            val gapPx = (capsuleWidth(ctx, snapshot) + dp(ctx, CapsuleSwipe.ENTER_FROM_GAP_DP)).toFloat()
+            (pill.tag as? android.animation.ValueAnimator)?.cancel()
+            val anim = CapsuleAnimator.viewIn(pill, -gapPx, 0f)
+            pill.tag = anim
+            anim.start()
         } else {
             pill.alpha = 1f
+            pill.translationX = 0f
             pill.scaleX = 1f
             pill.scaleY = 1f
         }
@@ -488,7 +492,7 @@ object StatusBarIsland {
     }
 
     /** 收起：有消息进花朵，没有就整体隐藏 */
-    fun collapseToFlower() {
+    fun collapseToFlower(alreadyFaded: Boolean = false) {
         CapsuleCountdown.hideMessage(this)
         previewShowing = false
         handler.removeCallbacks(previewHideRunnable)
@@ -496,19 +500,33 @@ object StatusBarIsland {
         if (!expanded) return
         expanded = false
         // 和主消息胶囊/音乐岛一样：回缩只淡出，不缩圆
+        // 上滑那条已经把它上浮淡到 0，或者它本来就不在：直接收，不要再"从 1 亮一下再滑走"
+        if (alreadyFaded || pill.alpha <= 0.02f) {
+            pill.visibility = View.GONE
+            pill.translationX = 0f
+            pill.translationY = 0f
+            pill.alpha = 0f
+            showFlowerIfNeeded()
+            return
+        }
         if (!CapsuleAnimator.ENABLED) {
             pill.alpha = 0f
             pill.visibility = View.GONE
             showFlowerIfNeeded()
             return
         }
-        pill.animate().alpha(0f)
-            .setDuration(CapsuleSwipe.COLLAPSE_MS)
-            .withEndAction {
-                pill.visibility = View.GONE
-                showFlowerIfNeeded()
-            }
-            .start()
+        // 出场统一"右出"：和大胶囊/小胶囊同一条（先位移、后淡，exitAlpha 前 30% 不淡）。
+        // 以前这里是纯 alpha 淡出 230ms，别的胶囊都往右滑，只有注入这颗原地消失。
+        val screenW = pill.context.resources.displayMetrics.widthPixels.toFloat()
+        val fromX = pill.translationX
+        val anim = CapsuleAnimator.viewOut(pill, fromX, screenW + fromX) {
+            pill.visibility = View.GONE
+            pill.translationX = 0f
+            showFlowerIfNeeded()
+        }
+        (pill.tag as? android.animation.ValueAnimator)?.cancel()
+        pill.tag = anim
+        anim.start()
     }
 
     /** badge 有值就把花朵摆出来，位置跟着「位置调整」里的花朵偏移走，允许负值挪到状态栏上面 */
@@ -553,7 +571,7 @@ object StatusBarIsland {
         lastSizePx = sizePx
         val touchPx = FlowerSlot.touchPx(ctx, snapshot)
         val flowerW = FlowerSlot.visualWidthPx(ctx, snapshot, pill)
-        val g = FlowerSlot.box(ctx, snapshot, pill)
+        val g = FlowerSlot.box(ctx, snapshot, pill, injected = true)
         val boxW = g.w
         box.layoutParams = FrameLayout.LayoutParams(boxW, touchPx, Gravity.TOP or Gravity.CENTER_HORIZONTAL)
         flower?.layoutParams = FrameLayout.LayoutParams(flowerW, sizePx, Gravity.CENTER)
@@ -571,7 +589,7 @@ object StatusBarIsland {
         box.translationX = g.xOffset(screenW).toFloat()
         box.translationY = g.top.toFloat()
         val bandH = FlowerSlot.bandPx(ctx)
-        injectDiag = "注入偏移=${snapshot.dockYDp.coerceIn(-FlowerSlot.OFFSET_Y_DP, FlowerSlot.OFFSET_Y_DP)}dp" +
+        injectDiag = "注入偏移=${FlowerSlot.labelDp(snapshot.dockYDp.coerceIn(-FlowerSlot.OFFSET_Y_DP.toFloat(), FlowerSlot.OFFSET_Y_DP.toFloat()))}" +
             "(限±${FlowerSlot.OFFSET_Y_DP}) 带高=${bandH}px 热区顶=${g.top}px" +
             " 花心y=${g.top + touchPx / 2}px 直径=${sizePx}px 宽=${flowerW}px"
         flowerTopPx = g.top + inset
@@ -660,6 +678,10 @@ object StatusBarIsland {
                         v.translationX = dx
                         v.alpha = 1f -
                             (abs(dx) / dp(v.context, CapsuleSwipe.H_FOLLOW_FADE_DP)).coerceIn(0f, 1f) * 0.5f
+                    } else if (dy < 0f && abs(dy) > abs(dx) * 1.2f) {
+                        // 纵向跟手：和 App 侧同一条（上浮 1:1、110dp 参照最多淡到 0.1）
+                        v.translationY = dy
+                        v.alpha = CapsuleSwipe.upAlpha(v.context.resources.displayMetrics.density, dy)
                     }
                     true
                 }
@@ -691,9 +713,22 @@ object StatusBarIsland {
                         }
                     } else if (event.actionMasked == MotionEvent.ACTION_UP) {
                         val dy = event.rawY - downY
-                        if (dy <= -dp(view.context, 12).toFloat()) {
-                            // 上滑回缩：和 App 进程里的消息胶囊、播放胶囊同一套阈值
-                            collapseToFlower()
+                        val density = view.context.resources.displayMetrics.density
+                        // 门槛和 App 侧统一：110dp × 0.4 ≈ 44dp。以前这里写死 12dp，
+                        // 注入胶囊轻轻一碰就收，和自绘胶囊手感完全不同。
+                        if (dy <= -CapsuleSwipe.upDismissPx(density)) {
+                            if (v.translationY != 0f || v.alpha < 0.99f) {
+                                // 跟手过：从当前位置继续上浮淡出，再收（别先弹回再滑）
+                                CapsuleAnimator.fadeUpRow(
+                                    v, dp(view.context, 28).toFloat(), fromAlpha = v.alpha
+                                ) { v.translationY = 0f; collapseToFlower(alreadyFaded = true) }.start()
+                            } else {
+                                collapseToFlower()
+                            }
+                        } else if (v.translationY != 0f || v.alpha < 0.99f) {
+                            // 没过门槛：纵向回弹（220ms，同 rowSwipeBack 的口径）
+                            v.animate().translationY(0f).alpha(1f)
+                                .setDuration(CapsuleSwipe.SPRING_BACK_MS).start()
                         } else {
                             v.performClick()
                         }

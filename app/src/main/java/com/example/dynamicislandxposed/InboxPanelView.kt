@@ -464,7 +464,7 @@ class InboxPanelView(private val context: Context, private val systemWindow: Boo
         // 大胶囊入场/收起是 190~280ms，面板跟着滑过去，别硬跳一格
         val from = p.y
         hostGeomAnimator = android.animation.ValueAnimator.ofInt(from, y).apply {
-            duration = 190L
+            duration = CapsuleSwipe.Y_SHIFT_MS
             interpolator = android.view.animation.DecelerateInterpolator(1.5f)
             addUpdateListener { a ->
                 val cur = a.animatedValue as Int
@@ -1252,11 +1252,7 @@ class InboxPanelView(private val context: Context, private val systemWindow: Boo
                 rowMs = CapsuleSwipe.ENTER_MS,
                 onRow = { row, f ->
                     row.translationX = fromX * (1f - f)
-                    row.alpha = when {
-                        f < 0.42f -> 0.12f * (f / 0.42f)
-                        f < 0.78f -> 0.12f + 0.60f * ((f - 0.42f) / 0.36f)
-                        else -> 0.72f + 0.28f * ((f - 0.78f) / 0.22f)
-                    }.coerceIn(0f, 1f)
+                    row.alpha = CapsuleAnimator.enterAlpha(f)
                 },
                 onEnd = {
                     for (nr in newRows) { nr.alpha = 1f; nr.translationX = 0f }
@@ -1447,7 +1443,7 @@ class InboxPanelView(private val context: Context, private val systemWindow: Boo
         // 以前这里是「从下方 54dp 上浮 + 先给列补底边占位」——同一个事件在大胶囊是左入、
         // 在小面板是上浮，两条承载看起来不是一个动画。窗口是 wrap_content，行加进列里
         // 下一帧就会把窗撑高，头几帧 alpha 还在 0.1 以下，裁不到看得见的部分。
-        val fromX = -dp(CapsuleSwipe.ENTER_FROM_GAP_DP).toFloat()
+        val fromX = -(capsuleWidth() + dp(CapsuleSwipe.ENTER_FROM_GAP_DP)).toFloat()
         last.translationX = fromX
         last.translationY = 0f
         last.alpha = 0f
@@ -1457,11 +1453,7 @@ class InboxPanelView(private val context: Context, private val systemWindow: Boo
             addUpdateListener { a ->
                 val f = (a.animatedValue as Float).coerceIn(0f, 1f)
                 last.translationX = fromX * (1f - f)
-                last.alpha = when {
-                    f < 0.42f -> 0.12f * (f / 0.42f)
-                    f < 0.78f -> 0.12f + 0.60f * ((f - 0.42f) / 0.36f)
-                    else -> 0.72f + 0.28f * ((f - 0.78f) / 0.22f)
-                }.coerceIn(0f, 1f)
+                last.alpha = CapsuleAnimator.enterAlpha(f)
             }
             addListener(object : android.animation.AnimatorListenerAdapter() {
                 override fun onAnimationEnd(animation: android.animation.Animator) {
@@ -1726,22 +1718,19 @@ class InboxPanelView(private val context: Context, private val systemWindow: Boo
         }
         // 固定晚 90ms 起跑：展开时大胶囊永远排第一，小胶囊列表跟在它后面；
         // 面板有可能是先于大胶囊建窗的，靠固定延时不靠建窗顺序。
-        val lead = CapsuleSwipe.CASCADE_LEAD_MS
+        val lead = DockBus.panelEntryDelayMs.also { DockBus.panelEntryDelayMs = 0L }
+            .takeIf { it > 0L } ?: CapsuleSwipe.CASCADE_LEAD_MS
         // 起跑点 = 左侧 16dp，和大胶囊 rowEnter / CapsuleRowWindow.enterIn /
         // API 行窗 enterIn 完全同一口径（以前这里是 -(宽+16dp) 的整幅飞入，
         // 点花后小面板像从屏外甩进来，和大胶囊的轻微左入不是一个观感）
-        val fromX = -dp(CapsuleSwipe.ENTER_FROM_GAP_DP).toFloat()
+        val fromX = -(capsuleWidth() + dp(CapsuleSwipe.ENTER_FROM_GAP_DP)).toFloat()
         groupAnimator = cascade(
             rows = rows,
             baseDelay = lead,
             rowMs = CapsuleSwipe.ENTER_MS,
             onRow = { row, f ->
                 row.translationX = fromX * (1f - f)
-                row.alpha = when {
-                    f < 0.42f -> 0.12f * (f / 0.42f)
-                    f < 0.78f -> 0.12f + 0.60f * ((f - 0.42f) / 0.36f)
-                    else -> 0.72f + 0.28f * ((f - 0.78f) / 0.22f)
-                }.coerceIn(0f, 1f)
+                row.alpha = CapsuleAnimator.enterAlpha(f)
             },
             onEnd = {
                 for (r in rows) {

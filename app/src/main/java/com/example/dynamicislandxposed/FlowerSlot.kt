@@ -1,6 +1,7 @@
 package com.example.dynamicislandxposed
 
 import android.content.Context
+import kotlin.math.roundToInt
 
 /**
  * 花的唯一几何口径 —— 以注入状态的实测参数为准（状态栏带中心 + 48dp 热区 + ±15dp 偏移），
@@ -17,8 +18,15 @@ internal object FlowerSlot {
     /** 触摸热区下限：和状态栏注入那条口径一致 */
     const val TOUCH_DP = 48
 
-    /** 竖向偏移上限：注入时花必须待在状态栏带子里，App 侧同样收这个口子 */
+    /** 竖向偏移上限：注入时花必须待在状态栏带子里，只有这一条路收 ±15dp */
     const val OFFSET_Y_DP = 15
+
+    /**
+     * 不接管状态栏（花由 App 自己那扇悬浮窗画）时的向下放宽量。
+     * 这扇窗不受状态栏容器裁剪，花可以压到状态栏下面去，±15dp 太窄 ——
+     * 上沿仍是 -15dp（再往上就出屏了），下沿放到 +60dp。
+     */
+    const val OFFSET_Y_DOWN_DP = 60
 
     /** 找不到状态栏高度时的兜底（注入侧原来就用 30dp） */
     private const val BAND_FALLBACK_DP = 30
@@ -50,20 +58,31 @@ internal object FlowerSlot {
     /**
      * @param extraBelowPx 只在 App 侧兜底时 >0：窗口向下多留一条透明触摸带。
      *   花心仍然落在 `touch` 那一段的中心，和注入侧坐标一致；多出来的高度只用来接触摸。
+     * @param injected 宿主注入窗（画在状态栏容器里）传 true：竖向严格收在 ±15dp；
+     *   App 自绘窗传 false（默认）：向下放宽到 [OFFSET_Y_DOWN_DP]。
      */
     fun box(
         context: Context,
         snap: IslandPrefs.Snapshot,
         pill: Boolean,
-        extraBelowPx: Int = 0
+        extraBelowPx: Int = 0,
+        injected: Boolean = false
     ): Box {
         val size = sizePx(context, snap)
         val touch = maxOf(size, dp(context, TOUCH_DP))
         val visualW = FlowerView.widthPxFor(size, pill)
         val w = maxOf(visualW, touch)
         val dm = context.resources.displayMetrics
-        val offX = dp(context, snap.dockXDp.coerceIn(-300, 300))
-        val offY = dp(context, snap.dockYDp.coerceIn(-OFFSET_Y_DP, OFFSET_Y_DP))
+        // 偏移按 0.5dp 精度算：先转浮点再四舍五入到像素，整 dp 只是它的子集
+        val offX = dpF(context, snap.dockXDp.coerceIn(-300f, 300f))
+        val downMax = if (injected) OFFSET_Y_DP else OFFSET_Y_DOWN_DP
+        // 实况让位只归「胶囊」，不归花：花是钉在状态栏带中心那颗，位置由用户在
+        // 「胶囊盒」里拖出来的值说了算，不能再被实况条数推着走。
+        // （胶囊那边在 MediaIslandView.restY() 里单独加 LiveReserve.px()。）
+        val offY = dpF(
+            context,
+            snap.dockYDp.coerceIn(-OFFSET_Y_DP.toFloat(), downMax.toFloat())
+        )
         val hole = holeOf(context, snap)
         val h = touch + extraBelowPx.coerceAtLeast(0)
         return if (hole != null) {
@@ -83,6 +102,20 @@ internal object FlowerSlot {
         }
     }
 
+    /**
+     * 盘面（圆 / 胶囊）的上沿 y。
+     *
+     * 花的四类承载（App 本地小花窗、岛窗承载、位置页预览、宿主注入）窗口高度各不相同
+     * （热区、加触条、加兜底条），但盘面都是「在窗口里居中」，所以上沿要单独算出来。
+     * 音乐岛收起成那枚盘时也用这个数，保证「花 → 音乐盘」是同一条边、不会跳。
+     */
+    fun pillTop(context: Context, snap: IslandPrefs.Snapshot, injected: Boolean = false, pill: Boolean = false): Int {
+        val size = sizePx(context, snap)
+        val touch = maxOf(size, dp(context, TOUCH_DP))
+        val g = box(context, snap, pill, 0, injected)
+        return g.top + (g.h - size) / 2
+    }
+
     /** 状态栏那条带子的高度（px）：读系统 dimen，读不到按 30dp */
     fun bandPx(context: Context): Int {
         val px = runCatching {
@@ -100,4 +133,13 @@ internal object FlowerSlot {
 
     fun dp(context: Context, value: Int): Int =
         (value * context.resources.displayMetrics.density).toInt()
+
+    /** 浮点 dp → 像素（四舍五入）：0.5dp 的档位在 2.75 密度下是 1.375px，不能截断 */
+    fun dpF(context: Context, value: Float): Int =
+        (value * context.resources.displayMetrics.density).roundToInt()
+
+    /** 偏移值的显示文本：整档不带小数点，半档写成 2.5dp，别出现 2.50 或 2.0 */
+    fun labelDp(value: Float): String =
+        if (kotlin.math.abs(value - value.roundToInt()) < 0.01f) "${value.roundToInt()}dp"
+        else String.format(java.util.Locale.US, "%.1f", value) + "dp"
 }

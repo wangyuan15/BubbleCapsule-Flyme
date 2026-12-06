@@ -79,14 +79,30 @@ class IslandSlider(context: Context) : View(context) {
         when (event.actionMasked) {
             MotionEvent.ACTION_DOWN -> {
                 parent?.requestDisallowInterceptTouchEvent(true)
+                anchorX = event.x
+                anchorProgress = _progress
+                dragging = false
                 onStartTracking?.invoke()
-                update(event.x, true)
+                // 按下不动值：等手指真的移开再开始跟手
             }
-            MotionEvent.ACTION_MOVE -> update(event.x, true)
-            MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
-                update(event.x, true)
+            MotionEvent.ACTION_MOVE -> {
+                if (!dragging) {
+                    if (kotlin.math.abs(event.x - anchorX) < minStepPx) return true
+                    dragging = true
+                }
+                updateRelative(event.x)
+            }
+            MotionEvent.ACTION_UP -> {
+                // 没拖动 = 点按：按位置直接跳（拖过就保持相对结果，别在抬手瞬间又跳一次）
+                if (!dragging) updateAbsolute(event.x) else updateRelative(event.x)
+                dragging = false
                 onStopTracking?.invoke()
                 performClick()
+                parent?.requestDisallowInterceptTouchEvent(false)
+            }
+            MotionEvent.ACTION_CANCEL -> {
+                dragging = false
+                onStopTracking?.invoke()
                 parent?.requestDisallowInterceptTouchEvent(false)
             }
         }
@@ -98,7 +114,29 @@ class IslandSlider(context: Context) : View(context) {
         return true
     }
 
-    private fun update(x: Float, fromUser: Boolean) {
+    /**
+     * 按下时的锚点。拖动走「相对锚点」，不再按手指的绝对位置算 ——
+     * 以前按下就地跳值，加上 0.5dp 一档（一屏 480 格），手指一碰就窜好几档，根本对不准。
+     * 现在：按住后平移多少走多少，且每格至少要走 [MIN_STEP_PX] 才动一格（抖动被吃掉）；
+     * 想大范围挪就点一下轨道，点按仍然按绝对位置跳。
+     */
+    private var anchorX = 0f
+    private var anchorProgress = 0
+    private var dragging = false
+
+    /** 一格最少要走的像素：太小会被手指抖动带着跳 */
+    private val minStepPx = 3f
+
+    private fun stepPx(): Float {
+        val l = trackLeft()
+        val r = trackRight()
+        if (r <= l || max <= 0) return minStepPx
+        val perStep = (r - l).toFloat() / max
+        return kotlin.math.max(perStep, minStepPx)
+    }
+
+    /** 点按：直接跳到手指按下的位置（大范围移动用这个） */
+    private fun updateAbsolute(x: Float) {
         val l = trackLeft()
         val r = trackRight()
         if (r <= l) return
@@ -107,9 +145,19 @@ class IslandSlider(context: Context) : View(context) {
         if (v != _progress) {
             _progress = v
             invalidate()
-            onProgressChanged?.invoke(v, fromUser)
-        } else if (fromUser) {
-            onProgressChanged?.invoke(v, fromUser)
+            onProgressChanged?.invoke(v, true)
+        }
+    }
+
+    /** 拖动：相对按下时的值加减格数 */
+    private fun updateRelative(x: Float) {
+        val dx = x - anchorX
+        val steps = (dx / stepPx()).toInt()
+        val v = (anchorProgress + steps).coerceIn(0, max)
+        if (v != _progress) {
+            _progress = v
+            invalidate()
+            onProgressChanged?.invoke(v, true)
         }
     }
 }

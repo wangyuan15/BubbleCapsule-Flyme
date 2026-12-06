@@ -1,6 +1,7 @@
 package com.example.dynamicislandxposed
 
 import android.content.Context
+import kotlin.math.roundToInt
 
 /**
  * 灵动岛的位置 / 尺寸配置。
@@ -107,9 +108,17 @@ object IslandPrefs {
     /** 花朵直径（dp） */
     const val KEY_DOCK_DP = "dock_dp"
 
-    /** 花朵停靠点：水平 / 垂直偏移（dp） */
+    /** 花朵停靠点：水平 / 垂直偏移（dp）。这两个是旧键（整 dp），新键见下面的 _HALF */
     const val KEY_DOCK_X_DP = "dock_x_dp"
     const val KEY_DOCK_Y_DP = "dock_y_dp"
+
+    /**
+     * 花朵偏移的新口径：**半 dp**（存 Int，值是 dp×2）。
+     * 用户要求「胶囊盘位置按 0.5dp 一档」，整 dp 的旧键表达不了；
+     * 旧键继续写（向下取整后的整 dp），给还没更新的注入侧读。
+     */
+    const val KEY_DOCK_X_HALF = "dock_x_half"
+    const val KEY_DOCK_Y_HALF = "dock_y_half"
 
     /** 是否接管常驻通知 */
     const val KEY_HANDLE_ONGOING = "handle_ongoing"
@@ -190,8 +199,10 @@ object IslandPrefs {
         val xDp: Int,
         val widthPercent: Int,
         val dockDp: Int = DEFAULT_DOCK_DP,
-        val dockXDp: Int = DEFAULT_DOCK_X_DP,
-        val dockYDp: Int = DEFAULT_DOCK_Y_DP,
+        /** 花朵水平偏移，单位 dp，0.5 为一档 */
+        val dockXDp: Float = DEFAULT_DOCK_X_DP.toFloat(),
+        /** 花朵垂直偏移，单位 dp，0.5 为一档 */
+        val dockYDp: Float = DEFAULT_DOCK_Y_DP.toFloat(),
         val mediaAutoPop: Boolean = true,
         val mediaCollapseMs: Long = 3000L,
         /** 消息（大胶囊里的消息行 / 收纳面板）停留时长，和音乐回缩分开 */
@@ -243,6 +254,17 @@ object IslandPrefs {
             .apply()
     }
 
+    /** 读半 dp 键（没有就退回旧整 dp 键）：返回 dp 浮点值 */
+    private fun readHalfDp(
+        sp: android.content.SharedPreferences,
+        halfKey: String,
+        legacyKey: String,
+        default: Int
+    ): Float {
+        if (sp.contains(halfKey)) return sp.getInt(halfKey, default * 2) / 2f
+        return sp.getInt(legacyKey, default).toFloat()
+    }
+
     fun load(context: Context): Snapshot {
         val sp = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         return Snapshot(
@@ -250,10 +272,16 @@ object IslandPrefs {
             xDp = sp.getInt(KEY_X_DP, DEFAULT_X_DP).coerceIn(-300, 300),
             widthPercent = sp.getInt(KEY_WIDTH_PERCENT, DEFAULT_WIDTH_PERCENT).coerceIn(60, 100),
             dockDp = sp.getInt(KEY_DOCK_DP, DEFAULT_DOCK_DP).coerceIn(14, 72),
-            dockXDp = sp.getInt(KEY_DOCK_X_DP, DEFAULT_DOCK_X_DP).coerceIn(-300, 300),
+            dockXDp = readHalfDp(sp, KEY_DOCK_X_HALF, KEY_DOCK_X_DP, DEFAULT_DOCK_X_DP)
+                .coerceIn(-300f, 300f),
             // 允许负值：花朵可以往状态栏上面 / 挖孔里挪
-            // 花在注入侧只能待在状态栏带子里（±15dp），读旧值时一并收口，三处承载拿到的是同一个数
-            dockYDp = sp.getInt(KEY_DOCK_Y_DP, DEFAULT_DOCK_Y_DP).coerceIn(-15, 15),
+            // 花在注入侧只能待在状态栏带子里（±15dp）；不接管状态栏时是 App 自绘窗，向下放宽到 +60dp。
+            // 这里按宽的那个口子存，收窄交给注入侧（FlowerSlot.box(injected = true)）当场做。
+            dockYDp = readHalfDp(sp, KEY_DOCK_Y_HALF, KEY_DOCK_Y_DP, DEFAULT_DOCK_Y_DP)
+                .coerceIn(
+                    -FlowerSlot.OFFSET_Y_DP.toFloat(),
+                    FlowerSlot.OFFSET_Y_DOWN_DP.toFloat()
+                ),
             mediaAutoPop = sp.getBoolean(KEY_MEDIA_AUTO_POP, true),
             mediaCollapseMs = sp.getInt(KEY_MEDIA_COLLAPSE_S, 3).coerceIn(1, 10) * 1000L,
             messageDwellMs = sp.getInt(KEY_MESSAGE_DWELL_S, DEFAULT_MESSAGE_DWELL_S)
@@ -271,8 +299,23 @@ object IslandPrefs {
             .putInt(KEY_X_DP, snapshot.xDp.coerceIn(-300, 300))
             .putInt(KEY_WIDTH_PERCENT, snapshot.widthPercent.coerceIn(60, 100))
             .putInt(KEY_DOCK_DP, snapshot.dockDp.coerceIn(14, 72))
-            .putInt(KEY_DOCK_X_DP, snapshot.dockXDp.coerceIn(-300, 300))
-            .putInt(KEY_DOCK_Y_DP, snapshot.dockYDp.coerceIn(-15, 15))
+            // 新键半 dp：0.5dp 精度从这里来；旧键同时写整 dp，兼容还没更新的注入侧
+            .putInt(KEY_DOCK_X_HALF, (snapshot.dockXDp.coerceIn(-300f, 300f) * 2).roundToInt())
+            .putInt(
+                KEY_DOCK_Y_HALF,
+                (snapshot.dockYDp.coerceIn(
+                    -FlowerSlot.OFFSET_Y_DP.toFloat(),
+                    FlowerSlot.OFFSET_Y_DOWN_DP.toFloat()
+                ) * 2).roundToInt()
+            )
+            .putInt(KEY_DOCK_X_DP, snapshot.dockXDp.coerceIn(-300f, 300f).roundToInt())
+            .putInt(
+                KEY_DOCK_Y_DP,
+                snapshot.dockYDp.coerceIn(
+                    -FlowerSlot.OFFSET_Y_DP.toFloat(),
+                    FlowerSlot.OFFSET_Y_DOWN_DP.toFloat()
+                ).roundToInt()
+            )
             .apply()
     }
 
@@ -346,6 +389,18 @@ object IslandPrefs {
         return sp.getBoolean(KEY_ROW_API, true)
     }
 
+    /**
+     * 旧岛窗（IslandView）总闸。它是 1.03.6x 之前那套"实心胶囊 + 花"的兜底渲染，
+     * 只有在「大胶囊不走公开 API」或「注入失败也不回落 App 花窗」时才有意义。
+     * 默认关：这两条兜底都还有各自的路径，旧岛窗再画一遍只会多一扇实心窗压在胶囊下面。
+     */
+    fun legacyIsland(context: Context): Boolean {
+        val sp = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        return sp.getBoolean(KEY_LEGACY_ISLAND, false)
+    }
+
+    const val KEY_LEGACY_ISLAND = "legacy_island_window"
+
     fun systemUiHost(context: Context): Boolean {
         if (RomCompat.isHarmonyOS) return false
         return context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
@@ -368,7 +423,7 @@ object IslandPrefs {
         save(
             context,
             Snapshot(DEFAULT_Y_DP, DEFAULT_X_DP, DEFAULT_WIDTH_PERCENT,
-                DEFAULT_DOCK_DP, DEFAULT_DOCK_X_DP, DEFAULT_DOCK_Y_DP)
+                DEFAULT_DOCK_DP, DEFAULT_DOCK_X_DP.toFloat(), DEFAULT_DOCK_Y_DP.toFloat())
         )
     }
 }

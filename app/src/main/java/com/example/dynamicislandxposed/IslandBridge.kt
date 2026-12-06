@@ -1,5 +1,7 @@
 package com.example.dynamicislandxposed
 
+import kotlin.math.roundToInt
+
 import android.content.Context
 import android.content.Intent
 import android.graphics.Bitmap
@@ -139,6 +141,9 @@ object IslandBridge {
     const val EXTRA_VIDEO_HIDE = "extra_video_hide"
     const val EXTRA_DOCK_DP = "extra_dock_dp"
     const val EXTRA_DOCK_X_DP = "extra_dock_x_dp"
+    /** 半 dp 口径（Int，值=dp×2）：0.5dp 一档。旧键仍发整 dp，老注入侧照旧能读 */
+    const val EXTRA_DOCK_X_HALF = "extra_dock_x_half"
+    const val EXTRA_DOCK_Y_HALF = "extra_dock_y_half"
     const val EXTRA_TOP_PKGS = "top_pkgs"
     /** 应用图标位图本体：宿主进程读不到 App 的队列，直接带图过去，图标环才能和 App 一模一样 */
     const val EXTRA_TOP_ICONS = "top_icons"
@@ -149,6 +154,33 @@ object IslandBridge {
     /** 宿主当前活着的窗口数：0 表示它没在画，App 必须自己补一朵 */
     const val EXTRA_HOST_WINDOWS = "extra_host_windows"
     const val EXTRA_DOCK_Y_DP = "extra_dock_y_dp"
+
+    /**
+     * 读花朵偏移 extra：优先半 dp 键（0.5 精度），没有就退回整 dp 键。
+     * 两端可能短暂版本错配（宿主还跑着上一版 dex），所以读法要能兼容两种，
+     * 也不能因为 extra 类型不对把 SystemUI 弄崩（getInt 撞上 Float 会抛）。
+     */
+    fun dockXExtra(intent: android.content.Intent, fallback: Float): Float =
+        readHalfExtra(intent, EXTRA_DOCK_X_HALF, EXTRA_DOCK_X_DP, fallback)
+
+    fun dockYExtra(intent: android.content.Intent, fallback: Float): Float =
+        readHalfExtra(intent, EXTRA_DOCK_Y_HALF, EXTRA_DOCK_Y_DP, fallback)
+
+    private fun readHalfExtra(
+        intent: android.content.Intent,
+        halfKey: String,
+        dpKey: String,
+        fallback: Float
+    ): Float {
+        val b = intent.extras ?: return fallback
+        val raw = runCatching { b.get(halfKey) }.getOrNull()
+        if (raw is Number) return raw.toFloat() / 2f
+        val old = runCatching { b.get(dpKey) }.getOrNull()
+        return when (old) {
+            is Number -> old.toFloat()
+            else -> fallback
+        }
+    }
 
     const val EXTRA_Y_DP = "extra_y_dp"
     const val EXTRA_X_DP = "extra_x_dp"
@@ -325,8 +357,10 @@ object IslandBridge {
             putExtra(EXTRA_X_DP, snap.xDp)
             putExtra(EXTRA_WIDTH_PERCENT, snap.widthPercent)
             putExtra(EXTRA_DOCK_DP, snap.dockDp)
-            putExtra(EXTRA_DOCK_X_DP, snap.dockXDp)
-            putExtra(EXTRA_DOCK_Y_DP, snap.dockYDp)
+            putExtra(EXTRA_DOCK_X_DP, snap.dockXDp.roundToInt())
+            putExtra(EXTRA_DOCK_Y_DP, snap.dockYDp.roundToInt())
+            putExtra(EXTRA_DOCK_X_HALF, (snap.dockXDp * 2).roundToInt())
+            putExtra(EXTRA_DOCK_Y_HALF, (snap.dockYDp * 2).roundToInt())
             putExtra(EXTRA_TOP_PKGS, IslandInbox.groups().take(6).map { it.pkg }.toTypedArray())
             putExtra(EXTRA_TOP_ICONS, ArrayList(FlowerIcons.bitmaps(context)))
             // 每次请宿主开花都重新带一份封面：只在 applyArt 变化时推一次的话，
@@ -371,8 +405,10 @@ object IslandBridge {
                 putExtra(EXTRA_X_DP, snapshot.xDp)
                 putExtra(EXTRA_WIDTH_PERCENT, snapshot.widthPercent)
                 putExtra(EXTRA_DOCK_DP, snapshot.dockDp)
-                putExtra(EXTRA_DOCK_X_DP, snapshot.dockXDp)
-                putExtra(EXTRA_DOCK_Y_DP, snapshot.dockYDp)
+                putExtra(EXTRA_DOCK_X_DP, snapshot.dockXDp.roundToInt())
+                putExtra(EXTRA_DOCK_Y_DP, snapshot.dockYDp.roundToInt())
+                putExtra(EXTRA_DOCK_X_HALF, (snapshot.dockXDp * 2).roundToInt())
+                putExtra(EXTRA_DOCK_Y_HALF, (snapshot.dockYDp * 2).roundToInt())
                 putExtra(EXTRA_FLOWER_CUTOUT, snapshot.flowerInCutout)
                 putExtra(EXTRA_ANIMATIONS_ENABLED, snapshot.animationsEnabled)
                 putExtra(EXTRA_MESSAGE_DWELL_MS, snapshot.messageDwellMs)
@@ -448,8 +484,10 @@ object IslandBridge {
                 putExtra(EXTRA_X_DP, snapshot.xDp)
                 putExtra(EXTRA_WIDTH_PERCENT, snapshot.widthPercent)
                 putExtra(EXTRA_DOCK_DP, snapshot.dockDp)
-                putExtra(EXTRA_DOCK_X_DP, snapshot.dockXDp)
-                putExtra(EXTRA_DOCK_Y_DP, snapshot.dockYDp)
+                putExtra(EXTRA_DOCK_X_DP, snapshot.dockXDp.roundToInt())
+                putExtra(EXTRA_DOCK_Y_DP, snapshot.dockYDp.roundToInt())
+                putExtra(EXTRA_DOCK_X_HALF, (snapshot.dockXDp * 2).roundToInt())
+                putExtra(EXTRA_DOCK_Y_HALF, (snapshot.dockYDp * 2).roundToInt())
                 putExtra(EXTRA_FLOWER_CUTOUT, snapshot.flowerInCutout)
                 putExtra(EXTRA_ANIMATIONS_ENABLED, snapshot.animationsEnabled)
                 putExtra(EXTRA_MESSAGE_DWELL_MS, snapshot.messageDwellMs)
@@ -481,8 +519,10 @@ object IslandBridge {
                 putExtra(EXTRA_X_DP, snapshot.xDp)
                 putExtra(EXTRA_WIDTH_PERCENT, snapshot.widthPercent)
                 putExtra(EXTRA_DOCK_DP, snapshot.dockDp)
-                putExtra(EXTRA_DOCK_X_DP, snapshot.dockXDp)
-                putExtra(EXTRA_DOCK_Y_DP, snapshot.dockYDp)
+                putExtra(EXTRA_DOCK_X_DP, snapshot.dockXDp.roundToInt())
+                putExtra(EXTRA_DOCK_Y_DP, snapshot.dockYDp.roundToInt())
+                putExtra(EXTRA_DOCK_X_HALF, (snapshot.dockXDp * 2).roundToInt())
+                putExtra(EXTRA_DOCK_Y_HALF, (snapshot.dockYDp * 2).roundToInt())
                 putExtra(EXTRA_FLOWER_CUTOUT, snapshot.flowerInCutout)
                 putExtra(EXTRA_ANIMATIONS_ENABLED, snapshot.animationsEnabled)
                 putExtra(EXTRA_MESSAGE_DWELL_MS, snapshot.messageDwellMs)

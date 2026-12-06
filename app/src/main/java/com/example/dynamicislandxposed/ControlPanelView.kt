@@ -152,16 +152,29 @@ class ControlPanelView(private val context: Context, private val systemWindow: B
         root = column
         params = p
         column.alpha = 1f
-        // 出场：窗口 alpha 从 0 淡入（不用 view 动画，surface 重合成时不会闪白）
+        // 出场统一"左入"：窗口 alpha 从 0 起、同时从左侧 16dp 滑到落点
+        // （以前只有 alpha，整块卡片凭空浮出来，和胶囊那几块的入场完全不是一套）
+        val gapPx = cardWidth + dp(CapsuleSwipe.ENTER_FROM_GAP_DP)
         p.alpha = 0f
+        p.x = -gapPx
         runCatching { wm.updateViewLayout(column, p) }
         fadeAnimator?.cancel()
         fadeAnimator = android.animation.ValueAnimator.ofFloat(0f, 1f).apply {
-            duration = 200L
+            duration = CapsuleSwipe.ENTER_MS
+            interpolator = android.view.animation.DecelerateInterpolator(1.55f)
             addUpdateListener {
-                p.alpha = it.animatedValue as Float
+                val f = (it.animatedValue as Float).coerceIn(0f, 1f)
+                p.x = (-gapPx * (1f - f)).toInt()
+                p.alpha = CapsuleAnimator.enterAlpha(f)
                 runCatching { wm.updateViewLayout(column, p) }
             }
+            addListener(object : android.animation.AnimatorListenerAdapter() {
+                override fun onAnimationEnd(animation: android.animation.Animator) {
+                    p.x = 0
+                    p.alpha = 1f
+                    runCatching { wm.updateViewLayout(column, p) }
+                }
+            })
             start()
         }
         handler.removeCallbacks(autoHide)
@@ -180,19 +193,18 @@ class ControlPanelView(private val context: Context, private val systemWindow: B
             runCatching { wm.removeView(view) }
             return
         }
-        fadeAnimator = android.animation.ValueAnimator.ofFloat(p.alpha, 0f).apply {
-            duration = 160L
-            addUpdateListener {
-                p.alpha = it.animatedValue as Float
-                runCatching { wm.updateViewLayout(view, p) }
-            }
-            addListener(object : android.animation.AnimatorListenerAdapter() {
-                override fun onAnimationEnd(animation: android.animation.Animator) {
-                    runCatching { wm.removeView(view) }
-                }
-            })
-            start()
-        }
+        // 出场统一"右出"：整窗滑到屏右外 + 先动后淡（exitAlpha），230ms。
+        // 以前是 160ms 纯 alpha 淡出，和大胶囊/小胶囊的右出完全不是一套。
+        val screenW = view.context.resources.displayMetrics.widthPixels
+        fadeAnimator = CapsuleAnimator.bulletOut(
+            view = view,
+            p = p,
+            fromX = p.x,
+            toX = p.x + screenW,
+            onFrame = { runCatching { wm.updateViewLayout(view, p) } },
+            onEnd = { runCatching { wm.removeView(view) } }
+        )
+        fadeAnimator?.start()
     }
 
     fun destroy() = hide()

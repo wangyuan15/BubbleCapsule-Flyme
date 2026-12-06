@@ -203,7 +203,8 @@ object IslandSystemUiHost {
 
     fun flowerDiag(): String =
         // 配置是否已从 App 同步过来：没同步就会按默认位置画（花往摄像头那边跑）
-        (if (configReceived) "配置=已同步 ${lastSnapshot.dockXDp},${lastSnapshot.dockYDp} ${lastSnapshot.dockDp}dp"
+        (if (configReceived) "配置=已同步 ${FlowerSlot.labelDp(lastSnapshot.dockXDp)}," +
+            "${FlowerSlot.labelDp(lastSnapshot.dockYDp)} ${lastSnapshot.dockDp}dp"
         else "配置=默认（还没收到 App 的 CONFIG）") +
             "｜图标=${island?.flowerIconCount() ?: 0}个/包名=${lastIconPkgs.size}个/图=${lastIcons.size}张｜" +
             StatusBarIsland.styleDiag() + "｜" + NowArt.diag() +

@@ -400,8 +400,8 @@ class DynamicIslandHook {
             xDp = intent.getIntExtra(IslandBridge.EXTRA_X_DP, base.xDp),
             widthPercent = intent.getIntExtra(IslandBridge.EXTRA_WIDTH_PERCENT, base.widthPercent),
             dockDp = intent.getIntExtra(IslandBridge.EXTRA_DOCK_DP, base.dockDp),
-            dockXDp = intent.getIntExtra(IslandBridge.EXTRA_DOCK_X_DP, base.dockXDp),
-            dockYDp = intent.getIntExtra(IslandBridge.EXTRA_DOCK_Y_DP, base.dockYDp),
+            dockXDp = IslandBridge.dockXExtra(intent, base.dockXDp),
+            dockYDp = IslandBridge.dockYExtra(intent, base.dockYDp),
             flowerInCutout = intent.getBooleanExtra(
                 IslandBridge.EXTRA_FLOWER_CUTOUT, base.flowerInCutout
             ),

@@ -53,18 +53,11 @@ class CapsuleRowWindow(private val context: Context) {
     fun window(): Window? = dialog?.window
 
     /** 入场 alpha 曲线：和 CapsuleAnimator.rowEnter 同一条 0.12 → 0.72 → 1 */
-    private fun enterCurve(f: Float): Float = when {
-        f < 0.42f -> 0.12f * (f / 0.42f)
-        f < 0.78f -> 0.12f + 0.60f * ((f - 0.42f) / 0.36f)
-        else -> 0.72f + 0.28f * ((f - 0.78f) / 0.22f)
-    }.coerceIn(0f, 1f)
+    private fun enterCurve(f: Float): Float = CapsuleAnimator.enterAlpha(f)
 
     /** 退场 alpha 曲线：和 CapsuleAnimator.rowsOutRight / rowSwipeOut 同一条 1 → 0.7 → 0.16 → 0 */
-    private fun exitCurve(f: Float): Float = when {
-        f < 0.35f -> 1f - 0.30f * (f / 0.35f)
-        f < 0.72f -> 0.70f - 0.54f * ((f - 0.35f) / 0.37f)
-        else -> 0.16f * (1f - ((f - 0.72f) / 0.28f))
-    }.coerceIn(0f, 1f)
+    /** 退场曲线统一走 CapsuleAnimator.exitAlpha：前 30% 不淡，先动后淡 */
+    private fun exitCurve(f: Float): Float = CapsuleAnimator.exitAlpha(f)
 
     /** 诊断：独立窗几何 / 透明度 / 背景类，用来和主窗核对材质口径是否一致 */
     fun diag(): String {
@@ -224,7 +217,8 @@ class CapsuleRowWindow(private val context: Context) {
         val a = w.attributes ?: return
         enterAnimator?.cancel()
         val toX = a.x
-        val fromX = toX - dp(CapsuleSwipe.ENTER_FROM_GAP_DP)
+        // 从窗口左边界外起跑（整条宽度 + 16dp）：只挪 16dp 的话这 320ms 等于没动
+        val fromX = toX - (a.width + dp(CapsuleSwipe.ENTER_FROM_GAP_DP))
         a.x = fromX
         a.alpha = 0f
         runCatching { w.attributes = a }
@@ -436,7 +430,9 @@ class CapsuleRowWindow(private val context: Context) {
         backAnimator = ValueAnimator.ofFloat(0f, 1f).apply {
             duration = CapsuleSwipe.EXIT_MS
             startDelay = delayMs.coerceAtLeast(0L)
-            // 和 CapsuleAnimator.rowsOutRight 完全同一条：时间线性，alpha 走 1→0.7→0.16→0 三段。
+            // 线性时间：默认 AccelDecel 前 1/4 位移几乎为 0，看着就是"只淡不动"
+            interpolator = null
+            // 和 CapsuleAnimator.rowsOutRight 完全同一条：时间线性，alpha 前 30% 保持 1 后再淡。
             // 以前这里是 Accelerate(1.2) + 单段线性淡，还在窗口和 host 上各写一次 alpha（α²），
             // 同一场收起里独立行比主窗行黑得快一截。
             addUpdateListener { anim ->

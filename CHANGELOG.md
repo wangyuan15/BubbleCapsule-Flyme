@@ -1,8 +1,312 @@
 # 气泡胶囊 · 变更记录
 
+## dev-241（测241，未发布）— 下载行上滑不再"淡完再右飞"；exiting 标记不再卡死
+
+- 下载行 / 消息行 / 音乐行上滑过门槛后，`fadeUpRow` 已经把行（独占时整扇窗）淡到 0，随后的 `hide()` 又走了一遍整窗右出 —— 视觉上"先淡没、再有一颗空壳滑走"。三处 onEnd 回调前补 `exitAnimatedBeforeHide = true`。
+- `hide()` 的 `if (exiting) return` 会把状态永久锁死：右出动画没回调、而窗已被别的路径摘掉时，兜底那条 `root === view` 判 false，标记永远 true，之后所有 `hide()` 直接被挡（表现：点花不弹、收也收不掉）。现在 `root == null` 时当场清标记，兜底分支也补 `else` 清标记。
+- 点花被去重/去抖丢弃时补链路：`点花被去重丢弃（距上次 Xms，阈值 700ms）`、`点花被 280ms 去抖丢弃（距上次 Xms）`。
+
+## dev-240（测240，未发布）— 注入侧问题预检：手势口径先对齐
+
+- 注入胶囊上滑门槛写死 `12dp`（App 侧是 110×0.4≈44dp）：轻碰就收，两套手感完全不同。改 `CapsuleSwipe.upDismissPx`。
+- 注入胶囊只跟横向，纵向没有跟手也没有回弹：补 `translationY` 跟手 + `CapsuleSwipe.upAlpha`；过门槛用 `fadeUpRow` 从当前位置上浮淡出，不过门槛 `SPRING_BACK_MS` 回弹。
+- `collapseToFlower(alreadyFaded)`：已经淡到 0 的不再"从 1 亮一下再右滑"。
+
+## dev-239（测239，未发布）— 花"消失"：展开动画取消后没复位缩放
+
+- 根因候选（App 纯自绘路线）：`FlowerView.setPill(false)` 只 `revealAnim?.cancel()`，没把 `revealScale` 复位。动画被打断在半路（最小 0.18）后，之后每一帧都按那个比例横向压扁画 —— 窗在、诊断显示"本地花窗=在"，屏上却是极窄一条或看不见。
+- 修：`setPill(false)` 取消后把 `revealScale = 1f`；新增 `revealStuck()` / `finishReveal()`。
+- `DockBus.ensureFlowerVisible()` 体检追加一项「展开动画卡在半路（花被横向压扁）」，命中就 `finishReveal()` 自愈并写链路。
+
+## dev-238（测238，未发布）— 花体检：窗在但看不见时说清原因
+
+- 新增 `DockBus.ensureFlowerVisible()`，由花看门狗（2.5s）每轮调用：只在"不健康"时写链路，正常不刷屏。
+- 判据四项：`isAttachedToWindow` 假 / 窗或视图 alpha < 0.99（顺手修回 1）/ 整朵落在状态栏高度以内（2038 窗在状态栏之下）/ 窗跑到屏外或 `visibility != VISIBLE`。
+- 日志形如 `FLOWER 花 花在屏上但看不见：… 位置=(x,y) WxH 角标=… 音乐=… 接管状态栏=…`。
+
+## dev-237（测237，未发布）— 动画统一归口：注入胶囊/控制面板并入同一套
+
+- 新增 `CapsuleAnimator.viewIn / viewOut`：普通 View（画在别人视图树里的胶囊）的统一左入 / 右出，位移 + `enterAlpha`/`exitAlpha`，时长取 `ENTER_MS`/`EXIT_MS`。以后这类胶囊不用再手写曲线。
+- 注入胶囊 `StatusBarIsland.show` 改为 `viewIn`；`collapseToFlower` 从「纯 alpha 淡 230ms」改为 `viewOut` 右出 —— 以前只有它原地消失。
+- 控制面板 `ControlPanelView.hide` 从「160ms 纯淡出」改为整窗 `bulletOut` 右出 230ms；入场沿用左入（`ENTER_MS` + `enterAlpha`）。
+- `InboxPanelView` 让位 190ms 改用 `CapsuleSwipe.Y_SHIFT_MS`；`FlowerView` 展开 240ms 改用新增 `CapsuleSwipe.FLOWER_REVEAL_MS`。
+- 归口后：入场一律左入（自身宽 + 16dp 起跑、320ms、`enterAlpha`）；出场一律右出（230ms、线性位移、`exitAlpha` 前 30% 不淡）；纯纵向让位走 `Y_SHIFT_MS`。
+
+## dev-236（测236，未发布）— 右出空壳：音乐行先被清空再滑窗
+
+- 根因：`hideMusicOnly()` 的顺序是 `resetRow(musicBlock)` 清字 + `musicBlock.visibility = GONE`，**之后**才判「整块只剩这一行」→ `hide()`。于是右出那 230ms 滑出去的是已经抹掉内容的壳。
+- 现在先判 `musicIsLastRow`（`panelRows()` 只有它），命中就跳过清行/置 GONE，直接 `hide(keepMessage=false)`：窗口带着封面、歌名、副标题一起右出，清理统一留到 `teardown`。新增日志 `HIDE 音乐行 原因=… 唯一行→整窗带内容右出`。
+
+## dev-235（测235，未发布）— 右出摘窗兜底 + 上手就崩的防护
+
+- `hide()` 新增 `exitFallback`：230ms 右出若被别处 cancel（ValueAnimator 不回调 onEnd），`exiting` 会永远停在 true、窗永远不摘，后续所有 hide 都被 `if (exiting) return` 挡掉。现在 `EXIT_MS+240` 兜底强制摘窗，并记 `右出动画未回调，兜底摘窗`。
+- `teardown()` 全段包 `runCatching`：抛异常不再带走进程，改成链路里一条 `CRASH 大胶囊 摘窗抛异常 类型: 信息`。
+- 已经被上滑淡到 alpha≈0 的窗不再走 230ms「空壳右滑」（看不见的滑），直接摘窗。
+
+## dev-234（测234，未发布）— 右出「先动后淡」，修起步闪一下 + 空壳
+
+- 新 `CapsuleAnimator.exitAlpha(f)`：前 30% 保持全不透明，之后才 1 → 0。以前 f 一有值就开始掉，位移还在起步（前几帧几乎没挪）、颜色已经暗一截，观感就是「先闪一下再滑走」。
+- 三处右出统一用这条曲线：`rowsOutRight`（大胶囊逐行）、`CapsuleRowWindow.exitCurve`（拆窗行）、`AppRowPanel.RowWindow.exitRight`（小胶囊行）。
+- `CapsuleRowWindow` 右出补 `interpolator = null`（默认 AccelDecel 前 1/4 位移几乎为 0，看着就是"只淡不动"）；小胶囊右出从 `Accelerate(1.15)` 改线性。
+- `exitRowsThenFinish` 右出前把主窗各行 `alpha` 拉回 1、translation 归零，避免入场/手势留下的半透明让「壳在滑、字没了」；新增日志 `ENTRY 大胶囊 右出 rows=… alpha=…`。
+
+## dev-233（测233，未发布）— 修复新消息撞入场把大胶囊卡在半路
+
+- 根因：`startEnterAnimation()` 开头无条件 `enterAnimator?.cancel()`。入场途中又来一条消息（`show()` 再走一次入场）时，正在跑的 `bulletIn` 被 cancel，`p.x` 就停在插值到的那一帧，窗永久停在半路 —— 日志里 `整窗入场 fromX=-1080 → 0` 之后再没有任何落位记录。
+- 现在：同一扇窗已经有入场在跑就直接返回（记 `已在入场，忽略重复起跑`），不再掐断重来；内容照常刷新，位移继续走完。
+- 新增 `enterGuard`：起跑后 `ENTER_MS+200` 检查 `p.x` 是否等于目标，不等就压到最终 x 并记 `入场未到位 x=… 目标=…，兜底落位`。正在拖（`gestureActive`）、正在退场（`exiting/closing`）时不动。
+- 手指入场途中按下：退出取消前先记 `入场被手指打断 x=…`。
+
+## dev-232（测232，未发布）— 退场按动作分派：上滑上浮淡出、自动/跳转右出
+
+- 新增 `exitAnimatedBeforeHide`：进 `hide()` 之前退场动画已经演完的路径（逐行右出 `exitRowsThenFinish`、整窗原地淡出 `fadeOutPanel`）不再被 dev-231 的整窗右飞重复播一遍 —— 否则「先淡没、再滑一遍空壳」。
+- `fadeOutPanel` 三条提前返回（窗已摘 / 已淡到 0）也补上该标记。
+- 分派口径确认：上滑过门槛（110dp×0.4=44dp）→ 上浮 28dp + 淡出 230ms；没过 → 140ms 回弹原位（整窗跟过手就整窗回）。自动回缩、点主体跳应用 → 逐行右出（每行错开 `ENTRY_STEP_MS=80`）。小面板点应用/会话 → `exitRight` 逐行右出，同一节奏。
+
+## dev-231（测231，未发布）— 大胶囊收起补「右出」退场
+
+- `MediaIslandView.hide(keepMessage)` 以前把各行置 GONE 之后直接 `detachWindow(view)`，屏上就是「啪一下没了」。现在整窗（含玻璃背景）用 `CapsuleAnimator.bulletOut` 从当前 x 滑到屏右外，`EXIT_MS=230ms`，到位才摘窗、才落花。
+- 新增 `windowExitAnimator`（与行自己的 `exitAnimator` 分开，互不抢字段）与 `@Volatile exiting`；退出期间 `hasWindow()` 一律回答 false，外面按「已经不在」处理，不用等这 230ms。
+- `hide()` 开头加 `if (exiting) return`：230ms 内重复收起不会起第二段退出动画。
+- 链路新增 `ENTRY 大胶囊 整窗右出 fromX=… → …`。
+
+## dev-230（测230，未发布）— 入场间隔统一成 80ms，大小胶囊一条流水
+- **口径**：不管大胶囊、还是小面板里的每一行，相邻两枚的**起跑时间差都是 `CapsuleEntry.ENTRY_STEP_MS = 80ms`**，方向都是左入、时长都用 `ENTER_MS = 320ms`。
+- **改掉两种节奏**：以前大胶囊 → 小面板第一条差 320ms（等整段入场跑完），小面板内部才 70ms —— 一大一小两套拍子。现在 `DockBus.panelEntryDelayMs = ENTRY_STEP_MS`，大胶囊落地后只隔一拍就轮到第一条小胶囊。
+- **大胶囊内部也依次**：`CapsuleAnimator.rowEnter/rowInX` 增加 `delayMs`；大胶囊里第二条行（消息行）改成晚一个 `ENTRY_STEP_MS` 起跑，不再和音乐行同一帧冒出。
+- `CapsuleSwipe.CASCADE_STAGGER_MS` 继续转发 `CapsuleEntry.ENTRY_STEP_MS`，列表侧不用再各写一份。
+- 版本仍 1.03.69（337），测试包「气泡胶囊 1.03.69-测230.apk」。
+
+## dev-229（测229，未发布）— 入场时壳和内容必须一起动（玻璃在窗背景，只淡内容就剩空壳）
+- **现象**：小面板展开时先出现几个**空胶囊壳**（只剩玻璃圆角、左边一个「…」），内容随后才淡进来。
+- **根因**：玻璃不是画在内容上，而是**窗背景**（`w.setBackgroundDrawable(GlassStyle.windowPill(...))`）；而入场淡入只写 `container.alpha`、位移只写 `row.translationX`。于是壳（窗背景）稳稳停在落点、alpha 恒 1，内容才从左边慢慢滑进来 —— 两者天然分离。
+- **改法**：入场一律**整窗**动：位移走 `lp.x`、透明度走 `lp.alpha`（整窗，含背景），`container.alpha` 固定 1（避免 α² 发灰），曲线仍是 `CapsuleAnimator.enterAlpha`。
+  - 小面板行窗：普通入场与层切换两条都改成整窗 `lp.x + lp.alpha`；
+  - 大胶囊整窗：`bulletIn` 增加 `windowAlpha` 参数，走 `p.alpha`；首帧同时把 `p.alpha = 0`、`view.alpha = 1`，不再在落点先留一层空壳；
+  - 大胶囊拆出的行窗本来就是 `a.alpha`（整窗），无需改。
+- 版本仍 1.03.69（337），测试包「气泡胶囊 1.03.69-测229.apk」。
+
+## dev-228（测228，未发布）— 花窗"看得见点不动"自愈 + 大胶囊建窗分段日志
+- **链路判读**：`10:42:36.236 整窗入场` → `36.237 HEIGHT` → `36.238 SHOW 消息` → `36.238 SCHED 调度成功` 之后**整条链路就断了**：既没有 `ENTRY 大胶囊 已入场`，也没有 5 秒后的 `HIDE 音乐行/大胶囊`，说明断点就在「大胶囊建窗 → 入场」这一小段，或进程直接没了。
+- **加分段心跳**：`STAGE 大胶囊 建窗开始 hadWindow=… count=… user=…` / `STAGE 大胶囊 建窗返回 ok=…`，并把建窗整段包进 `runCatching`——抛异常时记 `CRASH 大胶囊 建窗抛异常 <类名>: <消息>` 并当作"没起来"回落，不再把整块胶囊盘一起带走。
+- **花窗触摸自愈**：看门狗原来只判断"花在不在屏上"，花带 `FLAG_NOT_TOUCHABLE` 躺在屏上时它认为一切正常 → 点什么都没反应（就是"没法点击"）。现在每 2.5s 调一次 `DockBus.ensureFlowerTouchable()`：不在调整页（`adjustMode=false`）却还带着 NOT_TOUCHABLE，就地清掉并记 `FLOWER 花窗不可点：清掉 NOT_TOUCHABLE`。
+- 版本仍 1.03.69（337），测试包「气泡胶囊 1.03.69-测228.apk」。
+
+## dev-227（测227，未发布）— 行入场改成「窗口内左入」，消掉屏左那一竖排半截胶囊
+- **截图里的现象**：小面板的行还在入场时，屏幕最左缘会出现一竖排半截圆角灰条（每行露出 ≤56px），几行错峰叠起来像残影/脏点。
+- **成因**：普通入场走的是**整扇窗**从屏外滑进来（`lp.x: -(窗宽+16dp) → 0`）。窗宽 880、屏宽 1080，滑到一半时窗的右边缘正好停在屏内 56px 处，于是每扇窗都在屏左缘露出 56px 的圆角 + 18% 透明度，错峰一叠就是一竖排。
+- **改法**：窗口**不动**，只把行内容推到**窗口左边界外**（`row.translationX = -(窗宽 + 16dp) → 0`），由窗边界自己裁掉。视觉上仍是整条从左滑进来（位移 880px，看得见），但屏左缘不会再有任何露出。层切换那条（`offScreen`）保留整窗从屏外飞入——那是「旧行右出、新行从屏外左入」的专属观感。
+- 链路文案跟着改：`方向=左入 位移=窗口内 880px 时长=320ms`。
+- 版本仍 1.03.69（337），测试包「气泡胶囊 1.03.69-测227.apk」。
+
+## dev-226（测226，未发布）— 修「首行最后才入场」：起跑延时整轮只读一次
+- **链路里的证据**：`第0行 起跑=300ms` / `第1行 起跑=70ms` / `第2行 起跑=140ms` … —— 第 0 行反而最晚，等于从上到下的顺序从第 2 行才开始，最上面那行最后冒出来。
+- **成因**：`DockBus.panelEntryDelayMs` 写在每行的 `enterIn` 调用处，`.also { panelEntryDelayMs = 0L }` 读完即清零。于是只有第 0 行拿到 300ms，后面 7 行全是 `0 + order*70`。
+- **改法**：延时在 `rebuild()` 开头**整轮读一次**存进 `entryLead`，行内只用它 —— 第 0 行 = `entryLead`、第 i 行 = `entryLead + i*70`，严格从上到下。
+- 延时值同时改准：`CapsuleSwipe.ENTER_MS`（320ms，= 大胶囊整窗入场时长），不再多叠一个 `GAP`。
+- 版本仍 1.03.69（337），测试包「气泡胶囊 1.03.69-测226.apk」。
+
+## dev-225（测225，未发布）— 消掉大胶囊与小胶囊之间的空拍
+- **现象**：点花后大胶囊左入，落定后明显空一拍，小面板的行才开始动。
+- **成因**：时间轴是串行的——第一步等 `ENTER_MS + GAP`（360ms）才走第二步，第二步才开始**建**面板；而建 5 扇行窗本身要 ~300ms（链路：对账 14.942 → 挂窗后 15.006），建完行还要等 `leadMs`。所以从大胶囊落定（≈0.32s）到第一行起跑（≈0.66s），中间白等约 340ms。
+- **改法**：拆开"建窗"和"起跑"。
+  - 时间轴第一步改为**不留间隔**（`gapAfterMs = 0`），小面板的建窗立刻与大胶囊的入场并行开始——此时行都在屏外（`lp.x = -(窗宽+16dp)`、alpha 0），看不见，不会抢戏。
+  - 行的左入改用 `DockBus.panelEntryDelayMs`：点花时设成"大胶囊落定时刻" = `ENTER_MS + GAP = 360ms`，行按这个延时起跑，首行 `order=0`，之后每 70ms 一行。
+  - 上面**没有**大胶囊内容时（`bigEntered=false`）这个延时直接设 0，面板立刻起跑，不凭空等 360ms。
+  - `AppRowPanel`（API 行窗）与 `InboxPanelView`（回落整块面板）两条路都读这个延时，读完即清零，不影响后续普通新增行。
+- 版本仍 1.03.69（337），测试包「气泡胶囊 1.03.69-测225.apk」。
+
+## dev-224（测224，未发布）— 入场位移放大到「整条宽度」、时长 260→320ms、入场曲线收成一处
+- **为什么以前看不到"左入"**：位移只有 16dp（`rowEnter` 里还 `coerceAtMost(w*0.25f)` 兜了一层），320dp 宽的胶囊在 260ms 里只挪 16dp ≈ 0.06dp/ms；更糟的是入场曲线起点 alpha = 0，前 42%（109ms）几乎全透明 —— 这段位移等于空跑，最后一眼就是"凭空淡入"。**不是时长的问题，是位移太小 + 起点透明。**
+- **起点改成窗口左边界外**：位移 = 自身宽度 + 16dp（`CapsuleAnimator.enterFromPx()`）。大胶囊整窗本来就是 `目标 x − 屏宽`，保持不变；行窗 / 小面板行窗 / 注入版列表 / 宿主注入胶囊 / 控制面板全部改成整条宽度起跑，真的"从左边缘滑进来"。
+- **时长 260 → 320ms**（`CapsuleSwipe.ENTER_MS`）：位移放大后 260ms 太急（≈1.2dp/ms），320ms 才看得清这一段。
+- **入场 alpha 曲线统一**：原来 9 份内联的 `0.12/0.72/1` 曲线（`bulletIn`、`rowInX`、`CapsuleRowWindow.enterCurve`、`AppRowPanel`×2、`InboxPanelView`×3、`StatusBarIsland`、`ControlPanelView`）全部换成 `CapsuleAnimator.enterAlpha(f)`，并把起点从 0 提到 **0.18**（0.18 → 0.62@30% → 0.94@75% → 1），滑入过程始终看得见。
+- 链路里 `ENTRY 行入场` 现在带真实位移与时长：`方向=左入 位移=整窗(880+16dp) 时长=320ms`。
+- 版本仍 1.03.69（337），测试包「气泡胶囊 1.03.69-测224.apk」。
+
+## dev-223（测223，未发布）— 全部入场统一"左入"（补齐宿主注入胶囊、控制面板）
+- 逐处核对了所有入场路径，方向口径统一成**左入 260ms + 同一条 alpha 曲线（0→0.12→0.72→1）**，位移量 `ENTER_FROM_GAP_DP=16dp`、`DecelerateInterpolator(1.55)`：
+  - 大胶囊整窗（`MediaIslandView.startEnterAnimation → bulletIn`，起点 = 目标 x − 屏宽）✓ 本来就对；
+  - 大胶囊里的音乐行 / 消息行 / 附加行（`CapsuleAnimator.rowEnter`，起点 −16dp）✓；
+  - 大胶囊拆出的独立行窗（`CapsuleRowWindow.enterIn`，起点 = 落点 −16dp）✓；
+  - 小面板行窗（`AppRowPanel.RowWindow.enterIn`，普通 −16dp / 层切换整窗从屏外左）✓；
+  - 注入版小胶囊列表（`InboxPanelView` 两处 −16dp / 层切换整窗）✓。
+- **修掉两处不是左入的**：
+  1. 宿主注入的大胶囊（`StatusBarIsland.show`）原来是 `alpha 0→1 + scale 0.86→1`，方向感全无 —— 改成 −16dp 左入 + 同一条 alpha 曲线、260ms；位置页连续预览仍然只更新不重播。
+  2. 控制面板（`ControlPanelView.show`）原来是整块 alpha 淡入 —— 改成 −16dp 左入 + 同一条曲线。
+- 未改、需你确认的一处：旧岛窗（`IslandView.startExpand`，注入回落用的老窗口）是「圆圈铺开成胶囊」的形态动画（宽高从 26dp 圆长到目标宽），没有横向位移。它不是"从某方向进来"而是"花长成胶囊"，强行叠 16dp 左移会和花的落位打架，先留着。
+- 出场侧一并核对：`exitRight`（行窗 / 小面板 / API 行窗）、`bulletOut`、`rowsOutRight`、`InboxPanelView` 的 `toX = 屏宽` 全部是**右出**，无反向。
+- 版本仍 1.03.69（337），测试包「气泡胶囊 1.03.69-测223.apk」。
+
+## dev-222（测222，未发布）— 入场顺序改成一条流水（大胶囊左入 → 首行紧接着 → 逐行往下）+ 入场链路可查
+- **去掉首行预备拍**：小面板首次展开时每一行都挂着 `CASCADE_LEAD_MS=90` 的预备拍，大胶囊落定后还要空等 90ms 第一行才动，看着像"上面停了、下面才补出来"。首次展开改成第一行 `leadMs=0`，大胶囊一到位就紧接着左入，之后按 `ROW_STAGGER_MS=70` 一行一行往下走。
+- **方向与顺序进链路**：新增 `ENTRY 大胶囊｜整窗入场 fromX=… → … 方向=左入 让位锁=…`、`ENTRY 行入场｜第N行 y=… 起跑=…ms 方向=左入 位移=…dp`。以前只有 `对账 n=5 新=5`，看出一行到底是左入还是硬出现、是依次还是齐发全靠猜。动画被关掉时会额外注明"（动画已关：直接到位）"。
+- 步骤名跟着改：`大胶囊左入` / `小面板逐行左入`（原来写"右入"，方向其实是左入，名字对不上容易误判）。
+- 版本仍 1.03.69（337），测试包「气泡胶囊 1.03.69-测222.apk」。
+
+## dev-221（测221，未发布）— 滑杆微调（按下不跳 + 步进键）、入场时间轴统一
+- **按下不再跳值**：`IslandSlider` 原文是 `ACTION_DOWN -> update(event.x)` 按手指绝对位置直接算值，0.5dp 一档之后一屏 480 格，手指一碰就窜三五档 —— 这就是"按上去一直跳、对不准"的根。现在按下只记锚点（`anchorX` / `anchorProgress`），手指横移超过 3px 才开始跟手，且跟手走**相对**增量：`步数 = 位移 / 每格像素`，每格至少 3px 才算走一格，抖动被吃掉。点按（没拖动就抬手）仍按绝对位置跳，大范围挪还是点一下到位。
+- **四条步进键**：每条滑杆下面挂一行 `−2档 / −1档 / +1档 / +2档`，0.5dp 的项直接显示 `−1dp / −0.5dp / +0.5dp / +1dp`，1dp 的项就是 `−2dp …+2dp`。点一下走一档，按住 420ms 后每 90ms 连发；松手才落盘（`IslandPrefs.save` + `IslandBridge.updateConfig`），和拖动松手同一条管线。宽度百分比没有半档概念，那一条不挂这行。
+- **入场时间轴统一**：新增 `CapsuleEntry`——一步一个动作，"这步没内容"返回 false 立刻跳下一步，有内容则等 `GAP_MS=40` 再走下一步；新的入场无条件作废旧的（`cancel`），旧动作不会再落到已关掉的窗上。点花展开收成一条时间轴：**大胶囊右入 → 小面板展开**（从上到下）。`DockBus` 的 `holdPanelYield / deferEnter / bigCapsuleEntering` 三个"谁等谁"标记改为委托 `CapsuleEntry`，并各自带 700ms 超时强制放行，不再出现"回调没回来就永远卡着"。
+- **清理互相影响的动画**：列表逐行错峰的间隔原来在 `CapsuleSwipe.CASCADE_STAGGER_MS=70` 与各处各写一份，现在统一由 `CapsuleEntry.ROW_STAGGER_MS` 一个数转发；小面板一收 `DockBus.onPanelClosed` 里先 `CapsuleEntry.cancel()`，作废还没跑完的入场；新消息那条"大胶囊先停在屏外等面板让位"的路，闸门超时由 `CapsuleEntry.onDeferTimeout` 替它放行（以前超时只清标记，没人推窗，胶囊就冻在屏外）。
+- 版本仍 1.03.69（337），测试包「气泡胶囊 1.03.69-测221.apk」。
+
 ## 1.03.69 / vc337（正式版）— 小胶囊换承载、删除手势重做、动画三档统一
 - 正式发布，汇总 1.03.66 之后的全部改动：小胶囊改走公开 API（一行一窗 + 窗口级真模糊，注入保留兜底）、胶囊盘四端统一、去掉长按、左右划删一行 / 下划清空都碎纸（连带磨砂底一起碎）、撤回胶囊材质与小胶囊同源、实况按「位」让位（美团 / 美团外卖 / 百度地图 / 魅族建议卡各占 2 位）并列出占用者、点花之后三条承载统一 16dp 左入。
 - 完整发布说明见 `docs/release-notes-1.03.69.md`；测试包「气泡胶囊 1.03.68-测163.apk」与本版同源，版本号升到 1.03.69（337）。
+
+## dev-220（测220，未发布）— 位置页取消预览，直接拖真机上的胶囊盒 / 胶囊
+- **取消预览**：删掉位置页那朵「预览花」（`DockBus.previewFlower` / `previewPlate` 的那条路 + 拖之前先把真花收起来的 `hideRealFlowerForPreview`）和「预览胶囊」（走旧岛窗 `IslandView` + `EXTRA_PREVIEW` 的那条路）。原来预览和真机是两扇窗，落点、宽度、材质都可能不一样，"预览在这、真机在那"。
+- **胶囊盒**：进页面 `DockBus.beginAdjust()` 直接把**真花**摆到屏上——有消息 / 在播就是原来那朵，什么都没有就临时开一朵当标尺（退出页面收回）；每拖一格 `refreshAdjust() → reflowForReserve()` 按新配置原地重排，直径也会跟着变。调整期间这扇窗加 `FLAG_NOT_TOUCHABLE`，不然它压在页面顶部会吃掉返回键。
+- **胶囊**：进页面 `BigCapsulePanelHost.obtain().showAdjustSample()` 把**真正那扇大胶囊**弹出来当标尺（同一条 `MediaIslandView` 承载、同一套几何），示例消息只活在这扇窗里，不写 `IslandInbox`、不接点击、整组计时挂 1 小时；退出页面 `endAdjustSample()` 收掉。
+- **拖动能生效的关键**：`MediaIslandView.reflowForConfig()` 以前读 `lastSnapshot`（上一次 show 那一刻的快照），位置页怎么拖这扇窗都不动；现在每次都 `IslandPrefs.load()` 重新读盘，并把 `y / x / 宽` 一起落位。`DockBus` 那条本来就读盘，无需改。
+- 页面生命周期：`onStart` 进入调整、`onStop` 退出调整（切走不会把那扇示例胶囊留在屏上），`onDestroy` 再兜一次。
+- 版本仍 1.03.69（337），测试包「气泡胶囊 1.03.69-测220.apk」。
+
+## dev-219（测219，未发布）— 胶囊盘位置改成 0.5dp 一档
+- 「胶囊盒 → 水平偏移 / 垂直偏移」两条滑杆的刻度单位从 1dp 改成 **0.5dp**：范围不变（水平 ±120dp、垂直 −15～+15dp / +60dp），格数翻倍，拖一半就是 1.5dp、2.5dp。
+- 数值徽标按实际档位显示：整档写 `3dp`，半档写 `2.5dp`，不再出现 `2.0dp` 或四舍五入后的假值。
+- 存取链路一起改成浮点：`Snapshot.dockXDp/dockYDp` 由 `Int` 改 `Float`；prefs 新增半 dp 键 `dock_x_half` / `dock_y_half`（Int，值=dp×2），旧 `dock_x_dp` / `dock_y_dp` 继续写整 dp 给老注入侧读；读取时新键优先、旧键兜底，用户原来的位置不会丢。
+- 跨进程同步加了半 dp extra（`extra_dock_x_half` / `extra_dock_y_half`），读取走 `IslandBridge.dockXExtra/dockYExtra`：有半 dp 用半 dp，没有退回整 dp，且用 `Bundle.get` 取，不会因为两端版本错配（宿主 dex 还是上一版）在 SystemUI 里抛 `ClassCastException`。
+- 几何落点统一走 `FlowerSlot.dpF()`（float×density 四舍五入，2.75 密度下 0.5dp=1.375px），App 花窗 / 岛窗 / 位置页预览 / 宿主注入四处同一套。
+- 版本仍 1.03.69（337），测试包「气泡胶囊 1.03.69-测219.apk」。
+
+## dev-218（测218，未发布）— 新消息弹出时胶囊盘闪一下（撤花窗误伤）+ 落花链路补齐
+- **现象**：新消息送达、大胶囊弹出那一下，顶上那枚胶囊盘（花）闪一下——先消失，约 2 秒后被看门狗补回来（链路里 `08:42:31.604 SHOW 大胶囊面板 消息` → `08:42:33.763 RESTORE 花看门狗 应有花但屏上没有`）。
+- **成因**：`IslandView.dismissQuietly()` 无条件 `DockBus.removeOwnWindow()`。它是「撤旧岛窗」的通用出口，可 DockBus 那扇花窗是**独立**的一扇，跟岛窗无关：
+  1. 新消息走 `showBigMessage()`，末尾 `if (!island.isFlowerMode()) island.dismissQuietly()` —— 岛窗压根没开的时候照样执行，把屏上活着的花窗连窗撤掉；
+  2. 「注入失败回落到 App 花窗」（默认开）那条路，`IslandView.showFlower()` 先 `islandOwnsFlower=false` 再 `dismissQuietly()`，同样撤掉；随后调用方 `DockBus.dock()` 再新开一扇 —— 一撤一开就是肉眼看到的闪。
+- **改法**：`dismissQuietly()` 只在 `DockBus.islandOwnsFlower == true`（这朵花确实由岛窗承载）时才清标记并撤 DockBus 窗；`showBigMessage()` 增加 `island.hasWindow()` 前置，旧岛窗没开就不调。
+- **链路补齐**：`removeOwnWindow(why)` 一律记一条 `REMOVE 花窗 撤本地花窗 why=…`（抑制让位 / remove() / 设置切换 / 岛窗接管 各自带原因）；`dock()` 四条早退分支与「花已在屏，就地重排」都改走 `recordEvent`（以前是 `record()`，只留最后一句人话，链路里根本看不见），`花窗落位` 同样进链路。以后「该落花没落花」和「花被撤了」一眼可分。
+- 版本仍 1.03.69（337），测试包「气泡胶囊 1.03.69-测218.apk」。
+
+## dev-217（测217，未发布）— 落花收口 + 崩溃落盘
+- **上滑收起空档**：以前只有 `collapse()` 的 `tail` 里落花（到点自动回缩走那条），手动上滑走的是 `hideMessage("上滑") → hide(keepMessage=false)`，只摘窗不落花，于是要等看门狗 2.5 秒才见花（链路里 `HIDE 消息行 原因=上滑` 与 `RESTORE 花看门狗` 之间那一秒）。
+- **改法**：落花收口到 `MediaIslandView.hide()` 末尾，窗口一摘掉就按 `IslandInbox.size / musicLive` 落花；回缩 / 上滑 / 横滑 / 跳转 / 通知被撤五条路径全部覆盖，看门狗退回纯兜底。
+- **崩溃落盘**：新增 `CrashLog`，`Thread.setDefaultUncaughtExceptionHandler` 把前 12 行栈写进 prefs（`commit`，不等异步），诊断里多一行 `上次崩溃 @MM-dd HH:mm:ss：…`。分不清「装包重启 / 被系统清理 / 自己崩了」的问题，以后有据可查。
+- 版本仍 1.03.69（337），测试包「气泡胶囊 1.03.69-测217.apk」。
+
+## dev-216（测216，未发布）— 时间链路加「复制」
+- 「胶囊时间链路」弹窗新增 `复制` 按钮：整段（40 条）进剪贴板，Toast 回显字数；点完自动重开弹窗，接着看。
+- 以后对时间不用再长按一段段抠。
+- 版本仍 1.03.69（337），测试包「气泡胶囊 1.03.69-测216.apk」。
+
+## dev-215（测215，未发布）— 点花只做一件事：弹胶囊
+- **现象**：音乐岛从会话直接展开时，点顶上那枚音乐盘，盘没了、岛也没出来。
+- **成因**：`DockBus` 的点击按 `badge>0 && messageTap!=null` / `mediaDocked && mediaTap!=null` 分三支，最后 `else -> remove()`。这套判据看的是「哪条路给变量赋过值」，不是屏幕现状：会话展开那条路既没置 `mediaDocked` 也没挂 `mediaTap`，必然掉进 else。
+- **改动**：`DockBus.onTap` 成为唯一入口，服务挂 `openPanelFromFlower()`；点击不再判断形态、不再 `remove()`，也不为弹胶囊收起任何盘。`messageTap` / `mediaTap` 降级成状态位，点击不再读它们。
+- 版本仍 1.03.69（337），测试包「气泡胶囊 1.03.69-测215.apk」。
+
+## dev-214（测214，未发布）— 套上华为/荣耀的窗级模糊通道（带开关）
+- **背景**：ELZ-AN10（MagicOS 8.0）上 `isCrossWindowBlurEnabled()` 恒 false，于是整套磨砂被门禁挡掉。但那套 ROM 有自研窗模糊：`LayoutParams.FLAG_BLUR_BEHIND`、`blurBehindRadius`、`Window#setBackgroundBlurRadius`、`SurfaceControl.Transaction.setBehindLayerBlurStyle`。
+- **新增 `HwBlur.kt`**：识别 HONOR/HUAWEI/EMUI/MAGICOS；`prepare()` 给窗口参数挂模糊标记与半径，`apply()` 在 show 之后设半径，结果写 `lastResult` 供诊断回显。
+- **判据改动**：`realBlur = 磨砂开 && (AOSP 跨窗模糊 || 厂商通道)`，华为系以「半径设没设上」为准，不再被 AOSP 开关一票否决。
+- **开关**：设置 → 胶囊磨砂 → 「📱 华为/荣耀窗口模糊」（`glass_hw_window_blur`，默认开）。Flyme 上通道判据不成立，开关打开也不做事。
+- 版本仍 1.03.69（337），测试包「气泡胶囊 1.03.69-测214.apk」。
+
+## dev-213（测213，未发布）— 音乐岛自动收起后又被轮询弹回来
+- **现场**：01:32:31.5 显示 → 32.79 整组到点收起 → 34.0 又起一扇（`GLASS/HEIGHT/ART 封面来源=session`）→ 37.0 再次超时收起，循环。
+- **成因**：轮询补显的判据是「没在显示 + 没被手动关掉 + 这一会话没补过」。自动回缩之后前两条恰好都成立，而 `autoShownSession` 只记住了轮询自己补的那一次，回调那条路没记，于是 1.2 秒后准时再弹一枚；这枚是从零重建的，进度与状态自然不对。
+- **改动**：`DockBus.noteCapsuleHidden()` 在大胶囊每次收起时记时间戳，轮询侧加 12 秒冷却（`capsuleHiddenRecently`），刚收起的不许补显示。
+- 版本仍 1.03.69（337），测试包「气泡胶囊 1.03.69-测213.apk」。
+
+## dev-212（测212，未发布）— 音乐岛展开时音乐盘不再消失
+- **成因**：`MediaIslandView.ensureWindow()` 里那句「有消息才落花、否则 `DockBus.remove()`」。只有音乐、队列 0 条时，一展开就把那枚盘摘了，收起才由 `DockBus.dock()` 补回来——中间那段时间顶上什么都没有。
+- **改动**：改成只要不是宿主接管就一律先落花（`DockBus.musicLive` 同步置为当前播放态，避免落成圆形消息花）；落花仍在 `attachWindow()` 之前，保证胶囊叠在花上面。
+- 版本仍 1.03.69（337），测试包「气泡胶囊 1.03.69-测212.apk」。
+
+## dev-211（测211，未发布）— 大胶囊弹出时花仍被吞（补漏 + 定位埋点）
+- **现场**：22:48:39 收起时还落了花（`花窗落位 y=6 角标=16`），22:48:47 新消息 `SHOW 大胶囊面板` 之后，诊断里 `花朵：无 ｜ 本地花窗=关` —— 说明那一次 `DockBus.dock()` 早退了，不是被摘掉。
+- **一个确定能修的点**：看门狗以前要求 `!expandedAnywhere()` 才补花，胶囊在屏时它就不管了。花不隐藏之后这条限制不成立，已删——现在胶囊在屏也会把花补回来。
+- **定位埋点**：`DockBus.dock()` 的四个早退分支各写一条诊断（`落花跳过：抑制中 / 宿主接管 / 落花交给岛窗 / 落花失败：加窗被拒`），下次贴链路就能直接看出是哪一个把花挡了。
+- 版本仍 1.03.69（337），测试包「气泡胶囊 1.03.69-测211.apk」。
+
+## dev-210（测210，未发布）— 花不隐藏，胶囊压在花上面
+- **口径**：花是胶囊的入口，胶囊出现时**不撤花**，让胶囊叠在花上面；收胶囊花立刻就在，不再空一拍。
+- **改法**：
+  - `MediaIslandView.show()` 把花窗的 `dock()` 提到 `attachWindow()` **之前**——同类型窗口（都是 2038）按添加顺序叠，加晚了花就盖在胶囊上。
+  - `IslandView.show()` 不再 `DockBus.remove()`，改成先落花再建胶囊窗。
+  - `holdFlowerWhileExpanded()` 停用（以前会 `DockBus.setSuppressed(true)` 把花压掉），只留注释说明为什么不再需要。
+- 版本仍 1.03.69（337），测试包「气泡胶囊 1.03.69-测210.apk」。
+
+## dev-209（测209，未发布）— 展开胶囊时应用盘跟着留在屏上
+- **现象**：点应用盘展开胶囊，盘立刻消失，得等面板收掉才由看门狗补回来；音乐盘展开时却一直在屏上。
+- **成因**：`openPanelFromFlower()` 一进「有消息」分支就先 `abandonLocalWindow()`（岛窗 `hide` / 本地花窗摘掉），随后 `holdFlowerWhileExpanded()` 又把 `DockBus` 抑制住不让重建 —— 两下叠加，盘必没。音乐盘画在胶囊自己那一行里，不经过这条路径，所以看起来「保活」。
+- **改动**：有消息时不再撤窗口，也不再压 `DockBus`；让位逻辑只保留给「没消息、单纯展开音乐」那一路（音乐岛和花共用同一带位，确实会撞）。
+- 版本仍 1.03.69（337），测试包「气泡胶囊 1.03.69-测209.apk」。
+
+## dev-208（测208，未发布）— 移除「重测公开 API 真模糊」
+- 设置页「胶囊磨砂」分组里的 `🧪 重测公开 API 真模糊` 一行连同它的点击逻辑整段删掉：这条是排查期给自己看的开关，判定逻辑（`BlurProbe`）与 `nativeBlur` 自动重测仍在，弹出胶囊照旧自动实测一次，只是不再需要手动点。
+- 「在屏期间实时补拍」保留不动。
+- 版本仍 1.03.69（337），测试包「气泡胶囊 1.03.69-测208.apk」。
+
+## dev-207（测207，未发布）— 「注入失败回落到 App 花窗」打开后点花无反应
+- **开关本意**：宿主（SystemUI）画不了花时，改由 App 自己开一扇小悬浮窗画这朵花。代价是它活在 App 进程，会被状态栏压在下面，所以默认关。
+- **成因**：开着这个开关时 `IslandView.showFlower()` 直接让位返回 false，花改由 `DockBus.dock()` 画。但那扇窗的点击只认 `DockBus.messageTap`，而 `syncHostFlower()` 这条主路从来没设过它——只有 `ACTION_SHOW_FLOWER` / `ACTION_HIDE_ISLAND` 两条广播支路顺手设过。主路上点花就落进 `handleFlowerTap()` 的 `else -> hide()`。
+- **改动**：`syncHostFlower()` 建花前统一挂 `DockBus.messageTap = { openPanelFromFlower() }`（播放器收在花里时同时挂 `mediaTap`）；另两条广播支路原本挂的是老的 `toggleControlPanel()`，一并统一到小胶囊面板，点花的反馈从此一致。
+- 版本仍 1.03.69（337），测试包「气泡胶囊 1.03.69-测207.apk」。
+
+## dev-206（测206，未发布）— 有消息没有花、转屏后花消失
+- **现象**：装完测205 后诊断显示「收纳队列 16 条 ｜ 花朵：无 ｜ 本地花窗=关 ｜ 岛窗实参=无窗」，屏幕顶部没有胶囊盒。
+- **成因**：队列是持久化恢复的，但建花只有两个触发点——「新消息到达」和「音乐收起」。进程被重装/被系统杀掉后重起，两条都不发生，花就一直不存在。
+- **改动**：`IslandOverlayService.onCreate()` 末尾补一次 `syncHostFlower()`（500ms 后，大胶囊正在弹时跳过，收起那条路会接上）；新增「花看门狗」每 2.5 秒对一次账——队列有消息或播放器收在花里、但屏上确实没有那朵（本地花窗 / 岛窗承载 / 花态都没在），就在没有展开层、没有预览替身时补建。转屏 / 分屏后被系统收掉窗口也由它兜住。
+- **顺带**：抑制态卡死（展开层早就收了，`suppressed` 还是 true）也归看门狗解——以前最长要等 20 秒兜底，表现就是「点一下就再也没回来」。位置页预览期间不参与，避免残影回归。
+- 版本仍 1.03.69（337），测试包「气泡胶囊 1.03.69-测206.apk」。
+
+## dev-204（测204，未发布）— 面板一开，花掉下去 15dp
+- **现象**：盘心平时 41px（贴状态栏带），展开面板/实况刷新后变 83px，差 41px = 15dp。
+- **成因**：`IslandView.repositionForReserve()` 的花态分支把窗口 y 写回 `g.top`，而 `showFlower()` 里是 `g.top - touchExtra/2`（30dp 触条上下各一半）。重排一次就把花整体推下 `touchExtra/2`。展开面板会触发 config/reserve 重排，所以看起来是「面板一开就掉一格」。
+- **改动**：`repositionForReserve()` 花态分支补上同一条 `- touchExtra/2`，两条路径算出同一个 y。
+- 版本仍 1.03.69（337），测试包「气泡胶囊 1.03.69-测204.apk」。
+
+## dev-203（测203，未发布）— 让位归属：花不动，胶囊让
+- **按用户口径纠正**：`LiveReserve`（实况占位）只归「胶囊」，花不参与。
+- **改动**：`FlowerSlot.box()` 回退掉上一版并进去的实况让位 —— 花是钉在状态栏带中心那颗，位置只听「胶囊盒」里拖出来的值；`MediaIslandView.restY()` 的音乐行独占分支改为 `FlowerSlot.pillTop() + LiveReserve.px()`，上沿仍与花对齐，但让位自己算。
+- 版本仍 1.03.69（337），测试包「气泡胶囊 1.03.69-测203.apk」。
+
+## dev-202（测202，未发布）— 音乐盘在两个高度之间来回跳
+- **问题**：同一枚唱片盘，有消息时贴状态栏（盘心 44px），放歌时掉到带子下面（盘心 84px），换承载就跳 15dp。
+- **成因一**：两套落位基准。花走「胶囊盒」口径（状态栏带中心 + 垂直偏移），音乐岛 `restY()` 走「胶囊」页的 `yDp`（默认 8dp）—— 一个是盘心、一个是盘顶，26dp 的盘就差 12px。
+- **成因二**：只有音乐岛吃 `LiveReserve`（实况占位，默认 10dp/条），花完全不认。有实况卡时岛再往下让 28px，花还在原位。
+- **改动**：
+  - `FlowerSlot.box()` 把 `LiveReserve.px()` 并进几何（注入侧不加：宿主进程读不到 App 的实况条数，跳过它才是两边一致的那一半），四条承载一起让位。
+  - 新增 `FlowerSlot.pillTop()`：算出「盘面上沿」，四类承载窗口高度不同但盘都是窗内居中，统一从这一条边算。
+  - `MediaIslandView.restY()`：只有音乐行、没有消息行时，直接返回 `FlowerSlot.pillTop()`，音乐盘与花的上下沿严格重合。
+- 版本仍 1.03.69（337），测试包「气泡胶囊 1.03.69-测202.apk」。
+
+## dev-201（测201，未发布）— 预览盘被撑高到热区，和真机差了 44px
+- **问题**：位置页拖出来的预览和屏幕上真实那一朵，「一个预览一个真实，两个盘完全不一样」。实测两枚盘面：真机 281×88px（直径 32dp × 2.75，3.2× 高），预览 281×132px（宽对、高多 44px）。
+- **成因**：`previewPlate()` 把 `FlowerView` 直接 `addView` 进 WindowManager，窗高又是 `g.h`（热区 48dp = 132px），于是 `FlowerView` 自身尺寸就等于整扇窗，胶囊按 132px 高来画；真机那条路是「FrameLayout 容器 + 花 281×88 居中」，窗高 198px 里花只有 88px。同一个 3.2× 比例，一个 88 一个 132。
+- **改动**：预览改为「容器承载」——`FrameLayout` 里放 `FlowerView(visualW × size, Gravity.CENTER)`，容器再按 `g.w × g.h` 加窗；拖动时的原地复用同步更新花体与容器两层 `LayoutParams`。改完预览与真机同尺寸、同落点、同形态。
+- 版本仍 1.03.69（337），测试包「气泡胶囊 1.03.69-测201.apk」。
+
+## dev-200（测200，未发布）— 预览和音乐盘终于同形同高
+- **问题**：位置页里拖出来的预览和真实那一朵对不上 —— 预览是个透明圆（只有唱片/图标/角标），屏幕上却是一条带封面和音柱的黑胶囊；就算调成同一形态，预览的心也比屏幕上低 15dp。
+- **成因一（形态）**：预览的形态判据写成 `pill = mediaDocked && musicLive`，真机 `DockBus.dock()/reflowForReserve()` 只认 `musicLive`。音乐岛在屏时 `mediaDocked` 是 false，于是「正在放歌」被预览判成圆形态。
+- **成因二（落点）**：岛窗承载时窗口高 = 热区 + 30dp 透明触条，触条只加在下边、花在窗内居中，花心被固定推低 `30/2 = 15dp`。注入花 66px、本地花窗 66px、位置页预览 66px，只有它 107px。
+- **改动**：
+  - `DockBus.previewFlower()` 形态改为 `pill = musicLive`，与真机同一条口径。
+  - `IslandView.showFlower()` 触条改为上下各 15dp（`params.y = g.top - touchExtra / 2`），三处承载花心统一到同一高度，下方仍留 15dp 可点。
+- 版本仍 1.03.69（337），测试包「气泡胶囊 1.03.69-测200.apk」。
+
+## dev-199（测199，未发布）— 位置页残影、API 面板静默失败
+- **残影三层**：① 预览窗和真机花窗同时在屏（预览在动、真花不动）；② `previewPlate()` 每次删窗再加窗，等于每次换一块 Surface；③ 每次重建都挂一个 2.5 秒的 `removePreview`，先到的计时会把最新预览一起撤掉。
+- **改动**：预览改原地复用（已附着就只改 `LayoutParams` 与 `setBadge/setMediaActive/setPill`）；撤窗计时加 `previewToken` 校验；新增 `hideRealFlowerForPreview()` / `restoreRealFlowerAfterPreview()`，位置页 `previewFlower()` 前收起真花、`onDestroy()` 里收干净再放回。
+- **API 面板静默**：`openPanelFromFlower()` 里 `if (showAppLayerApi())` 没有 else，加窗失败就什么都不弹。补回落分支：落到 `InboxPanelView` 整块面板 + `bindSharedTimer()` + `CapsuleCountdown`，日志「API 面板没起来，回落 App 面板」。
+
+## dev-198（测198，未发布）— 播放中展开胶囊，花让位
+- **问题**：正在放歌（`mediaDocked = true`）又来消息时展开胶囊，花不消失，和大胶囊叠在屏上。
+- **成因**：花有两个留在屏上的理由（`badge > 0`、`mediaDocked`），`setBadge()` 只在两者同时为假时撤窗，`remove()` 又会清掉 `mediaDocked`，两个理由同时成立时没有任何一处让它让位；`abandonLocalWindow()` 只管旧岛窗，管不到 DockBus 那扇花窗。
+- **改动**：`DockBus.setSuppressed(on)`（撤窗但保留状态、`lastCtx` 供恢复重建、`dock()` 抑制期只记状态、`hasOwnWindow()` 判归属）；`IslandOverlayService.expandedAnywhere()` + `holdFlowerWhileExpanded()`（180ms 轮询、20 秒兜底），在大胶囊 / 小面板 / API 面板起来后调用，全收干净再按原状态落回。
+
+## dev-197（测197，未发布）— 收起后封面丢失、音柱与音量脱钩
+- **封面**：`MediaIslandView.hide()` 里有 `NowArt.clear()`，音乐岛一收起就抹掉封面，花切胶囊形态时左格只剩渐变占位。删除该行，改由「`playing == null`」时清、换歌由 `applyArt` 覆盖、`NowArt.stale(120s)` 兜底。
+- **音柱**：App 进程清单无 `RECORD_AUDIO`，`Visualizer(0)` 抓全局输出还需系统签名权限 `CAPTURE_AUDIO_OUTPUT`，恒失败 → 五根柱走固定幅度 sin 节拍，与音量无关。改为「音量表」兜底：`startVolumeMeter()` 每 90ms 读 `STREAM_MUSIC` 当前/最大/静音位，五段包络按比例缩放 + 错峰呼吸，静音整排落底；`silent()` / `diag()` 同步适配。
+
+## dev-196（测196，未发布）— 不接管状态栏时，胶囊盒竖向偏移放宽到 +60dp
+- **问题**：不接管状态栏（花由 App 自绘窗画）时，垂直偏移滑杆拖到 15dp 就到顶，花压不到状态栏下面。
+- **成因**：±15dp 是给注入窗定的（花必须待在状态栏带子里），但存值（`IslandPrefs` 读/写各 `coerceIn(-15,15)`）、几何（`FlowerSlot.box`）、滑杆（`IslandPositionActivity.dockYMaxDp`）三处写死同一个数，只改滑杆无效。
+- **改动**：`FlowerSlot` 新增 `OFFSET_Y_DOWN_DP = 60`，`box()` 增加 `injected` 参数（注入 ±15，App 侧上沿 -15 / 下沿 +60）；`StatusBarIsland` 显式传 `injected = true`；`IslandPrefs` 按宽口径存；`IslandPositionActivity.dockYMaxDp` 改 getter，随 `systemUiHost()` 切换。
 
 ## dev-166（测163，未发布）— 点胶囊盒之后三条承载的入场动画统一
 - **走查结论**：同一次「点花 → 小面板弹出」，三条承载原本跑三套动画：

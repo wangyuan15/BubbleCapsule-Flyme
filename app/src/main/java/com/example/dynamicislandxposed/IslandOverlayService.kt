@@ -77,6 +77,9 @@ class IslandOverlayService : Service() {
         const val EXTRA_DOCK_DP = "extra_dock_dp"
         const val EXTRA_DOCK_X_DP = "extra_dock_x_dp"
         const val EXTRA_DOCK_Y_DP = "extra_dock_y_dp"
+        /** 半 dp（Int，值=dp×2）：0.5dp 一档 */
+        const val EXTRA_DOCK_X_HALF = "extra_dock_x_half"
+        const val EXTRA_DOCK_Y_HALF = "extra_dock_y_half"
         const val EXTRA_PREVIEW = "extra_preview"
         const val EXTRA_USER = "extra_user"
         const val EXTRA_NAV = "extra_nav"
@@ -90,6 +93,7 @@ class IslandOverlayService : Service() {
     }
 
     override fun onCreate() {
+        CrashLog.install(this)
         super.onCreate()
         registerAckReceiver()
         // 计时到点后主动通知宿主，保证消息胶囊和音乐岛同一帧收起
@@ -163,10 +167,30 @@ class IslandOverlayService : Service() {
             }
         }
 
+        // 新消息那条路是"大胶囊先停在屏外、等面板让位再放行"，靠回调放行；
+        // 回调没回来的话胶囊会一直冻在屏外 —— 闸门超时就让 CapsuleEntry 兜。
+        CapsuleEntry.onDeferTimeout = {
+            IslandTapDiag.recordEvent(
+                this, "ENTRY", "入场闸门", "CapsuleEntry", "deferEnter 超时，替它放行大胶囊"
+            )
+            runCatching { BigCapsulePanelHost.peek()?.startDeferredEnter() }
+        }
         DockBus.onPanelClosed = {
+            // 面板一收，入场时间轴上还没跑的那几步立刻作废：否则会对着已经关掉的窗继续入场
+            CapsuleEntry.cancel("小面板收起")
             if (::island.isInitialized) island.repositionForReserve()
         }
 
+        // 点音乐盘（队列里没有消息）时也要能把音乐岛展开回来
+        DockBus.onMediaTapFallback = {
+            IslandTapDiag.record(this, "点音乐盘→展开音乐岛")
+            runCatching { IslandNotificationListener.ensureMediaVisible() }
+                .onFailure { IslandTapDiag.record(this, "展开音乐岛失败：${it.javaClass.simpleName}") }
+        }
+        // 点花唯一入口：不论有没有消息、有没有音乐，都是「把胶囊弹出来」。
+        // 弹哪一层、要不要顺带展开播放器，由 openPanelFromFlower 自己按真实状态定；
+        // 这里既不再按形态分支，也不会为了弹胶囊把这朵盘收掉。
+        DockBus.onTap = { openPanelFromFlower() }
         island.onFlowerTap = { openPanelFromFlower() }
         island.onCapsuleTap = { onBigCapsuleTap() }
         island.onFlowerSwipe = {
@@ -200,6 +224,59 @@ class IslandOverlayService : Service() {
                 showMessage(message, preview = false)
             }
         }
+
+        // 进程被重装 / 被系统杀掉再起来时，收纳队列是从磁盘恢复的（诊断里那 16 条），
+        // 但「花」没有任何东西去建 —— 以前只有新消息到达或音乐收起才会 dock，
+        // 于是「有消息收纳、没有胶囊盒」。这里进程一起来就把花按队列落回去
+        // （大胶囊正在弹的时候先不落，收起那条路会自己接上）。
+        handler.postDelayed({
+            if (BigCapsulePanelHost.peek()?.hasWindow() != true) syncHostFlower()
+        }, 500L)
+        startFlowerWatchdog()
+    }
+
+    /**
+     * 花的看门狗：队列里有消息（或播放器收在花里），但屏上确实没有那朵 —— 补一次。
+     *
+     * 管的是三种「花自己没了」：
+     *  - 进程重启后没人触发 dock（有消息没胶囊盒）；
+     *  - 转屏 / 分屏 / 折叠展开后窗口被系统收掉，配置回调只负责重排已有那扇窗；
+     *  - 撤窗与重建之间被打断（计时、展开层让位、设置切换），标志位回不来。
+     * 判定故意写得保守：只要有展开层 / 预览 / 抑制态，一律不动，避免和它们抢窗口。
+     */
+    private var flowerWatchdog: Runnable? = null
+
+    private fun startFlowerWatchdog() {
+        if (flowerWatchdog != null) return
+        val r = object : Runnable {
+            override fun run() {
+                runCatching {
+                    // 先自愈「花在屏上但不可点」：看门狗原来只看"在不在屏上"，
+                    // 花带 NOT_TOUCHABLE 躺着的时候它认为一切正常，点什么都没反应。
+                    DockBus.ensureFlowerTouchable()
+                    // 花体检：窗在但被状态栏压住 / alpha 掉了 / 没挂住，写一条链路说明白
+                    DockBus.ensureFlowerVisible()
+                    val want = IslandInbox.size > 0 || DockBus.mediaDocked || DockBus.musicLive
+                    val onScreen = DockBus.hasOwnWindow() || DockBus.islandOwnsFlower ||
+                        (::island.isInitialized && island.showsFlower())
+                    // 花不隐藏（dev-211）：展开层在屏时也要把花补回来，
+                    // 以前这里还要求 !expandedAnywhere()，于是胶囊一弹、花被摘掉后就再没人管它。
+                    if (want && !onScreen && !DockBus.isPreviewHolding()) {
+                        // 抑制态（展开层让位）卡住时先解掉：展开层都已经不在屏上了，
+                        // 花还挂着 suppressed，表现就是「点一下，盘就再也没回来」。
+                        if (DockBus.isSuppressed()) DockBus.setSuppressed(false)
+                        IslandTapDiag.recordEvent(
+                            this@IslandOverlayService, "RESTORE", "花看门狗", "App",
+                            "应有花但屏上没有，重新落位 角标=${IslandInbox.size} 音乐=${DockBus.mediaDocked}"
+                        )
+                        syncHostFlower()
+                    }
+                }
+                handler.postDelayed(this, 2500L)
+            }
+        }
+        flowerWatchdog = r
+        handler.postDelayed(r, 2500L)
     }
 
     // ---------------------------------------------------------------- 收纳面板
@@ -223,6 +300,48 @@ class IslandOverlayService : Service() {
         if (IslandPrefs.hostInjected(this)) island.dismissQuietly() else island.hide()
     }
 
+    /** 展开层（大胶囊 / 小面板 / 宿主面板）是不是还在屏上 */
+    private fun expandedAnywhere(): Boolean {
+        val big = BigCapsulePanelHost.peek()?.hasWindow() == true
+        val rowApi = rowApiActive || rowPanel?.isShowing() == true
+        val inbox = panel?.isShowing() == true
+        return big || rowApi || inbox || hostPanelActive
+    }
+
+    private var flowerHold: Runnable? = null
+
+    /**
+     * 展开胶囊期间让花让位。
+     * 「正在放歌 + 有消息」时花是两个理由同时成立（mediaDocked 与 badge），
+     * 以前谁都不撤它，展开的胶囊和花就在屏上叠着；
+     * 这里统一把 DockBus 那扇花窗收起，等所有展开层都收干净了再按原状态落回去。
+     */
+    private fun holdFlowerWhileExpanded() {
+        // 口径（dev-210）：花不隐藏。它是胶囊的入口，胶囊叠在它上面就行，
+        // 不再为了「别叠着」把花压住——那样收胶囊时入口会空一拍。
+        if (true) return
+        if (!DockBus.hasOwnWindow()) return   // 岛窗承载：那边自己会收，不归这里管
+        DockBus.setSuppressed(true)
+        if (flowerHold != null) return
+        val deadline = android.os.SystemClock.uptimeMillis() + 20_000L   // 兜底：最迟 20 秒一定把花放回来
+        val r = object : Runnable {
+            override fun run() {
+                if (expandedAnywhere() && android.os.SystemClock.uptimeMillis() < deadline) {
+                    handler.postDelayed(this, 180L)
+                    return
+                }
+                flowerHold = null
+                IslandTapDiag.recordEvent(
+                    this@IslandOverlayService, "FLOWER", "花窗", "App",
+                    "展开层已收，花重新落位 badge=${IslandInbox.size} media=${DockBus.mediaDocked}"
+                )
+                DockBus.setSuppressed(false)
+            }
+        }
+        flowerHold = r
+        handler.postDelayed(r, 180L)
+    }
+
     private fun openPanelFromFlower(
         tapAt: Long = android.os.SystemClock.uptimeMillis(),
         durationMs: Long = IslandPrefs.load(this).mediaCollapseMs
@@ -231,9 +350,21 @@ class IslandOverlayService : Service() {
         val now = android.os.SystemClock.elapsedRealtime()
         // 同一次点花可能被广播 + startService 各送一次，媒体同 tapAt；按 tapAt 去重，
         // 只放大 280ms 的 lastPanelOpenAt 挡不住 500ms 后才到的重复 startService。
-        if (tapAt > 0L && kotlin.math.abs(tapAt - lastFlowerTapAt) < 700L) return
+        if (tapAt > 0L && kotlin.math.abs(tapAt - lastFlowerTapAt) < 700L) {
+            IslandTapDiag.recordEvent(
+                this, "CLICK", "花", "App",
+                "点花被去重丢弃（距上次 ${kotlin.math.abs(tapAt - lastFlowerTapAt)}ms，阈值 700ms）"
+            )
+            return
+        }
         if (tapAt > 0L) lastFlowerTapAt = tapAt
-        if (now - lastPanelOpenAt < 280L) return
+        if (now - lastPanelOpenAt < 280L) {
+            IslandTapDiag.recordEvent(
+                this, "CLICK", "花", "App",
+                "点花被 280ms 去抖丢弃（距上次 ${now - lastPanelOpenAt}ms）"
+            )
+            return
+        }
         lastPanelOpenAt = now
         // 和宿主用同一个点花时间戳：面板/消息胶囊和音乐岛都排到同一截止时间
         CapsuleCountdown.beginSession(tapAt + durationMs, tapAt + 1500L)
@@ -243,50 +374,93 @@ class IslandOverlayService : Service() {
             "打开小胶囊面板 队列=${IslandInbox.size} 会话截止=${tapAt + durationMs}"
         )
         val hasMessages = IslandInbox.size > 0
-        if (hasMessages) {
-            abandonLocalWindow()
-            if (useApiPanel()) {
-                // API 版：不注入、不广播，App 自己一行一窗，每扇窗用公开接口糊
-                if (showAppLayerApi()) {
-                    IslandTapDiag.record(this, "面板走公开 API groups=${IslandInbox.appGroups().size}")
+        // 大胶囊这一步到底有没有内容：没有的话小面板不该等它（否则空等 360ms）
+        var bigEntered = false
+        // 一条时间轴，从上到下：先上面那枚大胶囊（音乐岛 / 最新消息）左入，
+        // 再下面的小面板下移展开。以前两边各自起跑、同时从右边滑进来，
+        // 谁压谁全看时序，看着就是一坨。现在节奏、顺序、作废都归 CapsuleEntry 管。
+        CapsuleEntry.play(
+            this,
+            if (hasMessages) "点花展开（带消息）" else "点花展开（只音乐）",
+            // 第一步不等：小面板的建窗立刻并行开始（建窗有 ~300ms 成本），
+            // 行的左入由 panelEntryDelayMs 压到"大胶囊落定那一刻"，中间不留空拍。
+            CapsuleEntry.Step("大胶囊左入", 0L) {
+                val t0 = android.os.SystemClock.elapsedRealtime()
+                val mediaShown = runCatching { IslandNotificationListener.ensureMediaVisible() }
+                    .getOrDefault(false)
+                val cost = android.os.SystemClock.elapsedRealtime() - t0
+                IslandTapDiag.record(
+                    this,
+                    if (mediaShown) "点花→已展开播放器（${cost}ms）"
+                    else "点花→没东西可展开（队列 ${IslandInbox.size} 条、也没有播放器会话，${cost}ms）"
+                )
+                if (!hasMessages && IslandInbox.size == 0 && !mediaShown) {
+                    // 什么都开不出来时别把花也撤了：花在至少说明这里还有入口，
+                    // 「点一下花就消失」比「点了没反应」更让人以为坏了
+                    island.setBadge(0)
+                    DockBus.setBadge(0)
                 }
-            } else if (flowerPanelMode) {
-                // 宿主在画：面板推给 SystemUI，那边才能用 SurfaceControl 逐行下发模糊区域
-                if (showAppLayerOnHost()) {
-                    IslandTapDiag.record(this, "面板交给宿主 groups=${IslandInbox.appGroups().size}")
-                } else {
-                    val p = panel ?: InboxPanelView(this).also { panel = it }
-                    IslandTapDiag.record(this, "弹面板 groups=${IslandInbox.appGroups().size}")
-                    showAppLayer(p)
-                    // B：面板本身接进整组 3 秒计时；自己那套 5 秒 autoHide 关掉
-                    p.bindSharedTimer()
-                    if (p.isShowing()) {
-                        CapsuleCountdown.showPanel(p, { p.hide("计时") }, durationMs)
+                // 没有大胶囊这一步就是空的：立刻跳下一步，别给面板凭空加 300ms
+                bigEntered = mediaShown
+                mediaShown
+            },
+            CapsuleEntry.Step("小面板逐行左入", CapsuleEntry.ENTER_MS) {
+                if (!hasMessages) return@Step false
+                // 上面真有东西才对齐它的落定时刻；没有就立刻起跑
+                // 统一间隔：大胶囊落地后隔一个 ENTRY_STEP 就轮到第一条小胶囊
+                DockBus.panelEntryDelayMs = if (bigEntered) CapsuleEntry.ENTRY_STEP_MS else 0L
+                // 应用盘和音乐盘一个待遇：展开期间不撤，留在屏上。
+                // 以前这里一句 abandonLocalWindow()，点一下花就没了，面板关掉才由看门狗补回来，
+                // 看起来像「点一下花就消失了」。音乐盘之所以一直在，是因为它画在胶囊自己那一行里。
+                IslandTapDiag.recordEvent(
+                    this, "FLOWER", "花", "App",
+                    "展开期间保留 承载=${if (DockBus.hasOwnWindow()) "App窗" else "岛窗"} badge=${IslandInbox.size}"
+                )
+                when {
+                    useApiPanel() -> {
+                        // API 版：不注入、不广播，App 自己一行一窗，每扇窗用公开接口糊
+                        if (showAppLayerApi()) {
+                            IslandTapDiag.record(this, "面板走公开 API groups=${IslandInbox.appGroups().size}")
+                        } else {
+                            // API 没起来（悬浮窗权限被撤 / 加窗被拒 / 组同时被删光）：
+                            // 以前这里一个 else 都没有，点花就是纯静默 —— 看起来像坏了。
+                            // 回落到 App 自己那扇整块面板窗，能力弱一点但至少能看见、能点。
+                            val p = panel ?: InboxPanelView(this).also { panel = it }
+                            IslandTapDiag.record(this, "API 面板没起来，回落 App 面板 groups=${IslandInbox.appGroups().size}")
+                            showAppLayer(p)
+                            p.bindSharedTimer()
+                            if (p.isShowing()) {
+                                CapsuleCountdown.showPanel(p, { p.hide("计时") }, durationMs)
+                            }
+                        }
+                    }
+                    flowerPanelMode -> {
+                        // 宿主在画：面板推给 SystemUI，那边才能用 SurfaceControl 逐行下发模糊区域
+                        if (showAppLayerOnHost()) {
+                            IslandTapDiag.record(this, "面板交给宿主 groups=${IslandInbox.appGroups().size}")
+                        } else {
+                            val p = panel ?: InboxPanelView(this).also { panel = it }
+                            IslandTapDiag.record(this, "弹面板 groups=${IslandInbox.appGroups().size}")
+                            showAppLayer(p)
+                            // B：面板本身接进整组 3 秒计时；自己那套 5 秒 autoHide 关掉
+                            p.bindSharedTimer()
+                            if (p.isShowing()) {
+                                CapsuleCountdown.showPanel(p, { p.hide("计时") }, durationMs)
+                            }
+                        }
+                    }
+                    else -> {
+                        // A：不弹收纳面板，只把最新一条消息胶囊弹出来，和音乐岛同一组
+                        panel?.hide()
+                        showLatestMessageForFlower()
                     }
                 }
-            } else {
-                // A：不弹收纳面板，只把最新一条消息胶囊弹出来，和音乐岛同一组
-                panel?.hide()
-                showLatestMessageForFlower()
+                true
             }
-        }
-        handler.postDelayed({
-            val t0 = android.os.SystemClock.elapsedRealtime()
-            val mediaShown = runCatching { IslandNotificationListener.ensureMediaVisible() }
-                .getOrDefault(false)
-            val cost = android.os.SystemClock.elapsedRealtime() - t0
-            IslandTapDiag.record(
-                this,
-                if (mediaShown) "点花→已展开播放器（${cost}ms）"
-                else "点花→没东西可展开（队列 0 条、也没有播放器会话，${cost}ms）"
-            )
-            if (!hasMessages && IslandInbox.size == 0 && !mediaShown) {
-                // 什么都开不出来时别把花也撤了：花在至少说明这里还有入口，
-                // 「点一下花就消失」比「点了没反应」更让人以为坏了
-                island.setBadge(0)
-                DockBus.setBadge(0)
-            }
-        }, 0L)
+        )
+        // 只有「没消息、单纯展开音乐」那一路还需要让位（音乐岛和花共用同一个带位）；
+        // 有消息的面板是另一层，花留在原地不打架。
+        if (!hasMessages) holdFlowerWhileExpanded()
     }
 
     private fun showLatestMessageForFlower() {
@@ -295,6 +469,7 @@ class IslandOverlayService : Service() {
         island.setBadge(IslandInbox.size)
         if (IslandPrefs.capsulesUseApi(this) && showBigMessage(msg)) {
             // 大胶囊统一走公开 API：和正常消息同一条承载，按住/松手也归同一个计时
+            holdFlowerWhileExpanded()
             return
         }
         if (IslandPrefs.systemUiHost(this) && IslandPrefs.hostInjected(this)) {
@@ -302,6 +477,13 @@ class IslandOverlayService : Service() {
             IslandBridge.showToHost(
                 this, msg.title, msg.text, msg.pkg, msg.pending,
                 preview = false, snapshot = prefs
+            )
+        } else if (!IslandPrefs.legacyIsland(this)) {
+            // 旧岛窗已停用（默认）：没有公开 API、也没有宿主时，不画那扇实心窗，
+            // 只把消息留在队列里，点花时走小胶囊面板看。
+            IslandTapDiag.recordEvent(
+                this, "SHOW", "独立大胶囊", "IslandView(旧)",
+                "已停用，跳过建窗（公开API关 + 无宿主）pkg=${msg.pkg}"
             )
         } else {
             island.show(
@@ -1058,6 +1240,14 @@ class IslandOverlayService : Service() {
         // App 独家：宿主那条路不通，也不再尝试让宿主画，避免两边各画一朵
         if (IslandPrefs.systemUiHost(this)) IslandBridge.hostFlower(this, -1, false, false)
         if (want) {
+            // 点花的回调必须在这里挂上：开了「注入失败回落到 App 花窗」之后，
+            // 岛窗 showFlower 会直接让位返回 false，花由 DockBus 自己那扇窗画，
+            // 而那扇窗的点击只认 DockBus.messageTap —— 以前只有广播那两条支路顺手设过，
+            // 这条主路没设，于是「回落到 App 花窗」时点胶囊盘毫无反应。
+            DockBus.messageTap = { openPanelFromFlower() }
+            if (DockBus.mediaDocked || DockBus.musicLive) {
+                DockBus.mediaTap = { openPanelFromFlower() }
+            }
             island.setBadge(count)
             // 岛窗按设置让位（回落到 App 花窗）时会返回 false：这里补开本地花窗，别让花没了
             if (!island.showFlower(count, DockBus.mediaDocked || DockBus.musicLive, force = true)) {
@@ -1151,14 +1341,28 @@ class IslandOverlayService : Service() {
         val snapshot = IslandPrefs.load(this)
         val count = IslandInbox.countFor(message.pkg, message.user)
         val hadWindow = bigPanel.hasWindow()
-        val ok = if (hadWindow) {
-            bigPanel.showMessage(message, count, { onBigCapsuleTap() }, snapshot.messageDwellMs)
-        } else {
-            bigPanel.showMessageOnly(
-                message, count, { onBigCapsuleTap() }, snapshot.messageDwellMs,
-                snapshot, onEntered
+        // 建窗这一段是整条消息链路里最容易把服务带走的：任何异常都吞掉并落链路，
+        // 别让「一条通知」变成「整块胶囊盘没了、点什么都没反应」。
+        IslandTapDiag.recordEvent(
+            this, "STAGE", "大胶囊", "App",
+            "建窗开始 hadWindow=$hadWindow count=$count user=${message.user}"
+        )
+        val ok = runCatching {
+            if (hadWindow) {
+                bigPanel.showMessage(message, count, { onBigCapsuleTap() }, snapshot.messageDwellMs)
+            } else {
+                bigPanel.showMessageOnly(
+                    message, count, { onBigCapsuleTap() }, snapshot.messageDwellMs,
+                    snapshot, onEntered
+                )
+            }
+        }.onFailure {
+            IslandTapDiag.recordEvent(
+                this, "CRASH", "大胶囊", "App",
+                "建窗抛异常 ${it.javaClass.simpleName}: ${it.message?.take(80)}"
             )
-        }
+        }.getOrDefault(false)
+        IslandTapDiag.recordEvent(this, "STAGE", "大胶囊", "App", "建窗返回 ok=$ok")
         if (!ok) {
             IslandTapDiag.recordEvent(
                 this, "FALLBACK", "大胶囊", "App",
@@ -1178,7 +1382,9 @@ class IslandOverlayService : Service() {
         // 大面板自己持有当前消息；点它时 onBigCapsuleTap 读的就是这一条
         shown = message
         // 旧窗口如果已经收成花，就留着这朵花；只撤还挂着的独立消息大胶囊。
-        if (!island.isFlowerMode()) island.dismissQuietly()
+        // 旧岛窗压根没开的时候什么都不用撤：以前这里无条件调 dismissQuietly()，
+        // 它会把 DockBus 那扇活着的花窗一起摘掉，2.5 秒后看门狗再补 —— 就是「新消息一弹、胶囊盘闪一下」。
+        if (island.hasWindow() && !island.isFlowerMode()) island.dismissQuietly()
         return true
     }
 
@@ -1346,8 +1552,8 @@ class IslandOverlayService : Service() {
                     xDp = intent.getIntExtra(EXTRA_X_DP, prefs.xDp),
                     widthPercent = intent.getIntExtra(EXTRA_WIDTH_PERCENT, prefs.widthPercent),
                     dockDp = intent.getIntExtra(EXTRA_DOCK_DP, prefs.dockDp),
-                    dockXDp = intent.getIntExtra(EXTRA_DOCK_X_DP, prefs.dockXDp),
-                    dockYDp = intent.getIntExtra(EXTRA_DOCK_Y_DP, prefs.dockYDp),
+                    dockXDp = IslandBridge.dockXExtra(intent, prefs.dockXDp),
+                    dockYDp = IslandBridge.dockYExtra(intent, prefs.dockYDp),
                     messageDwellMs = prefs.messageDwellMs,
                     mediaCollapseMs = prefs.mediaCollapseMs,
                     animationsEnabled = prefs.animationsEnabled
@@ -1386,7 +1592,7 @@ class IslandOverlayService : Service() {
                     DockBus.setBadge(0)
                     DockBus.remove()
                 } else {
-                    DockBus.messageTap = { toggleControlPanel() }
+                    DockBus.messageTap = { openPanelFromFlower() }
                     DockBus.dock(this, IslandPrefs.load(this).dockDp, IslandInbox.size, false)
                 }
             }
@@ -1403,7 +1609,7 @@ class IslandOverlayService : Service() {
                     IslandInbox.persist(this)
                 }
                 val snapshot = IslandPrefs.load(this)
-                DockBus.messageTap = { toggleControlPanel() }
+                DockBus.messageTap = { openPanelFromFlower() }
                 DockBus.dock(this, snapshot.dockDp, IslandInbox.size, useSystemWindow = false)
             }
         }

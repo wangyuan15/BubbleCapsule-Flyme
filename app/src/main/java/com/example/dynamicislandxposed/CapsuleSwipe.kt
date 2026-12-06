@@ -24,9 +24,14 @@ internal object CapsuleSwipe {
     const val EXPAND_MS = 260L
     const val COLLAPSE_MS = 230L
     /** 子弹入场横向位移 */
-    const val ENTER_MS = 260L
+    // 入场时长：位移放大到整条宽度后，260ms 会滑得太急（320dp 的胶囊 ≈ 1.2dp/ms），
+    // 拉到 320ms 才看得清"从左边进来"这一段
+    const val ENTER_MS = 320L
     /** 右出退场横向位移 */
     const val EXIT_MS = 230L
+    /** 花朵展开（胶囊从中间往两边长） */
+    const val FLOWER_REVEAL_MS = 240L
+
     /** 落点果冻回弹 */
     const val JELLY_MS = 230L
     /** 小胶囊给大胶囊让位 */
@@ -37,7 +42,8 @@ internal object CapsuleSwipe {
      * 展开时大胶囊在最上面先走，小胶囊列表按同样步长跟上；
      * 收起时从上到下依次右出，看起来是一道自上而下的波。
      */
-    const val CASCADE_STAGGER_MS = 70L
+    // 逐行错峰的间隔统一由 [CapsuleEntry] 管，这里只做转发，别再各写一份
+    const val CASCADE_STAGGER_MS = CapsuleEntry.ROW_STAGGER_MS
     /** 小胶囊列表比它上面的大胶囊晚这么多久开始，保证「先大后小」 */
     const val CASCADE_LEAD_MS = 90L
 

@@ -1,5 +1,7 @@
 package com.example.dynamicislandxposed
 
+import kotlin.math.roundToInt
+
 import android.app.Notification
 import android.app.PendingIntent
 import android.content.Context
@@ -678,7 +680,11 @@ class IslandNotificationListener : NotificationListenerService() {
                     // 再加一道「同一会话只补一次」：胶囊被整组计时收起后，如果这里条件仍成立，
                     // 每 1.2 秒就会把它重新弹出来 —— 就是那个「音乐岛一直自动弹出」的死循环。
                     val key = playing.packageName + "#" + playing.sessionToken
-                    if (!showing && !dismissed && key != autoShownSession) {
+                    // 刚自动回缩的不补：以前只看「没在显示 + 没被手动关」，自动收起后两条都成立，
+                    // 1.2 秒后准时又弹一枚，而且那枚是从零重建的，进度/状态还不对。
+                    if (!showing && !dismissed && key != autoShownSession &&
+                        !DockBus.capsuleHiddenRecently(playing.packageName, 12_000L)
+                    ) {
                         autoShownSession = key
                         record("轮询发现 ${playing.packageName} 在播，补显示音乐岛")
                         handleActiveSessions(sessions)
@@ -1047,8 +1053,10 @@ class IslandNotificationListener : NotificationListenerService() {
             putExtra(IslandOverlayService.EXTRA_X_DP, snapshot.xDp)
             putExtra(IslandOverlayService.EXTRA_WIDTH_PERCENT, snapshot.widthPercent)
             putExtra(IslandOverlayService.EXTRA_DOCK_DP, snapshot.dockDp)
-            putExtra(IslandOverlayService.EXTRA_DOCK_X_DP, snapshot.dockXDp)
-            putExtra(IslandOverlayService.EXTRA_DOCK_Y_DP, snapshot.dockYDp)
+            putExtra(IslandOverlayService.EXTRA_DOCK_X_DP, snapshot.dockXDp.roundToInt())
+            putExtra(IslandOverlayService.EXTRA_DOCK_Y_DP, snapshot.dockYDp.roundToInt())
+            putExtra(IslandOverlayService.EXTRA_DOCK_X_HALF, (snapshot.dockXDp * 2).roundToInt())
+            putExtra(IslandOverlayService.EXTRA_DOCK_Y_HALF, (snapshot.dockYDp * 2).roundToInt())
             putExtra(IslandOverlayService.EXTRA_CODE, code)
             if (avatarBytes != null) putExtra(IslandOverlayService.EXTRA_AVATAR, avatarBytes)
         }
@@ -1378,8 +1386,10 @@ class IslandNotificationListener : NotificationListenerService() {
             putExtra(IslandOverlayService.EXTRA_X_DP, snapshot.xDp)
             putExtra(IslandOverlayService.EXTRA_WIDTH_PERCENT, snapshot.widthPercent)
             putExtra(IslandOverlayService.EXTRA_DOCK_DP, snapshot.dockDp)
-            putExtra(IslandOverlayService.EXTRA_DOCK_X_DP, snapshot.dockXDp)
-            putExtra(IslandOverlayService.EXTRA_DOCK_Y_DP, snapshot.dockYDp)
+            putExtra(IslandOverlayService.EXTRA_DOCK_X_DP, snapshot.dockXDp.roundToInt())
+            putExtra(IslandOverlayService.EXTRA_DOCK_Y_DP, snapshot.dockYDp.roundToInt())
+            putExtra(IslandOverlayService.EXTRA_DOCK_X_HALF, (snapshot.dockXDp * 2).roundToInt())
+            putExtra(IslandOverlayService.EXTRA_DOCK_Y_HALF, (snapshot.dockYDp * 2).roundToInt())
         }
         runCatching { startService(intent) }
             .onFailure { record("$pkg 下载完成消息投递失败：${it.message}") }

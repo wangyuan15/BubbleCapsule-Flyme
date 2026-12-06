@@ -1,9 +1,13 @@
 package com.example.dynamicislandxposed
 
 import android.content.Context
+import android.media.AudioManager
 import android.media.audiofx.Visualizer
+import android.os.Handler
+import android.os.Looper
 import kotlin.math.hypot
 import kotlin.math.ln
+import kotlin.math.sin
 
 /**
  * 5 段实时能量，喂给唱片胶囊右边那 5 根音柱。
@@ -44,20 +48,51 @@ internal object SpectrumTap {
     var sampleRateHz = 0
         private set
 
+    /**
+     * 采集权限自检。
+     *
+     * 注入之后这段代码跑在 SystemUI 进程里，用户不用给任何授权（也不会弹框）——
+     * 但「不用授权」不等于「一定采得到」：全局输出要 `CAPTURE_AUDIO_OUTPUT`，
+     * 这个权限只能由应用自己在清单里申请、且是系统签名级。
+     * SystemUI 是平台签名，但它清单里没申请的话照样是 DENIED，
+     * 表现就是 Visualizer 会话建得起来、回调一直进，数据全是 0。
+     */
+    @Volatile
+    var permInfo = "未检测"
+        private set
+
+    /** 波形路（比 FFT 更直接）：最近一帧的 RMS 与非零样本数，用来看是不是彻底静音 */
+    @Volatile
+    var waveRms = -1f
+        private set
+
+    @Volatile
+    var waveNonZero = 0
+        private set
+
+    /** 没有录音权限时改跑「音量表」：只反映媒体流音量的高低，不是 FFT */
+    @Volatile
+    private var volumeOnly = false
+
+    private var volTask: Runnable? = null
+    private val main = Handler(Looper.getMainLooper())
+    private var volPhase = 0f
+
     fun start(context: Context) {
         if (vis != null) return
         val ctx = context.applicationContext ?: context
         // App 进程的清单里没有 RECORD_AUDIO，root 补授权也只补给了 com.android.systemui。
-        // 这里先看权限：没有就直接走节拍回退，不再建一个永远输出 0 的 Visualizer 会话。
-        // （宿主 SystemUI 进程有权限，照常走真 FFT —— 两处同一套判据、同一个绘制分支。）
+        // 所以这里分两档：有权限走真 FFT（宿主 SystemUI 就是这样）；
+        // 没权限不再空转，改用媒体流音量驱动柱身，音量键一动柱子立刻跟着变。
         val canRecord = runCatching {
             ctx.checkSelfPermission(android.Manifest.permission.RECORD_AUDIO) ==
                 android.content.pm.PackageManager.PERMISSION_GRANTED
         }.getOrDefault(false)
         if (!canRecord) {
-            status = "无录音权限（本进程），柱身走节拍"
+            startVolumeMeter(ctx)
             return
         }
+        permInfo = probePermissions(ctx)
         runCatching {
             val v = Visualizer(0)
             val size = Visualizer.getCaptureSizeRange()[1].coerceAtMost(1024)
@@ -66,7 +101,18 @@ internal object SpectrumTap {
                 object : Visualizer.OnDataCaptureListener {
                     override fun onWaveFormDataCapture(
                         visualizer: Visualizer?, waveform: ByteArray?, samplingRate: Int
-                    ) = Unit
+                    ) {
+                        if (waveform == null || waveform.isEmpty()) return
+                        var sum = 0.0
+                        var nz = 0
+                        for (b in waveform) {
+                            val v = (b.toInt() and 0xFF) - 128
+                            if (v != 0) nz++
+                            sum += (v * v).toDouble()
+                        }
+                        waveNonZero = nz
+                        waveRms = (kotlin.math.sqrt(sum / waveform.size) / 127.0).toFloat()
+                    }
 
                     override fun onFftDataCapture(
                         visualizer: Visualizer?, fft: ByteArray?, samplingRate: Int
@@ -77,7 +123,7 @@ internal object SpectrumTap {
                     }
                 },
                 Visualizer.getMaxCaptureRate(),
-                false,
+                true,
                 true
             )
             v.enabled = true
@@ -91,10 +137,50 @@ internal object SpectrumTap {
         }
     }
 
+    /**
+     * 没有录音权限时的兜底：App 进程截不到全局输出，但读得到媒体流音量。
+     * 五段包络按「当前音量 / 最大音量」缩放，再叠一点错峰呼吸 ——
+     * 音量键一动柱子立刻跟着高低变，静音就整排落底。
+     * 这不是频谱（分不出低音鼓和人声），只反映响度和节奏，诊断里会写清楚。
+     */
+    private fun startVolumeMeter(ctx: Context) {
+        if (volTask != null) return
+        val am = ctx.getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: run {
+            status = "无录音权限（本进程），柱身走节拍"
+            return
+        }
+        volumeOnly = true
+        val task = object : Runnable {
+            override fun run() {
+                val max = am.getStreamMaxVolume(AudioManager.STREAM_MUSIC).coerceAtLeast(1)
+                val cur = am.getStreamVolume(AudioManager.STREAM_MUSIC)
+                val mutedNow = runCatching { am.isStreamMute(AudioManager.STREAM_MUSIC) }
+                    .getOrDefault(false)
+                val ratio = if (mutedNow) 0f else (cur.toFloat() / max).coerceIn(0f, 1f)
+                volPhase += 0.19f
+                for (i in 0 until BANDS) {
+                    val env = 0.55f + 0.45f * sin(volPhase + i * 1.7f)
+                    val t = (ratio * env).coerceIn(0f, 1f)
+                    targets[i] = t
+                    val c = levels[i]
+                    levels[i] = c + (t - c) * (if (t > c) 0.58f else 0.22f)
+                }
+                status = "无录音权限（音量驱动 $cur/$max）"
+                main.postDelayed(this, 90L)
+            }
+        }
+        volTask = task
+        running = true
+        main.post(task)
+    }
+
     fun stop() {
         runCatching { vis?.enabled = false }
         runCatching { vis?.release() }
         vis = null
+        volTask?.let { main.removeCallbacks(it) }
+        volTask = null
+        volumeOnly = false
         running = false
         frames = 0
         status = "已停止"
@@ -135,13 +221,34 @@ internal object SpectrumTap {
         }
     }
 
-    /** 有回调但值一直是 0：audioserver 把全局输出静音了（多半是缺录音授权） */
-    fun silent(): Boolean = running && frames > 30 && levels.all { it < 0.008f }
+    /**
+     * 有回调但值一直是 0：audioserver 把全局输出静音了（多半是缺录音授权）。
+     * 音量表模式下没有帧的概念，五段全贴底就是「音量 0 / 静音」，同样按静音画。
+     */
+    fun silent(): Boolean = running &&
+        ((frames > 30 && levels.all { it < 0.008f }) || (volumeOnly && levels.all { it < 0.008f }))
+
+    /** 本进程有没有采集需要的三项权限：有「无」就说明数据必然是静音 */
+    private fun probePermissions(ctx: Context): String = runCatching {
+        val pm = ctx.packageManager
+        fun has(n: String) = try {
+            if (pm.checkPermission(n, ctx.packageName) ==
+                android.content.pm.PackageManager.PERMISSION_GRANTED
+            ) "有" else "无"
+        } catch (e: Throwable) {
+            "?"
+        }
+        "录音=" + has(android.Manifest.permission.RECORD_AUDIO) +
+            " 全局输出=" + has("android.permission.CAPTURE_AUDIO_OUTPUT") +
+            " 改路由=" + has("android.permission.MODIFY_AUDIO_ROUTING")
+    }.getOrDefault("查不到")
 
     fun diag(): String = "频谱=$status" +
         if (running) {
-            " 帧=$frames" + (if (sampleRateHz > 0) " 采样=${sampleRateHz}Hz" else "") +
+            (if (frames > 0) " 帧=$frames" else "") + (if (sampleRateHz > 0) " 采样=${sampleRateHz}Hz" else "") +
                 (if (silent()) " 静音=是" else " 静音=否") +
-                " " + levels.joinToString("/") { String.format("%.2f", it) }
+                " " + levels.joinToString("/") { String.format("%.2f", it) } +
+                (if (volumeOnly) "" else " 权限[$permInfo]" +
+                    (if (waveRms >= 0f) " 波形=${String.format("%.3f", waveRms)}/$waveNonZero" else ""))
         } else ""
 }

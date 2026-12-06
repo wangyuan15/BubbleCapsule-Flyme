@@ -57,18 +57,37 @@ class FlowerView(context: Context) : View(context) {
         if (pillMode == on) return
         pillMode = on
         // 从圆变胶囊：还是那条「从中间往两边展开」；变回圆就立刻停掉
-        if (on) playReveal() else revealAnim?.cancel()
+        if (on) {
+            playReveal()
+        } else {
+            // 取消必须把缩放复位成 1：以前只 cancel，revealScale 就停在半路（最小 0.18），
+            // 之后这朵花一直按那个比例横向压扁画，看着就是"花没了"、其实窗还在。
+            revealAnim?.cancel()
+            revealAnim = null
+            revealScale = 1f
+        }
         invalidate()
     }
 
     // 胶囊从中间往两边长出来：都没必要再开一个宽窗动画，直接按中心横向缩放
     private var revealScale = 1f
+
+    /** 展开动画被打断后卡在中间值：花会被横向压扁画，看起来像消失 */
+    fun revealStuck(): Boolean = revealScale < 0.999f
+
+    /** 体检自愈：直接补到最终形状 */
+    fun finishReveal() {
+        revealAnim?.cancel()
+        revealAnim = null
+        revealScale = 1f
+        invalidate()
+    }
     private var revealAnim: android.animation.ValueAnimator? = null
 
     private fun playReveal() {
         revealAnim?.cancel()
         val a = android.animation.ValueAnimator.ofFloat(0.18f, 1f).apply {
-            duration = 240L
+            duration = CapsuleSwipe.FLOWER_REVEAL_MS
             interpolator = android.view.animation.DecelerateInterpolator()
             addUpdateListener {
                 revealScale = it.animatedValue as Float

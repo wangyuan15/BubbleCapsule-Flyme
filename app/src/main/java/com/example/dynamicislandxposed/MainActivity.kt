@@ -139,6 +139,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
+        CrashLog.install(this)
         super.onCreate(savedInstanceState)
         BlurProbe.load(this)
         // 1.03.67 测136：大/小胶囊统一走公开 API，老配置里关着的一次性打开
@@ -690,67 +691,24 @@ class MainActivity : AppCompatActivity() {
                 )
             )
             addView(divider())
+            addView(
+                settingRow(
+                    "📱", "华为/荣耀窗口模糊",
+                    "用 MagicOS/EMUI 的窗级模糊通道（FLAG_BLUR_BEHIND + 背景半径）；Flyme 上无效果，可关",
+                    sw(GlassStyle.KEY_HW_BLUR, true), null
+                )
+            )
+            addView(divider())
             addView(blurRadius)
             addView(divider())
             addView(brightness)
             addView(divider())
             addView(density)
             addView(divider())
-            addView(blurProbeRow())
-            addView(divider())
             addView(tintPresetRow())
         })
     }
 
-    /**
-     * 公开 API 真模糊重测。
-     *
-     * 之前 `BlurProbe` 只在 state=UNKNOWN 时测一次，判死就落盘 BROKEN，之后
-     * `nativeBlur` 永远 false、连 `ensure` 都不再调用 —— 等于一次判死终身自绘。
-     * 这一行做三件事：清掉旧结论、把在屏大胶囊临时切到 live 薄着色（快照玻璃会盖住
-     * 模糊，测不出真章）、对当前这扇窗跑一次像素实测，结果直接回写并刷新材质。
-     */
-    private fun blurProbeRow(): LinearLayout = settingRow(
-        "🧪", "重测公开 API 真模糊",
-        "${BlurProbe.label()}｜${BlurProbe.detail}｜${BlurProbe.lastWindowDiag}",
-        null
-    ) {
-        BlurProbe.reset(this)
-        val panel = BigCapsulePanelHost.peek()
-        val win = panel?.sweepWindow()
-        val root = panel?.sweepRoot()
-        if (panel == null || win == null || root == null) {
-            Toast.makeText(
-                this,
-                "已清掉旧结论；弹出一次胶囊即自动实测（建议停在聊天/微博这类有纹理的页面）",
-                Toast.LENGTH_LONG
-            ).show()
-            return@settingRow
-        }
-        // 测量期间必须是「只留薄着色、模糊交给系统」的那一版背景，
-        // 否则快照玻璃把背景盖住，设不设半径梯度都一样。
-        GlassStyle.nativeBlur = true
-        panel.refreshMaterials()
-        val density = resources.displayMetrics.density
-        val settingPx = (GlassStyle.radiusDp(this) * density).toInt()
-        // 设置里的 8dp≈22px 在 1080p 上太弱，0.91 的比值分不清「半径太小」和「根本没糊」。
-        // 实测临时抬到至少 32dp≈88px，测完立刻把设置值设回去。
-        val probePx = maxOf(settingPx, (32 * density).toInt())
-        Toast.makeText(this, "开始实测（临时半径 ${(probePx / density).toInt()}dp），请保持胶囊在屏 2 秒", Toast.LENGTH_SHORT).show()
-        BlurProbe.ensure(this, win, root, probePx, force = true) { works ->
-            runCatching { win.setBackgroundBlurRadius(settingPx) }
-            GlassStyle.nativeBlur = works
-            panel.refreshMaterials()
-            Toast.makeText(
-                this,
-                if (works) "公开 API 真模糊：有效（已切回实时模糊）"
-                else "公开 API 真模糊：无效，结果已写进通知诊断",
-                Toast.LENGTH_LONG
-            ).show()
-        }
-    }
-
-    /** 胶囊底色：给几档深色色相，alpha 仍由「胶囊亮度」统一控制，大胶囊和小面板共用 */
     private fun tintPresetRow(): LinearLayout {
         val presets = listOf(
             "初始" to GlassStyle.DEFAULT_TINT_RGB,
@@ -1873,13 +1831,15 @@ class MainActivity : AppCompatActivity() {
                     if (CapsuleCountdown.lastStuckPauseAt > 0L) " ｜ 最近发生过暂停泄漏，已自动解除" else ""
             )
             appendLine(
-                "花落位：dockYDp=${flowerSnap.dockYDp}dp ｜ 直径 ${flowerSnap.dockDp}dp" +
+                "花落位：水平 ${FlowerSlot.labelDp(flowerSnap.dockXDp)} 垂直 ${FlowerSlot.labelDp(flowerSnap.dockYDp)}" +
+                    " ｜ 直径 ${flowerSnap.dockDp}dp" +
                     " ｜ 理论花窗 ${flowerBox.w}×${flowerBox.h} @(${flowerBox.left},${flowerBox.top})px" +
                     " ｜ 应用图标 ${FlowerIcons.bitmaps(this@MainActivity).size} 个" +
                     " ｜ 本地花窗=${if (DockBus.isShowing()) "开" else "关"}" +
                     " ｜ 岛窗实参=${IslandView.liveGeometry()}" +
                     " ｜ 本地花窗实参=${DockBus.liveGeometry()}"
             )
+            CrashLog.describe(this@MainActivity)?.let { appendLine(it) }
             appendLine("设备系统：${RomCompat.platformLabel}" +
                 if (RomCompat.isHarmonyOS) " ｜ 已自动关闭：${RomCompat.disabledFeatures.joinToString("、")}"
                 else "")
@@ -1895,7 +1855,7 @@ class MainActivity : AppCompatActivity() {
                 else -> "在屏：快照 / 纯色兜底"
             }
             appendLine("当前窗材质：$materialNow ｜大胶囊=${if (bigOn) "在屏" else "无"} " +
-                "小胶囊=${if (smallOn) "在屏" else "无"} ｜系统跨窗模糊=${if (GlassStyle.crossBlurEnabled) "启用" else "未启用"}")
+                "小胶囊=${if (smallOn) "在屏" else "无"} ｜系统跨窗模糊=${if (GlassStyle.crossBlurEnabled) "启用" else "未启用"} ｜窗模糊通道=${if (HwBlur.available) "${HwBlur.romName}：${HwBlur.lastResult}" else "AOSP"}")
             appendLine("探针结论：${BlurProbe.label()} ｜ ${BlurProbe.detail}")
             appendLine("模糊窗属性：${BlurProbe.lastWindowDiag}")
             appendLine("材质分层：${bigPanel?.materialDiag().orEmpty()}")
@@ -2000,8 +1960,28 @@ class MainActivity : AppCompatActivity() {
             .setTitle("胶囊时间链路")
             .setView(scroll)
             .setPositiveButton("关闭", null)
+            // 复制：链路经常要整段贴出来对时间，原来只能长按选中一段段抠
+            .setNegativeButton("复制") { _, _ ->
+                copyTimeline()
+                // AlertDialog 的按钮点了就关，这里复制完立刻重开，接着看
+                showTimelineDialog()
+            }
             .setNeutralButton("清空") { _, _ -> IslandTapDiag.clearEvents(this@MainActivity) }
             .show()
+    }
+
+    /** 把整段时间链路塞进剪贴板 */
+    private fun copyTimeline() {
+        val text = IslandTapDiag.formatTimeline(this@MainActivity, 40)
+        val ok = runCatching {
+            val cm = getSystemService(android.content.ClipboardManager::class.java)
+            cm.setPrimaryClip(android.content.ClipData.newPlainText("胶囊时间链路", text))
+        }.isSuccess
+        Toast.makeText(
+            this@MainActivity,
+            if (ok) "时间链路已复制（${text.length} 字）" else "复制被系统拦，请长按正文选择",
+            Toast.LENGTH_LONG
+        ).show()
     }
 
     private fun isNotificationAccessGranted(): Boolean {

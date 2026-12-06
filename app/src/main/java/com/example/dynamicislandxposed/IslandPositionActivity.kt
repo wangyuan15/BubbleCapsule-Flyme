@@ -1,8 +1,13 @@
 package com.example.dynamicislandxposed
 
+import kotlin.math.roundToInt
+
 import android.content.Intent
+import android.graphics.drawable.GradientDrawable
 import android.os.Bundle
 import android.view.Gravity
+import android.view.MotionEvent
+import android.view.View
 import android.view.ViewGroup
 import android.widget.LinearLayout
 import android.widget.ScrollView
@@ -33,13 +38,18 @@ class IslandPositionActivity : AppCompatActivity() {
     private val widthMinPercent = 60
     private val dockMinDp = 14
     private val dockMaxDp = 72
-    /** 注入侧把花锁在状态栏带子里，竖向只能 ±15dp；位置页跟着收口，免得滑杆拖了不动 */
+    /**
+     * 注入侧把花锁在状态栏带子里，竖向只能 ±15dp；
+     * 不接管状态栏时花是 App 自己那扇悬浮窗，能压到状态栏下面去，下沿放宽到 +60dp。
+     * 位置页跟着同一条口径收放，免得滑杆拖了花不动。
+     */
     private val dockYMinDp = -FlowerSlot.OFFSET_Y_DP
-    private val dockYMaxDp = FlowerSlot.OFFSET_Y_DP
+    private val dockYMaxDp: Int
+        get() = if (IslandPrefs.systemUiHost(this)) FlowerSlot.OFFSET_Y_DP
+        else FlowerSlot.OFFSET_Y_DOWN_DP
 
     private val handler = android.os.Handler(android.os.Looper.getMainLooper())
     private var previewPending = false
-    private var previewVisible = false
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -102,24 +112,32 @@ class IslandPositionActivity : AppCompatActivity() {
     private fun buildFlowerGroup(parent: LinearLayout) {
         addSlider(
             parent, "胶囊盒直径", dockMaxDp - dockMinDp,
-            (snapshot.dockDp - dockMinDp).coerceIn(0, dockMaxDp - dockMinDp)
+            (snapshot.dockDp - dockMinDp).coerceIn(0, dockMaxDp - dockMinDp),
+            tickDp = 1f
         ) { v ->
             snapshot = snapshot.copy(dockDp = (v + dockMinDp).coerceIn(dockMinDp, dockMaxDp))
             "直径 ${snapshot.dockDp}dp"
         }
+        // 滑杆的刻度单位是 0.5dp：格数 = dp × 2。用户要求胶囊盘位置最小 0.5dp 一档，
+        // 整 dp 的旧滑杆一格 1dp，想要 1.5dp 只能四舍五入到 1 或 2。
         addSlider(
-            parent, "胶囊盒水平偏移", xMaxDp * 2,
-            (snapshot.dockXDp + xMaxDp).coerceIn(0, xMaxDp * 2)
+            parent, "胶囊盒水平偏移", xMaxDp * 4,
+            ((snapshot.dockXDp + xMaxDp) * 2).roundToInt().coerceIn(0, xMaxDp * 4),
+            tickDp = 0.5f
         ) { v ->
-            snapshot = snapshot.copy(dockXDp = v - xMaxDp)
-            "水平偏移 ${snapshot.dockXDp}dp"
+            snapshot = snapshot.copy(dockXDp = v / 2f - xMaxDp)
+            "水平偏移 ${FlowerSlot.labelDp(snapshot.dockXDp)}"
         }
         addSlider(
-            parent, "胶囊盒垂直偏移", dockYMaxDp - dockYMinDp,
-            (snapshot.dockYDp - dockYMinDp).coerceIn(0, dockYMaxDp - dockYMinDp)
+            parent, "胶囊盒垂直偏移", (dockYMaxDp - dockYMinDp) * 2,
+            ((snapshot.dockYDp - dockYMinDp) * 2).roundToInt()
+                .coerceIn(0, (dockYMaxDp - dockYMinDp) * 2),
+            tickDp = 0.5f
         ) { v ->
-            snapshot = snapshot.copy(dockYDp = (v + dockYMinDp).coerceIn(dockYMinDp, dockYMaxDp))
-            "垂直偏移 ${snapshot.dockYDp}dp"
+            snapshot = snapshot.copy(
+                dockYDp = (v / 2f + dockYMinDp).coerceIn(dockYMinDp.toFloat(), dockYMaxDp.toFloat())
+            )
+            "垂直偏移 ${FlowerSlot.labelDp(snapshot.dockYDp)}"
         }
     }
 
@@ -128,21 +146,24 @@ class IslandPositionActivity : AppCompatActivity() {
     private fun buildCapsuleGroup(parent: LinearLayout) {
         addSlider(
             parent, "胶囊垂直位置", yMaxDp - yMinDp,
-            (snapshot.yDp - yMinDp).coerceIn(0, yMaxDp - yMinDp)
+            (snapshot.yDp - yMinDp).coerceIn(0, yMaxDp - yMinDp),
+            tickDp = 1f
         ) { v ->
             snapshot = snapshot.copy(yDp = (v + yMinDp).coerceIn(yMinDp, yMaxDp))
             "垂直位置 ${snapshot.yDp}dp"
         }
         addSlider(
             parent, "胶囊水平偏移", xMaxDp * 2,
-            (snapshot.xDp + xMaxDp).coerceIn(0, xMaxDp * 2)
+            (snapshot.xDp + xMaxDp).coerceIn(0, xMaxDp * 2),
+            tickDp = 1f
         ) { v ->
             snapshot = snapshot.copy(xDp = v - xMaxDp)
             "水平偏移 ${snapshot.xDp}dp"
         }
         addSlider(
             parent, "胶囊宽度", 100 - widthMinPercent,
-            (snapshot.widthPercent - widthMinPercent).coerceIn(0, 100 - widthMinPercent)
+            (snapshot.widthPercent - widthMinPercent).coerceIn(0, 100 - widthMinPercent),
+            tickDp = 0f
         ) { v ->
             snapshot = snapshot.copy(widthPercent = (v + widthMinPercent).coerceIn(widthMinPercent, 100))
             "宽度 ${snapshot.widthPercent}%"
@@ -158,6 +179,7 @@ class IslandPositionActivity : AppCompatActivity() {
         title: String,
         max: Int,
         initial: Int,
+        tickDp: Float = 1f,
         applyValue: (Int) -> String
     ) {
         val row = Ui.SliderRow(this, title, max, initial.coerceIn(0, max), applyValue)
@@ -174,6 +196,80 @@ class IslandPositionActivity : AppCompatActivity() {
             IslandBridge.updateConfig(this, snapshot)
         }
         parent.addView(row)
+        // 滑杆拖不准的时候（0.5dp 一档，一屏 480 格）用这四个键一档一档点：点一下走一档，
+        // 按住 420ms 后连发。宽度百分比没有 0.5 的概念，传 tickDp=0 就不挂这一行。
+        if (tickDp > 0f) addFineRow(parent, row, tickDp)
+    }
+
+    /** 一条微调行：−2档 −1档 +1档 +2档（0.5dp 的项就是 −1dp −0.5dp +0.5dp +1dp） */
+    private fun addFineRow(parent: LinearLayout, row: Ui.SliderRow, tickDp: Float) {
+        val line = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setPadding(
+                Ui.dp(this@IslandPositionActivity, 14), Ui.dp(this@IslandPositionActivity, 6),
+                Ui.dp(this@IslandPositionActivity, 14), 0
+            )
+        }
+        intArrayOf(-2, -1, 1, 2).forEachIndexed { i, n ->
+            val tv = TextView(this).apply {
+                text = (if (n > 0) "+" else "−") + FlowerSlot.labelDp(tickDp * kotlin.math.abs(n))
+                textSize = 13f
+                gravity = Gravity.CENTER
+                setTextColor(0xFF17181C.toInt())
+                paint.isFakeBoldText = true
+                background = GradientDrawable().apply {
+                    setColor(0xFFEDF1F7.toInt())
+                    cornerRadius = Ui.dp(this@IslandPositionActivity, 12).toFloat()
+                }
+                setPadding(0, Ui.dp(this@IslandPositionActivity, 8), 0, Ui.dp(this@IslandPositionActivity, 8))
+            }
+            val lp = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+            if (i != 3) lp.marginEnd = Ui.dp(this@IslandPositionActivity, 8)
+            line.addView(tv, lp)
+            bindFineRepeat(tv, n, row)
+        }
+        parent.addView(line)
+    }
+
+    /** 微调键：点一下走一档，按住 420ms 后每 90ms 走一档；松手才落盘（和拖动松手同一口径） */
+    private fun bindFineRepeat(view: View, ticks: Int, row: Ui.SliderRow) {
+        val stepOnce = {
+            val v = (row.bar.progress + ticks).coerceIn(0, row.bar.max)
+            if (v != row.bar.progress) {
+                row.bar.progress = v
+                // refreshValue 会走一遍 format()，把新档位写进 snapshot 并刷新右侧徽标
+                row.refreshValue()
+                schedulePreview()
+            }
+        }
+        var repeat: Runnable? = null
+        view.setOnTouchListener { v, e ->
+            when (e.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    stepOnce()
+                    val r = object : Runnable {
+                        override fun run() {
+                            stepOnce()
+                            v.postDelayed(this, 90L)
+                        }
+                    }
+                    repeat = r
+                    v.postDelayed(r, 420L)
+                    true
+                }
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                    repeat?.let { v.removeCallbacks(it) }
+                    repeat = null
+                    previewPending = false
+                    handler.removeCallbacksAndMessages(null)
+                    doPreview()
+                    IslandPrefs.save(this, snapshot)
+                    IslandBridge.updateConfig(this, snapshot)
+                    true
+                }
+                else -> false
+            }
+        }
     }
 
     // ------------------------------------------------------------ 预览
@@ -190,48 +286,56 @@ class IslandPositionActivity : AppCompatActivity() {
     private fun doPreview() {
         IslandPrefs.save(this, snapshot)
         IslandBridge.updateConfig(this, snapshot)
-        if (section == SECTION_FLOWER) previewFlower() else previewCapsule()
-    }
-
-    private fun previewFlower() {
-        hideCapsulePreview()
-        val hostDrawsNow = IslandPrefs.hostInjected(this) &&
-            (IslandInbox.size > 0 || DockBus.mediaDocked)
-        if (hostDrawsNow) return
-        DockBus.previewFlower(this, snapshot.dockDp, snapshot.dockXDp, snapshot.dockYDp)
-    }
-
-    private fun previewCapsule() {
-        val intent = Intent(this, IslandOverlayService::class.java).apply {
-            action = IslandOverlayService.ACTION_SHOW_ISLAND
-            putExtra(IslandOverlayService.EXTRA_TITLE, "微信 · 张三")
-            putExtra(IslandOverlayService.EXTRA_TEXT, "气泡胶囊位置预览")
-            putExtra(IslandOverlayService.EXTRA_PKG, IslandPrefs.samplePackage(this@IslandPositionActivity))
-            putExtra(IslandOverlayService.EXTRA_PREVIEW, true)
-            putExtra(IslandOverlayService.EXTRA_Y_DP, snapshot.yDp)
-            putExtra(IslandOverlayService.EXTRA_X_DP, snapshot.xDp)
-            putExtra(IslandOverlayService.EXTRA_WIDTH_PERCENT, snapshot.widthPercent)
-            putExtra(IslandOverlayService.EXTRA_DOCK_DP, snapshot.dockDp)
-            putExtra(IslandOverlayService.EXTRA_DOCK_X_DP, snapshot.dockXDp)
-            putExtra(IslandOverlayService.EXTRA_DOCK_Y_DP, snapshot.dockYDp)
+        // 不再另开预览窗：真机那朵花 / 那扇大胶囊自己跟着 ACTION_CONFIG 重排（DockBus.reflowForReserve、
+        // MediaIslandView.reflowForConfig），拖动时看到的就是它真正落到的位置。
+        if (section == SECTION_FLOWER) {
+            DockBus.refreshAdjust()
+        } else {
+            BigCapsulePanelHost.peek()?.let { v ->
+                if (v.hasWindow()) v.refreshLayoutFromConfig()
+            }
         }
-        runCatching { startService(intent) }
-        previewVisible = true
     }
 
-    private fun hideCapsulePreview() {
-        if (!previewVisible) return
-        previewVisible = false
-        IslandBridge.hidePreview(this)
-        startService(Intent(this, IslandOverlayService::class.java).apply {
-            action = IslandOverlayService.ACTION_HIDE_PREVIEW
-        })
+    /** 进页面：把真实的花 / 真实的大胶囊摆出来（不是预览替身） */
+    private fun beginAdjust() {
+        if (section == SECTION_FLOWER) {
+            DockBus.beginAdjust(this)
+        } else {
+            val snap = IslandPrefs.load(this)
+            runCatching { BigCapsulePanelHost.obtain(this).showAdjustSample(snap) }
+                .onFailure { android.util.Log.d("DynamicIsland", "调整页弹真胶囊失败：${it.message}") }
+        }
+    }
+
+    private fun endAdjust() {
+        if (section == SECTION_FLOWER) DockBus.endAdjust(this) else
+            runCatching { BigCapsulePanelHost.peek()?.endAdjustSample() }
+    }
+
+    override fun onStart() {
+        super.onStart()
+        // 不预览改成「就地调真机」：进页面就把真实的胶囊盒 / 真实的大胶囊摆出来，
+        // 后面每拖一格，真机那一个自己跟着配置广播挪到位。
+        beginAdjust()
+    }
+
+    override fun onStop() {
+        endAdjust()
+        super.onStop()
     }
 
     override fun onPause() {
         super.onPause()
-        hideCapsulePreview()
         IslandPrefs.save(this, snapshot)
         IslandBridge.updateConfig(this, snapshot)
+    }
+
+    override fun onDestroy() {
+        // 退出调整：临时摆出来的真实花 / 真实胶囊收回去，本来就该有的（有消息 / 在播）保持原样
+        endAdjust()
+        IslandPrefs.save(this, snapshot)
+        IslandBridge.updateConfig(this, snapshot)
+        super.onDestroy()
     }
 }

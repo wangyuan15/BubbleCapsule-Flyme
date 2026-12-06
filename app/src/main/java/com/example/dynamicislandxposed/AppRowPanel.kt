@@ -731,6 +731,15 @@ class AppRowPanel(private val context: Context) {
         ) {
             if (!added) return
             restoreTouchable()
+            // 入场链路：顺序（第几行）、起跑时刻、方向都记下来。
+            // 以前只有"对账 n=5 新=5"，看不出一行是左入还是硬出现、是依次还是齐发。
+            IslandTapDiag.recordEvent(
+                context, "ENTRY", "行入场", "RowWindow",
+                "第${order}行 y=${lp.y} 起跑=${leadMs + order * CapsuleSwipe.CASCADE_STAGGER_MS}ms " +
+                    "方向=左入 位移=窗口内 ${if (offScreen) "整窗飞入" else "${lp.width}px"} " +
+                    "时长=${CapsuleSwipe.ENTER_MS}ms" +
+                    if (CapsuleAnimator.ENABLED) "" else "（动画已关：直接到位）"
+            )
             if (!CapsuleAnimator.ENABLED) {
                 lp.x = 0
                 row.translationX = 0f
@@ -743,8 +752,9 @@ class AppRowPanel(private val context: Context) {
                 // 和注入版层切换的 fromX = -(胶囊宽 + 16dp) 对齐
                 val offX = -(lp.width + dp(CapsuleSwipe.ENTER_FROM_GAP_DP)).toFloat()
                 lp.x = offX.toInt()
+                lp.alpha = 0f
+                container.alpha = 1f
                 row.translationX = 0f
-                setAlpha(0f)
                 update()
                 var canceled = false
                 val anim = ValueAnimator.ofFloat(0f, 1f).apply {
@@ -754,12 +764,8 @@ class AppRowPanel(private val context: Context) {
                     addUpdateListener { a ->
                         val f = (a.animatedValue as Float).coerceIn(0f, 1f)
                         lp.x = (offX * (1f - f)).toInt()
-                        val alpha = when {
-                            f < 0.42f -> 0.12f * (f / 0.42f)
-                            f < 0.78f -> 0.12f + 0.60f * ((f - 0.42f) / 0.36f)
-                            else -> 0.72f + 0.28f * ((f - 0.78f) / 0.22f)
-                        }.coerceIn(0f, 1f)
-                        setAlpha(alpha)
+                        lp.alpha = CapsuleAnimator.enterAlpha(f)
+                        container.alpha = 1f
                         update()
                     }
                     addListener(object : AnimatorListenerAdapter() {
@@ -769,8 +775,9 @@ class AppRowPanel(private val context: Context) {
                         override fun onAnimationEnd(animation: Animator) {
                             if (canceled) return
                             lp.x = 0
+                            lp.alpha = 1f
+                            container.alpha = 1f
                             row.translationX = 0f
-                            setAlpha(1f)
                             update()
                         }
                     })
@@ -779,14 +786,15 @@ class AppRowPanel(private val context: Context) {
                 anim.start()
                 return
             }
-            // 普通入场也挪**整扇窗**，不再只推行内容：
-            // API 小胶囊是一行一窗、玻璃挂在窗背景上，只推行内容的话壳在原地不动，
-            // 看起来就是「文字浮出来、胶囊早就在那儿」。窗一起挪才是整枚胶囊左入，
-            // 和大胶囊的 rowEnter（16dp 起跑）同一口径。
-            val fromX = -dp(CapsuleSwipe.ENTER_FROM_GAP_DP).toFloat()
+            // **整窗**一起动：窗背景就是那块玻璃（`w.setBackgroundDrawable(windowPill)`），
+            // 只推内容会让玻璃壳先停在落点、内容后淡进来 —— 屏上就是几个空壳。
+            // 所以位移走 `lp.x`、透明度走 `lp.alpha`（整窗），容器 alpha 固定 1，曲线共用一份。
+            val rowW = (if (lp.width > 0) lp.width else row.width).toFloat()
+            val fromX = -(rowW + dp(CapsuleSwipe.ENTER_FROM_GAP_DP)).toFloat()
             lp.x = fromX.toInt()
+            lp.alpha = 0f
+            container.alpha = 1f
             row.translationX = 0f
-            setAlpha(0f)
             update()
             var canceled = false
             val anim = ValueAnimator.ofFloat(0f, 1f).apply {
@@ -796,12 +804,8 @@ class AppRowPanel(private val context: Context) {
                 addUpdateListener { a ->
                     val f = (a.animatedValue as Float).coerceIn(0f, 1f)
                     lp.x = (fromX * (1f - f)).toInt()
-                    val alpha = when {
-                        f < 0.42f -> 0.12f * (f / 0.42f)
-                        f < 0.78f -> 0.12f + 0.60f * ((f - 0.42f) / 0.36f)
-                        else -> 0.72f + 0.28f * ((f - 0.78f) / 0.22f)
-                    }.coerceIn(0f, 1f)
-                    setAlpha(alpha)
+                    lp.alpha = CapsuleAnimator.enterAlpha(f)
+                    container.alpha = 1f
                     update()
                 }
                 addListener(object : AnimatorListenerAdapter() {
@@ -811,8 +815,9 @@ class AppRowPanel(private val context: Context) {
                     override fun onAnimationEnd(animation: Animator) {
                         if (canceled) return
                         lp.x = 0
+                        lp.alpha = 1f
+                        container.alpha = 1f
                         row.translationX = 0f
-                        setAlpha(1f)
                         update()
                     }
                 })
@@ -846,15 +851,11 @@ class AppRowPanel(private val context: Context) {
             val anim = ValueAnimator.ofFloat(0f, 1f).apply {
                 startDelay = delayMs.coerceAtLeast(0L)
                 duration = CapsuleSwipe.EXIT_MS
-                interpolator = AccelerateInterpolator(1.15f)
+                interpolator = null
                 addUpdateListener { a ->
                     val f = (a.animatedValue as Float).coerceIn(0f, 1f)
                     lp.x = (fromX + (toX - fromX) * f).toInt()
-                    val curve = when {
-                        f < 0.35f -> 1f - 0.30f * (f / 0.35f)
-                        f < 0.72f -> 0.70f - 0.54f * ((f - 0.35f) / 0.37f)
-                        else -> 0.16f * (1f - ((f - 0.72f) / 0.28f))
-                    }
+                    val curve = CapsuleAnimator.exitAlpha(f)
                     setAlpha(fromA * curve)
                     update()
                 }
@@ -1677,6 +1678,10 @@ class AppRowPanel(private val context: Context) {
             return
         }
         val wasVisible = visible
+        // 点花这一次的"等大胶囊落定"延时：**整轮只读一次**。
+        // 以前写在每行的 enterIn 里、读完即清零，结果只有第 0 行拿到 300ms，
+        // 第 1 行反而只有 70ms —— 起跑顺序直接从第 2 行开始，最上面那行最后才出来。
+        val entryLead = DockBus.panelEntryDelayMs.also { DockBus.panelEntryDelayMs = 0L }
         val kept = HashMap<String, RowItem>(items.size)
         items.forEach { kept[it.key] = it }
         val next = ArrayList<RowItem>(specs.size)
@@ -1732,7 +1737,9 @@ class AppRowPanel(private val context: Context) {
                             offScreen = layerSwitch
                         )
                     } else {
-                        win.enterIn(order = freshOrder)
+                        // 首次展开：起跑时刻对齐"大胶囊落定"（entryLead），面板窗提前建好等着；
+                        // 第 0 行就是 entryLead，往下每行 +70ms，严格从上到下。
+                        win.enterIn(leadMs = entryLead, order = freshOrder)
                     }
                     freshOrder++
                 } else win.dismiss()
@@ -1964,6 +1971,9 @@ class AppRowPanel(private val context: Context) {
 
     fun hide(reason: String = "收起", skipExit: Boolean = false) {
         if (!visible && items.isEmpty()) return
+        // 面板开始收就作废入场时间轴：等到 onPanelClosed 收尾再作废会晚 ~700ms，
+        // 这中间用户又点一次花，新时间轴会被这条迟到的作废杀掉（表现是"点了没反应"）。
+        CapsuleEntry.cancel("小面板收起")
         // 上滑淡出还没走完时，定时器再喊一次 hide 不能插进来再演一遍右出
         if (closingUp && !skipExit) return
         releaseTouchIfHeld()

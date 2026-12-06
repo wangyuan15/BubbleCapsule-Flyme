@@ -269,7 +269,14 @@ class IslandView(
         lastPending = pendingIntent
         lastConfig = config
         exitFlower()
-        DockBus.remove()
+        // 花不隐藏：胶囊出现时花照留（花只是胶囊的入口，压在胶囊下面也认）。
+        // 以前这里一句 DockBus.remove()，胶囊一弹入口就没了，收起还得等看门狗补。
+        if (!preview && !IslandPrefs.hostInjected(context)) {
+            val n = currentBadge()
+            if (n > 0 || DockBus.mediaDocked || DockBus.musicLive) {
+                DockBus.dock(context, IslandPrefs.load(context).dockDp, n, useSystemWindow = false)
+            }
+        }
 
         if (islandView == null && !createIslandView()) return false
         ensureConfigReceiver()
@@ -413,6 +420,12 @@ class IslandView(
     private fun currentBadge(): Int =
         if (systemWindow) IslandSystemUiHost.lastBadge else IslandInbox.size
 
+    /** 这扇窗口现在画的是不是那朵花（花态 / 收进花），给看门狗判重 */
+    fun showsFlower(): Boolean = flowerMode || docked
+
+    /** 窗口还在不在（摘掉之后是 false） */
+    fun hasWindow(): Boolean = islandView != null
+
     fun setBadge(count: Int) {
         badgeCount = count.coerceIn(0, 99)
         flowerView?.setBadge(badgeCount)
@@ -492,10 +505,15 @@ class IslandView(
         // 设置要求「注入失败时回落到 App 花窗」：岛窗不抢这朵花，
         // 先把自己这朵收干净再返回 false，由 DockBus 开那扇上下各 12dp 透明边的独立窗。
         // 这样花心落点和注入侧完全一致，不会被 +30dp 触条整体压低 15dp。
+        // 注意这里先把 islandOwnsFlower 置 false 再 dismissQuietly：DockBus 那扇窗要是已经在画，
+        // 这次让位就是纯重排，不能连窗一起撤了再开 —— 那就是「新消息一弹、胶囊盘闪一下」。
         if (!systemWindow && IslandPrefs.flowerFallbackApp(context)) {
             DockBus.islandOwnsFlower = false
             if (islandView != null) dismissQuietly()
-            IslandTapDiag.record(context, "岛窗让位：胶囊盒回落到 App 花窗 badge=$badge")
+            IslandTapDiag.recordEvent(
+                context, "FLOWER", "花", "IslandView(旧)",
+                "岛窗让位：胶囊盒回落到 App 花窗 badge=$badge 花窗在屏=${DockBus.hasOwnWindow()}"
+            )
             return false
         }
         badgeCount = badge.coerceIn(0, 99)
@@ -530,8 +548,13 @@ class IslandView(
         fadeAnimator?.cancel()
         stackAnimator?.cancel()
         isCollapsing = false
-        DockBus.islandOwnsFlower = false
-        DockBus.removeOwnWindow()
+        // 只清「岛窗承载的那朵花」。DockBus 自己那扇花窗是另一朵花的家：
+        // 这朵花根本没在岛窗里（islandOwnsFlower=false）时，撤它等于把屏上活着的那朵撤掉，
+        // 调用方（新消息进大胶囊 / 看门狗补花 / 宿主接管）下一帧再重开 —— 就是「胶囊盘闪一下」。
+        if (DockBus.islandOwnsFlower) {
+            DockBus.islandOwnsFlower = false
+            DockBus.removeOwnWindow("岛窗退场，岛窗承载的花随窗撤")
+        }
         cleanupView()
         isExpanded = false
     }
@@ -680,7 +703,12 @@ class IslandView(
             // 花的落位和 DockBus/注入/预览走同一个 FlowerSlot：不吃实况让位
             val g = FlowerSlot.box(context, snap, DockBus.musicLive)
             targetX = g.xOffset(context.resources.displayMetrics.widthPixels)
-            g.top
+            // 窗口比热区多一条透明触条（上下各一半），花在窗内居中 ——
+            // 这里必须把那条也减回去，否则「重排一次」就把花整体推下 touchExtra/2
+            // （30dp 触条 = 15dp = 41px）。展开面板 / 实况刷新都会走到这里，
+            // 表现就是「面板一开，花突然掉下去一格」。
+            val touchExtra = if (systemWindow) 0 else dp(FlowerSlot.FALLBACK_TOUCH_ISLAND_DP)
+            g.top - touchExtra / 2
         } else {
             (layoutY(lastConfig.yDp) + if (DockBus.mediaExpanded) dp(MEDIA_GAP_DP) else 0) + reserve
         }
@@ -855,7 +883,10 @@ class IslandView(
         params.height = g.h
         params.gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
         params.x = g.xOffset(context.resources.displayMetrics.widthPixels)
-        params.y = g.top
+        // 触条上下各分一半：窗口照样比热区高 touchExtra，但花心不再被整条推到下面去。
+        // 以前是「只加下边 + 窗口居中」，花心固定低 touchExtra/2（30dp 触条就低 15dp），
+        // 于是位置页预览、本地花窗、注入花三处对得上，只有岛窗这一朵偏低。
+        params.y = g.top - touchExtra / 2
         // 圆角只作用于底板那一层，窗口本身透明
         setIslandPlate(visible = false)
         view.setPadding(0, 0, 0, 0)
@@ -892,7 +923,7 @@ class IslandView(
         }
         // 花已经在这扇窗口里：把 DockBus 自己的小花窗口收掉，避免双花
         DockBus.islandOwnsFlower = true
-        DockBus.removeOwnWindow()
+        DockBus.removeOwnWindow("岛窗接管这朵花，避免双花")
         log("flower mode on island window size=${snap.dockDp}dp badge=$badgeCount")
         return true
     }

@@ -30,6 +30,32 @@ internal object CapsuleAnimator {
         fun apply(translationX: Float, translationY: Float, alpha: Float)
     }
 
+    /**
+     * 入场的统一透明度曲线：**0.18 起步**，不是 0。
+     * 以前 0 起步，前 42%（260ms 里的 109ms）几乎全透明 —— 位移做得再大也看不见，
+     * 最后一眼的观感就是"凭空淡入"，方向白做。
+     * 0.18 → 0.62（30%）→ 0.94（75%）→ 1。
+     */
+    fun enterAlpha(f: Float): Float = when {
+        f < 0.30f -> 0.18f + 0.44f * (f / 0.30f)
+        f < 0.75f -> 0.62f + 0.32f * ((f - 0.30f) / 0.45f)
+        else -> 0.94f + 0.06f * ((f - 0.75f) / 0.25f)
+    }.coerceIn(0f, 1f)
+
+    /**
+     * 入场的统一起点：**从窗口左边界外滑进来**（位移 = 自身宽度 + 16dp 余量）。
+     * 以前只有 16dp：320dp 宽的胶囊在 260ms 里只挪 16dp ≈ 0.06dp/ms，
+     * 再加上起点透明，肉眼基本看不出"左入"。给整条宽度才看得见。
+     */
+    fun enterFromPx(view: View, gapPx: Float): Float {
+        val w = when {
+            view.width > 0 -> view.width
+            view.measuredWidth > 0 -> view.measuredWidth
+            else -> (view.resources.displayMetrics.widthPixels * 0.6f).toInt()
+        }
+        return -(w.toFloat() + gapPx)
+    }
+
     /** 立即执行，返回一个不会跑帧的 animator，调用方的 start()/cancel() 仍有对象可接 */
     private fun instant(onUpdate: () -> Unit = {}, onEnd: () -> Unit = {}): ValueAnimator {
         onUpdate()
@@ -106,11 +132,17 @@ internal object CapsuleAnimator {
         fromX: Int,
         toX: Int,
         onFrame: () -> Unit = {},
-        onEnd: () -> Unit = {}
+        onEnd: () -> Unit = {},
+        /**
+         * 透明度落到哪一层。玻璃是**窗背景**（`setBackgroundDrawable(windowPill)`），
+         * 只淡 view 的话壳会先停在落点、内容后淡进来 —— 屏上就是一层空壳。
+         * 传 `windowAlpha = true` 让 p.alpha（整窗，含背景）跟曲线走。
+         */
+        windowAlpha: Boolean = false
     ): ValueAnimator {
         if (!ENABLED) {
             p.x = toX
-            view.alpha = 1f
+            if (windowAlpha) p.alpha = 1f else view.alpha = 1f
             onFrame()
             return instant(onEnd = onEnd)
         }
@@ -120,17 +152,14 @@ internal object CapsuleAnimator {
             addUpdateListener { a ->
                 val f = (a.animatedValue as Float).coerceIn(0f, 1f)
                 p.x = (fromX + (toX - fromX) * f).toInt()
-                // 0 → 0.12（前 42%）→ 0.72（78%）→ 1：比单纯线性淡入更明显
-                view.alpha = when {
-                    f < 0.42f -> 0.12f * (f / 0.42f)
-                    f < 0.78f -> 0.12f + 0.60f * ((f - 0.42f) / 0.36f)
-                    else -> 0.72f + 0.28f * ((f - 0.78f) / 0.22f)
-                }.coerceIn(0f, 1f)
+                // 0.18 → 0.62（30%）→ 0.94（75%）→ 1，壳和内容同一条曲线
+                val a = CapsuleAnimator.enterAlpha(f)
+                if (windowAlpha) p.alpha = a else view.alpha = a
                 onFrame()
             }
             addListener(endListener {
                 p.x = toX
-                view.alpha = 1f
+                if (windowAlpha) p.alpha = 1f else view.alpha = 1f
                 onFrame()
                 onEnd()
             })
@@ -141,6 +170,82 @@ internal object CapsuleAnimator {
      * 右出退场：窗口向右飞出屏幕，同时 1 → 0.7 → 0.16 → 0 淡出。
      * 与入场共用同一套横向位移，让“新从左来、旧往右走”看起来是一条时间线。
      */
+    /**
+     * 普通 View（不是独立窗）的统一入场：左入 —— 位移从 fromX 到 toX，alpha 走 [enterAlpha]。
+     * 注入胶囊（StatusBarIsland）这类画在宿主视图树里的胶囊用它，
+     * 免得又手写一份「时长/曲线各写一版」。
+     */
+    fun viewIn(
+        view: View,
+        fromX: Float,
+        toX: Float = 0f,
+        onEnd: () -> Unit = {}
+    ): ValueAnimator {
+        if (!ENABLED) {
+            view.translationX = toX
+            view.alpha = 1f
+            return instant(onEnd = onEnd)
+        }
+        return ValueAnimator.ofFloat(0f, 1f).apply {
+            duration = CapsuleSwipe.ENTER_MS
+            interpolator = DecelerateInterpolator(1.55f)
+            addUpdateListener { a ->
+                val f = (a.animatedValue as Float).coerceIn(0f, 1f)
+                view.translationX = fromX + (toX - fromX) * f
+                view.alpha = enterAlpha(f)
+            }
+            addListener(endListener {
+                view.translationX = toX
+                view.alpha = 1f
+                onEnd()
+            })
+        }
+    }
+
+    /**
+     * 普通 View 的统一退场：右出 —— 先位移、后变淡（[exitAlpha] 前 30% 不淡），
+     * 和大胶囊/小胶囊同一条口径。
+     */
+    fun viewOut(
+        view: View,
+        fromX: Float,
+        toX: Float,
+        onEnd: () -> Unit = {}
+    ): ValueAnimator {
+        if (!ENABLED) {
+            view.translationX = toX
+            view.alpha = 0f
+            return instant(onEnd = onEnd)
+        }
+        val startA = if (view.alpha <= 0.02f) 1f else view.alpha
+        return ValueAnimator.ofFloat(0f, 1f).apply {
+            duration = CapsuleSwipe.EXIT_MS
+            // 线性时间：默认 AccelDecel 前 1/4 几乎不动，看着像"只淡不动"
+            interpolator = null
+            addUpdateListener { a ->
+                val f = (a.animatedValue as Float).coerceIn(0f, 1f)
+                view.translationX = fromX + (toX - fromX) * f
+                view.alpha = startA * exitAlpha(f)
+            }
+            addListener(endListener {
+                view.alpha = 0f
+                onEnd()
+            })
+        }
+    }
+
+    /**
+     * 退场透明度统一曲线：**前 30% 完全不淡**，之后才 1 → 0。
+     * 以前是「一有 f 就开始掉」，位移还在起步（前几帧几乎没挪）、颜色已经暗了一截，
+     * 观感就是「先闪一下再滑走」。位移和变淡必须错开：先动、后淡。
+     */
+    fun exitAlpha(f: Float): Float {
+        val x = f.coerceIn(0f, 1f)
+        if (x <= 0.30f) return 1f
+        val g = (x - 0.30f) / 0.70f
+        return (1f - g) * (1f - g * 0.35f)
+    }
+
     fun bulletOut(
         view: View,
         p: WindowManager.LayoutParams,
@@ -185,6 +290,7 @@ internal object CapsuleAnimator {
         view: View,
         fromX: Float,
         sync: RowWindowSync? = null,
+        delayMs: Long = 0L,
         onEnd: () -> Unit = {}
     ): ValueAnimator {
         if (!ENABLED) {
@@ -194,16 +300,13 @@ internal object CapsuleAnimator {
             return instant(onEnd = onEnd)
         }
         return ValueAnimator.ofFloat(0f, 1f).apply {
+            startDelay = delayMs
             duration = CapsuleSwipe.ENTER_MS
             interpolator = DecelerateInterpolator(1.55f)
             addUpdateListener { a ->
                 val f = (a.animatedValue as Float).coerceIn(0f, 1f)
                 view.translationX = fromX * (1f - f)
-                view.alpha = when {
-                    f < 0.42f -> 0.12f * (f / 0.42f)
-                    f < 0.78f -> 0.12f + 0.60f * ((f - 0.42f) / 0.36f)
-                    else -> 0.72f + 0.28f * ((f - 0.78f) / 0.22f)
-                }.coerceIn(0f, 1f)
+                view.alpha = CapsuleAnimator.enterAlpha(f)
                 sync?.apply(view.translationX, view.translationY, view.alpha)
             }
             addListener(endListener {
@@ -637,6 +740,7 @@ internal object CapsuleAnimator {
         view: View,
         gapPx: Float,
         sync: RowWindowSync? = null,
+        delayMs: Long = 0L,
         onEnd: () -> Unit = {}
     ): ValueAnimator {
         val w = when {
@@ -645,10 +749,11 @@ internal object CapsuleAnimator {
             // 还没量过尺寸（刚 addView 就动画）：用整屏宽兜底，别让起跑点缩成 16dp
             else -> view.resources.displayMetrics.widthPixels
         }
-        val fromX = -gapPx.coerceAtMost(w * 0.25f)
+        // 整条从窗口左边界外滑进来；以前 -gap 再按 25% 宽封顶，实际只有 16dp
+        val fromX = -(w.toFloat() + gapPx)
         view.translationX = fromX
         view.alpha = 0f
-        return rowInX(view, fromX, sync, onEnd)
+        return rowInX(view, fromX, sync, delayMs, onEnd)
     }
 
     /**
@@ -694,11 +799,7 @@ internal object CapsuleAnimator {
                 rows.forEachIndexed { i, row ->
                     val f = ((elapsed - baseDelayMs - i * staggerMs) / CapsuleSwipe.EXIT_MS)
                         .coerceIn(0f, 1f)
-                    val alpha = when {
-                        f < 0.35f -> 1f - 0.30f * (f / 0.35f)
-                        f < 0.72f -> 0.70f - 0.54f * ((f - 0.35f) / 0.37f)
-                        else -> 0.16f * (1f - ((f - 0.72f) / 0.28f))
-                    }.coerceIn(0f, 1f)
+                    val alpha = exitAlpha(f)
                     val sync = syncs[i]
                     if (sync != null) {
                         row.translationX = 0f
