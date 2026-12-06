@@ -23,7 +23,15 @@ import androidx.appcompat.app.AppCompatActivity
 class CapsuleTestActivity : AppCompatActivity() {
 
     private lateinit var info: TextView
+    private lateinit var logView: TextView
+    private lateinit var logScroll: android.widget.ScrollView
     private val handler = Handler(Looper.getMainLooper())
+    private val logTick = object : Runnable {
+        override fun run() {
+            refreshLog()
+            handler.postDelayed(this, 700L)
+        }
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -33,6 +41,13 @@ class CapsuleTestActivity : AppCompatActivity() {
     override fun onResume() {
         super.onResume()
         refreshInfo()
+        handler.removeCallbacks(logTick)
+        handler.post(logTick)
+    }
+
+    override fun onPause() {
+        super.onPause()
+        handler.removeCallbacks(logTick)
     }
 
     private fun buildUi(): View {
@@ -62,7 +77,7 @@ class CapsuleTestActivity : AppCompatActivity() {
             layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
         })
         header.addView(TextView(this).apply {
-            text = "清空测试数据"
+            text = "清空数据"
             textSize = 13f
             setTextColor(0xFF6B7280.toInt())
             setPadding(dp(10), dp(6), dp(4), dp(6))
@@ -74,6 +89,17 @@ class CapsuleTestActivity : AppCompatActivity() {
             }
         })
         root.addView(header)
+
+        // 左上角：复制 / 清空（只针对链路日志，不动测试数据）
+        val logTools = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setPadding(0, 0, 0, dp(8))
+        }
+        logTools.addView(chip("复制") { copyLog() })
+        logTools.addView(chip("清空") { clearLog() }.apply {
+            (layoutParams as LinearLayout.LayoutParams).marginStart = dp(8)
+        })
+        root.addView(logTools)
 
         // 说明 + 当前状态
         val card = LinearLayout(this).apply {
@@ -96,10 +122,36 @@ class CapsuleTestActivity : AppCompatActivity() {
         card.addView(info)
         root.addView(card)
 
-        // 中间留白，把按键压到底部
-        root.addView(View(this), LinearLayout.LayoutParams(
+        // 中间：胶囊链路日志（实时）
+        val logCard = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = rounded(0xFFFFFFFF.toInt(), 18f)
+            setPadding(dp(14), dp(10), dp(10), dp(10))
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f
+            ).apply { topMargin = dp(10) }
+        }
+        logCard.addView(TextView(this).apply {
+            text = "胶囊链路日志"
+            textSize = 12.5f
+            setTextColor(0xFF9AA0AC.toInt())
+            setPadding(dp(2), 0, 0, dp(6))
+        })
+        logView = TextView(this).apply {
+            textSize = 10.5f
+            setTextColor(0xFF3A3F4A.toInt())
+            typeface = android.graphics.Typeface.MONOSPACE
+            setLineSpacing(dp(2).toFloat(), 1f)
+            setTextIsSelectable(true)
+        }
+        logScroll = android.widget.ScrollView(this).apply {
+            isFillViewport = true
+            addView(logView)
+        }
+        logCard.addView(logScroll, LinearLayout.LayoutParams(
             LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f
         ))
+        root.addView(logCard)
 
         // 底部两排按键
         root.addView(buttonRow(
@@ -173,6 +225,45 @@ class CapsuleTestActivity : AppCompatActivity() {
             cornerRadius = dp(radiusDp.toInt()).toFloat()
             setColor(color)
         }
+
+    /** 小圆角标签按钮：复制 / 清空 */
+    private fun chip(label: String, onClick: () -> Unit): TextView = TextView(this).apply {
+        text = label
+        textSize = 12.5f
+        gravity = Gravity.CENTER
+        setTextColor(0xFF3A3F4A.toInt())
+        background = rounded(0xFFEDEFF4.toInt(), 14f)
+        setPadding(dp(14), dp(6), dp(14), dp(6))
+        layoutParams = LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT
+        )
+        setOnClickListener { onClick() }
+    }
+
+    private fun refreshLog() {
+        val text = runCatching { IslandTapDiag.formatTimeline(this, 40) }
+            .getOrDefault("（暂无链路记录）")
+        if (logView.text.toString() != text) {
+            logView.text = text
+            logScroll.post { logScroll.fullScroll(View.FOCUS_DOWN) }
+        }
+    }
+
+    private fun copyLog() {
+        val text = runCatching { IslandTapDiag.formatTimeline(this, 80) }.getOrDefault("")
+        val cm = getSystemService(android.content.ClipboardManager::class.java)
+        runCatching {
+            cm?.setPrimaryClip(android.content.ClipData.newPlainText("胶囊链路", text))
+        }
+        toast(if (text.isBlank()) "没有可复制的日志" else "已复制 ${text.lines().size} 行")
+    }
+
+    private fun clearLog() {
+        IslandTapDiag.clearEvents(this)
+        logView.text = ""
+        refreshLog()
+        toast("链路日志已清空")
+    }
 
     private fun dp(value: Int): Int = Ui.dp(this, value)
 
