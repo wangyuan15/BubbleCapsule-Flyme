@@ -539,6 +539,16 @@ class MediaIslandView(private val context: Context) {
         java.util.WeakHashMap<View, Boolean>()
     )
 
+    /** 退场途中又来了新的收尾回调：排队，等这一行真的飞走再依次执行 */
+    private val leavingAfters = HashMap<View, MutableList<() -> Unit>>()
+
+    /** 一次退场真正结束：摘行、跑本条回调，再把排队等它的回调依次跑掉 */
+    private fun finishExit(row: View, then: () -> Unit) {
+        leavingRows.remove(row)
+        then()
+        leavingAfters.remove(row)?.forEach { cb -> runCatching { cb() } }
+    }
+
     private fun isLeaving(row: View?): Boolean {
         row ?: return true
         if (leavingRows.contains(row)) return true
@@ -2981,6 +2991,17 @@ class MediaIslandView(private val context: Context) {
         // 第一个走的立刻走（单颗退场不该多等半个批次），48ms 内跟上的后几颗才错开。
         // 以前一律先攒 48ms 再放行：日志里音乐行 `HIDE 07.500 → EXIT 07.549` 那 49ms
         // 差值就是白等 —— 它明明是这一拍唯一要走的一颗。
+        // 一行只能有一条退场动画。06:39 日志里下载行先因超时、1ms 后又因「横滑取消」
+        // 被要求退场两次：第二条 exitRight 把第一条 cancel 掉，第一条的 onEnd 就永远不会来，
+        // 收尾回调（收栈、重排高度）随之丢失。这里把重复请求并进当前退场，收尾时才一起跑。
+        if (leavingRows.contains(row)) {
+            leavingAfters.getOrPut(row) { mutableListOf() }.add(then)
+            IslandTapDiag.recordEvent(
+                context, "EXIT", splitSlots.firstOrNull { it.row === row }?.label ?: "行",
+                "MediaIslandView", "重复退场请求，并入当前退场 队列=${leavingAfters[row]?.size}"
+            )
+            return
+        }
         val now = SystemClock.uptimeMillis()
         if (now - exitWaveAt > 48L) {
             exitWaveAt = now
@@ -3000,15 +3021,15 @@ class MediaIslandView(private val context: Context) {
                 "整窗右出 延迟=${delayMs}ms 时长=${CapsuleSwipe.EXIT_MS}ms"
             )
             win.exitRight(onEnd = {
-                leavingRows.remove(row)
                 // 交回 detachSlot：它会撤窗、把行还进栈（全拆窗下是 GONE），
                 // 顺便重算整块高度。直接 dismiss 的话行会变成没爹的孤儿。
                 detachSlot(slot, returnToStack = true)
-                then()
+                finishExit(row, then)
             }, delayMs = delayMs)
         } else {
-            if (delayMs > 0L) handler.postDelayed({ flyExtraRowOut(row, then) }, delayMs)
-            else flyExtraRowOut(row, then)
+            val done = { finishExit(row, then) }
+            if (delayMs > 0L) handler.postDelayed({ flyExtraRowOut(row, done) }, delayMs)
+            else flyExtraRowOut(row, done)
         }
     }
 
