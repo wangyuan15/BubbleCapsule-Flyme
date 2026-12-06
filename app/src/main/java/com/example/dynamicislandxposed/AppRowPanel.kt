@@ -1967,20 +1967,15 @@ class AppRowPanel(private val context: Context) {
 
     private fun appRow(g: IslandInbox.AppGroupInfo): LinearLayout {
         val single = g.contacts <= 1
-        val row = LinearLayout(context).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            setPadding(dp(RowMetrics.PAD_LEFT_DP), 0, dp(RowMetrics.PAD_RIGHT_DP), 0)
-        }
-        row.addView(strip(APP_STRIP))
-        row.addView(iconView(g.pkg))
-        val texts = textColumn()
-        texts.addView(titleText(appLabel(g.pkg) + if (g.user != 0) " · 分身" else "", bold = true))
-        texts.addView(subText(g.lastText))
-        row.addView(texts)
-        val count = countText("×${g.contacts.coerceAtLeast(1)}")
-        count.visibility = if (single) View.GONE else View.VISIBLE
-        row.addView(count)
+        // 排版统一交给 RowContent（大胶囊的行也是它），这里只决定塞什么
+        val row = RowContent(context)
+            .addLeading(strip(APP_STRIP))
+            .setAppIcon(g.pkg)
+            .setContent(
+                title = appLabel(g.pkg) + if (g.user != 0) " · 分身" else "",
+                subtitle = g.lastText,
+                trailing = if (single) null else "×${g.contacts.coerceAtLeast(1)}"
+            )
         GlassStyle.applyTextContrast(row)
         return row
     }
@@ -1989,23 +1984,16 @@ class AppRowPanel(private val context: Context) {
         val name = c.contact.ifBlank {
             appLabel(c.pkg) + if (c.user != 0) " · 分身" else ""
         }
-        val row = LinearLayout(context).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            setPadding(dp(RowMetrics.PAD_LEFT_DP), 0, dp(RowMetrics.PAD_RIGHT_DP), 0)
-        }
-        row.addView(strip(CONTACT_STRIP))
-        row.addView(avatarView(name, c))
-        val texts = textColumn()
-        texts.addView(titleText(name, bold = false))
-        texts.addView(
-            subText(
-                timeText(c.last.time) + "  " +
-                    (c.last.text.takeIf { it.isNotBlank() } ?: c.last.title)
+        val row = RowContent(context)
+            .addLeading(strip(CONTACT_STRIP))
+            .addLeading(avatarView(name, c))
+            .setContent(
+                title = name,
+                subtitle = timeText(c.last.time) + "  " +
+                    (c.last.text.takeIf { it.isNotBlank() } ?: c.last.title),
+                trailing = "×${c.count.coerceAtLeast(1)}"
             )
-        )
-        row.addView(texts)
-        row.addView(countText("×${c.count.coerceAtLeast(1)}"))
+            .setTitle(name, bold = false)
         GlassStyle.applyTextContrast(row)
         return row
     }
