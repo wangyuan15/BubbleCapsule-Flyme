@@ -731,6 +731,13 @@ class MediaIslandView(private val context: Context) {
         messageRow?.takeIf { messageShowing && it.visibility == View.VISIBLE }?.let { order.add(it) }
         navRow?.takeIf { navShowing && it.visibility == View.VISIBLE }?.let { order.add(it) }
         if (order.isEmpty()) return
+        // 只比「可见行的相对顺序」，不比绝对下标：stack 里还躺着 GONE 的行和导航行，
+        // 按下标比会每次加行都判成「顺序不对」，把整组行 removeView/addView 一遍，
+        // 白跑一次重新布局（21:09 日志里 28.028/28.056/28.060 连着三次单窗重排）。
+        val current = (0 until st.childCount)
+            .map { st.getChildAt(it) }
+            .filter { it.visibility != View.GONE && it in order }
+        if (current == order) return
         var moved = false
         order.forEachIndexed { i, v ->
             if (v.parent !== st || st.indexOfChild(v) != i) {
@@ -2929,7 +2936,17 @@ class MediaIslandView(private val context: Context) {
         DockBus.mediaExpanded = music
         val p = params ?: return
         if (p.height == target) return
-        if (!animated || !CapsuleAnimator.ENABLED || target > p.height) {
+        // 变高也要平滑：以前只有「变矮」走曲线，加一行就是一次瞬跳，
+        // 一屏里连加三行就是「抽条」三下（21:09 日志 57 → 117 → 176 → 235dp 三连跳）。
+        // 入场期例外：收批已经把这一波行收齐了，这时的高度变化应当瞬时、不能边飞边长。
+        val growing = target > p.height
+        val animateThis = if (growing) {
+            !DockBus.bigCapsuleEntering && !exiting && !closing &&
+                (root?.alpha ?: 0f) > 0.9f
+        } else {
+            animated
+        }
+        if (!animateThis || !CapsuleAnimator.ENABLED) {
             heightAnimator?.cancel()
             heightAnimator = null
             p.height = target
@@ -4435,7 +4452,12 @@ class MediaIslandView(private val context: Context) {
                     capsuleTouchUp()
                     IslandTapDiag.recordEvent(
                         context, "TOUCH", "大胶囊面板", "MediaIslandView",
-                        "UP row=${gestureRow?.javaClass?.simpleName} moved=${gesture.moved} cancel=${event.actionMasked == MotionEvent.ACTION_CANCEL}"
+                        "UP row=${gestureRow?.javaClass?.simpleName} moved=${gesture.moved} " +
+                            "cancel=${event.actionMasked == MotionEvent.ACTION_CANCEL} " +
+                            "dx=${gesture.dx(event).toInt()} dy=${gesture.dy(event).toInt()} " +
+                            "横门槛=${CapsuleSwipe.horizontalDismissPx(density).toInt()} " +
+                            "竖门槛=${CapsuleSwipe.upDismissPx(density).toInt()} " +
+                            "方向=${if (gesture.horizontal) "横" else if (gesture.vertical) "竖" else "未定"}"
                     )
                     val row = gestureRow
                     val onMessage = tapOnMessage
