@@ -220,7 +220,12 @@ class CapsuleRowWindow(private val context: Context) {
      * 和主窗里新增一行（CapsuleAnimator.rowEnter）同一口径。
      * 以前独立窗 show 完就硬出现，新消息比主窗那条少了一整段入场。
      */
-    fun enterIn(delayMs: Int = 0, alphaOverride: Float = -1f, toXOverride: Int = Int.MIN_VALUE) {
+    fun enterIn(
+        delayMs: Int = 0,
+        alphaOverride: Float = -1f,
+        toXOverride: Int = Int.MIN_VALUE,
+        shownDelayMs: Int = -1
+    ) {
         if (!CapsuleAnimator.ENABLED) {
             if (alphaOverride >= 0f) setAlpha(alphaOverride)
             return
@@ -231,7 +236,11 @@ class CapsuleRowWindow(private val context: Context) {
         // 多扇拆窗同一次刷里新建（通话 + 下载 + 消息同时拆）时，统一按 80ms 依次左入；
         // 同一帧一起起跑会看成「整块一起闪进来」，和主窗逐行入场节奏对不上。
         if (delayMs > 0) {
-            host?.postDelayed({ if (hasRow()) enterIn(0, alphaOverride, toXOverride) }, delayMs.toLong())
+            val shown = if (shownDelayMs >= 0) shownDelayMs else delayMs
+            host?.postDelayed(
+                { if (hasRow()) enterIn(0, alphaOverride, toXOverride, shown) },
+                delayMs.toLong()
+            )
             return
         }
         val w = dialog?.window ?: return
@@ -280,9 +289,31 @@ class CapsuleRowWindow(private val context: Context) {
         enterAnimator?.start()
         IslandTapDiag.recordEvent(
             context, "ENTRY", "行窗入场", "CapsuleRowWindow",
-            "${rowLabel()} 起跑=0ms from=$fromX → $toX 时长=${CapsuleSwipe.ENTER_MS} " +
+            "${rowLabel()} 起跑=${if (shownDelayMs >= 0) shownDelayMs else 0}ms " +
+                "from=$fromX → $toX 时长=${CapsuleSwipe.ENTER_MS} " +
                 "alpha=$baseAlphaUsed y=$(w.attributes?.y ?: -1)"
         )
+    }
+
+    /**
+     * 整窗入场还没真正起跑（收批那 30~200ms）时建出来的拆窗：先停在屏外、全透明，
+     * 等主窗真的开始飞了再按序号左入。
+     *
+     * 以前这几十毫秒里建出来的窗直接就起跑了，比主窗还早到位 —— 四颗看着像一起冒出来，
+     * 而不是依次左入。停在这里时 selfEntering=true，syncSplitWindowX 不会把它提前拖出来。
+     */
+    fun parkOffscreen(toX: Int) {
+        val w = dialog?.window ?: return
+        val a = w.attributes ?: return
+        enterAnimator?.cancel()
+        enterAnimator = null
+        selfEntering = true
+        val off = toX - (a.width + dp(CapsuleSwipe.ENTER_FROM_GAP_DP))
+        a.x = off
+        a.alpha = 0f
+        host?.alpha = 1f
+        baseX = off
+        runCatching { w.attributes = a }
     }
 
     /** 日志里认人用：这扇窗装的是哪一行 */

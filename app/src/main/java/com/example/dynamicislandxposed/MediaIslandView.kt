@@ -617,13 +617,27 @@ class MediaIslandView(private val context: Context) {
         if (groupEntering) {
             // 拆窗各窗自己走 320ms 左入，按第 N 扇延后 N×80ms，
             // 和小面板 0/80/160/240 的节奏同一口径。
-            win.setWindowX(finalX)
-            win.enterIn(
-                (splitEnterSeq * CapsuleEntry.ROW_STAGGER_MS).toInt(),
-                alphaOverride = windowBaseAlpha,
-                toXOverride = finalX
-            )
+            val stagger = (splitEnterSeq * CapsuleEntry.ROW_STAGGER_MS).toInt()
             splitEnterSeq++
+            if (DockBus.bigCapsuleEntering) {
+                // 主窗已经在飞：时间基准就是主窗，直接按序号起跑
+                win.setWindowX(finalX)
+                win.enterIn(stagger, alphaOverride = windowBaseAlpha, toXOverride = finalX)
+            } else {
+                // 主窗入场还在收批（30~200ms 后才起跑）：这扇窗先停在屏外不动，
+                // 记一笔等主窗真跑起来再按同一个基准起跑。
+                // 否则它比主窗还早飞完 —— 四颗就是「一起冒出来」，不是依次左入。
+                win.parkOffscreen(finalX)
+                pendingSplitEnters.add {
+                    if (win.hasRow()) {
+                        win.enterIn(stagger, alphaOverride = windowBaseAlpha, toXOverride = finalX)
+                    }
+                }
+                IslandTapDiag.recordEvent(
+                    context, "ENTRY", "拆窗待跑", "MediaIslandView",
+                    "${slot.label} 停在屏外 起跑=${stagger}ms 等主窗起跑"
+                )
+            }
         } else if (abs(p.alpha - windowBaseAlpha) > 0.01f || p.alpha < 0.99f) {
             // 主窗此刻可能正处在上一次退场的残留透明度里，克隆过来就是半透明壳
             win.setAlpha(windowBaseAlpha)
@@ -724,7 +738,22 @@ class MediaIslandView(private val context: Context) {
             val row = slot.row
             // 正在退场的行：窗和行都别动，让它自己的退场动画跑完；
             // 这里硬收会把淡出中的行又拉回可见，或者让它凭空消失。
-            if (row != null && isLeaving(row)) return@forEach
+            if (row != null && isLeaving(row)) {
+                // 但「业务直接置 GONE」的行（音乐超时、通话挂断）没有退场动画可跑，
+                // 留着的窗就再也没人摘 —— 屏上留下一整枚空的磨砂盘
+                // （用户实测「音乐岛离开后有磨砂盘留在屏幕上」）。
+                // 判据是「GONE 且不在退场动画里」，动画中的行照旧等它跑完。
+                if (row.visibility == View.GONE && !extraOutAnimators.containsKey(row) &&
+                    slot.win != null
+                ) {
+                    IslandTapDiag.recordEvent(
+                        context, "STACK", slot.label, "MediaIslandView",
+                        "行已 GONE，摘掉空壳窗（防磨砂盘残留）"
+                    )
+                    detachSlot(slot, returnToStack = true)
+                }
+                return@forEach
+            }
             val should = slot.isShowing() && row != null && row !== occupant
             if (should) attachSlot(slot) else detachSlot(slot, returnToStack = true)
         }
@@ -1067,6 +1096,11 @@ class MediaIslandView(private val context: Context) {
     /** 被「先让小胶囊下移」压住的入场起跑动作，等让位结束后手动放行 */
     private var pendingEnterStart: (() -> Unit)? = null
     private var pendingEnterView: View? = null
+    /**
+     * 整窗入场还在收批时建出来的拆窗入场动作：全部攒着，等主窗真起跑那一刻统一放行，
+     * 各扇按自己的 0/80/160 从同一个时间基准起步。
+     */
+    private val pendingSplitEnters = ArrayList<() -> Unit>()
     /** 消息行新增时的左入动画：换一条消息要能被打断 */
     private var messageRowAnimator: android.animation.ValueAnimator? = null
     /** 音乐行新增（窗口里原本只有消息）时的左入动画 */
@@ -1865,6 +1899,7 @@ class MediaIslandView(private val context: Context) {
         DockBus.bigCapsuleEntering = false
         DockBus.deferEnter = false
         clearPendingEnter()
+        dropPendingSplitEnters()
         cancelMessageTimer()
         CapsuleCountdown.hideMusic()
         CapsuleCountdown.hideMessage(this)
@@ -3682,8 +3717,12 @@ class MediaIslandView(private val context: Context) {
                 DockBus.holdPanelYield = false
                 DockBus.bigCapsuleEntering = false
                 enterContentView = null
+                dropPendingSplitEnters()
             } else {
                 DockBus.bigCapsuleEntering = true
+                // 主窗这一刻才算真起跑：把收批期间攒下的拆窗入场统一放行，
+                // 四扇窗从这里同一个基准算 0/80/160/240，才是「依次左入」。
+                flushPendingSplitEnters()
                 enterAnimator = CapsuleAnimator.bulletIn(
                     view = view,
                     p = p,
@@ -3856,6 +3895,7 @@ class MediaIslandView(private val context: Context) {
             // 窗口已经被撤掉了：不能起跑，把冻结的让位一并松开
             DockBus.holdPanelYield = false
             DockBus.bigCapsuleEntering = false
+            dropPendingSplitEnters()
         }
     }
 
@@ -3863,6 +3903,23 @@ class MediaIslandView(private val context: Context) {
         pendingEnterStart = null
         pendingEnterView = null
         handler.removeCallbacks(enterWatchdog)
+    }
+
+    /** 主窗起跑：收批期间停在屏外的拆窗按各自序号放行 */
+    private fun flushPendingSplitEnters() {
+        if (pendingSplitEnters.isEmpty()) return
+        val list = ArrayList(pendingSplitEnters)
+        pendingSplitEnters.clear()
+        list.forEach { runCatching { it() } }
+    }
+
+    /**
+     * 入场作废（整块被撤/被划走）：攒着的拆窗入场一律丢掉。
+     * 那些窗停在屏外且 selfEntering=true，不丢的话它们会一直隐身挂着。
+     */
+    private fun dropPendingSplitEnters() {
+        if (pendingSplitEnters.isEmpty()) return
+        pendingSplitEnters.clear()
     }
 
     /** 没人放行也不能让大胶囊一直停在屏外 */
