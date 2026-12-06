@@ -259,6 +259,23 @@ class CapsuleRowWindow(private val context: Context) {
         enterAnimator?.start()
     }
 
+    /**
+     * 只动 x：整块胶囊做「整窗左入 / 右出」时，主窗的 p.x 每帧在变，
+     * 拆出去的独立窗却各自停在建窗那一刻的 x 上 —— 建窗时主窗还在屏外，
+     * 于是这几扇窗永远留在 x≈-900 的屏幕左侧外：**看得见日志、看不见胶囊**。
+     * 由主窗入场帧回调统一驱动，整组当一块刚体滑。
+     */
+    fun setWindowX(x: Int) {
+        val w = dialog?.window ?: return
+        val a = w.attributes ?: return
+        if (a.x == x) return
+        a.x = x
+        baseX = x
+        runCatching { w.attributes = a }
+    }
+
+    fun windowX(): Int = dialog?.window?.attributes?.x ?: 0
+
     fun offsetY(y: Int) {
         val w = dialog?.window ?: return
         val p = w.attributes ?: return

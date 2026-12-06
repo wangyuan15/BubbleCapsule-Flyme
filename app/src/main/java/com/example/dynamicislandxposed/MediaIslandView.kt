@@ -597,6 +597,7 @@ class MediaIslandView(private val context: Context) {
         // 主窗正在做整窗入场时 p.alpha 还在 0 附近，克隆出来就是一扇**永久透明窗**：
         // 看不见、但占着槽位，让位按它算 → 大小胶囊之间空出一大块（测247 截图）。
         if (DockBus.bigCapsuleEntering) {
+            win.setWindowX(p.x)
             win.setAlpha(windowBaseAlpha)
         } else if (abs(p.alpha - windowBaseAlpha) > 0.01f || p.alpha < 0.99f) {
             // 主窗此刻可能正处在上一次退场的残留透明度里，克隆过来就是半透明壳
@@ -612,7 +613,7 @@ class MediaIslandView(private val context: Context) {
         }
         IslandTapDiag.recordEvent(
             context, "SPLIT", slot.label, "MediaIslandView",
-            "y=$y 宽=${p.width} 行高=${HEIGHT_DP}dp"
+            "y=$y x=${p.x} 宽=${p.width} 行高=${HEIGHT_DP}dp"
         )
     }
 
@@ -3410,6 +3411,8 @@ class MediaIslandView(private val context: Context) {
             p.alpha = 0f
             view.alpha = 1f
             runCatching { relayout(view, p) }
+            // 拆窗是独立窗口，主窗被搬到屏外它们不会跟着，得手动摆过去
+            syncSplitWindowX()
         } else {
             p.alpha = 1f
             view.alpha = 1f
@@ -3432,12 +3435,16 @@ class MediaIslandView(private val context: Context) {
                     fromX = fromX,
                     toX = targetX,
                     windowAlpha = true,
-                    onFrame = { runCatching { relayout(view, p) } },
+                    onFrame = {
+                        runCatching { relayout(view, p) }
+                        syncSplitWindowX()
+                    },
                     onEnd = {
                         content.scaleX = 1f
                         content.scaleY = 1f
                         enterAnimator = CapsuleAnimator.jelly(content) {
                             enterContentView = null
+                            syncSplitWindowX()
                             syncSplitWindowAlpha()
                             DockBus.bigCapsuleEntering = false
                             // 大胶囊先落位，随后才让下方小胶囊新增行
@@ -3511,6 +3518,15 @@ class MediaIslandView(private val context: Context) {
      * 拆窗的 alpha 是建窗那一刻从主窗参数克隆的，入场途中建出来的会克隆到 0，
      * 之后没人再叫它 —— 屏上就是「有窗、占位、看不见」。
      */
+    /**
+     * 整窗横向位移同步：主窗 p.x 每帧在动，拆窗必须跟着动，
+     * 否则建窗时克隆到的 p.x（可能还在屏外 -1080）会永久留在那儿 —— 胶囊在、位置在屏外。
+     */
+    private fun syncSplitWindowX() {
+        val x = params?.x ?: return
+        splitWins.forEach { runCatching { it.setWindowX(x) } }
+    }
+
     private fun syncSplitWindowAlpha() {
         val base = windowBaseAlpha
         splitWins.forEach { w ->
