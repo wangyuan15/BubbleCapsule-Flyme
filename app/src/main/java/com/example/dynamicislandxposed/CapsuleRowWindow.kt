@@ -49,6 +49,8 @@ class CapsuleRowWindow(private val context: Context) {
     private var backAnimator: ValueAnimator? = null
     /** 新建行窗的入场动画 */
     private var enterAnimator: ValueAnimator? = null
+    /** 自己那段左入动画在跑：外面的整窗 x/alpha 同步要跳过这扇窗 */
+    @Volatile var selfEntering = false
 
     fun window(): Window? = dialog?.window
 
@@ -218,17 +220,26 @@ class CapsuleRowWindow(private val context: Context) {
      * 和主窗里新增一行（CapsuleAnimator.rowEnter）同一口径。
      * 以前独立窗 show 完就硬出现，新消息比主窗那条少了一整段入场。
      */
-    fun enterIn(delayMs: Int = 0) {
-        if (!CapsuleAnimator.ENABLED) return
+    fun enterIn(delayMs: Int = 0, alphaOverride: Float = -1f) {
+        if (!CapsuleAnimator.ENABLED) {
+            if (alphaOverride >= 0f) setAlpha(alphaOverride)
+            return
+        }
+        // 自己正在入场：这段时间窗口的 x / alpha 归动画管，外面的「抄主窗 x」必须让路，
+        // 否则整窗入场时每帧被抄一次，320ms 的滑动会被拍回主窗当前位置。
+        selfEntering = true
         // 多扇拆窗同一次刷里新建（通话 + 下载 + 消息同时拆）时，统一按 80ms 依次左入；
         // 同一帧一起起跑会看成「整块一起闪进来」，和主窗逐行入场节奏对不上。
         if (delayMs > 0) {
-            host?.postDelayed({ if (hasRow()) enterIn(0) }, delayMs.toLong())
+            host?.postDelayed({ if (hasRow()) enterIn(0, alphaOverride) }, delayMs.toLong())
             return
         }
         val w = dialog?.window ?: return
         val a = w.attributes ?: return
         enterAnimator?.cancel()
+        // 整窗入场期间建出来的拆窗，show() 那一刻主窗 alpha 还是 0，克隆出来的 baseAlpha 是 0：
+        // 直接用它做淡入就是「0 → 0」，看得见窗、看不见东西。这里允许显式给一个基准透明度。
+        val baseAlphaUsed = if (alphaOverride >= 0f) alphaOverride else baseAlpha
         val toX = a.x
         // 从窗口左边界外起跑（整条宽度 + 16dp）：只挪 16dp 的话这 320ms 等于没动
         val fromX = toX - (a.width + dp(CapsuleSwipe.ENTER_FROM_GAP_DP))
@@ -242,16 +253,17 @@ class CapsuleRowWindow(private val context: Context) {
                 val f = (anim.animatedValue as Float).coerceIn(0f, 1f)
                 val p = w.attributes ?: return@addUpdateListener
                 p.x = (fromX + (toX - fromX) * f).toInt()
-                p.alpha = (baseAlpha * enterCurve(f)).coerceIn(0f, 1f)
+                p.alpha = (baseAlphaUsed * enterCurve(f)).coerceIn(0f, 1f)
                 host?.alpha = 1f
                 runCatching { w.attributes = p }
             }
             addListener(object : AnimatorListenerAdapter() {
                 override fun onAnimationEnd(animation: Animator) {
                     enterAnimator = null
+                    selfEntering = false
                     val p = w.attributes ?: return
                     p.x = toX
-                    p.alpha = baseAlpha
+                    p.alpha = baseAlphaUsed
                     runCatching { w.attributes = p }
                 }
             })

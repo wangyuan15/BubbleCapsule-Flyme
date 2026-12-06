@@ -597,9 +597,16 @@ class MediaIslandView(private val context: Context) {
         // 主窗正在做整窗入场时 p.alpha 还在 0 附近，克隆出来就是一扇**永久透明窗**：
         // 看不见、但占着槽位，让位按它算 → 大小胶囊之间空出一大块（测247 截图）。
         if (DockBus.bigCapsuleEntering) {
-            win.setWindowX(p.x)
-            win.setAlpha(windowBaseAlpha)
-            startSplitXSync()
+            // 整窗入场期间建出来的拆窗：不再逐帧抄主窗 x（那样三扇窗同一帧一起到位，
+            // 等于零步进），改成各窗自己走 320ms 左入，按第 N 扇延后 N×80ms，
+            // 和小面板 0/80/160/240 的节奏同一口径。
+            val finalX = layoutX(lastSnapshot.xDp)
+            win.setWindowX(finalX)
+            win.enterIn(
+                (splitEnterSeq * CapsuleEntry.ROW_STAGGER_MS).toInt(),
+                alphaOverride = windowBaseAlpha
+            )
+            splitEnterSeq++
         } else if (abs(p.alpha - windowBaseAlpha) > 0.01f || p.alpha < 0.99f) {
             // 主窗此刻可能正处在上一次退场的残留透明度里，克隆过来就是半透明壳
             win.setAlpha(windowBaseAlpha)
@@ -2286,16 +2293,9 @@ class MediaIslandView(private val context: Context) {
         override fun run() {
             downloadTimerAt = 0L
             if (!downloadShowing) return
-            // 通话这类常驻行在：整体不收，3 秒后再看一次（它挂了会自己收）
-            if (blocksAutoCollapse()) {
-                IslandTapDiag.recordEvent(
-                    context, "PAUSE", "下载行", "MediaIslandView",
-                    "常驻行=${blockingLabels()} 在，下载行暂不回收"
-                )
-                downloadTimerAt = SystemClock.uptimeMillis() + 3000L
-                handler.postDelayed(this, 3000L)
-                return
-            }
+            // 口径：下载行和大胶囊停留同值（5s）到点就收成「内容留存」，
+            // 通话这类常驻行只管自己常驻，不替下载行无限续命。
+            // 以前这里被 blocksAutoCollapse() 挡住，一次通话在就能把下载行挂十几秒。
             hideDownload("超时（内容留存）", keep = true)
         }
     }
@@ -3567,7 +3567,10 @@ class MediaIslandView(private val context: Context) {
      */
     private fun syncSplitWindowX() {
         val x = params?.x ?: return
-        splitWins.forEach { runCatching { it.setWindowX(x) } }
+        splitWins.forEach {
+            if (it.selfEntering) return@forEach
+            runCatching { it.setWindowX(x) }
+        }
     }
 
     /**
@@ -3601,6 +3604,7 @@ class MediaIslandView(private val context: Context) {
     private fun syncSplitWindowAlpha() {
         val base = windowBaseAlpha
         splitWins.forEach { w ->
+            if (w.selfEntering) return@forEach
             runCatching { w.setAlpha(base) }
         }
     }
