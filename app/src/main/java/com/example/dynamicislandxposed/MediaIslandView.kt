@@ -540,15 +540,16 @@ class MediaIslandView(private val context: Context) {
     /** 拆窗行在主窗下方的堆叠 y：主行占第 0 槽，其余行按面板顺序排在后面累计行高 + 行距。 */
     private fun splitYFor(row: View): Int {
         val p = params ?: return 0
-        val rows = layoutRows()
-        val main = mainRow() ?: rows.firstOrNull()
-        val rest = rows.filter { it !== main }
-        // 第 0 槽归主行。判断「主窗里有没有内容」只看有没有主行，
-        // 不能看 visibleRowList() —— reconcile 是逐个槽位处理的，处理到一半时
-        // 主行可能还在窗里没回栈，那一瞬间会把拆窗行算到第 0 槽，和主行叠在一起。
-        val index = if (main === row) 0 else {
-            rest.indexOf(row).coerceAtLeast(0) + if (main != null) 1 else 0
-        }
+        // 槽位顺序必须是**稳定的一份**：通话 → 音乐 → 下载 → 消息 → 导航。
+        // 以前用「主行 + rest.indexOf」，而 rest 每次调用都重算、mainRow() 又会随
+        // 谁先挂窗而变 —— 4 行同时拆窗时，音乐以为下载是主行、下载以为音乐是主行，
+        // 两扇窗都算到第 1 槽（日志里 y=423 两扇重叠），后挂的那扇把前一张盖住。
+        val all = panelRows().filter { !isLeaving(it) }
+        val main = mainRow()
+        val ordered = if (main != null && all.contains(main)) {
+            listOf(main) + all.filter { it !== main }
+        } else all
+        val index = ordered.indexOf(row).coerceAtLeast(0)
         return p.y + index * dp(HEIGHT_DP + gapDp())
     }
 
@@ -582,6 +583,10 @@ class MediaIslandView(private val context: Context) {
             slot.win = null
             return
         }
+        // 拆窗是从主窗参数克隆出来的，alpha 也跟着 `p.alpha` 一起克隆。
+        // 主窗正在做整窗入场时 p.alpha 还在 0 附近，克隆出来就是一扇**永久透明窗**：
+        // 看不见、但占着槽位，让位按它算 → 大小胶囊之间空出一大块（测247 截图）。
+        if (DockBus.bigCapsuleEntering) win.setAlpha(windowBaseAlpha)
         // 新建的独立窗也要有入场：主窗里新增一行走 rowEnter（左入 260ms），
         // 独立窗以前 show 完就硬出现，新消息只有一半的入场感。
         // 整块胶囊正在入场（整窗从屏左飞入）时不重播，免得两种位移叠在一起。
@@ -3416,6 +3421,7 @@ class MediaIslandView(private val context: Context) {
                         content.scaleY = 1f
                         enterAnimator = CapsuleAnimator.jelly(content) {
                             enterContentView = null
+                            syncSplitWindowAlpha()
                             DockBus.bigCapsuleEntering = false
                             // 大胶囊先落位，随后才让下方小胶囊新增行
                             DockBus.holdPanelYield = false
@@ -3483,6 +3489,18 @@ class MediaIslandView(private val context: Context) {
         handler.postDelayed(enterGuard, CapsuleSwipe.ENTER_MS + 200L)
     }
 
+    /**
+     * 整窗入场收尾：主窗亮回静止透明度时，把拆出去的独立窗也拉齐。
+     * 拆窗的 alpha 是建窗那一刻从主窗参数克隆的，入场途中建出来的会克隆到 0，
+     * 之后没人再叫它 —— 屏上就是「有窗、占位、看不见」。
+     */
+    private fun syncSplitWindowAlpha() {
+        val base = windowBaseAlpha
+        splitWins.forEach { w ->
+            runCatching { w.setAlpha(base) }
+        }
+    }
+
     /** 是否真的有被压住、等让位放行的大胶囊入场 */
     fun hasPendingEnter(): Boolean = pendingEnterStart != null
 
@@ -3491,6 +3509,7 @@ class MediaIslandView(private val context: Context) {
         val s = pendingEnterStart
         val v = pendingEnterView
         clearPendingEnter()
+        syncSplitWindowAlpha()
         if (s != null && v != null && v.parent != null) {
             s.invoke()
         } else {
