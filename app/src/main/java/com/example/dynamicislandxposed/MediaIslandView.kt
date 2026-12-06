@@ -637,7 +637,10 @@ class MediaIslandView(private val context: Context) {
         if (groupEntering) {
             // 拆窗各窗自己走 320ms 左入，按第 N 扇延后 N×80ms，
             // 和小面板 0/80/160/240 的节奏同一口径。
-            val stagger = (splitEnterSeq * CapsuleEntry.ROW_STAGGER_MS).toInt()
+            // 序号按「槽位顺序」算，不按建窗顺序：音乐常常比通话先建出来，
+            // 按建窗顺序排就会出现「下面那颗先飞、上面那颗后飞」。
+            val slotIndex = splitOrder.indexOf(row).let { if (it >= 0) it else splitEnterSeq }
+            val stagger = (slotIndex * CapsuleEntry.ROW_STAGGER_MS).toInt()
             splitEnterSeq++
             if (DockBus.bigCapsuleEntering) {
                 // 主窗已经在飞：时间基准就是主窗，直接按序号起跑
@@ -697,7 +700,10 @@ class MediaIslandView(private val context: Context) {
             if (at >= 0) stack?.addView(row, at) else stack?.addView(row)
             resetRow(row)
             // 收主窗回栈时该行还在，必须回可见；只有该行自己被收才置 GONE。
-            row.visibility = if (slot.isShowing()) View.VISIBLE else View.GONE
+            // 全拆窗模式下主窗永远是 0 高锚点：行回栈只为复用，一律 GONE，
+            // 否则主窗会突然长出一条 58dp 的可见旧行（收完音乐后那一枚空壳）。
+            row.visibility = if (SPLIT_ALL) View.GONE
+            else if (slot.isShowing()) View.VISIBLE else View.GONE
             IslandTapDiag.recordEvent(
                 context, "STACK", slot.label, "MediaIslandView",
                 "回主窗 可见=${row.visibility == View.VISIBLE} 栈内=${stack?.childCount} " +
@@ -777,6 +783,10 @@ class MediaIslandView(private val context: Context) {
             val should = slot.isShowing() && row != null && row !== occupant
             if (should) attachSlot(slot) else detachSlot(slot, returnToStack = true)
         }
+        // 全拆窗：没有主行占第 0 槽，每扇窗的 y 全靠槽位序号算。一次刷里连着建两扇窗时，
+        // 第二扇拿到的是上一轮冻住的 splitOrder（那时第一扇还没建），两扇就会落在同一槽
+        // （日志 `音乐行 y=247` / `通话行 y=247`，423 空着）。这里统一按当前真实行序重排一遍。
+        if (SPLIT_ALL) relayoutSplitWindows()
     }
 
     /**
