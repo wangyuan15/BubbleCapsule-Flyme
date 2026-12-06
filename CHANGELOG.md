@@ -1,3 +1,11 @@
+## dev-289（测289，未发布）— 动效层收成一份 RowMotion（统一后端 第三步）
+
+- 新文件 `RowMotion.kt`：入场（320ms、每颗 80ms、Decelerate(1.55)、起点=落点-窗宽-16dp、alpha 走 enterAlpha）和退场（230ms、线性时间、alpha 前 30% 不淡、走 exitAlpha）只在这里定义一次。调用方只负责把算好的 (x, alpha) 写进自己的窗。
+- 大胶囊拆窗：`RowWindowCore.enterIn` / `exitRight` 的动画体换成 `RowMotion.enter` / `RowMotion.exit`，写入走 `applyFrame(w, x, alpha)`。
+- 小面板行窗：`slideIn` 两个分支（整窗飞入 / 整窗一起动）和 `exitRight` 同样换过去，写入仍是 `lp.x + lp.alpha + container.alpha`（它的透明度口径是容器，保持不变）。
+- `RowMotion` 加了取消保护：动画被后一条顶掉时不再回调 onEnd，避免「飞完了」被触发两次（小面板原来各自有一份 `canceled` 标记，现在统一在这里）。
+- 行为应当零变化：两边原本的时长、插值器、曲线、起点余量就一致，这次是把它们变成同一份代码，以后调时间轴两个面板一起变。
+
 ## dev-288（测288，未发布）— 修槽位重排写入不生效 + 迟到行的 320ms 延迟
 
 - 06:14 日志确认测287 大胶囊换了建窗路径后一切正常（四条 `RowWindowCore realBlur=true`），退场 `延迟=40ms` 第二次生效。

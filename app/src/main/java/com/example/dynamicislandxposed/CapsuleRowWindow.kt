@@ -253,28 +253,18 @@ open class RowWindowCore(private val context: Context) {
         a.x = fromX
         a.alpha = 0f
         runCatching { w.attributes = a }
-        enterAnimator = ValueAnimator.ofFloat(0f, 1f).apply {
-            duration = CapsuleSwipe.ENTER_MS
-            interpolator = android.view.animation.DecelerateInterpolator(1.55f)
-            addUpdateListener { anim ->
-                val f = (anim.animatedValue as Float).coerceIn(0f, 1f)
-                val p = w.attributes ?: return@addUpdateListener
-                p.x = (fromX + (toX - fromX) * f).toInt()
-                p.alpha = (baseAlphaUsed * enterCurve(f)).coerceIn(0f, 1f)
-                host?.alpha = 1f
-                runCatching { w.attributes = p }
+        // 时间轴和曲线在 RowMotion 里：和小面板的行窗共用同一份
+        enterAnimator = RowMotion.enter(
+            fromX = fromX,
+            toX = toX,
+            baseAlpha = baseAlphaUsed,
+            delayMs = 0L,
+            apply = { x, alpha -> applyFrame(w, x, alpha) },
+            onEnd = {
+                enterAnimator = null
+                selfEntering = false
             }
-            addListener(object : AnimatorListenerAdapter() {
-                override fun onAnimationEnd(animation: Animator) {
-                    enterAnimator = null
-                    selfEntering = false
-                    val p = w.attributes ?: return
-                    p.x = toX
-                    p.alpha = baseAlphaUsed
-                    runCatching { w.attributes = p }
-                }
-            })
-        }
+        )
         enterAnimator?.start()
         IslandTapDiag.recordEvent(
             context, "ENTRY", "行窗入场", "CapsuleRowWindow",
@@ -303,6 +293,15 @@ open class RowWindowCore(private val context: Context) {
         host?.alpha = 1f
         baseX = off
         runCatching { w.attributes = a }
+    }
+
+    /** 把 (x, alpha) 写进这扇窗：动效层只算数值，写窗是各窗自己的事 */
+    private fun applyFrame(w: Window, x: Int, alpha: Float) {
+        val p = w.attributes ?: return
+        p.x = x
+        p.alpha = alpha.coerceIn(0f, 1f)
+        host?.alpha = 1f
+        runCatching { w.attributes = p }
     }
 
     /** 日志里认人用：这扇窗装的是哪一行 */
@@ -527,31 +526,19 @@ open class RowWindowCore(private val context: Context) {
         val fromX = a.x
         val startA = a.alpha.coerceIn(0f, 1f)
         val toX = context.resources.displayMetrics.widthPixels.toFloat()
-        backAnimator = ValueAnimator.ofFloat(0f, 1f).apply {
-            duration = CapsuleSwipe.EXIT_MS
-            startDelay = delayMs.coerceAtLeast(0L)
-            // 线性时间：默认 AccelDecel 前 1/4 位移几乎为 0，看着就是"只淡不动"
-            interpolator = null
-            // 和 CapsuleAnimator.rowsOutRight 完全同一条：时间线性，alpha 前 30% 保持 1 后再淡。
-            // 以前这里是 Accelerate(1.2) + 单段线性淡，还在窗口和 host 上各写一次 alpha（α²），
-            // 同一场收起里独立行比主窗行黑得快一截。
-            addUpdateListener { anim ->
-                val f = (anim.animatedValue as Float).coerceIn(0f, 1f)
-                a.x = (fromX + (toX - fromX) * f).toInt()
-                a.alpha = (startA * exitCurve(f)).coerceIn(0f, 1f)
-                host?.alpha = 1f
-                runCatching { w.attributes = a }
+        // 时间和 alpha 曲线都在 RowMotion：时间线性（AccelDecel 会让前 1/4 只淡不动），
+        // alpha 前 30% 保持 1 再淡 —— 和主窗 rowsOutRight、小面板行窗完全同一条
+        backAnimator = RowMotion.exit(
+            fromX = fromX,
+            fromAlpha = startA,
+            toX = toX.toInt(),
+            delayMs = delayMs,
+            apply = { x, alpha -> applyFrame(w, x, alpha) },
+            onEnd = {
+                backAnimator = null
+                onEnd()
             }
-            addListener(object : AnimatorListenerAdapter() {
-                override fun onAnimationEnd(animation: Animator) {
-                    backAnimator = null
-                    a.alpha = 0f
-                    host?.alpha = 1f
-                    runCatching { w.attributes = a }
-                    onEnd()
-                }
-            })
-        }
+        )
         backAnimator?.start()
     }
 

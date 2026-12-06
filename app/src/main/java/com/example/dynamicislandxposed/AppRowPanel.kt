@@ -711,34 +711,21 @@ class AppRowPanel(private val context: Context) {
                 container.alpha = 1f
                 row.translationX = 0f
                 update()
-                var canceled = false
-                val anim = ValueAnimator.ofFloat(0f, 1f).apply {
-                    startDelay = leadMs + order * CapsuleSwipe.CASCADE_STAGGER_MS
-                    duration = CapsuleSwipe.ENTER_MS
-                    interpolator = DecelerateInterpolator(1.55f)
-                    addUpdateListener { a ->
-                        val f = (a.animatedValue as Float).coerceIn(0f, 1f)
-                        lp.x = (offX * (1f - f)).toInt()
-                        lp.alpha = CapsuleAnimator.enterAlpha(f)
+                // 时间和曲线交给 RowMotion：和拆窗行、主窗行完全同一份
+                enterAnimator = RowMotion.enter(
+                    fromX = offX.toInt(),
+                    toX = 0,
+                    baseAlpha = 1f,
+                    delayMs = leadMs + order * CapsuleSwipe.CASCADE_STAGGER_MS,
+                    apply = { x, alpha ->
+                        lp.x = x
+                        lp.alpha = alpha
                         container.alpha = 1f
                         update()
-                    }
-                    addListener(object : AnimatorListenerAdapter() {
-                        override fun onAnimationCancel(animation: Animator) {
-                            canceled = true
-                        }
-                        override fun onAnimationEnd(animation: Animator) {
-                            if (canceled) return
-                            lp.x = 0
-                            lp.alpha = 1f
-                            container.alpha = 1f
-                            row.translationX = 0f
-                            update()
-                        }
-                    })
-                }
-                enterAnimator = anim
-                anim.start()
+                    },
+                    onEnd = { row.translationX = 0f }
+                )
+                enterAnimator?.start()
                 return
             }
             // **整窗**一起动：窗背景就是那块玻璃（`w.setBackgroundDrawable(windowPill)`），
@@ -751,34 +738,20 @@ class AppRowPanel(private val context: Context) {
             container.alpha = 1f
             row.translationX = 0f
             update()
-            var canceled = false
-            val anim = ValueAnimator.ofFloat(0f, 1f).apply {
-                startDelay = leadMs + order * CapsuleSwipe.CASCADE_STAGGER_MS
-                duration = CapsuleSwipe.ENTER_MS
-                interpolator = DecelerateInterpolator(1.55f)
-                addUpdateListener { a ->
-                    val f = (a.animatedValue as Float).coerceIn(0f, 1f)
-                    lp.x = (fromX * (1f - f)).toInt()
-                    lp.alpha = CapsuleAnimator.enterAlpha(f)
+            enterAnimator = RowMotion.enter(
+                fromX = fromX.toInt(),
+                toX = 0,
+                baseAlpha = 1f,
+                delayMs = leadMs + order * CapsuleSwipe.CASCADE_STAGGER_MS,
+                apply = { x, alpha ->
+                    lp.x = x
+                    lp.alpha = alpha
                     container.alpha = 1f
                     update()
-                }
-                addListener(object : AnimatorListenerAdapter() {
-                    override fun onAnimationCancel(animation: Animator) {
-                        canceled = true
-                    }
-                    override fun onAnimationEnd(animation: Animator) {
-                        if (canceled) return
-                        lp.x = 0
-                        lp.alpha = 1f
-                        container.alpha = 1f
-                        row.translationX = 0f
-                        update()
-                    }
-                })
-            }
-            enterAnimator = anim
-            anim.start()
+                },
+                onEnd = { row.translationX = 0f }
+            )
+            enterAnimator?.start()
         }
 
         /** 右出退场：从手指带到的位置继续飞出屏右缘，透明度接当前值走到 0（统一 bullet-out 曲线） */
@@ -802,29 +775,19 @@ class AppRowPanel(private val context: Context) {
                 onEnd()
                 return
             }
-            var canceled = false
-            val anim = ValueAnimator.ofFloat(0f, 1f).apply {
-                startDelay = delayMs.coerceAtLeast(0L)
-                duration = CapsuleSwipe.EXIT_MS
-                interpolator = null
-                addUpdateListener { a ->
-                    val f = (a.animatedValue as Float).coerceIn(0f, 1f)
-                    lp.x = (fromX + (toX - fromX) * f).toInt()
-                    val curve = CapsuleAnimator.exitAlpha(f)
-                    setAlpha(fromA * curve)
+            backAnimator = RowMotion.exit(
+                fromX = fromX,
+                fromAlpha = fromA,
+                toX = toX,
+                delayMs = delayMs,
+                apply = { x, alpha ->
+                    lp.x = x
+                    setAlpha(alpha)
                     update()
-                }
-                addListener(object : AnimatorListenerAdapter() {
-                    override fun onAnimationCancel(animation: Animator) {
-                        canceled = true
-                    }
-                    override fun onAnimationEnd(animation: Animator) {
-                        if (!canceled) onEnd()
-                    }
-                })
-            }
-            backAnimator = anim
-            anim.start()
+                },
+                onEnd = onEnd
+            )
+            backAnimator?.start()
         }
 
         fun dismiss() {
