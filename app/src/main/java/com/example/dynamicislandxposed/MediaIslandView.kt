@@ -1056,6 +1056,10 @@ class MediaIslandView(private val context: Context) {
     private val reflowAnimators = HashMap<View, android.animation.ValueAnimator>()
     /** 面板变矮时窗口高度自己也是一条动画：底边和行的上滑同步 */
     private var heightAnimator: android.animation.ValueAnimator? = null
+    /** 窗高正在走曲线：期间不要重排槽位，否则每帧都按中间高度重算一次 y */
+    private var heightAnimating = false
+    /** 曲线期间被推迟的重排，动画结束补一次 */
+    private var relayoutPendingWhileAnimating = false
     /** 计时自愈的节流：最后检查时刻 */
     private var lastCountdownCheckAt = 0L
     /**
@@ -1856,7 +1860,6 @@ class MediaIslandView(private val context: Context) {
         }
         fun finishMusicHide() {
         musicBlock?.visibility = View.GONE
-        IslandTapDiag.recordEvent(context, "HIDE", "音乐行", "MediaIslandView", "原因=$reason 消息=${messageShowing}")
         // 音乐行走了但整块再没有别的行：整扇窗必须撤掉，不能留下 58dp 空壳。
         // 判的是整块面板（含拆到独立窗的行），不能只判消息 —— 否则音乐一收就把通话/下载一起带走。
         if (panelRows().isEmpty()) {
@@ -1889,6 +1892,12 @@ class MediaIslandView(private val context: Context) {
         }
         // 统一退场：在独立窗里就整扇窗右出 230ms 再收行（和通话/下载/消息一个口径），
         // 还在主窗里就直接收。以前这里是无条件置 GONE，音乐是唯一「瞬间消失」的行。
+        // 日志要在退场之前：以前打在 finishMusicHide 里，行已经飞出屏了才记「超时」，
+        // 日志顺序看着像「先灰溜溜飞走，再宣布超时」。
+        IslandTapDiag.recordEvent(
+            context, "HIDE", "音乐行", "MediaIslandView",
+            "原因=$reason 消息=${messageShowing}"
+        )
         if (musicInSplitWindow) exitRowUnified(musicBlock) { finishMusicHide() }
         else finishMusicHide()
     }
@@ -2527,6 +2536,14 @@ class MediaIslandView(private val context: Context) {
      */
     private fun relayoutSplitWindows() {
         if (SINGLE_WINDOW) return
+        // 窗高还在收（230/190ms 曲线）时不要重排：这段时间每一帧 reconcile 都会再叫一次，
+        // 每次拿到的 yNow() 都是上一个 moveTo 的中间值，于是日志里就是
+        // 775→599 / 669→599 / 617→599 / 608→599 连续四次「微调」——
+        // 实际只有第一次是真空槽，后面三次都是被中间值重新触发的。
+        if (heightAnimating) {
+            relayoutPendingWhileAnimating = true
+            return
+        }
         val p = params ?: return
         val main = mainRow()
         val ordered = buildSplitOrder(main)
@@ -3296,8 +3313,13 @@ class MediaIslandView(private val context: Context) {
         if (!animateThis || !CapsuleAnimator.ENABLED) {
             heightAnimator?.cancel()
             heightAnimator = null
+            heightAnimating = false
             p.height = target
             root?.let { runCatching { relayout(it, p) } }
+            if (relayoutPendingWhileAnimating) {
+                relayoutPendingWhileAnimating = false
+                relayoutSplitWindows()
+            }
             return
         }
         // 变矮：从当前高度平滑收到目标高度，曲线/时长和 shrinkY 让位、补位位移一致
@@ -3314,12 +3336,19 @@ class MediaIslandView(private val context: Context) {
             addListener(object : android.animation.AnimatorListenerAdapter() {
                 override fun onAnimationEnd(animation: android.animation.Animator) {
                     heightAnimator = null
+                    heightAnimating = false
                     p.height = target
                     root?.let { runCatching { relayout(it, p) } }
+                    // 曲线期间攒下的重排在这里补一次：只补一次，且落在终点值上
+                    if (relayoutPendingWhileAnimating) {
+                        relayoutPendingWhileAnimating = false
+                        relayoutSplitWindows()
+                    }
                 }
             })
         }
         heightAnimator = anim
+        heightAnimating = true
         anim.start()
     }
 
