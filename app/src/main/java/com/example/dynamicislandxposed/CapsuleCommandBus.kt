@@ -74,6 +74,12 @@ internal object CapsuleCommandBus {
             addFlags(0x01000000) // FLAG_RECEIVER_INCLUDE_BACKGROUND
             setPackage(if (toSystemUi) "com.android.systemui" else IslandBridge.MODULE_PACKAGE)
         }
+        // 发送侧也记一笔：以前只记接收端，日志里只有 ACK、看不出 CLOSE 是谁发的，
+        // 366 的回声抑制是否生效也就无法从 UI 时间线直接验收。
+        IslandTapDiag.recordEvent(
+            context, "CMD", "跨进程命令", "CapsuleCommand",
+            "发送 from=$origin ${commandName(command)} target=${targetName(target)} id=$id reason=$reason"
+        )
         runCatching { context.sendBroadcast(intent) }
         return id
     }

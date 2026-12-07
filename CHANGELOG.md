@@ -1,3 +1,10 @@
+## dev-367（测367，未发布）— 命令总线补发送侧日志，回声可验收
+
+- `CapsuleCommandBus.send()` 增加 `CMD 发送 from=... CLOSE/ACK target=... id=... reason=...` 诊断行；以前只有接收端 `CMD 收到`，日志里只能看到 ACK，无法判断 CLOSE 是谁发的、366 的回声抑制有没有生效。
+- 发送侧在真正 `sendBroadcast` 前记录，和接收端共用同一个 `commandId`，可以直接对照 `发送 CLOSE` → `收到 CLOSE` → `发送 ACK` → `收到 ACK` 的完整链路。
+- 不改命令语义、不删旧兼容接收端；用于验证宿主来源 `CLOSE SMALL/BIG/ALL` 不再出现 App 回发的第二轮 CLOSE。
+- `CHANGELOG.md` / `README.md` 同步到 vc367。
+
 ## dev-366（测366，未发布）— 宿主来源 CLOSE 不再回声
 
 - App 处理宿主发来的 `CLOSE SMALL` / `CLOSE BIG` / `CLOSE ALL` 时，`closeSmallCarriers()` / `closeBigCarriers()` 不再把 `panelHide` / `hideCapsule` 回发给宿主；宿主已经执行过自己那一份，只回 ACK。
