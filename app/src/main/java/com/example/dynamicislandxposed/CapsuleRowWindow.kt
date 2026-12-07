@@ -223,8 +223,10 @@ open class RowWindowCore(private val context: Context) {
     ) {
         if (!CapsuleAnimator.ENABLED) {
             if (alphaOverride >= 0f) setAlpha(alphaOverride)
+            CapsuleOverlapProbe.report("大胶囊", tagLabel, yNow(), heightNow())
             return
         }
+        CapsuleOverlapProbe.report("大胶囊", tagLabel, yNow(), heightNow())
         // 自己正在入场：这段时间窗口的 x / alpha 归动画管，外面的「抄主窗 x」必须让路，
         // 否则整窗入场时每帧被抄一次，320ms 的滑动会被拍回主窗当前位置。
         selfEntering = true
@@ -342,6 +344,9 @@ open class RowWindowCore(private val context: Context) {
     /** 当前落位 y（屏幕 px）；没窗返回 Int.MIN_VALUE */
     fun yNow(): Int = dialog?.window?.attributes?.y ?: Int.MIN_VALUE
 
+    /** 当前窗高（px）；重叠自检用，没窗返回 0 */
+    fun heightNow(): Int = dialog?.window?.attributes?.height ?: 0
+
     /** 当前窗口透明度；没窗返回 1（当作不透明，别让调用方误判成「已经淡没了」） */
     fun alphaNow(): Float = dialog?.window?.attributes?.alpha ?: 1f
 
@@ -370,6 +375,8 @@ open class RowWindowCore(private val context: Context) {
         runCatching { w.attributes = p }
         // 窗挪了，行在屏幕上的位置也跟着变：自绘玻璃必须重采样，否则糊影会粘在原处
         row?.invalidate()
+        // 重叠自检：把这次落位的真实 y/高报进去（只观测，不改位置）
+        CapsuleOverlapProbe.report("大胶囊", tagLabel, y, heightNow())
         // 回读校验：通话刚摘窗那一拍，系统正在重新布局这批窗，写入偶尔不生效
         //（06:14 / 06:36 两次日志都撞到 `槽位重排 第0槽 423 → 247（回读=423 未生效）`）。
         // 这一拍丢了就意味着消息行永远停在通话的槽位上，所以补写，最多补 4 次、逐帧退避，
@@ -729,6 +736,7 @@ open class RowWindowCore(private val context: Context) {
     }
 
     fun dismiss() {
+        CapsuleOverlapProbe.forget("大胶囊", tagLabel)
         upAnimator?.cancel()
         upAnimator = null
         enterAnimator?.cancel()

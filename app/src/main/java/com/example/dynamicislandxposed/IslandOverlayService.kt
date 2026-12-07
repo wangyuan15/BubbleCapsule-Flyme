@@ -98,6 +98,7 @@ class IslandOverlayService : Service() {
 
     override fun onCreate() {
         CrashLog.install(this)
+        CapsuleOverlapProbe.install(this)
         super.onCreate()
         registerAckReceiver()
         // 计时到点后主动通知宿主，保证消息胶囊和音乐岛同一帧收起

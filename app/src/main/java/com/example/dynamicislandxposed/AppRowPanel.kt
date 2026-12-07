@@ -366,6 +366,8 @@ class AppRowPanel(private val context: Context) {
         val clearAllEnabled: Boolean = true,
         var onSwipeDeleteAction: () -> Unit = {}
     ) {
+        /** 重叠自检用的稳定 key（= item key），空表示不参与 */
+        var probeKey: String = ""
         /** 行被划走/删掉后通知面板把它从 items 里摘掉并补位 */
         var onRemoved: (RowWindow) -> Unit = {}
         /** 窗已确认摘掉：面板据此把这一行从「活窗清单」里划掉（孤儿清扫靠它判断） */
@@ -638,6 +640,11 @@ class AppRowPanel(private val context: Context) {
             // y/x/height/flags 才会真的落到窗上（逐帧跟手也走这条路）
             val w = dialog?.window ?: return
             runCatching { w.attributes = lp }
+            // 重叠自检：只观测。大胶囊四扇窗报"大胶囊"，这里报"小面板"，
+            // 两组之间的交叠（大胶囊压住第一行）才抓得到。
+            if (probeKey.isNotEmpty()) {
+                CapsuleOverlapProbe.report("小面板", probeKey, lp.y, lp.height)
+            }
         }
 
         fun moveTo(y: Int) {
@@ -845,6 +852,7 @@ class AppRowPanel(private val context: Context) {
         }
 
         fun dismiss() {
+            if (probeKey.isNotEmpty()) CapsuleOverlapProbe.forget("小面板", probeKey)
             moveAnimator?.cancel()
             backAnimator?.cancel()
             enterAnimator?.cancel()
@@ -1695,7 +1703,7 @@ class AppRowPanel(private val context: Context) {
                     index = i,
                     onTap = spec.onTap,
                     onClearAll = spec.onClearAll
-                )
+                ).also { it.probeKey = spec.key }
                 win.onRemoved = { w -> removeWindow(w) }
                 win.onDismissed = { w -> liveWindows.remove(w) }
                 win.onSwipeDeleteAction = {
@@ -1850,6 +1858,8 @@ class AppRowPanel(private val context: Context) {
                 context, "SWEEP", "窗清点", "AppRowPanel",
                 "reason=$reason 活窗=${liveWindows.size} 项=${alive.size} 孤儿=0"
             )
+            // 空跑这一拍也顺手比一次交叠：窗静止时不会再报到，靠这里补心跳
+            CapsuleOverlapProbe.check("清扫:$reason")
             return
         }
         orphans.forEach { w ->
