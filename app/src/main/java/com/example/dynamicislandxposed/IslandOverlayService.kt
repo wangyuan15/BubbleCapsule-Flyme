@@ -146,7 +146,7 @@ class IslandOverlayService : Service() {
         island = IslandView(this, systemWindow = false)
         // 日志自报家门：所有测包 versionCode 都是 337，光看日志分不清装的是哪一版
         EntryQueue.ctx = applicationContext
-        IslandTapDiag.recordEvent(this, "BUILD", "版本", "App", "测350 / dev-350 / vc350")
+        IslandTapDiag.recordEvent(this, "BUILD", "版本", "App", "测351 / dev-351 / vc351")
         IslandInbox.restore(this)
         CapsuleSwipe.animationsEnabled = IslandPrefs.animationsEnabled(this)
         IslandTapDiag.recordEvent(
@@ -571,8 +571,13 @@ class IslandOverlayService : Service() {
     /** 宿主面板的几何：宿主读不到 App 的 prefs，位置和宽度只能 App 算好带过去 */
     private fun hostPanelY(): Int {
         // 统一承载后单条也画在 App 大面板里：小面板先贴 App 大面板实际底边。
+        // 但不能只信 carrier：行收起/补位动画期间 carrier 已经先报目标底边（406），
+        // 窗口实测底边还在旧位置（582），小面板会先跳上去再被下面行补位顶回来。
+        // 两个来源取最大，等窗口真的收上去再跟着上移。
         val appBottom = CarrierState.appBigBottom()
-        if (appBottom > 0) return appBottom + dp(8)
+        val liveBottom = runCatching { DockBus.liveBigBottomPx() }.getOrDefault(0)
+        val bottomNow = maxOf(appBottom, liveBottom)
+        if (bottomNow > 0) return bottomNow + dp(8)
         // 没走 App 大面板时，再用宿主大胶囊自己上报的实际底边。
         val hostBottom = CarrierState.hostBigBottom()
         if (hostBottom > 0) return hostBottom + dp(8)

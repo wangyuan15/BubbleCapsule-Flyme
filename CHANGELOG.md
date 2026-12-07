@@ -1,3 +1,11 @@
+## dev-351（测351，未发布）— 小面板几何不抢跑：入场按目标行高、收起按实测底边
+
+- 17:16:52 日志：`宿主小面板 y=429 大高=58dp 底=0`，28ms 后才变 `y=604 大高=122dp 底=582`；小面板先贴在旧高度上，再被顶下去。
+- 17:16:54 日志：下载行上滑收走后 `y=428 底=406`，但 `实测底=582`，消息行随后才从 423 重排到 247；小面板先上跳 176px，再等行补位。
+- `MediaIslandView.visibleHeightDp()`：收批/入场阶段返回 `max(DockBus 旧高度, panelHeightDp 当前真实行高)`，宿主第一次拿到的就是 122dp，不是上一块的 58dp。
+- `IslandOverlayService.hostPanelY()`：App 大面板底边取 `max(CarrierState.appBigBottom, DockBus.liveBigBottomPx)`；carrier 先报目标、窗口还没收上去时，不让小面板提前上跳。
+- 不改左入/右出参数：大胶囊 0/90/180/270、小面板 N*90 接续、右出 0/40ms 级联都保持。
+
 ## dev-350（测350，未发布）— 常驻通话时宿主面板不再被 panelHide / 补 panelShow lead 日志
 
 - 17:12:26 日志：`TIMER 整组｜常驻行仍在，跳过宿主整组收` 已经生效，但 14ms 后仍出现 `HOST/INJECT_PANEL 收起`，250ms 后才回到 `在屏`。

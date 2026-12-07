@@ -2440,6 +2440,12 @@ class MediaIslandView(private val context: Context) {
         // 以前这里直接返回 0，小面板会提前顶上来和飞出的岛重叠。
         if (!hasWindow() || docked) return 0
         val current = DockBus.bigPanelHeightDp
+        // 收批/入场阶段：DockBus 还是上一块面板的旧高度，先按当前真实行数给目标高度。
+        // 17:16:52 日志里宿主面板先拿到 58dp（旧值）贴到 y=429，28ms 后才改 122dp/y=604，
+        // 就是这里过早返回了旧值。
+        if (DockBus.bigCapsuleEnterQueued || DockBus.bigCapsuleEntering) {
+            return maxOf(current, panelHeightDp())
+        }
         if (current > 0) return current
         // 兜底也必须按整块算：拆到独立窗的消息行不在 stackHeightDp 里
         return panelHeightDp()
