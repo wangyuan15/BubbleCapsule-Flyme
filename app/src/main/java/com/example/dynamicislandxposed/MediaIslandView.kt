@@ -3508,11 +3508,16 @@ class MediaIslandView(private val context: Context) {
         val splitBottom = splitWins.mapNotNull { runCatching { it.bottomPx() }.getOrNull() }
             .filter { it > 0 }.maxOrNull() ?: Int.MIN_VALUE
         val realBottom = maxOf(mainBottom, splitBottom)
-        DockBus.bigPanelBottomPx = realBottom
+        // 记录底边一律按「还活着的行数」写，不用实测：实测在行撤走后头一两百毫秒
+        // 仍是旧位置（09:38 `记录底=934 实测底=582`），一旦钉住，下一次让位就多让一整行。
+        // 实测只留在上面的 realBottom 里做诊断对照。
+        syncBottomRecordByRows()
         val density = context.resources.displayMetrics.density
-        DockBus.bigPanelHeightDp = if (realBottom > mainTop && density > 0f) {
-            ((realBottom - mainTop) / density).toInt()
-        } else 0
+        IslandTapDiag.recordEvent(
+            context, "GEOM", "记录校验", "MediaIslandView",
+            "行数=${panelRows().size} 记录底=${DockBus.bigPanelBottomPx} 实测底=$realBottom " +
+                "记录高=${DockBus.bigPanelHeightDp}dp"
+        )
         // 只有音乐行在时才算「音乐展开」；纯消息面板不要再让旧宿主消息按 68dp 让位
         DockBus.mediaExpanded = music
         val p = params ?: return
