@@ -76,7 +76,7 @@ class IslandOverlayService : Service() {
         const val ACTION_HIDE_PREVIEW = "com.example.dynamicislandxposed.HIDE_PREVIEW_FALLBACK"
 
         /** 宿主画出消息的等待上限；到点没回执就按 UI注入→API→旧岛窗 往下落 */
-        private const val HOST_SHOW_ACK_MS = 500L
+        private const val HOST_SHOW_ACK_MS = 1200L
 
         /** 测试台：一个 kind 一步，全部走真实渲染链路，不另铺一套假窗 */
         const val ACTION_TEST_CAPSULE = "com.example.dynamicislandxposed.TEST_CAPSULE"
@@ -134,7 +134,7 @@ class IslandOverlayService : Service() {
         island = IslandView(this, systemWindow = false)
         // 日志自报家门：所有测包 versionCode 都是 337，光看日志分不清装的是哪一版
         EntryQueue.ctx = applicationContext
-        IslandTapDiag.recordEvent(this, "BUILD", "版本", "App", "测331 / dev-331 / vc340")
+        IslandTapDiag.recordEvent(this, "BUILD", "版本", "App", "测332 / dev-332 / vc340")
         IslandInbox.restore(this)
         CapsuleSwipe.animationsEnabled = IslandPrefs.animationsEnabled(this)
         IslandTapDiag.recordEvent(
