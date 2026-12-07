@@ -1,3 +1,10 @@
+## dev-328（测328，未发布）— 撤回胶囊改原地淡入淡出，不再右出
+
+- 入场：`showUndo` 末尾 `fadeInUndo()`，root alpha 0→1、230ms，不左入、不位移；重开撤回层（复用旧窗）同样走这条。
+- 退场：`hide()` 里 `undoMode` 单独分支 → `fadeOutUndo()`，原地 alpha→0 后再 `hideNow()`，不再走小面板的 `animateRowsOutToRight`。
+- `hideNow` / `cancelHideAnimation` 会取消 `undoFadeAnimator` 并复位 `undoMode`，避免动画回调打到已摘的窗上。
+- 版本日志 `BUILD 版本｜测328 / dev-328 / vc337`。
+
 ## dev-327（测327，未发布）— 注入面板接入 EntryQueue lead：跨进程同一个起跑点
 
 - 之前注入面板在 SystemUI 进程里读自己那份 `EntryQueue`，永远 `running=false`，`panelLeadMs()` 恒 0，级联固定 90ms；大胶囊 4 颗时应等 360ms，实际早飞 270ms。

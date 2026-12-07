@@ -59,6 +59,8 @@ class InboxPanelView(private val context: Context, private val systemWindow: Boo
     private var groupDragStartY = 0
     private var groupDragActive = false
     private var panelAnimator: android.animation.ValueAnimator? = null
+    /** 撤回胶囊专用：原地淡入/淡出，不做右出、也不做左入 */
+    private var undoFadeAnimator: android.animation.ValueAnimator? = null
     private var enterAnimator: android.animation.ValueAnimator? = null
     private var contentAnimator: android.animation.ValueAnimator? = null
     private var hideAnimator: android.animation.ValueAnimator? = null
@@ -1591,11 +1593,66 @@ class InboxPanelView(private val context: Context, private val systemWindow: Boo
             hideNow()
             return
         }
+        // 撤回胶囊独立成层：只做原地淡出（12-07 口径），不参与小面板的自上而下右出
+        if (undoMode) {
+            fadeOutUndo()
+            return
+        }
         // 收起的口径：所有小胶囊从上到下依次右出，上面有大胶囊时它先走
         animateRowsOutToRight()
     }
 
+    /** 撤回胶囊原地淡入：不左入、不位移，只把 alpha 从 0 拉满 */
+    private fun fadeInUndo() {
+        val r = root ?: return
+        undoFadeAnimator?.cancel()
+        undoFadeAnimator = null
+        if (!CapsuleAnimator.ENABLED) {
+            r.alpha = 1f
+            return
+        }
+        r.alpha = 0f
+        undoFadeAnimator = android.animation.ValueAnimator.ofFloat(0f, 1f).apply {
+            duration = CapsuleSwipe.EXIT_MS
+            addUpdateListener { a -> r.alpha = (a.animatedValue as Float).coerceIn(0f, 1f) }
+            addListener(object : android.animation.AnimatorListenerAdapter() {
+                override fun onAnimationEnd(animation: android.animation.Animator) {
+                    undoFadeAnimator = null
+                    r.alpha = 1f
+                }
+            })
+            start()
+        }
+    }
+
+    /** 撤回胶囊原地淡出：跑完才摘窗，不做右出位移 */
+    private fun fadeOutUndo() {
+        val r = root
+        undoFadeAnimator?.cancel()
+        undoFadeAnimator = null
+        if (r == null || !CapsuleAnimator.ENABLED) {
+            hideNow()
+            return
+        }
+        val from = if (r.alpha > 0f) r.alpha else 1f
+        undoFadeAnimator = android.animation.ValueAnimator.ofFloat(0f, 1f).apply {
+            duration = CapsuleSwipe.EXIT_MS
+            addUpdateListener { a ->
+                r.alpha = (from * (1f - (a.animatedValue as Float))).coerceIn(0f, 1f)
+            }
+            addListener(object : android.animation.AnimatorListenerAdapter() {
+                override fun onAnimationEnd(animation: android.animation.Animator) {
+                    undoFadeAnimator = null
+                    hideNow()
+                }
+            })
+            start()
+        }
+    }
+
     private fun cancelHideAnimation() {
+        undoFadeAnimator?.cancel()
+        undoFadeAnimator = null
         val anim = hideAnimator
         hideAnimator = null
         // 先清 hiding 再 cancel：ValueAnimator.cancel 也会回调 onAnimationEnd
@@ -1614,6 +1671,8 @@ class InboxPanelView(private val context: Context, private val systemWindow: Boo
     }
 
     private fun hideNow() {
+        undoFadeAnimator?.cancel()
+        undoFadeAnimator = null
         detachShredOverlay()
         runCatching { LiveReserve.unobserve(reserveHook) }
         runCatching { ConfigWatch.unobserve(reserveHook) }
@@ -1693,6 +1752,7 @@ class InboxPanelView(private val context: Context, private val systemWindow: Boo
         pausedByTouch = false
         touchActive = false
         fadeOnlyOut = false
+        undoMode = false
         clearPending = false
         pendingColumn = null
         pendingLayerLabel = ""
@@ -2824,6 +2884,7 @@ class InboxPanelView(private val context: Context, private val systemWindow: Boo
         autoHideRunnable = Runnable { hide("撤回超时") }
         handler.postDelayed(autoHideRunnable!!, guardMs)
         IslandTapDiag.recordEvent(context, "SHOW", "撤回胶囊", "InboxPanel", "条数=$count")
+        fadeInUndo()
     }
 
     /** 碎纸之后整扇窗直接换内容：旧列已经碎掉，不能再走交叉淡变 */
