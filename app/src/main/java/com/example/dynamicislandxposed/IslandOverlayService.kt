@@ -213,8 +213,10 @@ class IslandOverlayService : Service() {
             closeSmallCarriers("大面板收起")
             // App 大面板收起也要把宿主那条大胶囊一起收：两边现在共用同一条
             // 生命周期，不能只收 App 小面板、让宿主单条还挂在屏上。
-            // hideCapsule 走宿主 hideCapsuleOnly（只收胶囊，不回告 App，避免回声）。
-            runCatching { IslandBridge.hideCapsule(this) }
+            // 宿主发来的 CLOSE 已在收自己那一份，不能再回发；抑制窗口盖住 230ms 退场回调。
+            if (!hostEchoSuppressed()) {
+                runCatching { IslandBridge.hideCapsule(this) }
+            }
         }
         DockBus.onPanelClosed = {
             // 面板一收，入场时间轴上还没跑的那几步立刻作废：否则会对着已经关掉的窗继续入场
@@ -625,6 +627,11 @@ class IslandOverlayService : Service() {
     private var hostPanelActive = false
     /** 小面板每次新露面/重推都递增：延迟收起只能收发起时那一代，不能误伤 180ms 内新来的面板 */
     private var hostPanelEpoch = 0
+    /**
+     * 处理宿主发来的 CLOSE 时，禁止 App 再把 panelHide/hideCapsule 发回宿主。
+     * 大面板收起回调可能晚于 closeBigCarriers() 返回，所以用时间窗而不是一次性布尔。
+     */
+    private var hostEchoSuppressedUntil = 0L
 
     /** 上一次推给宿主的面板几何：只在变化时发，避免每帧广播 */
     private var lastHostGeomY = -1
@@ -2330,7 +2337,10 @@ class IslandOverlayService : Service() {
                 }
                 if (action == IslandBridge.ACTION_HOST_BIG_CLOSED) {
                     // 旧宿主（升级期）仍走旧 action；与 command 走同一个处理函数，避免两套逻辑。
-                    handleHostBigClosed(intent.getStringExtra(IslandBridge.EXTRA_REASON).orEmpty())
+                    handleHostBigClosed(
+                        intent.getStringExtra(IslandBridge.EXTRA_REASON).orEmpty(),
+                        notifyHost = false
+                    )
                     return
                 }
                 if (action == IslandBridge.ACTION_HOST_BLUR_PROBE) {
@@ -2599,7 +2609,11 @@ class IslandOverlayService : Service() {
         if (command == CapsuleCommandBus.CMD_ACK) return
         if (command != CapsuleCommandBus.CMD_CLOSE) return
         when (target) {
-            CapsuleCommandBus.TARGET_SMALL -> closeSmallCarriers("命令收起小面板[$reason]")
+            CapsuleCommandBus.TARGET_SMALL ->
+                closeSmallCarriers(
+                    "命令收起小面板[$reason]",
+                    notifyHost = origin != CapsuleCommandBus.ORIGIN_HOST
+                )
             CapsuleCommandBus.TARGET_BIG -> {
                 if (CapsuleRouter.appBigCarrierActive()) {
                     IslandTapDiag.recordEvent(
@@ -2607,10 +2621,17 @@ class IslandOverlayService : Service() {
                         "CLOSE BIG reason=$reason，App 大面板仍在，保留"
                     )
                 } else {
-                    closeBigCarriers("命令收起大承载[$reason]")
+                    closeBigCarriers(
+                        "命令收起大承载[$reason]",
+                        notifyHost = origin != CapsuleCommandBus.ORIGIN_HOST
+                    )
                 }
             }
-            CapsuleCommandBus.TARGET_ALL -> handleHostBigClosed(reason)
+            CapsuleCommandBus.TARGET_ALL ->
+                handleHostBigClosed(
+                    reason,
+                    notifyHost = origin != CapsuleCommandBus.ORIGIN_HOST
+                )
         }
         // 回执用同一个 id、同一个 target；接收端按 (id, ACK) 去重，不会和 CLOSE 撞。
         CapsuleCommandBus.send(
@@ -2621,7 +2642,7 @@ class IslandOverlayService : Service() {
     }
 
     /** 宿主大胶囊/注入胶囊收起：App 小承载和本地旧大承载按同一生命周期收。 */
-    private fun handleHostBigClosed(reason: String) {
+    private fun handleHostBigClosed(reason: String, notifyHost: Boolean = false) {
         // App 侧大承载还在时，宿主那条只是并存的单条；不能拿它的生命周期
         // 把 App 大面板/旧岛窗下面的小承载一起收掉。
         if (CapsuleRouter.appBigCarrierActive()) {
@@ -2635,16 +2656,26 @@ class IslandOverlayService : Service() {
             this, "HOST", "宿主大胶囊", "CapsuleLifecycle",
             "收起回告 reason=$reason → 收小承载"
         )
-        closeSmallCarriers("宿主大胶囊收起[$reason]")
+        closeSmallCarriers("宿主大胶囊收起[$reason]", notifyHost = notifyHost)
         // 宿主收起时 App 没有 APP_API 大面板；如果还有本地旧岛窗，也走统一大承载入口收掉。
-        closeBigCarriers("宿主大胶囊收起[$reason]")
+        closeBigCarriers("宿主大胶囊收起[$reason]", notifyHost = notifyHost)
     }
+
+    private fun suppressHostEchoFor(ms: Long = 800L) {
+        hostEchoSuppressedUntil = android.os.SystemClock.uptimeMillis() + ms
+    }
+
+    private fun hostEchoSuppressed(): Boolean =
+        android.os.SystemClock.uptimeMillis() < hostEchoSuppressedUntil
 
     /**
      * 小承载统一收起入口：App 小面板、行面板、登记表里的 SMALL_ROW/INJECT_PANEL、宿主小面板。
      * 所有“大面板收起/测试清空/服务销毁”都从这里走，不再各自拼 panelHide/dismiss。
+     *
+     * notifyHost=false 用于处理宿主发来的 CLOSE：宿主已经收过自己那一份，不能再回发一条
+     * CLOSE SMALL，否则每次收起都会多一轮 command/ACK 回声。
      */
-    private fun closeSmallCarriers(reason: String) {
+    private fun closeSmallCarriers(reason: String, notifyHost: Boolean = true) {
         // 幂等：小面板在整组 5s 已经收过一次后，大面板再收起时不能又打一条 HIDE、
         // 再发一遍 panelHide。当前没有任何小承载就只清计时，不再制造假收起日志。
         val live = hostPanelActive ||
@@ -2676,8 +2707,15 @@ class IslandOverlayService : Service() {
                 "登记表连带清退 $swept 扇"
             )
         }
-        // 宿主面板不在 App 登记表里：统一用广播收；没有面板时宿主会忽略。
-        runCatching { IslandBridge.panelHide(this) }
+        // 宿主面板不在 App 登记表里：统一用广播收；宿主发来的 CLOSE 不再回发。
+        if (notifyHost && !hostEchoSuppressed()) {
+            runCatching { IslandBridge.panelHide(this) }
+        } else if (notifyHost) {
+            IslandTapDiag.recordEvent(
+                this, "CMD", "跨进程命令", "CapsuleCommand",
+                "抑制回发 CLOSE SMALL reason=$reason（宿主回声窗口）"
+            )
+        }
         CapsuleCountdown.hidePanel(hostPanelOwner)
         hostPanelActive = false
     }
@@ -2686,15 +2724,18 @@ class IslandOverlayService : Service() {
      * 大承载统一收起入口：App 大面板、本地旧岛窗、宿主大胶囊。
      * 先取消整组计时，再交给各自窗口收尾；小面板由 onBigPanelClosed 回调统一接住。
      */
-    private fun closeBigCarriers(reason: String) {
+    private fun closeBigCarriers(reason: String, notifyHost: Boolean = true) {
         IslandTapDiag.recordEvent(
             this, "HIDE", "大胶囊", "CapsuleLifecycle",
-            "统一收起 reason=$reason"
+            "统一收起 reason=$reason" + if (notifyHost) "" else "｜宿主来源，不回发"
         )
+        if (!notifyHost) suppressHostEchoFor()
         CapsuleCountdown.cancelAll()
         runCatching { BigCapsulePanelHost.peek()?.dismissAll() }
         runCatching { island.dismissQuietly() }
-        runCatching { IslandBridge.hideCapsule(this) }
+        if (notifyHost && !hostEchoSuppressed()) {
+            runCatching { IslandBridge.hideCapsule(this) }
+        }
     }
 
     override fun onDestroy() {

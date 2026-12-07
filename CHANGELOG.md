@@ -1,3 +1,11 @@
+## dev-366（测366，未发布）— 宿主来源 CLOSE 不再回声
+
+- App 处理宿主发来的 `CLOSE SMALL` / `CLOSE BIG` / `CLOSE ALL` 时，`closeSmallCarriers()` / `closeBigCarriers()` 不再把 `panelHide` / `hideCapsule` 回发给宿主；宿主已经执行过自己那一份，只回 ACK。
+- `closeSmallCarriers(reason, notifyHost)` 与 `closeBigCarriers(reason, notifyHost)` 新增来源参数；`onCapsuleCommand` 按 `origin != HOST` 决定是否回发，旧 `ACTION_HOST_BIG_CLOSED` 固定按宿主来源处理。
+- 大面板收起回调 `DockBus.onBigPanelClosed` 可能晚于 `closeBigCarriers()` 返回，新增 800ms 回声抑制窗；窗内不再补发 `hideCapsule`，避免 230ms 退场回调补出一轮新命令。
+- 内部主动收起（大面板本地收起、测试清空）仍默认 `notifyHost=true`，宿主大胶囊/小面板照常一起收；`CLOSE ALL` 的 ACK 路径保留。
+- `CHANGELOG.md` / `README.md` 同步到 vc366。
+
 ## dev-365（测365，未发布）— 旧岛窗接进统一几何与生命周期判断
 
 - `CarrierState.appBigBottom()` / `appBigWidth()` 增加 `BIG_PANEL / APP_LEGACY` 回落：旧岛窗单独在屏时，宿主小面板也能拿到真实底边/宽度，不再只退回 dp 估算。
