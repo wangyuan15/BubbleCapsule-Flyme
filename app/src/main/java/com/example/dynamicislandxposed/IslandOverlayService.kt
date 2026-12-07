@@ -133,7 +133,7 @@ class IslandOverlayService : Service() {
         island = IslandView(this, systemWindow = false)
         // 日志自报家门：所有测包 versionCode 都是 337，光看日志分不清装的是哪一版
         EntryQueue.ctx = applicationContext
-        IslandTapDiag.recordEvent(this, "BUILD", "版本", "App", "测333 / dev-333 / vc340")
+        IslandTapDiag.recordEvent(this, "BUILD", "版本", "App", "测334 / dev-334 / vc340")
         IslandInbox.restore(this)
         CapsuleSwipe.animationsEnabled = IslandPrefs.animationsEnabled(this)
         IslandTapDiag.recordEvent(
@@ -1884,6 +1884,10 @@ class IslandOverlayService : Service() {
                 }, 2000L)
             }
             "live_off" -> runCatching { FlymeLiveCapsule.cancel(this) }
+            "download_off" -> {
+                val cleared = runCatching { big?.clearTestDownload() == true }.getOrDefault(false)
+                IslandTapDiag.recordEvent(this, "TEST", "下载行", "CapsuleTest", "测试清除=$cleared")
+            }
         }
     }
 
@@ -1894,11 +1898,12 @@ class IslandOverlayService : Service() {
         IslandInbox.persist(this)
         island.setBadge(IslandInbox.size)
         DockBus.setBadge(IslandInbox.size)
-        val big = runCatching { BigCapsulePanelHost.obtain(this) }.getOrNull()
-        val ok = big?.showMessage(
-            msg, IslandInbox.size, {}, IslandPrefs.load(this).messageDwellMs
-        ) == true
-        if (!ok) showLatestMessageForFlower()
+        // 测试台也必须走真实回落链，否则 UI 注入开着时会被这条测试反向走成「API 优先、宿主兜底」。
+        if (IslandPrefs.systemUiHost(this) && IslandPrefs.hostInjected(this)) {
+            showMessageOnHostFirst(msg)
+        } else if (!showBigMessage(msg)) {
+            showMessage(msg, preview = false)
+        }
     }
 
     /** 只开小面板，不动大胶囊（单键测应用行 / 联系人行） */

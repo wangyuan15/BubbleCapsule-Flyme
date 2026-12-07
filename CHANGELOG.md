@@ -1,3 +1,12 @@
+## dev-334（测334，未发布）— 测试台两条断链：下载清不掉、消息测试 API 优先
+
+- 下载行超时默认 `keep=true`（内容留存），面板再展开会 `restoreDownloadIfPending()` 挂回；真实下载靠完成/取消/通知消失的 `keep=false` 结束，但测试台下的是假下载，没有这些事件，所以会一直留存。
+- 新增 `MediaIslandView.clearTestDownload()`：只清 key 前缀 `test-dl-` 的测试下载，真实下载不动；`hideDownload(keep=false)` 同时清 `downloadKey` / `downloadOpenAction` / `downloadCancelAction`，避免残留动作。
+- 测试台新增「收掉下载」按钮；顶栏「清空数据」也会顺手清测试下载。
+- 问题：`testBigMessage()` 直接调 `BigCapsulePanelHost.showMessage()`，失败才调 `showLatestMessageForFlower()`；UI 注入可用时，这条测试反而变成 API 优先、宿主兜底。
+- 修复：测试台先判断宿主注入，可用就 `showMessageOnHostFirst()`；没有宿主才 API，API 失败再旧岛窗。和正常通知、点花、面板展开共用同一条链。
+- 版本日志 `BUILD 版本｜测334 / dev-334 / vc340`。
+
 ## dev-333（测333，未发布）— 取消开关，回落链固定一套
 
 - 设置页删除「大 / 小胶囊走公开 API」开关，改为静态说明；`capsulesUseApi()` 固定返回 true，不再读写旧 SP 键，也不再做迁移。

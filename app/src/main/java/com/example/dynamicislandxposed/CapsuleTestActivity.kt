@@ -84,6 +84,7 @@ class CapsuleTestActivity : AppCompatActivity() {
             setOnClickListener {
                 CapsuleTest.clearSeed(this@CapsuleTestActivity)
                 CapsuleTest.stopMusic()
+                BigCapsulePanelHost.peek()?.clearTestDownload()
                 toast("测试数据已清空")
                 refreshInfo()
             }
@@ -172,7 +173,8 @@ class CapsuleTestActivity : AppCompatActivity() {
         root.addView(buttonRow(
             listOf(
                 "发一条实况" to "live",
-                "收掉实况" to "live_off"
+                "收掉实况" to "live_off",
+                "收掉下载" to "download_off"
             )
         ), rowParams(extraTop = dp(10)))
         return root

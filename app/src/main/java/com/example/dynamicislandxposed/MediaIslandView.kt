@@ -2840,6 +2840,17 @@ class MediaIslandView(private val context: Context) {
     }
 
     /**
+     * 测试台「清空数据 / 收掉下载」：只清测试下载（key 前缀 test-dl-），
+     * 真实下载仍在跑时不动它。
+     */
+    fun clearTestDownload(): Boolean {
+        val key = downloadKey ?: downloadContent?.key
+        if (key?.startsWith("test-dl-") != true) return false
+        hideDownload("测试清除", keep = false)
+        return true
+    }
+
+    /**
      * keep=true：上滑把它收起，但内容留着，下次展开面板原样挂回；
      * keep=false：真正结束（完成转消息 / 横滑取消下载 / 通知消失），留存一起清掉。
      */
@@ -2848,6 +2859,9 @@ class MediaIslandView(private val context: Context) {
         if (!keep) {
             downloadContent = null
             downloadSuppressed = false
+            downloadKey = null
+            downloadOpenAction = null
+            downloadCancelAction = null
         } else {
             downloadSuppressed = true
         }
