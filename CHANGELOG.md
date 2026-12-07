@@ -1,3 +1,11 @@
+## dev-336（测336，未发布）— 回执带上“宿主到底用哪条画法”
+
+- `IslandSystemUiHost` 新增 `lastDrawPath` / `lastDrawWindowType`：成功画出来时记 `host_window`（宿主 `IslandView(systemWindow=true)`，20xx 系统窗口）或 `statusbar_injection`（`StatusBarIsland`，9999 注入层）；失败记 `none`，游戏抑制记 `suppressed`。
+- `IslandBridge.hostShowAck()` 增加 `drawPath` / `drawWindowType` 两个 extra；`DynamicIslandHook.dispatchToHost()` 在回执时带上。
+- App 侧 `HOST_SHOW_ACK` 日志改为 `宿主已画出，停止回落 seq=N 画法=host_window type=2041`，以后不用再猜是宿主窗口还是状态栏注入。
+- 不改承载优先级，只补诊断字段。
+- 版本日志 `BUILD 版本｜测336 / dev-336 / vc340`。
+
 ## dev-335（测335，未发布）— 小面板宿主优先，Flyme 禁旧岛窗兜底
 
 - 小面板入口改为统一 `showAppPanelPreferred()`：UI 注入（宿主 `HostInboxPanel`）优先；宿主 ACK 没画出来先落公开 API（`AppRowPanel`），API 也失败才用 App 整块面板。点花、测试台单层、满载、撤回后重开都走这一条。

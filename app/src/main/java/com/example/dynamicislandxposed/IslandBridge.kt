@@ -34,6 +34,8 @@ object IslandBridge {
     /** SystemUI → App：这条消息宿主真的画出来了（带 seq；失败/没接不发） */
     const val ACTION_HOST_SHOW_ACK = "com.example.dynamicislandxposed.HOST_SHOW_ACK"
     const val EXTRA_HOST_SHOW_SEQ = "extra_host_show_seq"
+    const val EXTRA_HOST_DRAW_PATH = "extra_host_draw_path"
+    const val EXTRA_HOST_DRAW_TYPE = "extra_host_draw_type"
 
     /** App → SystemUI：开关「接管状态栏」与挖孔黑边 */
     const val ACTION_HOST_MODE = "com.example.dynamicislandxposed.HOST_MODE"
@@ -649,11 +651,20 @@ object IslandBridge {
     }
 
     /** SystemUI 侧回执：这条消息宿主真的画出来了，App 据此停止往 API 回落 */
-    fun hostShowAck(context: Context, seq: Long) {
+    fun hostShowAck(
+        context: Context,
+        seq: Long,
+        drawPath: String = "",
+        drawWindowType: Int = 0
+    ) {
         if (seq == 0L) return
         broadcast(
             context,
-            Intent(ACTION_HOST_SHOW_ACK).apply { putExtra(EXTRA_HOST_SHOW_SEQ, seq) }
+            Intent(ACTION_HOST_SHOW_ACK).apply {
+                putExtra(EXTRA_HOST_SHOW_SEQ, seq)
+                putExtra(EXTRA_HOST_DRAW_PATH, drawPath)
+                putExtra(EXTRA_HOST_DRAW_TYPE, drawWindowType)
+            }
         )
     }
 

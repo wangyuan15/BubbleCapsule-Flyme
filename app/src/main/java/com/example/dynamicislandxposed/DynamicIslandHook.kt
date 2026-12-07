@@ -388,7 +388,13 @@ class DynamicIslandHook {
             )
             IslandSystemUiHost.ackNow(ctx)
             // 只有真的画出来才回 show_ack；App 等不到就会往 API/旧窗回落。
-            if (ok) IslandBridge.hostShowAck(ctx, seq)
+            if (ok) {
+                IslandBridge.hostShowAck(
+                    ctx, seq,
+                    IslandSystemUiHost.lastDrawPath,
+                    IslandSystemUiHost.lastDrawWindowType
+                )
+            }
             log(if (ok) "host: island shown in systemui seq=$seq" else "host: island show failed seq=$seq")
         }.onFailure { log("host show failed: ${it.message}") }
     }

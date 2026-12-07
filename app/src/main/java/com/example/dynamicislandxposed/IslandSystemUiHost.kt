@@ -40,6 +40,16 @@ object IslandSystemUiHost {
     /** 我们自己在宿主里画的那颗胶囊的根视图 */
     fun islandRootView(): android.view.View? = island?.hostRootView()
 
+    /** 最近一次 show 实际用了哪条画法：host_window / statusbar_injection / none / suppressed */
+    @Volatile
+    var lastDrawPath: String = "none"
+        private set
+
+    /** 最近一次实际画出来的窗口类型：宿主窗口为 20xx，状态栏注入为 9999 */
+    @Volatile
+    var lastDrawWindowType: Int = 0
+        private set
+
     /** 这轮进程里窗口是否成功建起来过（哪怕已经收掉）：一旦建过，注入层的花永久让位 */
     private var windowEverCreated = false
 
@@ -487,6 +497,8 @@ object IslandSystemUiHost {
         // 横屏游戏 / 横屏视频：只入队、不建窗。窗口建起来再被 hideAll 收掉会闪一下，
         // 所以在这一步就断掉；退出场景后花上的角标照旧能点开看。
         if (!preview && GameGuard.isSuppressed()) {
+            lastDrawPath = "suppressed"
+            lastDrawWindowType = 0
             Log.d(TAG, "host suppressed (game/video), queue only: $pkg")
             return false
         }
@@ -500,6 +512,8 @@ object IslandSystemUiHost {
         view.setBadge(if (preview) 0 else badgeCount)
         if (view.show(title, text, pkg, pendingIntent, snapshot, preview, animated = true)) {
             windowEverCreated = true
+            lastDrawPath = "host_window"
+            lastDrawWindowType = view.chosenWindowType
             // 窗口接管了显示就不要再让注入层留花，一朵就够；
             // 预览例外：位置页要同时看见花和胶囊，不能把注入花收掉
             if (!preview && StatusBarIsland.isReady) StatusBarIsland.hideAll()
@@ -511,10 +525,14 @@ object IslandSystemUiHost {
             bindStatusBarIsland(ctx)
             StatusBarIsland.setBadge(badgeCount)
             if (StatusBarIsland.show(ctx, title, text, pkg, pendingIntent, preview, snapshot)) {
+                lastDrawPath = "statusbar_injection"
+                lastDrawWindowType = 9999
                 return true
             }
             Log.d(TAG, "statusbar injection show failed too")
         }
+        lastDrawPath = "none"
+        lastDrawWindowType = 0
         return false
     }
 
