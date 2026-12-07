@@ -45,6 +45,8 @@ class IslandOverlayService : Service() {
     /** 最近一次清空的快照：撤回用，5 秒后随撤回胶囊一起过期 */
     private var lastCleared: List<IslandMessage> = emptyList()
     private var lastClearedAt = 0L
+    /** 单行撤回的延时露脸：连续划几行时只保留最后一次，别叠出一排撤回胶囊 */
+    private var undoShowRunnable: Runnable? = null
     /** 清空发生时所在的层：撤回后要回到这一层（1 应用层 / 2 联系人层） */
     private var lastScopeLayer = 0
     private var lastScopePkg = ""
@@ -123,7 +125,7 @@ class IslandOverlayService : Service() {
         island = IslandView(this, systemWindow = false)
         // 日志自报家门：所有测包 versionCode 都是 337，光看日志分不清装的是哪一版
         EntryQueue.ctx = applicationContext
-        IslandTapDiag.recordEvent(this, "BUILD", "版本", "App", "测324 / dev-324 / vc337")
+        IslandTapDiag.recordEvent(this, "BUILD", "版本", "App", "测325 / dev-325 / vc337")
         IslandInbox.restore(this)
         CapsuleSwipe.animationsEnabled = IslandPrefs.animationsEnabled(this)
         IslandTapDiag.recordEvent(
@@ -706,12 +708,14 @@ class IslandOverlayService : Service() {
             },
             onSwipeDelete = { group ->
                 // 划走一行只删这一行：面板继续开着，其余行在碎纸结束后补位
+                val snap = IslandInbox.all().filter { it.pkg == group.pkg && it.user == group.user }
                 IslandInbox.removeApp(group.pkg, group.user)
                 IslandInbox.persist(this)
                 val left = IslandInbox.size
                 island.setBadge(left)
                 DockBus.setBadge(left)
                 if (left == 0) afterInboxChanged() else refreshApiPanel()
+                showRowUndo(snap, 1, group.pkg, group.user)
             },
             onClearAll = { clearAllMessages() }
         )
@@ -747,6 +751,7 @@ class IslandOverlayService : Service() {
             onPick = { conv -> openConversation(conv, "API 联系人行") },
             onSwipeDelete = { conv ->
                 // 同应用层：只摘这一行，面板不收起，下面几行补位
+                val snap = conv.messages.toList()
                 clearSourceNotifications(conv)
                 IslandInbox.removeConversation(conv.pkg, conv.contact, conv.user)
                 if (conv.contact.isBlank()) IslandInbox.removeMessage(conv.last)
@@ -755,6 +760,7 @@ class IslandOverlayService : Service() {
                 island.setBadge(left)
                 DockBus.setBadge(left)
                 if (left == 0) afterInboxChanged() else refreshApiPanel()
+                showRowUndo(snap, 2, conv.pkg, conv.user)
             },
             onClearAll = { clearAllMessages() }
         )
@@ -1029,6 +1035,8 @@ class IslandOverlayService : Service() {
             // 撤回后 showPanel 会因为 owner 相同而走“原地刷新”，沿用已经到点的旧 deadline。
             CapsuleCountdown.hidePanel(hostPanelOwner)
         }
+        // 开关关掉：删除即最终，不再建撤回窗（快照也就不用留）
+        if (!IslandPrefs.load(this).undoCapsule) return
         // 宿主模式下面板一直由宿主画，App 这边 panel 可能压根没建过 —— 撤回胶囊还是得在 App 画
         val undoPanel = panel ?: InboxPanelView(this).also { panel = it }
         // API 面板的行是逐扇窗右出的，等它们走完再露撤回，避免两层叠在同一格
@@ -1037,8 +1045,33 @@ class IslandOverlayService : Service() {
         }, if (apiWasVisible) 280L else 0L)
     }
 
+    /**
+     * 单行/单组划掉后的撤回（API 小面板路径）。
+     * 不收起还在屏上的小面板：撤回胶囊单独占一扇窗、贴屏幕正中，
+     * 点一下走 undoClearAll，把这一行的快照塞回去并重开当前层。
+     */
+    private fun showRowUndo(snapshot: List<IslandMessage>, layer: Int, pkg: String, user: Int) {
+        if (snapshot.isEmpty() || !IslandPrefs.load(this).undoCapsule) return
+        lastCleared = snapshot
+        lastClearedAt = android.os.SystemClock.uptimeMillis()
+        lastScopeLayer = layer
+        lastScopePkg = pkg
+        lastScopeUser = user
+        val undoPanel = panel ?: InboxPanelView(this).also { panel = it }
+        // 等被划走那行的退场动画跑完再露，避免两层叠在同一格；
+        // 连续划行时取消上一条待露，只按最后一份快照弹一次
+        undoShowRunnable?.let { handler.removeCallbacks(it) }
+        val showIt = Runnable {
+            undoShowRunnable = null
+            undoPanel.showUndo(snapshot.size, { undoClearAll() }, layer)
+        }
+        undoShowRunnable = showIt
+        handler.postDelayed(showIt, 260L)
+    }
+
     /** 宿主面板上删掉一层：撤回胶囊仍由 App 侧画（宿主只负责行，不碰数据） */
     private fun showHostUndo(snapshot: List<IslandMessage>, layer: Int) {
+        if (!IslandPrefs.load(this).undoCapsule) return
         val p = panel ?: InboxPanelView(this).also { panel = it }
         p.showUndo(snapshot.size, {
             IslandInbox.restoreAll(snapshot)

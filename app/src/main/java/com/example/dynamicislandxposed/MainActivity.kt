@@ -876,6 +876,14 @@ class MainActivity : AppCompatActivity() {
         addView(card {
             addView(
                 settingRow(
+                    "↩️", "撤回胶囊",
+                    "清空或划掉后弹 3 秒「点这里撤回」；关掉则删除即最终",
+                    sw(IslandPrefs.KEY_UNDO_CAPSULE, true), null
+                )
+            )
+            addView(divider())
+            addView(
+                settingRow(
                     "🧹", "清除通知栏原通知", null,
                     sw(IslandPrefs.KEY_CLEAR_NOTIF, false), null
                 )

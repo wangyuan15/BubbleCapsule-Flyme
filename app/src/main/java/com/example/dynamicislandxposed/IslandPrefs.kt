@@ -181,6 +181,9 @@ object IslandPrefs {
     /** 胶囊里点掉/划走一条消息时，顺手把通知栏那条原通知也撤掉（默认关） */
     const val KEY_CLEAR_NOTIF = "clear_notif_on_dismiss"
 
+    /** 撤回胶囊开关：清空/划掉后弹 3 秒「点这里撤回」，关掉则删除即最终（默认开） */
+    const val KEY_UNDO_CAPSULE = "undo_capsule"
+
     const val DEFAULT_PACKAGE = "com.tencent.mm"
 
     const val DEFAULT_Y_DP = 8
@@ -215,7 +218,8 @@ object IslandPrefs {
         val mediaSwipe: Boolean = true,
         val flowerInCutout: Boolean = false,
         val animationsEnabled: Boolean = true,
-        val clearNotifOnDismiss: Boolean = false
+        val clearNotifOnDismiss: Boolean = false,
+        val undoCapsule: Boolean = true
     )
 
     /**
@@ -296,7 +300,8 @@ object IslandPrefs {
             mediaSwipe = sp.getBoolean(KEY_MEDIA_SWIPE, true),
             flowerInCutout = sp.getBoolean(KEY_FLOWER_CUTOUT, false),
             animationsEnabled = sp.getBoolean(KEY_ANIMATIONS_ENABLED, true),
-            clearNotifOnDismiss = sp.getBoolean(KEY_CLEAR_NOTIF, false)
+            clearNotifOnDismiss = sp.getBoolean(KEY_CLEAR_NOTIF, false),
+            undoCapsule = sp.getBoolean(KEY_UNDO_CAPSULE, true)
         )
     }
 
