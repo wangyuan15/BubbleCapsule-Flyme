@@ -33,8 +33,11 @@ object CapsuleEntry {
      * **入场间隔**：不管大胶囊、大胶囊里的第二行、还是小面板的每一行，
      * 相邻两枚的起跑时间差都是这一个数。以前大胶囊→小面板差 320ms、
      * 小面板内部差 70ms，一大一小两种节奏，看着就不像一条流水。
+     *
+     * 12-07：80 → 90。大小胶囊同时入场时自上而下是一整条流水，
+     * 80ms 在 320ms 的入场动画里看着还是「一起冒出来」，90ms 才数得清颗数。
      */
-    const val ENTRY_STEP_MS = 80L
+    const val ENTRY_STEP_MS = 90L
 
     /** 兼容旧名字：列表侧错峰也走同一个数 */
     const val ROW_STAGGER_MS = ENTRY_STEP_MS

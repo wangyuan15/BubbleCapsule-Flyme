@@ -13,7 +13,7 @@ import android.view.animation.DecelerateInterpolator
  * 现在时间轴、曲线、参数只在这里定义一次，两边只负责「把算好的 x / alpha 写到自己的窗上」。
  *
  * 口径（和主窗、小面板同一条时间轴）：
- * - 入场：[CapsuleSwipe.ENTER_MS] = 320ms，每颗错开 [CapsuleEntry.ROW_STAGGER_MS] = 80ms，左入
+ * - 入场：[CapsuleSwipe.ENTER_MS] = 320ms，每颗错开 [CapsuleEntry.ROW_STAGGER_MS] = 90ms，左入
  * - 退场：[CapsuleSwipe.EXIT_MS] = 230ms，同一拍内每颗错开 [CapsuleSwipe.EXIT_STEP_MS] = 40ms，右出
  * - 起点：落点左移「整窗宽 + 16dp」，保证第一帧完全在屏外
  * - alpha：入场走 [CapsuleAnimator.enterAlpha]（0.12 → 0.72 → 1），退场走 [CapsuleAnimator.exitAlpha]（前 30% 不淡）

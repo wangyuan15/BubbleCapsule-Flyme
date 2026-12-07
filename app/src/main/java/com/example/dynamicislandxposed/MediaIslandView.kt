@@ -561,9 +561,13 @@ class MediaIslandView(private val context: Context) {
         java.util.WeakHashMap<View, Boolean>()
     )
 
+    /** 退场起跑时刻：用来识别「动画被打断、收尾回调永远不会来」的僵尸退场 */
+    private val exitStartedAt = HashMap<View, Long>()
+
     /** 一次退场真正结束：摘行、跑本条回调，再把排队等它的回调依次跑掉 */
     private fun finishExit(row: View, then: () -> Unit) {
         exitInFlight.remove(row)
+        exitStartedAt.remove(row)
         leavingRows.remove(row)
         then()
         leavingAfters.remove(row)?.forEach { cb -> runCatching { cb() } }
@@ -3075,14 +3079,32 @@ class MediaIslandView(private val context: Context) {
         // 就已经把它加进去了 —— 拿它当判据会把同一次退场的第一条请求也并掉，
         // 行就永远不飞、收尾也永远不来（06:50 那份日志里四行全都没飞出去）。
         if (exitInFlight.contains(row)) {
-            leavingAfters.getOrPut(row) { mutableListOf() }.add(then)
-            IslandTapDiag.recordEvent(
-                context, "EXIT", splitSlots.firstOrNull { it.row === row }?.label ?: "行",
-                "MediaIslandView", "重复退场请求，并入当前退场 队列=${leavingAfters[row]?.size}"
-            )
-            return
+            // 僵尸退场：上一次的收尾回调丢了（窗被整块 dismiss / 动画被 cancel / 行被复用），
+            // 这一行就会永久钉在「正在退场」里 —— 窗不撤、行还在屏上能被摸，
+            // 每次手势都只并进队列（08:25 那份日志里队列从 7 涨到 9、下载行划三次都没走，
+            // 就是这种情况）。超时的不再并入，强制收尾后重新起跑。
+            val startedAt = exitStartedAt[row] ?: 0L
+            val age = SystemClock.uptimeMillis() - startedAt
+            if (age > CapsuleSwipe.EXIT_MS + 600L) {
+                IslandTapDiag.recordEvent(
+                    context, "EXIT", splitSlots.firstOrNull { it.row === row }?.label ?: "行",
+                    "MediaIslandView", "僵尸退场 age=${age}ms，强制收尾后重起"
+                )
+                exitInFlight.remove(row)
+                exitStartedAt.remove(row)
+                leavingRows.remove(row)
+                leavingAfters.remove(row)?.forEach { cb -> runCatching { cb() } }
+            } else {
+                leavingAfters.getOrPut(row) { mutableListOf() }.add(then)
+                IslandTapDiag.recordEvent(
+                    context, "EXIT", splitSlots.firstOrNull { it.row === row }?.label ?: "行",
+                    "MediaIslandView", "重复退场请求，并入当前退场 队列=${leavingAfters[row]?.size}"
+                )
+                return
+            }
         }
         exitInFlight.add(row)
+        exitStartedAt[row] = SystemClock.uptimeMillis()
         // 同一拍里到点的行可能不止一颗（音乐 5s 和消息 5s 常常正好撞在一起）。
         // 先收进一个 48ms 的小批次，再按槽位顺序错开 EXIT_STEP_MS 起跑 ——
         // 否则两颗会在同一帧一起飞出屏右，看着像一坨东西甩出去，而不是依次收走。
@@ -5437,6 +5459,13 @@ class MediaIslandView(private val context: Context) {
     /** 上划没到阈值：这一行的 y 和透明度动画回原位（不再动整扇窗） */
     private fun resetRow(row: View?) {
         if (row == null) return
+        // 行会被复用（同一颗 View 反复 SHOW）：上一轮若卡在退场里，这里不清就会让
+        // 这一轮所有 exitRowUnified 都变成「重复请求」，永远收不掉。
+        exitInFlight.remove(row)
+        exitStartedAt.remove(row)
+        leavingRows.remove(row)
+        leavingAfters.remove(row)
+        extraOutAnimators.remove(row)?.cancel()
         row.animate().cancel()
         row.alpha = 1f
         row.translationX = 0f

@@ -1794,7 +1794,7 @@ class InboxPanelView(private val context: Context, private val systemWindow: Boo
         rowMs: Long,
         onRow: (View, Float) -> Unit,
         onEnd: () -> Unit,
-        // 入场 80ms（CASCADE_STAGGER_MS）、退场 40ms（EXIT_STEP_MS）：以前内部写死 80，
+        // 入场 90ms（CASCADE_STAGGER_MS）、退场 40ms（EXIT_STEP_MS）：以前内部写死 80，
         // 注入面板的退场比拆窗行慢一倍
         staggerMs: Long = CapsuleSwipe.EXIT_STEP_MS
     ): android.animation.ValueAnimator {

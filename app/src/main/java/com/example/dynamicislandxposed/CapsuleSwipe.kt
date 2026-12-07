@@ -32,7 +32,7 @@ internal object CapsuleSwipe {
     /**
      * 整组退场时相邻两颗的起跑间隔。
      *
-     * 入场 80ms（[CapsuleEntry.ENTRY_STEP_MS]）、退场 40ms，是刻意不对称的：
+     * 入场 90ms（[CapsuleEntry.ENTRY_STEP_MS]）、退场 40ms，是刻意不对称的：
      * 入场要「一颗一颗长出来」，退场要「一起收走但仍看得出先后」，间隔太大就像卡顿。
      * 顺序也和入场相反 —— 入场自上而下（顶上一颗先出现），退场自下而上（最后出现的先走）。
      */
