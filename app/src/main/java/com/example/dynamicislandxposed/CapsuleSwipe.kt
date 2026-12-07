@@ -32,11 +32,11 @@ internal object CapsuleSwipe {
     /**
      * 整组退场时相邻两颗的起跑间隔。
      *
-     * 入场 90ms（[CapsuleEntry.ENTRY_STEP_MS]）、退场 40ms，是刻意不对称的：
-     * 入场要「一颗一颗长出来」，退场要「一起收走但仍看得出先后」，间隔太大就像卡顿。
-     * 顺序也和入场相反 —— 入场自上而下（顶上一颗先出现），退场自下而上（最后出现的先走）。
+     * 入场 90ms（[CapsuleEntry.ENTRY_STEP_MS]）、退场 60ms，是刻意不对称的：
+     * 入场要「一颗一颗长出来」，退场要「一起收走但仍看得出先后」，60ms 有先后又不拖沓。
+     * 退场也按视觉顺序自上而下（顶上一颗先走），和入场方向一致，不再自下而上。
      */
-    const val EXIT_STEP_MS = 40L
+    const val EXIT_STEP_MS = 60L
     /** 花朵展开（胶囊从中间往两边长） */
     const val FLOWER_REVEAL_MS = 240L
 
@@ -46,9 +46,9 @@ internal object CapsuleSwipe {
     const val Y_SHIFT_MS = 190L
 
     /**
-     * 整组胶囊的逐一入场/退场节奏：从上到下每颗错开 70ms。
+     * 整组胶囊的逐一入场/退场节奏：从上到下每颗错开 90ms。
      * 展开时大胶囊在最上面先走，小胶囊列表按同样步长跟上；
-     * 收起时从上到下依次右出，看起来是一道自上而下的波。
+     * 收起时按 60ms 步长自上而下依次右出。
      */
     // 逐行错峰的间隔统一由 [CapsuleEntry] 管，这里只做转发，别再各写一份
     const val CASCADE_STAGGER_MS = CapsuleEntry.ROW_STAGGER_MS

@@ -623,7 +623,7 @@ class IslandOverlayService : Service() {
     /** 推应用层给宿主；不可用/空列表返回 false，调用方退回本地面板 */
     /** 面板此刻到底谁在画：宿主画=true。删除/清空后决定「收谁的面板」「撤回交给谁」全靠它 */
     private var hostPanelActive = false
-    /** 小面板每次新露面/重推都递增：延迟收起只能收发起时那一代，不能误伤 120ms 内新来的面板 */
+    /** 小面板每次新露面/重推都递增：延迟收起只能收发起时那一代，不能误伤 180ms 内新来的面板 */
     private var hostPanelEpoch = 0
 
     /** 上一次推给宿主的面板几何：只在变化时发，避免每帧广播 */
@@ -969,14 +969,14 @@ class IslandOverlayService : Service() {
      */
     private fun requestHostPanelHide(reason: String) {
         // 小面板在整栈最底：大胶囊三行还在时，不能和大面板同一拍立刻消失。
-        // 120ms = 3 个 EXIT_STEP_MS，刚好让音乐(0)/下载(40)/消息(80)先起跑；
+        // 3 个 EXIT_STEP_MS（当前 60ms → 180ms），刚好让音乐(0)/下载(60)/消息(120)先起跑；
         // 大面板已经不在（onBigPanelClosed 等）时立即收，不额外拖。
         val delay = if (hostPanelActive &&
             BigCapsulePanelHost.peek()?.hasWindow() == true
         ) CapsuleSwipe.EXIT_STEP_MS * 3L else 0L
         val epoch = hostPanelEpoch
         val hideNow = {
-            // 120ms 内可能来新通知并重新 panelShow：旧一代的延迟收起不能把新面板收掉。
+            // 180ms 内可能来新通知并重新 panelShow：旧一代的延迟收起不能把新面板收掉。
             if (hostPanelActive && hostPanelEpoch == epoch) {
                 IslandTapDiag.recordEvent(
                     this, "HIDE", "宿主小面板", "CapsuleLifecycle",

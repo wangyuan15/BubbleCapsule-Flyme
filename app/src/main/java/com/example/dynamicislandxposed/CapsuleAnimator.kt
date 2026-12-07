@@ -772,7 +772,7 @@ internal object CapsuleAnimator {
         rows: List<View>,
         baseDelayMs: Long,
         toX: Float,
-        // 退场步长是 EXIT_STEP_MS（40ms）：以前默认拿入场的 80ms 顶替，主窗多行退场比拆窗行慢一倍
+        // 退场步长是 EXIT_STEP_MS（60ms）：以前默认拿入场的 80ms 顶替，主窗多行退场比拆窗行慢一倍
         staggerMs: Long = CapsuleSwipe.EXIT_STEP_MS,
         syncOf: ((View) -> RowWindowSync?)? = null,
         onEnd: () -> Unit = {}

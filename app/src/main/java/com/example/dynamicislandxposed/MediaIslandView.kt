@@ -2260,12 +2260,12 @@ class MediaIslandView(private val context: Context) {
             }
         }
         // 全拆窗：主窗只剩 0 高锚点，没有壳可以飞。退场交给每颗胶囊自己的右出，
-        // 按槽位顺序错开 40ms —— 一组胶囊依次飞出屏右，而不是同时「啪」一下没了。
+        // 按槽位顺序错开 60ms —— 一组胶囊依次飞出屏右，而不是同时「啪」一下没了。
         if (SPLIT_ALL && groupExitSlots.isNotEmpty() && !preAnimated && !invisible &&
             CapsuleAnimator.ENABLED
         ) {
             exiting = true
-            // 退场顺序和入场一致：大胶囊从上至下依次收（0/40/80/120），
+            // 退场顺序和入场一致：大胶囊从上至下依次收（0/60/120/180），
             // 顶上的先飞走，下面的补位后再走。用户口径 12-07：不要自下而上反着收。
             val ordered = groupExitSlots.sortedBy { slot ->
                 splitOrder.indexOf(slot.row).let { if (it >= 0) it else Int.MAX_VALUE }
@@ -5547,7 +5547,7 @@ class MediaIslandView(private val context: Context) {
      * 横滑收起：**原地淡出**，不做右出位移。
      *
      * 用户口径（12-07）：所有胶囊的左右划 / 上划都是淡出效果，不接右出动画；
-     * 右出（230ms + 40ms 错峰）只留给整组自动收起。
+     * 右出（230ms + 60ms 错峰）只留给整组自动收起。
      * 用 fadeUpRow 时把上浮距离传 0：曲线、时长、窗级同步和上滑那条完全同源。
      */
     private fun fadeRowOutInPlace(row: View?, then: () -> Unit) {

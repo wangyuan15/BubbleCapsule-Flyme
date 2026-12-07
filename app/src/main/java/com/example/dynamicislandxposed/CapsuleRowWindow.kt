@@ -467,7 +467,7 @@ open class RowWindowCore(private val context: Context) {
      * 横滑收起：**原地淡出**，不做右出位移。
      *
      * 用户口径（12-07）：所有胶囊的左右划 / 上划都是淡出效果，不接右出动画；
-     * 右出（230ms + 40ms 错峰）只留给整组自动收起。
+     * 右出（230ms + 60ms 错峰）只留给整组自动收起。
      * 曲线和 fadeUpOut 同一条（默认 AccelerateDecelerate，230ms），只是不挪 y。
      */
     fun fadeOut(onEnd: () -> Unit) {

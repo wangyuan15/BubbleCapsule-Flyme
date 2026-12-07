@@ -502,8 +502,8 @@ internal object CapsuleCountdown {
         lastFireAt = now
         nextFireAt = 0L
         // 整栈按视觉顺序从上往下收：音乐（最上）→下载→消息→小面板（最底）。
-        // 每行自己的 exitRowUnified 会继续按 40ms 波次错峰；小面板的 action
-        // 在 IslandOverlayService.requestHostPanelHide() 里还会再让 120ms，
+        // 每行自己的 exitRowUnified 会继续按 60ms 波次错峰；小面板的 action
+        // 在 IslandOverlayService.requestHostPanelHide() 里还会再让 180ms，
         // 等大胶囊三行先起跑，避免“最底下的小面板先消失”。
         mu?.invoke()
         da?.invoke()
