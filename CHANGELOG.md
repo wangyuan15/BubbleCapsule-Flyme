@@ -1,3 +1,11 @@
+## dev-360（测360，未发布）— 通话/消息入场不再摘掉音乐的同一条 deadline 动作
+
+- 19:10 日志暴露 dev359 的顺序仍不完整：`15.682` 音乐已排 `5000ms`，`15.691` 通话行 `SHOW` 时 `cancelAutoCollapse()` 调 `CapsuleCountdown.hideMusic()` 把音乐 action 摘掉；`15.739` 消息入场又摘一次。到点时只剩下载/消息先收，音乐要等消息退场后 `21.041` 才由「常驻通话不再续音乐」分支补收，日志顺序变成下载→消息→音乐。
+- `MediaIslandView.showCall()` 不再无条件 `cancelAutoCollapse()`：通话只挡整块自动收起，不挡音乐自己的停留计时。已有计时用 `showMusicCompanion()` 挂到同一条 deadline；没有计时才补一轮 `showMusic()`，不重置整组。
+- `MediaIslandView.showMessage()` 在 `CapsuleCountdown.showMessage()` 重新起 deadline 后，把仍在屏的音乐行重新挂回同一 deadline；`showMessage()` 前的 `cancelAutoCollapse()` 只负责摘旧 action，不再让音乐缺席这一拍。
+- 到点 `CapsuleCountdown.fire()` 的实际动作为「音乐→下载→消息」（小面板先让位），三行各自按 0/40/80ms 波次右出；通话行始终保留，挂断后才走 `hideCall()`。
+- 保留 dev359 的宿主生命周期、真实 carrier、大小承载统一关闭入口；`CHANGELOG.md` / `README.md` 同步到 vc360。
+
 ## dev-359（测359，未发布）— 宿主生命周期接通，大胶囊改为从上至下按统一停留时间回收
 
 - 新增 `IslandBridge.ACTION_HOST_BIG_CLOSED`：宿主窗口态 `IslandView` 收起（5s 到点、上划/横滑、点掉最后一条）和状态栏注入 `StatusBarIsland` 收起/收花时，回告 App。

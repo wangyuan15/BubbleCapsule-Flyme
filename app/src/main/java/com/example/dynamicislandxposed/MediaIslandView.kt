@@ -2590,6 +2590,18 @@ class MediaIslandView(private val context: Context) {
             duration = durationMs,
             useSession = false
         )
+        // showMessage() 前面的 cancelAutoCollapse() 会把旧音乐 action 摘掉；
+        // 消息已经重新起了同一 deadline，这里必须把音乐重新挂回来，
+        // 否则到点又只剩下载/消息先走，音乐被常驻分支晚 300ms 补收。
+        if (musicRowVisible() && musicBlock?.let { !isLeaving(it) } == true) {
+            CapsuleCountdown.showMusicCompanion {
+                hideMusicOnly("超时（整组）", manual = false)
+            }
+            IslandTapDiag.recordEvent(
+                context, "SCHED", "音乐行", "MediaIslandView",
+                "消息入场后重新挂回同一 deadline，到点按上→下先收音乐"
+            )
+        }
         return true
     }
 
@@ -3100,11 +3112,25 @@ class MediaIslandView(private val context: Context) {
             onToggleSpeaker = { toggleCallSpeaker() }
         )
         if (answered) startCallTick() else stopCallTick()
-        cancelAutoCollapse()
+        // 通话行只挡「整块自动收起」，不能把音乐行自己的停留计时一起摘掉。
+        // 19:10 日志里 15.691 通话 SHOW 把 15.682 刚排好的音乐 action 清掉，
+        // 到点时只剩下载/消息先收，音乐要等消息退场后 21.041 才由常驻分支补收。
+        // 这里保留已有 deadline；没有在跑的计时才补一轮，绝不重置整组。
+        if (musicRowVisible() && musicBlock?.let { !isLeaving(it) } == true) {
+            if (CapsuleCountdown.isPending()) {
+                CapsuleCountdown.showMusicCompanion {
+                    hideMusicOnly("超时（通话常驻）", manual = false)
+                }
+            } else {
+                CapsuleCountdown.showMusic({
+                    hideMusicOnly("超时（通话常驻）", manual = false)
+                }, lastSnapshot.mediaCollapseMs)
+            }
+        }
         DockBus.callExpanded = true
         IslandTapDiag.recordEvent(
             context, "SHOW", "通话行", "MediaIslandView",
-            "key=$key 已接通=$answered 高=${stackHeightDp()}dp"
+            "key=$key 已接通=$answered 音乐计时保持=${CapsuleCountdown.isPending()} 高=${stackHeightDp()}dp"
         )
         afterExtraRowChanged()
         return true
