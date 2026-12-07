@@ -737,6 +737,7 @@ open class RowWindowCore(private val context: Context) {
 
     fun dismiss() {
         CapsuleOverlapProbe.forget("大胶囊", tagLabel)
+        CapsuleLayoutArbiter.forget(tagLabel)
         upAnimator?.cancel()
         upAnimator = null
         enterAnimator?.cancel()

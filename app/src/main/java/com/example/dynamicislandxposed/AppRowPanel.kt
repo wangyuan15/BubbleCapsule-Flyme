@@ -448,7 +448,8 @@ class AppRowPanel(private val context: Context) {
             lp.flags = lp.flags and WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE.inv()
         }
 
-        fun yNow(): Int = lp.y
+        /** 窗当前真实 y：落位校验/重叠自检读它，别读 lp.y（那是我们希望的值，不是系统的） */
+        fun yNow(): Int = dialog?.window?.attributes?.y ?: lp.y
 
         fun alphaNow(): Float = lp.alpha.coerceIn(0f, 1f)
 
@@ -852,7 +853,10 @@ class AppRowPanel(private val context: Context) {
         }
 
         fun dismiss() {
-            if (probeKey.isNotEmpty()) CapsuleOverlapProbe.forget("小面板", probeKey)
+            if (probeKey.isNotEmpty()) {
+                CapsuleOverlapProbe.forget("小面板", probeKey)
+                CapsuleLayoutArbiter.forget(probeKey)
+            }
             moveAnimator?.cancel()
             backAnimator?.cancel()
             enterAnimator?.cancel()
@@ -1689,6 +1693,14 @@ class AppRowPanel(private val context: Context) {
                 reuse.win.restY = y
                 reuse.win.index = i
                 reuse.win.moveToAnimated(y)
+                // 补位动画 190ms 跑完再校验：动画途中读到的都是中间值。
+                // 被系统吞掉（08:49 那类）就由仲裁器补写，最多 3 轮。
+                CapsuleLayoutArbiter.verifyLater(
+                    "小面板", spec.key, y,
+                    apply = { yy -> reuse.win.moveTo(yy) },
+                    read = { reuse.win.yNow() },
+                    delayMs = CapsuleSwipe.Y_SHIFT_MS + 60L
+                )
                 next.add(reuse)
             } else {
                 val container = FrameLayout(context).apply {
@@ -1715,6 +1727,12 @@ class AppRowPanel(private val context: Context) {
                 if (win.add()) {
                     liveWindows.add(win)
                     next.add(RowItem(spec.key, spec.row, win, y, spec.group, spec.conv))
+                    CapsuleLayoutArbiter.verifyLater(
+                        "小面板", spec.key, y,
+                        apply = { yy -> win.moveTo(yy) },
+                        read = { win.yNow() },
+                        delayMs = CapsuleSwipe.ENTER_MS + 80L
+                    )
                     // 面板本来就在屏上：新行自己滑进来，别把整组重播一遍。
                     // 层切换（应用↔联系人）：旧行右出飞出，新行晚半拍从屏外左入，轻微叠化。
                     if (wasVisible) {
