@@ -2681,6 +2681,16 @@ class MediaIslandView(private val context: Context) {
         }
         if (pending.isNotEmpty()) CapsuleLayoutArbiter.applyAll("拆窗", pending)
         if (moved) applyRowGaps()
+        // 槽位已经按新顺序下发：记录底边立刻按「行数 × 行距」重算。
+        // 不能等 syncWindowHeight 的实测：那一拍行还没挪，读到的是上一轮位置
+        //（09:29 `记录底=934 实测底=758` —— 通话走了、消息还在 775，就把 934 钉住了，
+        //  下一轮让位又会按 4 行算，小面板被推下去一整行）。
+        val rowsLeft = splitOrder.count { r -> splitSlots.any { it.row === r && it.win != null } }
+        if (rowsLeft > 0) {
+            val pitchPx = dp(HEIGHT_DP + gapDp())
+            DockBus.bigPanelBottomPx = p.y + (rowsLeft - 1) * pitchPx + dp(HEIGHT_DP)
+            DockBus.bigPanelHeightDp = rowsLeft * HEIGHT_DP + (rowsLeft - 1) * gapDp()
+        }
         // 补写/放弃的节奏统一在 CapsuleLayoutArbiter 里（32ms 一轮、最多 3 轮），
         // 这里不再自己排第二轮重排：两条补写路径并排跑只会互相覆盖。
     }
