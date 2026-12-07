@@ -1,3 +1,12 @@
+## dev-339（测339，未发布）— 单条大胶囊单独出现不再“闪一下”
+
+- 宿主 `IslandView` 新窗在 `addView` 时先 `alpha=0`，`show()` 里先整窗搬到左侧屏外再落尺寸；以前 `addView` 的 44dp 默认圆会在落点亮一帧，再开始动画，看起来就是“先闪一下才有胶囊”。
+- 单条宿主大胶囊入场不再从圆心“涨”出来：改用和 App `MediaIslandView` 同一条 `CapsuleAnimator.bulletIn`（`CapsuleSwipe.ENTER_MS=320ms`、同一条 alpha 曲线、同样从 `targetX - screenWidth` 起跑）。方向仍是左入，不改右入。
+- 到点收起不再走 `hide(animateCollapse=false)`：`CapsuleCountdown.closeVisible` 改成带动画收起，5 秒到点不会瞬间摘窗/瞬间入花；退出方向仍按现有右出/入花口径。
+- 位置页预览仍保留原来的圆形展开，不受单条消息这条改动影响。
+- 边界：这只统一了宿主单条胶囊的入场/退场表现，单条仍是宿主 2038 承载；App/SystemUI 两张登记表还没有跨进程合并。
+- 版本日志 `BUILD 版本｜测339 / dev-339 / vc340`。
+
 ## dev-338（测338，未发布）— 全面统一管理第一轮：承载登记与路由收口
 
 - `RowWindowRegistry` 从“只记小面板的两套行窗”扩成带角色/承载类型的登记表：`BIG_PANEL` / `BIG_ROW` / `SMALL_ROW` / `INJECT_PANEL`，类型区分 `APP_API` / `APP_LEGACY` / `HOST_WINDOW` / `STATUSBAR_INJECTION` / `HOST_PANEL` / `APP_PANEL`。登记表仍然只记不杀，清退各窗自己收尾。

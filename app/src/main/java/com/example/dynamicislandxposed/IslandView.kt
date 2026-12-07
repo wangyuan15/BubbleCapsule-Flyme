@@ -308,7 +308,8 @@ class IslandView(
 
         view.setOnClickListener { handleWindowTap() }
 
-        params.x = dp(config.xDp.coerceIn(-300, 300))
+        val targetX = dp(config.xDp.coerceIn(-300, 300))
+        params.x = targetX
         // 顶部没有第二套胶囊要给谁让位：之前那套「系统胶囊」其实是我们自己画的，整段让位逻辑已删除
         params.y = if (yOverridePx >= 0) yOverridePx else {
             (layoutY(config.yDp) + if (DockBus.mediaExpanded) dp(MEDIA_GAP_DP) else 0) +
@@ -322,6 +323,15 @@ class IslandView(
             .coerceAtMost(dp(MAX_CAPSULE_DP))
             .coerceAtLeast(dp(MIN_WIDTH_DP))
         val targetHeight = dp(EXPANDED_HEIGHT_DP)
+        val slideIn = animated && !isExpanded && !preview
+        if (slideIn) {
+            // 新窗 addView 时是 44dp 默认圆、alpha=0；先整窗搬到左侧屏外，
+            // 第一帧就不在落点闪一下。
+            params.x = targetX - screenWidth
+            params.alpha = 0f
+        } else {
+            params.alpha = 1f
+        }
 
         runCatching { wm.updateViewLayout(view, params) }
 
@@ -332,13 +342,17 @@ class IslandView(
         runCatching { wm.updateViewLayout(view, params) }
 
         if (animated && !isExpanded) {
-            startExpand(params, targetWidth, targetHeight)
+            // 单条大胶囊不再从圆心“涨”出来：和 App 大面板同一套左入（320ms、同一条曲线），
+            // 宿主只是窗口类型不同，入场语言不再分两套。位置页预览仍保留轻量的圆形展开。
+            if (preview) startExpand(params, targetWidth, targetHeight)
+            else startSlideIn(params, targetX, targetWidth, targetHeight)
         } else {
             expandAnimator?.cancel()
             lingerRunnable?.let { handler.removeCallbacks(it) }
             lingerRunnable = null
             pendingAfter = null
             view.alpha = 1f
+            params.alpha = 1f
             isCollapsing = false
             applyFrame(params, targetWidth, targetHeight, dp(14), dp(8), dp(12), 1f)
             isExpanded = true
@@ -346,7 +360,8 @@ class IslandView(
 
         IslandTapDiag.recordEvent(
             context, "SHOW", "独立大胶囊", windowLabel,
-            "pkg=$pkg title=${title.take(16)} preview=$preview y=${params.y}"
+            "pkg=$pkg title=${title.take(16)} preview=$preview y=${params.y} " +
+                "entry=${if (preview) "expand" else "slide"}"
         )
         if (!preview) {
             if (!refreshingSamePanel || !CapsuleCountdown.isPending()) scheduleHide()
@@ -540,6 +555,8 @@ class IslandView(
         if (islandView == null && !createIslandView()) return false
         ensureConfigReceiver()
         val params = wmParams ?: return false
+        params.alpha = 1f
+        runCatching { wm.updateViewLayout(islandView ?: return false, params) }
         return enterFlowerMode(params)
     }
 
@@ -654,6 +671,44 @@ class IslandView(
                 CapsuleCountdown.deadlineFor(d)
             )
         }
+    }
+
+    /**
+     * 宿主单条大胶囊的左入：窗口从屏外左侧滑到落点，alpha 走同一条入场曲线。
+     * 和 App `MediaIslandView` 的整窗入场共用 [CapsuleAnimator.bulletIn] 与 [CapsuleSwipe.ENTER_MS]，
+     * 不再一个从圆心涨、一个从左边滑。
+     */
+    private fun startSlideIn(
+        params: WindowManager.LayoutParams,
+        targetX: Int,
+        targetWidth: Int,
+        targetHeight: Int
+    ) {
+        expandAnimator?.cancel()
+        collapseAnimator?.cancel()
+        lingerRunnable?.let { handler.removeCallbacks(it) }
+        lingerRunnable = null
+        pendingAfter = null
+        isCollapsing = false
+
+        val view = islandView ?: return
+        val fromX = targetX - context.resources.displayMetrics.widthPixels
+        // 先搬到屏外，再把最终尺寸/内边距落好；applyFrame 内部的 updateViewLayout 也不会在落点闪
+        params.x = fromX
+        params.alpha = 0f
+        applyFrame(params, targetWidth, targetHeight, dp(14), dp(8), dp(12), 1f)
+        view.alpha = 1f
+
+        expandAnimator = CapsuleAnimator.bulletIn(
+            view = view,
+            p = params,
+            fromX = fromX,
+            toX = targetX,
+            windowAlpha = true,
+            onFrame = { runCatching { wm.updateViewLayout(view, params) } },
+            onEnd = { isExpanded = true }
+        )
+        expandAnimator?.start()
     }
 
     private fun startExpand(
@@ -860,6 +915,7 @@ class IslandView(
         val flower = flowerView ?: return false
         // 上划淡出后窗口 alpha 是 0：变花之前必须恢复，否则花是「透明」的，看着像什么都没出现
         view.alpha = 1f
+        params.alpha = 1f
         // SystemUI 进程里读不到 App 的 SharedPreferences：位置必须用 App 广播下发的快照
         // 状态机：没有未读、也没把播放器收在这里 → 花没有存在意义，直接撤窗
         if (badgeCount <= 0 && !mediaHome()) {
@@ -1297,6 +1353,8 @@ class IslandView(
             gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
             x = 0
             y = dp(IslandPrefs.DEFAULT_Y_DP)
+            // 新窗先透明，由 show/showFlower 决定何时亮；避免 addView 的默认圆在落点闪一帧
+            alpha = 0f
             if (systemWindow) applySystemWindowHints(this)
             // 不参与系统栏 inset 计算，y 即「相对屏幕顶部的绝对坐标」
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {

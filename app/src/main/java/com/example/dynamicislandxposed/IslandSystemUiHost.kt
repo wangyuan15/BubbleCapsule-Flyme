@@ -73,7 +73,9 @@ object IslandSystemUiHost {
             IslandBridge.capsuleTimer(appCtx, IslandBridge.CAPSULE_EVENT_COLLAPSE, CapsuleSwipe.AUTO_COLLAPSE_MS, false)
         }
         CapsuleCountdown.closeVisible = {
-            island?.let { runCatching { it.hide(animateCollapse = false) } }
+            // 到点不是“啪一下摘窗”：走和手动收起同一条淡出/入花动画，
+            // 单条宿主大胶囊才不会在 5 秒时像闪一下消失。
+            island?.let { runCatching { it.hide(animateCollapse = true) } }
             if (StatusBarIsland.isReady) runCatching { StatusBarIsland.hide() }
         }
         StatusBarIsland.onFlowerTap = {
@@ -154,7 +156,9 @@ object IslandSystemUiHost {
             IslandBridge.capsuleTimer(appCtx, IslandBridge.CAPSULE_EVENT_COLLAPSE, CapsuleSwipe.AUTO_COLLAPSE_MS, false)
         }
         CapsuleCountdown.closeVisible = {
-            island?.let { runCatching { it.hide(animateCollapse = false) } }
+            // 到点不是“啪一下摘窗”：走和手动收起同一条淡出/入花动画，
+            // 单条宿主大胶囊才不会在 5 秒时像闪一下消失。
+            island?.let { runCatching { it.hide(animateCollapse = true) } }
             if (StatusBarIsland.isReady) runCatching { StatusBarIsland.hide() }
         }
         // 这一进程还没收到过 CONFIG：花/胶囊只能按默认值画（「初始状态没读取设置」就是这个）
