@@ -510,7 +510,7 @@ internal object CapsuleCountdown {
         nextFireAt = 0L
         // 整栈按视觉顺序从上往下收：音乐（最上）→下载→消息→小面板（最底）。
         // 每行自己的 exitRowUnified 会继续按 60ms 波次错峰；小面板的 action
-        // 在 IslandOverlayService.requestHostPanelHide() 里会等到最后一行退完再 +60ms，
+        // 在 IslandOverlayService.requestHostPanelHide() 里会等到最后一行开始后再 +60ms，
         // 避免“最底下的小面板先消失”。
         autoExitRowsForPanel = BigCapsulePanelHost.peek()?.autoExitRowCount() ?: 0
         mu?.invoke()

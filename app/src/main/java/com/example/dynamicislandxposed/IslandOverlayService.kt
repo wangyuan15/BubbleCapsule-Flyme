@@ -976,7 +976,8 @@ class IslandOverlayService : Service() {
      */
     private fun requestHostPanelHide(reason: String) {
         // 小面板在整栈最底：大胶囊逐行右出时，不能和大面板同一拍立刻消失。
-        // 延迟 = 最后一行的起跑时刻 + 该行自己的 230ms 退场 + 60ms 尾巴；
+        // 延迟 = 最后一行的起跑时刻 + 60ms；也就是最后一颗大胶囊刚开始回缩，
+        // 再等 60ms 就让第一颗小胶囊起跑，不等它 230ms 退完。
         // 通话常驻不参与这个行数，不能为了等它把已到点的小面板一直挂在屏上。
         // 大面板已经不在（onBigPanelClosed 等）时立即收，不额外拖。
         val exitRows = CapsuleCountdown.autoExitRowsForPanel.coerceAtLeast(0)
@@ -985,7 +986,7 @@ class IslandOverlayService : Service() {
             exitRows > 0
         ) {
             (exitRows - 1).toLong() * CapsuleSwipe.EXIT_STEP_MS +
-                CapsuleSwipe.EXIT_MS + CapsuleSwipe.PANEL_EXIT_GAP_MS
+                CapsuleSwipe.PANEL_EXIT_GAP_MS
         } else 0L
         val epoch = hostPanelEpoch
         val hideNow = {
