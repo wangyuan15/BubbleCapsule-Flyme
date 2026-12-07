@@ -1,3 +1,10 @@
+## dev-321（测321，未发布）— 第三步收口：注入面板与小面板都改问队列
+
+- 10:04 日志验收：`ENTRY 队列｜EntryQueue｜大胶囊起跑 rows=4 面板接=360ms 等待=4`，随后小面板 `第1行 起跑=360ms`，与大胶囊 0/90/180/270 接得上，第三步第一块生效。
+- `InboxPanelView` 的入场 lead 从「读一次性 `DockBus.panelEntryDelayMs`」改为 `EntryQueue.panelLeadMs()`（>0 用它，否则退回固定 90ms），不再靠谁先写字段。
+- `AppRowPanel.enterIn` 的「等大胶囊」判据从 `DockBus.bigCapsuleEnterQueued && !bigCapsuleEntering` 改为 `EntryQueue.queued && !EntryQueue.running`，与小面板/注入面板共用同一状态。
+- 入场三处（CapsuleEntry 时间轴、小面板行窗、注入面板 cascade）现在读的是同一份「第几颗、几时起跑」。
+
 ## dev-320（测320，未发布）— 第三步开工：入场队列 EntryQueue
 
 - 新增 `EntryQueue`：全 App 只此一本「第几颗、什么时候起跑」的账。`beginBatch()`（收批开始）→ `start(N)`（主窗真起跑，记时刻 + 颗数）→ `stop()`；对外只有 `rowDelayMs(index)=index*90`、`panelLeadMs()=N*90-已过去`、`whenStarted(timeout, cb)`。

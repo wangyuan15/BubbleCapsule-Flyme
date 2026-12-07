@@ -1719,10 +1719,9 @@ class InboxPanelView(private val context: Context, private val systemWindow: Boo
             }
             return
         }
-        // 固定晚 90ms 起跑：展开时大胶囊永远排第一，小胶囊列表跟在它后面；
-        // 面板有可能是先于大胶囊建窗的，靠固定延时不靠建窗顺序。
-        val lead = DockBus.panelEntryDelayMs.also { DockBus.panelEntryDelayMs = 0L }
-            .takeIf { it > 0L } ?: CapsuleSwipe.CASCADE_LEAD_MS
+        // 起跑点统一问 EntryQueue：大胶囊这一波 N 颗，面板第一条接在第 N*90 之后；
+        // 没有大胶囊时退回固定 90ms。以前读一次性的 panelEntryDelayMs，谁先写谁生效。
+        val lead = EntryQueue.panelLeadMs().takeIf { it > 0L } ?: CapsuleSwipe.CASCADE_LEAD_MS
         // 起跑点 = 左侧 16dp，和大胶囊 rowEnter / CapsuleRowWindow.enterIn /
         // API 行窗 enterIn 完全同一口径（以前这里是 -(宽+16dp) 的整幅飞入，
         // 点花后小面板像从屏外甩进来，和大胶囊的轻微左入不是一个观感）
