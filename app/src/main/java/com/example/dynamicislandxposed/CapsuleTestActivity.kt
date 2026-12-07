@@ -14,7 +14,7 @@ import androidx.appcompat.app.AppCompatActivity
 /**
  * 胶囊测试台。
  *
- * 六个键对应六种胶囊，再加一个「4 大 + 4 小同拍」用来验统一左入。
+ * 六个键对应六种胶囊，再加「4大+4小同拍」和「4大→4小接续」两套满载时序。
  * 全部通过 [IslandOverlayService] 调真实渲染器，所以看到的动画就是线上那一套，
  * 不存在「测试页好看、真机不一样」。
  *
@@ -170,8 +170,9 @@ class CapsuleTestActivity : AppCompatActivity() {
             listOf(
                 "应用小胶囊" to "app_rows",
                 "联系人小胶囊" to "contact_rows",
-                "4 大 + 4 小 同拍" to "burst"
-            ), primary = "burst"
+                "4大+4小同拍" to "burst",
+                "4大→4小接续" to "burst_seq"
+            ), primary = "burst_seq"
         ), rowParams(extraTop = dp(10)))
         root.addView(buttonRow(
             listOf(

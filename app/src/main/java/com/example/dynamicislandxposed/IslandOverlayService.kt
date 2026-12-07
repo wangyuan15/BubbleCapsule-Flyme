@@ -133,7 +133,7 @@ class IslandOverlayService : Service() {
         island = IslandView(this, systemWindow = false)
         // 日志自报家门：所有测包 versionCode 都是 337，光看日志分不清装的是哪一版
         EntryQueue.ctx = applicationContext
-        IslandTapDiag.recordEvent(this, "BUILD", "版本", "App", "测345 / dev-345 / vc345")
+        IslandTapDiag.recordEvent(this, "BUILD", "版本", "App", "测346 / dev-346 / vc346")
         IslandInbox.restore(this)
         CapsuleSwipe.animationsEnabled = IslandPrefs.animationsEnabled(this)
         IslandTapDiag.recordEvent(
@@ -2023,7 +2023,8 @@ class IslandOverlayService : Service() {
                 val pool = CapsuleTest.seedContacts(this, apps = 1, perApp = 4)
                 openTestPanel(layer = 2, pkg = pool.firstOrNull()?.first.orEmpty())
             }
-            "burst" -> testBurst()
+            "burst" -> testBurst(sequential = false)
+            "burst_seq" -> testBurst(sequential = true)
             "live" -> {
                 val ok = runCatching {
                     FlymeLiveCapsule.post(
@@ -2095,10 +2096,13 @@ class IslandOverlayService : Service() {
     }
 
     /**
-     * 一屏满载：音乐 / 通话 / 下载 / 消息 四行大胶囊 + 4 个应用行小胶囊，
-     * 同一次调用里全部触发起跑，用来验「所有胶囊统一左入」。
+     * 一屏满载：音乐 / 通话 / 下载 / 消息 四行大胶囊 + 4 个应用行小胶囊。
+     *
+     * sequential=false：大、小面板同拍起跑，验统一左入。
+     * sequential=true：先让大面板四行跑起来，1.6s 后再把小面板接上，
+     * 验“后到的小面板”是否仍按统一几何贴在大胶囊下面，而不是抢跑/压上去。
      */
-    private fun testBurst() {
+    private fun testBurst(sequential: Boolean = false) {
         val snap = IslandPrefs.load(this)
         val big = runCatching { BigCapsulePanelHost.obtain(this) }.getOrNull()
         runCatching {
@@ -2134,21 +2138,35 @@ class IslandOverlayService : Service() {
             IslandInbox.persist(this)
             big?.showMessage(msg, IslandInbox.size, {}, snap.messageDwellMs)
         }
-        // 小面板：4 个应用 × 每个 4 个联系人，行的入场延迟压到 0 —— 和大胶囊同拍起跑
-        val pool = CapsuleTest.seedApps(this, apps = 4, perApp = 4)
-        val n = IslandInbox.size
-        island.setBadge(n)
-        DockBus.setBadge(n)
-        DockBus.panelEntryDelayMs = 0L
-        val ok = if (useApiPanel()) showAppPanelPreferred() else {
-            val p = panel ?: InboxPanelView(this).also { panel = it }
-            showAppLayer(p)
-            true
+        // 小面板：4 个应用 × 每个 4 个联系人，行的入场延迟压到 0。
+        // 接续模式不在这里立刻跑，等大面板四行落位后再挂。
+        val openSmall = {
+            val pool = CapsuleTest.seedApps(this, apps = 4, perApp = 4)
+            val n = IslandInbox.size
+            island.setBadge(n)
+            DockBus.setBadge(n)
+            DockBus.panelEntryDelayMs = 0L
+            val ok = if (useApiPanel()) showAppPanelPreferred() else {
+                val p = panel ?: InboxPanelView(this).also { panel = it }
+                showAppLayer(p)
+                true
+            }
+            IslandTapDiag.recordEvent(
+                this, "TEST", "满载", "CapsuleTest",
+                "${if (sequential) "4大→4小接续" else "4大 + 4小同拍"} " +
+                    "应用数=${pool.size} 队列=$n 面板=$ok"
+            )
         }
-        IslandTapDiag.recordEvent(
-            this, "TEST", "满载", "CapsuleTest",
-            "4 大 + 4 小同拍 应用数=${pool.size} 队列=$n 面板=$ok"
-        )
+        if (sequential) {
+            val delay = 1600L
+            IslandTapDiag.recordEvent(
+                this, "TEST", "满载", "CapsuleTest",
+                "先跑大面板四行，${delay}ms 后接小面板四行"
+            )
+            handler.postDelayed({ openSmall() }, delay)
+        } else {
+            openSmall()
+        }
     }
 
     private fun renderLocal(
