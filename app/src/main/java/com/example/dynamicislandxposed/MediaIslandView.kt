@@ -456,6 +456,16 @@ class MediaIslandView(private val context: Context) {
                 },
                 {
                     markSplitGuard()
+                    // 横滑 = 「扔掉」，和主窗那条完全一致：**先暂停再飞**。
+                    // 拆窗重构时这三行没搬过来，横滑只剩「收掉」，歌照放、而且过了 230ms
+                    // 播放器一刷新又把音乐岛建回来（pausedAway 这道门也没设）。
+                    pausedAway = true
+                    DockBus.musicLive = false
+                    runCatching { controller?.transportControls?.pause() }
+                    IslandTapDiag.recordEvent(
+                        context, "SWIPE", "音乐行", "MediaIslandView",
+                        "横滑=暂停并关岛 pausedAway=true"
+                    )
                     leaveSplitRow(musicBlock, splitWinOf(musicBlock), up = false) {
                         hideMusicOnly("横滑", manual = true)
                     }
@@ -1897,7 +1907,9 @@ class MediaIslandView(private val context: Context) {
         // 从来没被它带动过，收它只需要摘窗，别再拿主窗 params 做一遍上浮还原。
         val musicInSplitWindow = splitSlots.any { it.row != null && it.row === musicBlock && it.win != null }
         CapsuleCountdown.hideMusic()
-        DockBus.musicLive = sessionStatePlaying()
+        // 刚被横滑「扔掉」时，pause() 是异步下发的，这一瞬间 sessionStatePlaying() 还可能是 true。
+        // 直接采信它会把 musicLive 写成 true —— 花立刻重新长出来，看起来像「划不掉」。
+        DockBus.musicLive = !pausedAway && sessionStatePlaying()
         stopTick()
         cancelAutoCollapse()
         DockBus.mediaExpanded = false
