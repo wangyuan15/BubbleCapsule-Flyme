@@ -1,0 +1,126 @@
+package com.example.dynamicislandxposed
+
+import android.content.Context
+import android.content.Intent
+
+/** 一扇承载在屏幕上的实际矩形（px，左上角为原点）。 */
+data class CarrierFrame(
+    val x: Int,
+    val y: Int,
+    val width: Int,
+    val height: Int
+) {
+    val bottom: Int get() = y + height
+    fun short(): String = "@($x,$y) ${width}x${height} 底=$bottom"
+}
+
+/**
+ * 跨进程承载状态：App 与 SystemUI 各画各的窗，但两边都要知道对方现在是谁在屏上、
+ * 占哪块矩形。以前只有各自进程内的 RowWindowRegistry，App 看不到宿主胶囊，
+ * 宿主也看不到 App 大面板，只能靠 DockBus / dp 估算。
+ *
+ * 这里只同步“事实”，不做路由决策；路由仍由 CapsuleRouter 和宿主自己判断。
+ */
+data class CarrierSnapshot(
+    val process: String,
+    val role: String,
+    val kind: String,
+    val owner: String,
+    val tag: String,
+    val frame: CarrierFrame,
+    val visible: Boolean,
+    val at: Long
+) {
+    fun summary(): String =
+        "$process/$role/$kind $owner[$tag] ${if (visible) "在屏" else "收起"} ${frame.short()}"
+
+    fun toIntent(action: String = IslandBridge.ACTION_CARRIER_STATE): Intent =
+        Intent(action).apply {
+            putExtra(IslandBridge.EXTRA_CARRIER_PROCESS, process)
+            putExtra(IslandBridge.EXTRA_CARRIER_ROLE, role)
+            putExtra(IslandBridge.EXTRA_CARRIER_KIND, kind)
+            putExtra(IslandBridge.EXTRA_CARRIER_OWNER, owner)
+            putExtra(IslandBridge.EXTRA_CARRIER_TAG, tag)
+            putExtra(IslandBridge.EXTRA_CARRIER_X, frame.x)
+            putExtra(IslandBridge.EXTRA_CARRIER_Y, frame.y)
+            putExtra(IslandBridge.EXTRA_CARRIER_W, frame.width)
+            putExtra(IslandBridge.EXTRA_CARRIER_H, frame.height)
+            putExtra(IslandBridge.EXTRA_CARRIER_VISIBLE, visible)
+            putExtra(IslandBridge.EXTRA_CARRIER_AT, at)
+        }
+
+    companion object {
+        fun fromIntent(intent: Intent): CarrierSnapshot? {
+            val process = intent.getStringExtra(IslandBridge.EXTRA_CARRIER_PROCESS) ?: return null
+            val role = intent.getStringExtra(IslandBridge.EXTRA_CARRIER_ROLE) ?: return null
+            val kind = intent.getStringExtra(IslandBridge.EXTRA_CARRIER_KIND) ?: return null
+            return CarrierSnapshot(
+                process = process,
+                role = role,
+                kind = kind,
+                owner = intent.getStringExtra(IslandBridge.EXTRA_CARRIER_OWNER).orEmpty(),
+                tag = intent.getStringExtra(IslandBridge.EXTRA_CARRIER_TAG).orEmpty(),
+                frame = CarrierFrame(
+                    x = intent.getIntExtra(IslandBridge.EXTRA_CARRIER_X, 0),
+                    y = intent.getIntExtra(IslandBridge.EXTRA_CARRIER_Y, 0),
+                    width = intent.getIntExtra(IslandBridge.EXTRA_CARRIER_W, 0),
+                    height = intent.getIntExtra(IslandBridge.EXTRA_CARRIER_H, 0)
+                ),
+                visible = intent.getBooleanExtra(IslandBridge.EXTRA_CARRIER_VISIBLE, false),
+                at = intent.getLongExtra(IslandBridge.EXTRA_CARRIER_AT, 0L)
+            )
+        }
+    }
+}
+
+/** 进程内最近一次收到/发出的承载快照；App 和 SystemUI 各持有一份，按承载键覆盖。 */
+internal object CarrierState {
+    private val app = LinkedHashMap<String, CarrierSnapshot>()
+    private val host = LinkedHashMap<String, CarrierSnapshot>()
+
+    fun update(snapshot: CarrierSnapshot) {
+        val target = if (snapshot.process == "HOST") host else app
+        val key = "${snapshot.role}/${snapshot.kind}/${snapshot.owner}/${snapshot.tag}"
+        if (snapshot.visible) target[key] = snapshot else target.remove(key)
+    }
+
+    fun publish(
+        context: Context,
+        process: String,
+        role: String,
+        kind: String,
+        owner: String,
+        tag: String,
+        frame: CarrierFrame,
+        visible: Boolean
+    ) {
+        val snapshot = CarrierSnapshot(
+            process = process,
+            role = role,
+            kind = kind,
+            owner = owner,
+            tag = tag,
+            frame = frame,
+            visible = visible,
+            at = android.os.SystemClock.uptimeMillis()
+        )
+        update(snapshot)
+        runCatching { IslandBridge.carrierState(context, snapshot) }
+    }
+
+    private fun findBig(map: Map<String, CarrierSnapshot>, kind: String): CarrierSnapshot? =
+        map.values.firstOrNull {
+            it.visible && it.role == "BIG_PANEL" && it.kind == kind
+        }
+
+    /** 宿主大胶囊的实际底边；宿主没有窗口/在花态时返回 0。 */
+    fun hostBigBottom(): Int = findBig(host, "HOST_WINDOW")?.frame?.bottom ?: 0
+
+    fun hostBigWidth(): Int = findBig(host, "HOST_WINDOW")?.frame?.width ?: 0
+
+    fun summary(): String {
+        fun fmt(map: Map<String, CarrierSnapshot>): String =
+            if (map.isEmpty()) "无" else map.values.joinToString(" | ") { it.summary() }
+        return "app=[${fmt(app)}] host=[${fmt(host)}]"
+    }
+}

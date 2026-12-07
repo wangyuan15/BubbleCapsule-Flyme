@@ -2139,6 +2139,7 @@ class MediaIslandView(private val context: Context) {
         val exitParams = params
         fun teardown() {
             RowWindowRegistry.unregister(this)
+            publishCarrierHidden()
             val view = root ?: return
             detachWindow(view)
             root = null
@@ -2352,6 +2353,32 @@ class MediaIslandView(private val context: Context) {
 
     /** 大胶囊面板是否真的在屏幕上（收花/收进根窗口不算） */
     fun hasWindow(): Boolean = root != null && !docked && !exiting
+
+    /** 大面板实际矩形（px，左上角屏幕坐标）：跨进程 carrier state 用。 */
+    fun carrierFrame(): CarrierFrame? {
+        val p = params ?: return null
+        val v = root ?: return null
+        if (v.parent == null) return null
+        val sw = context.resources.displayMetrics.widthPixels
+        val left = (sw - p.width) / 2 + p.x
+        return CarrierFrame(left, p.y, p.width, p.height)
+    }
+
+    fun publishCarrierState() {
+        val f = carrierFrame()
+        CarrierState.publish(
+            context, "APP", "BIG_PANEL", "APP_API", "大面板", "root",
+            f ?: CarrierFrame(0, 0, 0, 0),
+            visible = f != null && hasWindow() && !closing
+        )
+    }
+
+    private fun publishCarrierHidden() {
+        CarrierState.publish(
+            context, "APP", "BIG_PANEL", "APP_API", "大面板", "root",
+            CarrierFrame(0, 0, 0, 0), false
+        )
+    }
 
     /** 当前主窗 stack 里真正在显示的行（拆进独立窗的行不计入主窗），顺序：通话 → 音乐 → 下载 → 消息 */
     private fun visibleRowList(): List<View> {
@@ -4119,6 +4146,7 @@ class MediaIslandView(private val context: Context) {
             this, "大面板", "root",
             role = "BIG_PANEL", kind = "APP_API"
         ) { hide(keepMessage = false) }
+        publishCarrierState()
         // 材质回到系统模糊：模糊由窗口现算，跟画面同步，不需要在屏补拍快照
         GlassSnapshot.stopLive()
         // 行到这行才挂齐：材质各行自绘，不再需要量行高下发圆角区域；

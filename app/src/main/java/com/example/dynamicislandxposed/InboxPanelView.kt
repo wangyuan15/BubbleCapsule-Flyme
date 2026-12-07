@@ -532,6 +532,14 @@ class InboxPanelView(private val context: Context, private val systemWindow: Boo
         return p.y + h
     }
 
+    /** 宿主面板实际矩形：给跨进程 carrier state 用；没挂上/没参数返回 null。 */
+    fun carrierFrame(): CarrierFrame? {
+        val p = params ?: return null
+        if (root == null || !isShowing()) return null
+        val h = maxOf(root?.height ?: 0, root?.measuredHeight ?: 0)
+        return CarrierFrame(0, p.y, p.width, h)
+    }
+
     /** 播放胶囊出现/消失时重新定位：它在上面就让位，它没了就顶上去 */
     fun reposition() = reposition(animated = false)
 

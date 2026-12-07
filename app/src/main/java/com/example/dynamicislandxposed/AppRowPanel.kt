@@ -1871,6 +1871,7 @@ class AppRowPanel(private val context: Context) {
                 "reason=$reason 活窗=${liveWindows.size} 项=${alive.size} 孤儿=0 " +
                     "登记[${RowWindowRegistry.summary()}] " +
                         "角色[${RowWindowRegistry.roleSummary()}] " +
+                        "跨进程[${CarrierState.summary()}] " +
                         "最久=${RowWindowRegistry.oldestAgeMs()}ms"
             )
             // 空跑这一拍也顺手比一次交叠：窗静止时不会再报到，靠这里补心跳

@@ -828,6 +828,11 @@ class DynamicIslandHook {
                                 }
                             }
                         }
+                        IslandBridge.ACTION_CARRIER_STATE -> {
+                            val snapshot = CarrierSnapshot.fromIntent(intent) ?: return
+                            CarrierState.update(snapshot)
+                            log("carrier ${snapshot.summary()}")
+                        }
                         IslandBridge.ACTION_PANEL_SHOW -> {
                             val c = ctx ?: appContext ?: currentApp() ?: return
                             val layer = intent.getIntExtra(IslandBridge.EXTRA_PANEL_LAYER, 1)
@@ -937,6 +942,7 @@ class DynamicIslandHook {
                 addAction(IslandBridge.ACTION_PING)
                 addAction(IslandBridge.ACTION_MINI_JUMP)
                 addAction(IslandBridge.ACTION_HOST_FLOWER)
+                addAction(IslandBridge.ACTION_CARRIER_STATE)
                 addAction(IslandBridge.ACTION_PANEL_SHOW)
                 addAction(IslandBridge.ACTION_PANEL_HIDE)
                 addAction(IslandBridge.ACTION_PANEL_GEOM)

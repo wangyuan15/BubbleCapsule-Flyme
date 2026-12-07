@@ -93,6 +93,41 @@ class IslandView(
     /** 窗口当前是否活着（胶囊态或花朵态都算） */
     val hasWindow: Boolean get() = islandView != null
 
+    /** 承载态可见：花态/收起态不算大胶囊在屏。 */
+    fun visibleForCarrier(): Boolean =
+        islandView?.visibility == View.VISIBLE && !flowerMode && !docked
+
+    /** 当前窗口实际矩形（px，左上角屏幕坐标）；窗口没挂上/没参数时返回 null。 */
+    fun carrierFrame(): CarrierFrame? {
+        val p = wmParams ?: return null
+        val v = islandView ?: return null
+        if (v.parent == null) return null
+        val sw = context.resources.displayMetrics.widthPixels
+        val left = (sw - p.width) / 2 + p.x
+        return CarrierFrame(left, p.y, p.width, p.height)
+    }
+
+    /** 把当前矩形/可见性推给另一进程；只在关键节点调用，不能每帧广播。 */
+    fun publishCarrierState() {
+        val f = carrierFrame()
+        publishCarrierFrame(f, f != null && visibleForCarrier())
+    }
+
+    private fun publishCarrierHidden() = publishCarrierFrame(null, false)
+
+    private fun publishCarrierFrame(frame: CarrierFrame?, visible: Boolean) {
+        CarrierState.publish(
+            context,
+            process = if (systemWindow) "HOST" else "APP",
+            role = "BIG_PANEL",
+            kind = if (systemWindow) "HOST_WINDOW" else "APP_LEGACY",
+            owner = if (systemWindow) "宿主大胶囊" else "本地旧窗",
+            tag = "island",
+            frame = frame ?: CarrierFrame(0, 0, 0, 0),
+            visible = visible
+        )
+    }
+
     /** 给探测用：我们自己的胶囊根视图。探测要把它从「系统胶囊」里排除掉 */
     fun hostRootView(): android.view.View? = islandView
 
@@ -377,6 +412,7 @@ class IslandView(
             role = "BIG_PANEL",
             kind = if (systemWindow) "HOST_WINDOW" else "APP_LEGACY"
         ) { hide(animateCollapse = false) }
+        publishCarrierState()
         return true
     }
 
@@ -911,6 +947,7 @@ class IslandView(
             return true
         }
         RowWindowRegistry.unregister(this)
+        publishCarrierHidden()
         val view = islandView ?: return false
         val flower = flowerView ?: return false
         // 上划淡出后窗口 alpha 是 0：变花之前必须恢复，否则花是「透明」的，看着像什么都没出现
@@ -1167,6 +1204,7 @@ class IslandView(
 
     private fun cleanupView() {
         RowWindowRegistry.unregister(this)
+        publishCarrierHidden()
         runCatching { LiveReserve.unobserve(reserveHook) }
         runCatching { ConfigWatch.unobserve(configHook) }
         stackAnimator?.cancel()

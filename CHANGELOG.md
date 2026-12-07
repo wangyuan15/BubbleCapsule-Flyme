@@ -1,3 +1,13 @@
+## dev-340（测340，未发布）— 跨进程 carrier state + 宿主几何接管
+
+- 新增 `CarrierState` / `CarrierSnapshot`：App 与 SystemUI 用 `ACTION_CARRIER_STATE` 同步“谁在屏、实际矩形多少”。按 `role/kind/owner/tag` 分槽保存，不再一进程只有一个 last 值；宿主大胶囊和宿主小面板可以同时存在。
+- `IslandBridge` 增加 carrier state 的 action 和 11 个 extras；App 的 `IslandOverlayService`、宿主的 `DynamicIslandHook` 都注册接收，日志落 `CARRIER 跨进程承载 ...`。
+- 宿主 `IslandView.show/cleanup/enterFlowerMode` 发布 `BIG_PANEL/HOST_WINDOW` 的真实 `x/y/w/h`；`StatusBarIsland` 发布 `STATUSBAR_INJECTION`；`MediaIslandView` 发布 `BIG_PANEL/APP_API`；`HostInboxPanel` 发布 `INJECT_PANEL/HOST_PANEL` 的矩形。
+- 宿主几何接管：`HostInboxPanel.resolveY/updateGeometry` 先读 `IslandSystemUiHost.capsuleBottomPx()` / `capsuleWidthPx()`，App 传来的 `yPx` 只做宿主无窗/花态时的兜底；`IslandView` 换位/高度或宿主大胶囊 show 成功后，`HostInboxPanel.followHostCapsule()` 让面板按真实底边跟过去。
+- App 侧 `hostPanelY()` / `hostPanelWidth()` 优先使用 `CarrierState.hostBigBottom()/hostBigWidth()`；`SWEEP 窗清点` 追加 `跨进程[app=[...] host=[...]]`，可以直接看到两边承载。
+- 边界：这不是把 `RowWindowRegistry` 合成一张全局表；登记表仍是各进程内表，跨进程只同步 carrier 快照。宿主注入层没有窗口时只报 `STATUSBAR_INJECTION`，几何仍以宿主窗口态为准。
+- 版本日志 `BUILD 版本｜测340 / dev-340 / vc340`。
+
 ## dev-339（测339，未发布）— 单条大胶囊单独出现不再“闪一下”
 
 - 宿主 `IslandView` 新窗在 `addView` 时先 `alpha=0`，`show()` 里先整窗搬到左侧屏外再落尺寸；以前 `addView` 的 44dp 默认圆会在落点亮一帧，再开始动画，看起来就是“先闪一下才有胶囊”。

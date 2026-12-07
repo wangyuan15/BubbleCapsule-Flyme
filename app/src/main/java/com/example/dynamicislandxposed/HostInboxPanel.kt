@@ -72,11 +72,17 @@ internal object HostInboxPanel {
         }
         appCtx = context.applicationContext ?: context
         if (yPx > 0) fallbackY = yPx
-        // App 的 y 是按「整块大胶囊（含拆窗消息行）」算好的，必须优先信。
-        // 宿主自己的 visibleBottomPx 只看主窗，拆窗消息行不在里面；以前优先取它，
-        // 就会把面板顶到拆窗消息行上，正好是「小胶囊压住黑色大胶囊」。
-        val appY = if (yPx > 0) yPx else resolveY(context)
-        p.setHostGeometry(appY.takeIf { it > 0 } ?: yPx, widthPx)
+        // 宿主几何接管：宿主大胶囊就在本进程，直接读它的真实底边/宽度；
+        // App 传来的 yPx 只作为「宿主还没建窗/正在花态」时的兜底，不再反客为主。
+        val hostBottom = hostCapsuleBottom()
+        val hostWidth = IslandSystemUiHost.capsuleWidthPx()
+        val hostY = if (hostBottom > 0) hostBottom + dp(context, 8) else -1
+        val appY = when {
+            hostY > 0 -> hostY
+            yPx > 0 -> yPx
+            else -> resolveY(context)
+        }
+        p.setHostGeometry(appY.takeIf { it > 0 } ?: yPx, if (hostWidth > 0) hostWidth else widthPx)
         layer = layerIn
         scopePkg = pkg
         scopeUser = user
@@ -125,6 +131,7 @@ internal object HostInboxPanel {
         if (blurRegionsEnabled(context)) {
             p.postAfterLayout { pushRowRegions(context, p) }
         }
+        p.postAfterLayout { publishCarrier(p, true) }
         IslandBridge.panelAck(context, true)
     }
 
@@ -180,6 +187,8 @@ internal object HostInboxPanel {
 
     /** 宿主里大胶囊的真实底边才是准的：App 进程看不到宿主窗，DockBus 常年是 0 */
     private fun resolveY(context: Context): Int {
+        val hostBottom = hostCapsuleBottom()
+        if (hostBottom > 0) return hostBottom + dp(context, 8)
         val bottom = runCatching { BigCapsulePanelHost.peek()?.visibleBottomPx() ?: 0 }.getOrDefault(0)
         if (bottom > 0) {
             val d = context.resources.displayMetrics.density
@@ -191,13 +200,47 @@ internal object HostInboxPanel {
     fun updateGeometry(yPx: Int, widthPx: Int) {
         if (yPx > 0) fallbackY = yPx
         val p = panel ?: return
-        // App 每次都用 DockBus.bigPanelBottomPx（含拆窗行）重算并下发；
-        // 只要它给了有效 y，就必须以它为准，否则面板会一直停在主窗底边。
-        val y = if (yPx > 0) yPx else resolveY(appCtx ?: return)
-        if (y > 0) p.setHostGeometry(y, widthPx)
+        val hostBottom = hostCapsuleBottom()
+        val hostWidth = IslandSystemUiHost.capsuleWidthPx()
+        val y = when {
+            hostBottom > 0 -> hostBottom + dp(appCtx ?: return, 8)
+            yPx > 0 -> yPx
+            else -> resolveY(appCtx ?: return)
+        }
+        val w = if (hostWidth > 0) hostWidth else widthPx
+        if (y > 0) p.setHostGeometry(y, w)
         p.applyHostGeometry()
+        publishCarrier(p, true)
+    }
+
+    /** 宿主大胶囊换位/换高后，面板按真实底边跟过去；没有宿主大胶囊时不动。 */
+    fun followHostCapsule() {
+        val ctx = appCtx ?: return
+        val p = panel ?: return
+        val bottom = hostCapsuleBottom()
+        if (bottom <= 0) return
+        val width = IslandSystemUiHost.capsuleWidthPx()
+        p.setHostGeometry(bottom + dp(ctx, 8), width)
+        p.applyHostGeometry()
+        publishCarrier(p, true)
+    }
+
+    private fun hostCapsuleBottom(): Int =
+        runCatching { IslandSystemUiHost.capsuleBottomPx() }.getOrDefault(0)
+
+    private fun dp(context: Context, value: Int): Int =
+        (value * context.resources.displayMetrics.density).toInt()
+
+    private fun publishCarrier(p: InboxPanelView, visible: Boolean) {
+        val ctx = appCtx ?: return
+        val f = p.carrierFrame() ?: return
+        CarrierState.publish(
+            ctx, "HOST", "INJECT_PANEL", "HOST_PANEL",
+            "宿主小面板", "layer=$layer", f, visible
+        )
     }
     fun hide(reason: String = "宿主收起") {
+        panel?.let { publishCarrier(it, false) }
         runCatching { panel?.hide(reason) }
     }
 

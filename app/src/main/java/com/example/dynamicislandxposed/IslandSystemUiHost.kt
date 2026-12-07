@@ -65,6 +65,25 @@ object IslandSystemUiHost {
         return if (t >= 2000) t else if (StatusBarIsland.isReady) 9999 else 0
     }
 
+    /** 宿主大胶囊的实际底边；花态/收起/无窗时返回 0。 */
+    fun capsuleBottomPx(): Int {
+        val v = island ?: return 0
+        if (!v.visibleForCarrier()) return 0
+        return v.carrierFrame()?.bottom ?: 0
+    }
+
+    /** 宿主大胶囊的实际宽度；无窗时返回 0。 */
+    fun capsuleWidthPx(): Int {
+        val v = island ?: return 0
+        if (!v.visibleForCarrier()) return 0
+        return v.carrierFrame()?.width ?: 0
+    }
+
+    /** 让宿主面板按宿主大胶囊的真实底边重新贴一次。 */
+    fun syncHostPanelGeometry() {
+        HostInboxPanel.followHostCapsule()
+    }
+
     /** 状态栏视图树挂好之后，把三层收纳的回调绑到注入模式上 */
     fun bindStatusBarIsland(ctx: Context) {
         val appCtx = ctx.applicationContext ?: ctx
@@ -521,6 +540,8 @@ object IslandSystemUiHost {
             // 窗口接管了显示就不要再让注入层留花，一朵就够；
             // 预览例外：位置页要同时看见花和胶囊，不能把注入花收掉
             if (!preview && StatusBarIsland.isReady) StatusBarIsland.hideAll()
+            // 宿主大胶囊换位置/高度后，已经开着的小面板按宿主真实底边跟过去
+            syncHostPanelGeometry()
             return true
         }
         Log.d(TAG, "host window show failed, fallback to statusbar injection")
@@ -589,6 +610,8 @@ object IslandSystemUiHost {
     fun onMediaLayout(expanded: Boolean) {
         DockBus.mediaExpanded = expanded
         island?.let { runCatching { it.repositionForMedia() } }
+        island?.let { runCatching { it.publishCarrierState() } }
+        syncHostPanelGeometry()
         if (StatusBarIsland.isReady) {
             runCatching { StatusBarIsland.setMediaExpanded(expanded) }
         }

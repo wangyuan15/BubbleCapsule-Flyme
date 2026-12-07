@@ -133,7 +133,7 @@ class IslandOverlayService : Service() {
         island = IslandView(this, systemWindow = false)
         // 日志自报家门：所有测包 versionCode 都是 337，光看日志分不清装的是哪一版
         EntryQueue.ctx = applicationContext
-        IslandTapDiag.recordEvent(this, "BUILD", "版本", "App", "测339 / dev-339 / vc340")
+        IslandTapDiag.recordEvent(this, "BUILD", "版本", "App", "测340 / dev-340 / vc340")
         IslandInbox.restore(this)
         CapsuleSwipe.animationsEnabled = IslandPrefs.animationsEnabled(this)
         IslandTapDiag.recordEvent(
@@ -557,6 +557,9 @@ class IslandOverlayService : Service() {
 
     /** 宿主面板的几何：宿主读不到 App 的 prefs，位置和宽度只能 App 算好带过去 */
     private fun hostPanelY(): Int {
+        // 跨进程事实优先：宿主大胶囊自己上报的实际底边，不再由 App 用 dp 猜。
+        val hostBottom = CarrierState.hostBigBottom()
+        if (hostBottom > 0) return hostBottom + dp(8)
         val snap = IslandPrefs.load(this)
         val appBig = BigCapsulePanelHost.peek()?.visibleHeightDp() ?: 0
         val big = maxOf(DockBus.bigPanelHeightDp, appBig)
@@ -575,6 +578,8 @@ class IslandOverlayService : Service() {
     }
 
     private fun hostPanelWidth(): Int {
+        val hostWidth = CarrierState.hostBigWidth()
+        if (hostWidth > 0) return hostWidth.coerceAtMost(dp(320))
         val percent = IslandPrefs.load(this).widthPercent.coerceIn(60, 100)
         val w = (resources.displayMetrics.widthPixels * (percent / 100f)).toInt()
         return w.coerceAtMost(dp(320))
@@ -2162,6 +2167,15 @@ class IslandOverlayService : Service() {
                     onRemoteCapsuleTimer(intent)
                     return
                 }
+                if (action == IslandBridge.ACTION_CARRIER_STATE) {
+                    val snapshot = CarrierSnapshot.fromIntent(intent) ?: return
+                    CarrierState.update(snapshot)
+                    IslandTapDiag.recordEvent(
+                        this@IslandOverlayService, "CARRIER", "跨进程承载", "CarrierState",
+                        snapshot.summary()
+                    )
+                    return
+                }
                 if (action == IslandBridge.ACTION_HOST_BLUR_PROBE) {
                     val text = intent.getStringExtra(IslandBridge.EXTRA_HOST_BLUR_PROBE)
                     if (!text.isNullOrBlank()) {
@@ -2369,6 +2383,7 @@ class IslandOverlayService : Service() {
         val filter = IntentFilter().apply {
             addAction(IslandBridge.ACTION_HOST_ACK)
             addAction(IslandBridge.ACTION_HOST_SHOW_ACK)
+            addAction(IslandBridge.ACTION_CARRIER_STATE)
             addAction(IslandBridge.ACTION_PONG)
             addAction(IslandBridge.ACTION_CAPSULE_TIMER)
             addAction(IslandBridge.ACTION_STACK_PROBE)

@@ -58,6 +58,20 @@ object IslandBridge {
     const val EXTRA_GAME_SUPPRESS_VIDEO = "suppress_video"
     const val EXTRA_MEDIA_EXPANDED = "extra_media_expanded"
 
+    /** App ↔ SystemUI：跨进程承载状态（谁在屏、矩形多少）。只同步事实，不做路由。 */
+    const val ACTION_CARRIER_STATE = "com.example.dynamicislandxposed.CARRIER_STATE"
+    const val EXTRA_CARRIER_PROCESS = "extra_carrier_process"
+    const val EXTRA_CARRIER_ROLE = "extra_carrier_role"
+    const val EXTRA_CARRIER_KIND = "extra_carrier_kind"
+    const val EXTRA_CARRIER_OWNER = "extra_carrier_owner"
+    const val EXTRA_CARRIER_TAG = "extra_carrier_tag"
+    const val EXTRA_CARRIER_X = "extra_carrier_x"
+    const val EXTRA_CARRIER_Y = "extra_carrier_y"
+    const val EXTRA_CARRIER_W = "extra_carrier_w"
+    const val EXTRA_CARRIER_H = "extra_carrier_h"
+    const val EXTRA_CARRIER_VISIBLE = "extra_carrier_visible"
+    const val EXTRA_CARRIER_AT = "extra_carrier_at"
+
     /** SystemUI → App：通知堆叠探测结果（单独一条，不挤在宿主自检里） */
     const val ACTION_STACK_PROBE = "com.example.dynamicislandxposed.STACK_PROBE"
 
@@ -535,6 +549,11 @@ object IslandBridge {
             context,
             Intent(ACTION_HOST_BLUR_PROBE).apply { putExtra(EXTRA_HOST_BLUR_PROBE, text) }
         )
+    }
+
+    /** 任意进程 → 另一进程：同步一帧承载矩形。 */
+    fun carrierState(context: Context, snapshot: CarrierSnapshot) {
+        broadcast(context, snapshot.toIntent())
     }
 
     /** App → 宿主：把这一层的行数据推过去，由宿主进程画面板（只有宿主能逐行下发模糊区域） */

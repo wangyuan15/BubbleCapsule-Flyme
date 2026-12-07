@@ -432,6 +432,11 @@ object StatusBarIsland {
             this, "状态栏注入", "capsule",
             role = "BIG_PANEL", kind = "STATUSBAR_INJECTION"
         ) { hide() }
+        CarrierState.publish(
+            ctx, "HOST", "BIG_PANEL", "STATUSBAR_INJECTION",
+            "状态栏注入", "capsule",
+            CarrierFrame(0, 0, pill.width, pill.height), true
+        )
         return true
     }
 
@@ -607,6 +612,12 @@ object StatusBarIsland {
     /** 只收胶囊，花朵（未读角标）保留 —— 通知被别的逻辑 hide 一下不会把花闪没 */
     fun hide() {
         RowWindowRegistry.unregister(this)
+        (parent?.context ?: capsule?.context)?.let { c ->
+            CarrierState.publish(
+                c, "HOST", "BIG_PANEL", "STATUSBAR_INJECTION",
+                "状态栏注入", "capsule", CarrierFrame(0, 0, 0, 0), false
+            )
+        }
         CapsuleCountdown.hideMessage(this)
         previewShowing = false
         handler.removeCallbacks(previewHideRunnable)
