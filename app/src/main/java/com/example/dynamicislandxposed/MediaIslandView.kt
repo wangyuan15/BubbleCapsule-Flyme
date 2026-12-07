@@ -4082,7 +4082,13 @@ class MediaIslandView(private val context: Context) {
                 // 小面板要靠这两个值算「接在第几颗之后」，必须和进入 true 同一拍写，
                 // 否则它读到的还是上一轮的旧时刻。
                 DockBus.bigEnterStartedAt = SystemClock.uptimeMillis()
-                DockBus.bigEnterRowCount = visibleRowList().size
+                // 颗数不能数 visibleRowList：全拆窗下每行都被塞进独立窗、visibility=GONE，
+                // 这里数出来是 1，小面板就只等 90ms（08:46 日志里 第1行 起跑=74ms 就是这么来的）。
+                // 真正在屏上的颗数 = 已经建好的拆窗数。
+                DockBus.bigEnterRowCount = maxOf(
+                    splitSlots.count { it.win != null },
+                    visibleRowList().size
+                )
                 // 主窗这一刻才算真起跑：把收批期间攒下的拆窗入场统一放行，
                 // 四扇窗从这里同一个基准算 0/80/160/240，才是「依次左入」。
                 flushPendingSplitEnters()
