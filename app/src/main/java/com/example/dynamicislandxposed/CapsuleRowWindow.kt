@@ -634,6 +634,11 @@ open class RowWindowCore(private val context: Context) {
         val fromX = a.x
         val startA = a.alpha.coerceIn(0f, 1f)
         val toX = context.resources.displayMetrics.widthPixels.toFloat()
+        IslandTapDiag.recordEvent(
+            context, "EXIT", tagLabel, "CapsuleRowWindow",
+            "拆窗右出 延迟=${delayMs}ms 时长=${CapsuleSwipe.EXIT_MS}ms " +
+                "fromX=$fromX → $toX alpha=${"%.2f".format(startA)}"
+        )
         // 时间和 alpha 曲线都在 RowMotion：时间线性（AccelDecel 会让前 1/4 只淡不动），
         // alpha 前 30% 保持 1 再淡 —— 和主窗 rowsOutRight、小面板行窗完全同一条
         backAnimator = RowMotion.exit(
