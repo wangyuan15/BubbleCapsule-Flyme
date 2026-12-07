@@ -6,7 +6,7 @@
 - **App 自绘悬浮窗**：只靠通知使用权 + 悬浮窗权限，不注入系统，标准 Android 部分可直接跑；
 - **LSPosed 注入 SystemUI**：在已 Root / LSPosed 的 Flyme 上接管状态栏宿主窗口、私有实况协议与导航取数。
 
-> 当前版本：1.03.69（vc337）｜包名 `io.github.wangyuan15.bubblecapsule`｜minSdk 26 / targetSdk 34
+> 当前版本：1.04.01（vc340）｜包名 `io.github.wangyuan15.bubblecapsule`｜minSdk 26 / targetSdk 34
 
 ## 功能
 
