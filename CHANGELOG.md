@@ -1,3 +1,11 @@
+## dev-327（测327，未发布）— 注入面板接入 EntryQueue lead：跨进程同一个起跑点
+
+- 之前注入面板在 SystemUI 进程里读自己那份 `EntryQueue`，永远 `running=false`，`panelLeadMs()` 恒 0，级联固定 90ms；大胶囊 4 颗时应等 360ms，实际早飞 270ms。
+- `panelShow` 新增 `leadMs` extra；`showAppLayerOnHost` / `showContactLayerOnHost` 用 `hostPanelLeadMs()`（`EntryQueue.running` 时取 `panelLeadMs()`）算好带过去。
+- 宿主 `HostInboxPanel` 收到后 `setHostEntryLead(leadMs)`；`InboxPanelView.animateRowsInFromLeft` 的优先级改为「宿主带过来的 lead > 本进程 EntryQueue > 固定 90ms」，用完即清，面板刷新不会复用旧值。
+- 诊断日志 `HOSTENTRY 面板级联 lead=… 宿主带=… 行=…`。
+- 版本日志 `BUILD 版本｜测327 / dev-327 / vc337`。
+
 ## dev-326（测326，未发布）— 注入面板标题也 16sp；复核注入侧撤回三条路径
 
 - `HostInboxPanel` 复用的就是 `InboxPanelView`，而它的 `titleText` / `twoLineTexts` 标题还写死 15sp；改为读 `RowMetrics.TITLE_SP`（16sp），注入后的宿主面板与未注入的 API 面板字号终于同档。

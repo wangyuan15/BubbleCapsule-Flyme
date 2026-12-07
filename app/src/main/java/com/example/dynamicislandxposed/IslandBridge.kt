@@ -103,6 +103,8 @@ object IslandBridge {
     /** 宿主面板几何：宿主读不到 App 的 prefs，位置/宽度必须由 App 算好带过来 */
     const val EXTRA_PANEL_Y = "extra_panel_y"
     const val EXTRA_PANEL_W = "extra_panel_w"
+    /** 小面板第一条该比"现在"晚多少毫秒：宿主进程读不到 App 的 EntryQueue，只能随门板一起带过去 */
+    const val EXTRA_PANEL_LEAD = "extra_panel_lead"
 
     /** 磨砂配置随 CONFIG 一起下发（宿主进程读不到 App 的 SharedPreferences） */
     const val EXTRA_GLASS_ON = "extra_glass_on"
@@ -534,7 +536,8 @@ object IslandBridge {
         user: Int,
         rows: List<String>,
         yPx: Int = -1,
-        widthPx: Int = -1
+        widthPx: Int = -1,
+        leadMs: Long = 0L
     ) {
         broadcast(
             context,
@@ -545,6 +548,7 @@ object IslandBridge {
                 putExtra(EXTRA_PANEL_ROWS, rows.toTypedArray())
                 putExtra(EXTRA_PANEL_Y, yPx)
                 putExtra(EXTRA_PANEL_W, widthPx)
+                putExtra(EXTRA_PANEL_LEAD, leadMs)
             }
         )
     }

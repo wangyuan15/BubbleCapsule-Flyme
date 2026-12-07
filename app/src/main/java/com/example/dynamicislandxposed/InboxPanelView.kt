@@ -88,6 +88,15 @@ class InboxPanelView(private val context: Context, private val systemWindow: Boo
     private var autoHideRunnable: Runnable? = null
     /** 共享整组计时期间，面板自己不再挂 5 秒 autoHide */
     private var sharedTimer = false
+    /**
+     * 宿主进程专用的入场起点：App 侧 EntryQueue 的"还差多少毫秒"随 panelShow 带过来。
+     * 宿主自己那份 EntryQueue 永远不会 start，读出来恒 0；这里用完即清，避免下次刷新复用旧值。
+     */
+    private var hostEntryLeadMs = 0L
+
+    fun setHostEntryLead(ms: Long) {
+        hostEntryLeadMs = ms.coerceAtLeast(0L)
+    }
     private var hiding = false
     /** 诊断：当前内容层与上次写链路时的层，避免每刷新一次都记一行 */
     private var layerLabel = "面板"
@@ -1722,7 +1731,15 @@ class InboxPanelView(private val context: Context, private val systemWindow: Boo
         }
         // 起跑点统一问 EntryQueue：大胶囊这一波 N 颗，面板第一条接在第 N*90 之后；
         // 没有大胶囊时退回固定 90ms。以前读一次性的 panelEntryDelayMs，谁先写谁生效。
-        val lead = EntryQueue.panelLeadMs().takeIf { it > 0L } ?: CapsuleSwipe.CASCADE_LEAD_MS
+        val hostLead = hostEntryLeadMs
+        hostEntryLeadMs = 0L
+        val lead = hostLead.takeIf { it > 0L }
+            ?: EntryQueue.panelLeadMs().takeIf { it > 0L }
+            ?: CapsuleSwipe.CASCADE_LEAD_MS
+        android.util.Log.d(
+            "DynamicIsland",
+            "链路 HOSTENTRY 面板级联 lead=${lead}ms 宿主带=${hostLead}ms 行=${rows.size}"
+        )
         // 起跑点 = 左侧 16dp，和大胶囊 rowEnter / CapsuleRowWindow.enterIn /
         // API 行窗 enterIn 完全同一口径（以前这里是 -(宽+16dp) 的整幅飞入，
         // 点花后小面板像从屏外甩进来，和大胶囊的轻微左入不是一个观感）

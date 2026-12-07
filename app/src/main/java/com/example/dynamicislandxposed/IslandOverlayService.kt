@@ -125,7 +125,7 @@ class IslandOverlayService : Service() {
         island = IslandView(this, systemWindow = false)
         // 日志自报家门：所有测包 versionCode 都是 337，光看日志分不清装的是哪一版
         EntryQueue.ctx = applicationContext
-        IslandTapDiag.recordEvent(this, "BUILD", "版本", "App", "测326 / dev-326 / vc337")
+        IslandTapDiag.recordEvent(this, "BUILD", "版本", "App", "测327 / dev-327 / vc337")
         IslandInbox.restore(this)
         CapsuleSwipe.animationsEnabled = IslandPrefs.animationsEnabled(this)
         IslandTapDiag.recordEvent(
@@ -622,6 +622,14 @@ class IslandOverlayService : Service() {
         }
     }
 
+    /**
+     * 注入面板的入场起点：宿主进程读不到 App 的 EntryQueue，
+     * 必须由 App 在 panelShow 那一刻把"还差多少毫秒"算好带过去。
+     * 大胶囊没在入场（running=false）时给 0，让宿主退回固定 90ms。
+     */
+    private fun hostPanelLeadMs(): Long =
+        if (EntryQueue.running) EntryQueue.panelLeadMs() else 0L
+
     private fun showAppLayerOnHost(): Boolean {
         if (!hostPanelAvailable()) return false
         val rows = appRows()
@@ -631,7 +639,7 @@ class IslandOverlayService : Service() {
         panelUser = 0
         val gy = hostPanelY()
         val gw = hostPanelWidth()
-        IslandBridge.panelShow(this, 1, "", 0, rows, gy, gw)
+        IslandBridge.panelShow(this, 1, "", 0, rows, gy, gw, hostPanelLeadMs())
         lastHostGeomY = gy
         lastHostGeomW = gw
         hostPanelActive = true
@@ -649,7 +657,7 @@ class IslandOverlayService : Service() {
         panelUser = user
         val gy = hostPanelY()
         val gw = hostPanelWidth()
-        IslandBridge.panelShow(this, 2, pkg, user, rows, gy, gw)
+        IslandBridge.panelShow(this, 2, pkg, user, rows, gy, gw, hostPanelLeadMs())
         lastHostGeomY = gy
         lastHostGeomW = gw
         hostPanelActive = true

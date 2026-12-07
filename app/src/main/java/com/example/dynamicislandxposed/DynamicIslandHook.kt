@@ -825,8 +825,9 @@ class DynamicIslandHook {
                             val rows = intent.getStringArrayExtra(IslandBridge.EXTRA_PANEL_ROWS)?.toList().orEmpty()
                             val y = intent.getIntExtra(IslandBridge.EXTRA_PANEL_Y, -1)
                             val w = intent.getIntExtra(IslandBridge.EXTRA_PANEL_W, -1)
+                            val lead = intent.getLongExtra(IslandBridge.EXTRA_PANEL_LEAD, 0L)
                             handler.post {
-                                runCatching { HostInboxPanel.show(c, layer, pkg, user, rows, y, w) }
+                                runCatching { HostInboxPanel.show(c, layer, pkg, user, rows, y, w, lead) }
                                     .onFailure {
                                         log("host panel show failed: ${it.message}")
                                         IslandBridge.panelAck(c, false)

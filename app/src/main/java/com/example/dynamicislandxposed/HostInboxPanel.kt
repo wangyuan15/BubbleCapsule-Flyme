@@ -54,9 +54,12 @@ internal object HostInboxPanel {
         user: Int,
         rows: List<String>,
         yPx: Int = -1,
-        widthPx: Int = -1
+        widthPx: Int = -1,
+        leadMs: Long = 0L
     ) {
         val p = obtain(context)
+        // 入场起点由 App 的 EntryQueue 算好带过来；宿主这份 EntryQueue 永远没起跑，不能自己算
+        p.setHostEntryLead(leadMs)
         // 宿主面板不自己数 5 秒：时间统一归 App 的 CapsuleCountdown，
         // 宿主只把 DOWN/UP 传过去。撤回胶囊本身仍由 showUndo 走独立本地计时。
         p.bindSharedTimer()
