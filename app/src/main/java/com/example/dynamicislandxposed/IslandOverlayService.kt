@@ -2544,6 +2544,24 @@ class IslandOverlayService : Service() {
      * 所有“大面板收起/测试清空/服务销毁”都从这里走，不再各自拼 panelHide/dismiss。
      */
     private fun closeSmallCarriers(reason: String) {
+        // 幂等：小面板在整组 5s 已经收过一次后，大面板再收起时不能又打一条 HIDE、
+        // 再发一遍 panelHide。当前没有任何小承载就只清计时，不再制造假收起日志。
+        val live = hostPanelActive ||
+            panel?.isShowing() == true ||
+            panel?.hasWindowLeft() == true ||
+            rowPanel?.isShowing() == true ||
+            RowWindowRegistry.count("SMALL_ROW", "APP_API") > 0 ||
+            RowWindowRegistry.count("INJECT_PANEL", "HOST_PANEL") > 0 ||
+            RowWindowRegistry.count("INJECT_PANEL", "APP_PANEL") > 0
+        if (!live) {
+            IslandTapDiag.recordEvent(
+                this, "SKIP", "小胶囊面板", "CapsuleLifecycle",
+                "已无小承载，忽略 reason=$reason"
+            )
+            CapsuleCountdown.hidePanel(hostPanelOwner)
+            hostPanelActive = false
+            return
+        }
         IslandTapDiag.recordEvent(
             this, "HIDE", "小胶囊面板", "CapsuleLifecycle",
             "统一收起 reason=$reason"

@@ -1,3 +1,10 @@
+## dev-357（测357，未发布）— 小承载关闭入口幂等，已收过不再重复 HIDE / panelHide
+
+- 18:43:32.401 小面板已经按整组 5 秒收起，32.422 carrier 收起；18:43:42.567 大面板收起时 `closeSmallCarriers("大面板收起")` 又打了一条 `HIDE 小胶囊面板`，其实小面板已不在屏上，也没有小承载登记。
+- `closeSmallCarriers()` 增加存活检查：`hostPanelActive`、App 小面板/撤回面板是否有窗、`rowPanel`、登记表 `SMALL_ROW/APP_API`、`INJECT_PANEL/HOST_PANEL`、`INJECT_PANEL/APP_PANEL` 全都没有时，只清 `hostPanelOwner` 计时并记 `SKIP ... 已无小承载`，不再发 `panelHide`。
+- 这样大面板收起只在真正还有小承载时才走 `HIDE 小胶囊面板｜统一收起`；整组 5 秒已经收干净的场景不会出现第二次假收起。
+- 保持 356 的路由登记表事实和大小承载统一入口不变。
+
 ## dev-356（测356，未发布）— 路由看登记表，大小承载统一关闭入口
 
 - `RowWindowRegistry` 新增 `count(role, kind)` / `has(role, kind)`；`CapsuleRouter.appBigPanelActive()` 不再只问 `BigCapsulePanelHost.peek()?.hasWindow()`，改为「登记表有 `BIG_PANEL/APP_API` 且窗口实际存活」。登记表开始承担路由事实，不再只是账本。
