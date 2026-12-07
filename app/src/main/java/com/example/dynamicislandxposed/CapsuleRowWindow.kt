@@ -452,6 +452,56 @@ open class RowWindowCore(private val context: Context) {
     }
 
     /**
+     * 横滑收起：**原地淡出**，不做右出位移。
+     *
+     * 用户口径（12-07）：所有胶囊的左右划 / 上划都是淡出效果，不接右出动画；
+     * 右出（230ms + 40ms 错峰）只留给整组自动收起。
+     * 曲线和 fadeUpOut 同一条（默认 AccelerateDecelerate，230ms），只是不挪 y。
+     */
+    fun fadeOut(onEnd: () -> Unit) {
+        val w = dialog?.window ?: run { onEnd(); return }
+        val a = w.attributes ?: run { onEnd(); return }
+        val fromA = a.alpha.coerceIn(0f, 1f)
+        enterAnimator?.cancel()
+        enterAnimator = null
+        backAnimator?.cancel()
+        backAnimator = null
+        moveAnimator?.cancel()
+        moveAnimator = null
+        moveTargetY = -1
+        upAnimator?.cancel()
+        if (!CapsuleAnimator.ENABLED || fromA <= 0.01f) {
+            a.alpha = 0f
+            host?.alpha = 1f
+            runCatching { w.attributes = a }
+            onEnd()
+            return
+        }
+        val anim = ValueAnimator.ofFloat(fromA, 0f).apply {
+            duration = CapsuleSwipe.COLLAPSE_MS
+            addUpdateListener { va ->
+                val p = w.attributes ?: return@addUpdateListener
+                p.alpha = (va.animatedValue as Float).coerceIn(0f, 1f)
+                host?.alpha = 1f
+                runCatching { w.attributes = p }
+            }
+            addListener(object : AnimatorListenerAdapter() {
+                override fun onAnimationEnd(animation: Animator) {
+                    upAnimator = null
+                    val p = w.attributes
+                    if (p != null) {
+                        p.alpha = 0f
+                        runCatching { w.attributes = p }
+                    }
+                    onEnd()
+                }
+            })
+        }
+        upAnimator = anim
+        anim.start()
+    }
+
+    /**
      * 手动上滑 / 横滑收起整块：和主窗 [MediaIslandView.fadeOutPanel] 同一条 230ms Accelerate(1.4)，
      * 只动窗口 alpha、不做位移。以前主窗淡出时独立窗原地不动，最后一起被摘掉，
      * 观感是「主胶囊没了，下面几枚还亮着突然消失」。

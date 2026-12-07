@@ -432,7 +432,8 @@ class MediaIslandView(private val context: Context) {
         when {
             win == null -> done()
             up -> win.fadeUpOut { done() }
-            else -> win.swipeOut { done() }
+            // 横滑：原地淡出，不右出（用户口径：手势一律淡出，右出只留给整组自动收起）
+            else -> win.fadeOut { done() }
         }
     }
 
@@ -488,9 +489,9 @@ class MediaIslandView(private val context: Context) {
                 },
                 {
                     markSplitGuard()
+                    // 用户口径（12-07）：左右划只收行，**不挂断**。挂断只走听筒/红色圆钮。
                     leaveSplitRow(callRow, splitWinOf(callRow), up = false) {
-                        callEndAction?.invoke()
-                        hideCall("横滑挂断")
+                        hideCall("横滑收起")
                     }
                 },
                 { x, y -> (callRow as? CallCapsuleRow)?.hasButtonAt(x, y) == true }
@@ -506,9 +507,10 @@ class MediaIslandView(private val context: Context) {
                 },
                 {
                     markSplitGuard()
+                    // 用户口径（12-07）：左右划只收行，**不取消下载**。取消仍走行内按钮。
+                    // keep=true：内容和进度留着，下次展开原样挂回。
                     leaveSplitRow(downloadRow, splitWinOf(downloadRow), up = false) {
-                        downloadCancelAction?.invoke()
-                        hideDownload("横滑取消")
+                        hideDownload("横滑收起", keep = true)
                     }
                 },
                 null
@@ -3102,6 +3104,17 @@ class MediaIslandView(private val context: Context) {
         val slot = splitSlots.firstOrNull { it.row === row }
         val win = slot?.win
         if (slot != null && win != null) {
+            // 这一行已经被自己的手势淡到 0（横滑/上滑的原地淡出）：窗已经看不见了，
+            // 再跑 230ms 右出是纯空转，屏上表现为「没了之后还顿一下才补位」。
+            if (win.alphaNow() <= 0.01f) {
+                IslandTapDiag.recordEvent(
+                    context, "EXIT", slot.label, "MediaIslandView",
+                    "跳过右出（手势已淡到 0）"
+                )
+                detachSlot(slot, returnToStack = true)
+                finishExit(row, then)
+                return
+            }
             IslandTapDiag.recordEvent(
                 context, "EXIT", slot.label, "MediaIslandView",
                 "整窗右出 延迟=${delayMs}ms 时长=${CapsuleSwipe.EXIT_MS}ms"
@@ -5008,29 +5021,22 @@ class MediaIslandView(private val context: Context) {
                             springRowBack(row)
                             springWindowBack(p, v, dragStartY)
                         } else if (gesture.horizontal && extraTap != EXTRA_NONE) {
-                            // 下载行 / 通话行：和其它行同一套横滑口径，过 96dp 从当前位置继续飞出，
-                            // 动画结束再改业务（挂断 / 取消下载）
-                            val dir = if (dx > 0f) 1 else -1
+                            // 下载行 / 通话行：过 96dp 后**原地淡出**（不做右出位移），
+                            // 且只收行 —— 不挂断、不取消下载（用户口径 12-07）。
                             if (gesture.horizontalReached(event)) {
                                 dismissed = true
                                 // **必须当场把行类型抓成常量**：动画要跑 230ms，跑完才改业务，
                                 // 而下面几行就把 extraTap 清成 NONE 了。以前这个 lambda 读的是可变变量，
                                 // 到点看见 NONE 就落进 else —— 于是「横滑通话」变成「取消下载」。
                                 val tapNow = extraTap
-                                flyRowOutScreen(row, dir) {
+                                fadeRowOutInPlace(row) {
                                     when (tapNow) {
-                                        EXTRA_CALL -> {
-                                            callEndAction?.invoke()
-                                            hideCall("横滑挂断")
-                                        }
+                                        EXTRA_CALL -> hideCall("横滑收起")
                                         EXTRA_NAV -> hideNav("横滑收起")
-                                        EXTRA_DOWNLOAD -> {
-                                            downloadCancelAction?.invoke()
-                                            hideDownload("横滑取消")
-                                        }
+                                        EXTRA_DOWNLOAD -> hideDownload("横滑收起", keep = true)
                                         else -> IslandTapDiag.recordEvent(
                                             context, "SWIPE", "大胶囊面板", "MediaIslandView",
-                                            "横滑飞出但没有行类型，未改任何业务"
+                                            "横滑淡出但没有行类型，未改任何业务"
                                         )
                                     }
                                 }
@@ -5047,7 +5053,6 @@ class MediaIslandView(private val context: Context) {
                             extraTap = EXTRA_NONE
                         } else if (gesture.horizontal) {
                             if (gesture.horizontalReached(event)) {
-                                val dir = if (dx > 0f) 1 else -1
                                 if (!(onMessage && messageShowing)) {
                                     // 音乐行横滑 = 暂停并只收音乐行；先改状态再让它飞出去，
                                     // 免得动画期间行内容被下一次会话刷新成新歌
@@ -5055,9 +5060,9 @@ class MediaIslandView(private val context: Context) {
                                     DockBus.musicLive = false
                                     runCatching { controller?.transportControls?.pause() }
                                 }
-                                // 横向飞出整屏 + 淡出，口径同小面板 swipeOutPill
+                                // 原地淡出（用户口径 12-07：手势一律淡出，不接右出）
                                 dismissed = true
-                                flyRowOutScreen(row, dir) {
+                                fadeRowOutInPlace(row) {
                                     if (onMessage && messageShowing) {
                                         // 消息行横滑 = 只删当前这条；音乐行原地保留并重新计时
                                         hideMessage("横滑")
@@ -5223,6 +5228,44 @@ class MediaIslandView(private val context: Context) {
     }
 
     /** 横向划到整屏外：和小面板 swipeOutPill 同一条右出曲线，结束后删/收 */
+    /**
+     * 横滑收起：**原地淡出**，不做右出位移。
+     *
+     * 用户口径（12-07）：所有胶囊的左右划 / 上划都是淡出效果，不接右出动画；
+     * 右出（230ms + 40ms 错峰）只留给整组自动收起。
+     * 用 fadeUpRow 时把上浮距离传 0：曲线、时长、窗级同步和上滑那条完全同源。
+     */
+    private fun fadeRowOutInPlace(row: View?, then: () -> Unit) {
+        rowFlyAnimator?.cancel()
+        if (row == null) {
+            then()
+            return
+        }
+        val sync = rowWindowSync(row)
+        val mainWindowFollowed = sync != null && !(isSplitRow(row))
+        // 透明度接松手那一刻的真实值：跟手已经把它压到一半了，别从 1 重新起淡
+        val fromA = if (sync != null) (params?.alpha ?: 1f) else row.alpha
+        rowFlyAnimator = CapsuleAnimator.fadeUpRow(
+            row, 0f, fromAlpha = fromA, sync = sync
+        ) {
+            row.visibility = View.GONE
+            rowFlyAnimator = null
+            if (mainWindowFollowed) {
+                // 主窗被这行带着挪过：把几何和透明度拉回静止态，
+                // 否则后面补位上来的行会落在一枚透明的窗里
+                params?.let { pp ->
+                    pp.x = layoutX(lastSnapshot.xDp)
+                    pp.y = restY(lastSnapshot.yDp)
+                    pp.alpha = windowBaseAlpha
+                    root?.alpha = 1f
+                    root?.let { r -> runCatching { relayout(r, pp, followSplit = false) } }
+                }
+            }
+            then()
+        }
+        rowFlyAnimator?.start()
+    }
+
     private fun flyRowOutScreen(row: View?, dir: Int, then: () -> Unit) {
         rowFlyAnimator?.cancel()
         if (row == null) {
