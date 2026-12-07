@@ -1,3 +1,13 @@
+## dev-335（测335，未发布）— 小面板宿主优先，Flyme 禁旧岛窗兜底
+
+- 小面板入口改为统一 `showAppPanelPreferred()`：UI 注入（宿主 `HostInboxPanel`）优先；宿主 ACK 没画出来先落公开 API（`AppRowPanel`），API 也失败才用 App 整块面板。点花、测试台单层、满载、撤回后重开都走这一条。
+- 大胶囊回落链保持 UI 注入 → API；宿主 1200ms 没回执就落 API。API 首次建窗失败会 `BigCapsulePanelHost.reset()` 重建实例再试一次，避免一次失败直接掉到旧岛窗。
+- `showMessageOnly()` 遇到 `docked` 但主窗为空时不再直接返回失败，强制重建窗口；这条是单条消息偶尔落旧窗的一个来源。
+- 旧岛窗兜底只在非 Flyme 机型保留：`showMessage()`、`renderLocal()`、面板下方旧窗全部加 `RomCompat.isFlyme` 闸门。Flyme 上宿主心跳 ACK 会把旧窗 `dismissQuietly`，这就是“实心胶囊一闪而过”的来源；现在不再让它上屏。
+- 宿主应用面板新开一层改用 `showPanelFresh` 重排 5s；`app_rows` 在收到消息后 2s 就被 `TIMER closeVisible` 收掉，是因为继承了上一条消息大胶囊的倒计时，不是面板自身计时。
+- 满载测试的 4 条大胶囊仍走 API（宿主只有一颗大胶囊，画不了四行），4 条小胶囊改走宿主优先；单条大胶囊走 UI 注入 → API。
+- 版本日志 `BUILD 版本｜测335 / dev-335 / vc340`。
+
 ## dev-334（测334，未发布）— 测试台两条断链：下载清不掉、消息测试 API 优先
 
 - 下载行超时默认 `keep=true`（内容留存），面板再展开会 `restoreDownloadIfPending()` 挂回；真实下载靠完成/取消/通知消失的 `keep=false` 结束，但测试台下的是假下载，没有这些事件，所以会一直留存。

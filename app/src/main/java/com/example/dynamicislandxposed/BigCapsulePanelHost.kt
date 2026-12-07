@@ -26,4 +26,12 @@ internal object BigCapsulePanelHost {
     }
 
     fun peek(): MediaIslandView? = view
+
+    /** API 建窗失败后的兜底重建：丢掉旧实例，下一次 obtain 重新建。 */
+    fun reset() {
+        synchronized(this) {
+            runCatching { view?.destroy() }
+            view = null
+        }
+    }
 }

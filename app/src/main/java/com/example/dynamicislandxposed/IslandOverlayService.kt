@@ -133,7 +133,7 @@ class IslandOverlayService : Service() {
         island = IslandView(this, systemWindow = false)
         // 日志自报家门：所有测包 versionCode 都是 337，光看日志分不清装的是哪一版
         EntryQueue.ctx = applicationContext
-        IslandTapDiag.recordEvent(this, "BUILD", "版本", "App", "测334 / dev-334 / vc340")
+        IslandTapDiag.recordEvent(this, "BUILD", "版本", "App", "测335 / dev-335 / vc340")
         IslandInbox.restore(this)
         CapsuleSwipe.animationsEnabled = IslandPrefs.animationsEnabled(this)
         IslandTapDiag.recordEvent(
@@ -450,6 +450,17 @@ class IslandOverlayService : Service() {
                     "展开期间保留 承载=${if (DockBus.hasOwnWindow()) "App窗" else "岛窗"} badge=${IslandInbox.size}"
                 )
                 when {
+                    hostPanelAvailable() -> {
+                        if (!showAppPanelPreferred()) {
+                            val p = panel ?: InboxPanelView(this).also { panel = it }
+                            IslandTapDiag.recordEvent(this, "FALLBACK", "小面板", "InboxPanel", "宿主/API 都没起来")
+                            showAppLayer(p)
+                            p.bindSharedTimer()
+                            if (p.isShowing()) {
+                                CapsuleCountdown.showPanel(p, { p.hide("计时") }, durationMs)
+                            }
+                        }
+                    }
                     useApiPanel() -> {
                         // API 版：不注入、不广播，App 自己一行一窗，每扇窗用公开接口糊
                         if (showAppLayerApi()) {
@@ -469,7 +480,7 @@ class IslandOverlayService : Service() {
                     }
                     flowerPanelMode -> {
                         // 宿主在画：面板推给 SystemUI，那边才能用 SurfaceControl 逐行下发模糊区域
-                        if (showAppLayerOnHost()) {
+                        if (showAppLayerOnHost(resetTimer = true)) {
                             IslandTapDiag.record(this, "面板交给宿主 groups=${IslandInbox.appGroups().size}")
                         } else {
                             val p = panel ?: InboxPanelView(this).also { panel = it }
@@ -498,7 +509,6 @@ class IslandOverlayService : Service() {
 
     private fun showLatestMessageForFlower() {
         val msg = IslandInbox.current() ?: return
-        val prefs = IslandPrefs.load(this)
         island.setBadge(IslandInbox.size)
         if (IslandPrefs.systemUiHost(this) && IslandPrefs.hostInjected(this)) {
             // 回落顺序：UI 注入 → API → 旧岛窗。宿主在就直接先交宿主。
@@ -511,16 +521,8 @@ class IslandOverlayService : Service() {
             holdFlowerWhileExpanded()
             return
         }
-        // 最后一级兜底：旧岛窗。没有开关，统一由这里接。
-        island.show(
-            title = msg.title,
-            text = msg.text,
-            pkg = msg.pkg,
-            pendingIntent = msg.pending,
-            config = prefs,
-            preview = false,
-            animated = true
-        )
+        // 最后一级兜底：旧岛窗。Flyme 上 showMessage 会直接跳过。
+        showMessage(msg, preview = false)
     }
 
     // ------------------------------------------------------- 宿主面板（SystemUI 进程）
@@ -634,7 +636,7 @@ class IslandOverlayService : Service() {
     private fun hostPanelLeadMs(): Long =
         if (EntryQueue.running) EntryQueue.panelLeadMs() else 0L
 
-    private fun showAppLayerOnHost(): Boolean {
+    private fun showAppLayerOnHost(resetTimer: Boolean = false): Boolean {
         if (!hostPanelAvailable()) return false
         val rows = appRows()
         if (rows.isEmpty()) return false
@@ -647,7 +649,9 @@ class IslandOverlayService : Service() {
         lastHostGeomY = gy
         lastHostGeomW = gw
         hostPanelActive = true
-        resumeSharedTimerForHost()
+        // 新开一层必须重排 5s；只有队列变化后的原地重推才沿用原 deadline。
+        // 以前 app_rows 在收到新消息后 2s 就关，就是继承了上一条消息大胶囊的倒计时。
+        resumeSharedTimerForHost(fresh = resetTimer)
         scheduleHostPanelGeom()
         return true
     }
@@ -670,6 +674,34 @@ class IslandOverlayService : Service() {
         resumeSharedTimerForHost(fresh = true)
         scheduleHostPanelGeom()
         return true
+    }
+
+    /**
+     * 小面板统一入口：UI 注入（宿主）→ 公开 API。
+     * 以前 useApiPanel() 恒 true，直接把宿主小面板绕过去了；现在先看宿主。
+     */
+    private fun showAppPanelPreferred(): Boolean {
+        if (hostPanelAvailable()) {
+            if (showAppLayerOnHost(resetTimer = true)) {
+                IslandTapDiag.recordEvent(
+                    this, "SHOW", "小面板", "HostInboxPanel",
+                    "走 UI 注入 groups=${IslandInbox.appGroups().size}"
+                )
+                return true
+            }
+            IslandTapDiag.recordEvent(
+                this, "FALLBACK", "小面板", "HostInboxPanel",
+                "宿主小面板没起来，回落公开 API groups=${IslandInbox.appGroups().size}"
+            )
+        }
+        if (showAppLayerApi()) {
+            IslandTapDiag.recordEvent(
+                this, "SHOW", "小面板", "AppRowPanel",
+                "走公开 API groups=${IslandInbox.appGroups().size}"
+            )
+            return true
+        }
+        return false
     }
 
     // ------------------------------------------------------------ 小胶囊 API 版
@@ -1093,15 +1125,16 @@ class IslandOverlayService : Service() {
             DockBus.setBadge(left)
             syncHostFlower()
             IslandTapDiag.recordEvent(this, "CLICK", "撤回（宿主删除）", "InboxPanel", "恢复 $left 条")
-            if (useApiPanel()) {
+            val hostOk = if (hostPanelAvailable()) {
+                runCatching { p.forceHide("撤回后交给宿主") }
+                if (layer == 2 && panelPkg.isNotEmpty()) showContactLayerOnHost(panelPkg, panelUser)
+                else showAppLayerOnHost(resetTimer = true)
+            } else false
+            if (!hostOk && useApiPanel()) {
                 runCatching { p.forceHide("撤回后换 API 面板") }
                 if (layer == 2 && panelPkg.isNotEmpty()) showContactLayerApi(panelPkg, panelUser)
                 else showAppLayerApi()
-            } else if (IslandPrefs.hostInjected(this)) {
-                // 宿主还在画花：撤回后把面板重新推回宿主，别在 App 侧留一块孤窗
-                if (layer == 2 && panelPkg.isNotEmpty()) showContactLayerOnHost(panelPkg, panelUser)
-                else showAppLayerOnHost()
-            } else {
+            } else if (!hostOk) {
                 showAppLayer(p)
             }
         }, layer)
@@ -1134,21 +1167,21 @@ class IslandOverlayService : Service() {
         DockBus.setBadge(left)
         IslandTapDiag.recordEvent(this, "CLICK", "撤回", "InboxPanel", "恢复 $left 条")
         syncHostFlower()
+        // 宿主在画面板：撤回后把面板交回宿主，App 这边一块窗都不留
+        if (hostPanelAvailable()) {
+            runCatching { panel?.forceHide("撤回后交给宿主") }
+            hostPanelActive = false
+            val ok = when (scopeLayer) {
+                2 -> showContactLayerOnHost(scopePkg, scopeUser)
+                else -> showAppLayerOnHost(resetTimer = true)
+            }
+            if (ok) return
+        }
         if (useApiPanel()) {
             runCatching { panel?.forceHide("撤回后换 API 面板") }
             val ok = when (scopeLayer) {
                 2 -> showContactLayerApi(scopePkg, scopeUser)
                 else -> showAppLayerApi()
-            }
-            if (ok) return
-        }
-        // 宿主在画面板：撤回后把面板交回宿主，App 这边一块窗都不留
-        if (IslandPrefs.hostInjected(this)) {
-            runCatching { panel?.forceHide("撤回后交给宿主") }
-            hostPanelActive = false
-            val ok = when (scopeLayer) {
-                2 -> showContactLayerOnHost(scopePkg, scopeUser)
-                else -> showAppLayerOnHost()
             }
             if (ok) return
         }
@@ -1419,11 +1452,18 @@ class IslandOverlayService : Service() {
                 "${HOST_SHOW_ACK_MS}ms 没等到宿主回执，回落 API pkg=${message.pkg}"
             )
             if (!showBigMessage(message, onApiShown)) {
-                IslandTapDiag.recordEvent(
-                    this, "HOST", "大胶囊", "App",
-                    "API 也没画出来，回落旧岛窗 pkg=${message.pkg}"
-                )
-                showMessage(message, preview = false)
+                if (legacyFallbackAllowed()) {
+                    IslandTapDiag.recordEvent(
+                        this, "HOST", "大胶囊", "App",
+                        "API 也没画出来，回落旧岛窗 pkg=${message.pkg}"
+                    )
+                    showMessage(message, preview = false)
+                } else {
+                    IslandTapDiag.recordEvent(
+                        this, "HOST", "大胶囊", "App",
+                        "API 也没画出来，Flyme 不落旧岛窗 pkg=${message.pkg}"
+                    )
+                }
             }
         }, HOST_SHOW_ACK_MS)
     }
@@ -1433,6 +1473,21 @@ class IslandOverlayService : Service() {
      * 两条都收在同一扇大胶囊面板里。成功时静默撤掉旧的独立消息窗口。
      */
     private fun showBigMessage(
+        message: IslandMessage,
+        onEntered: (() -> Unit)? = null
+    ): Boolean {
+        if (showBigMessageAttempt(message, onEntered)) return true
+        // API 是 Flyme 上 UI 注入失败后的唯一承载：一次失败先重建实例再试，
+        // 不能直接落到旧岛窗（那扇窗在 Flyme 上已经禁用）。
+        IslandTapDiag.recordEvent(
+            this, "RECOVER", "大胶囊", "App",
+            "API 首次建窗失败，重建实例重试 pkg=${message.pkg}"
+        )
+        BigCapsulePanelHost.reset()
+        return showBigMessageAttempt(message, onEntered)
+    }
+
+    private fun showBigMessageAttempt(
         message: IslandMessage,
         onEntered: (() -> Unit)? = null
     ): Boolean {
@@ -1467,7 +1522,7 @@ class IslandOverlayService : Service() {
         if (!ok) {
             IslandTapDiag.recordEvent(
                 this, "FALLBACK", "大胶囊", "App",
-                "大面板失败，回落旧窗口 pkg=${message.pkg}"
+                "大面板失败 pkg=${message.pkg}"
             )
             return false
         }
@@ -1489,7 +1544,21 @@ class IslandOverlayService : Service() {
         return true
     }
 
+    /**
+     * 旧岛窗兜底只在非 Flyme 机型保留。
+     * Flyme 上 UI 注入/API 都能接住，旧 IslandView 一旦画出来又会被宿主心跳 ACK 撤掉，
+     * 表现就是「实心胶囊一闪而过」；所以这里直接禁掉，不再让它上屏。
+     */
+    private fun legacyFallbackAllowed(): Boolean = !RomCompat.isFlyme
+
     private fun showMessage(message: IslandMessage, preview: Boolean) {
+        if (!legacyFallbackAllowed()) {
+            IslandTapDiag.recordEvent(
+                this, "SKIP", "独立大胶囊", "IslandView(旧)",
+                "Flyme 禁用旧岛窗兜底 pkg=${message.pkg}"
+            )
+            return
+        }
         shown = message
         val prefs = IslandPrefs.load(this)
         island.setBadge(IslandInbox.size)
@@ -1661,6 +1730,13 @@ class IslandOverlayService : Service() {
                         p?.postAfterLayout {
                             if (!p.isShowing()) return@postAfterLayout
                             val below = p.bottomPx()?.plus((8 * resources.displayMetrics.density).toInt()) ?: -1
+                            if (!legacyFallbackAllowed()) {
+                                IslandTapDiag.recordEvent(
+                                    this, "SKIP", "独立大胶囊", "IslandView(旧)",
+                                    "Flyme 禁用旧岛窗兜底（面板下方）pkg=$pkg"
+                                )
+                                return@postAfterLayout
+                            }
                             val prefs = IslandPrefs.load(this)
                             island.show(
                                 title = title,
@@ -1911,12 +1987,20 @@ class IslandOverlayService : Service() {
         val n = IslandInbox.size
         island.setBadge(n)
         DockBus.setBadge(n)
-        val ok = if (useApiPanel()) {
-            if (layer == 2) showContactLayerApi(pkg) else showAppLayerApi()
+        val ok = if (layer == 2) {
+            (hostPanelAvailable() && showContactLayerOnHost(pkg, 0)) ||
+                (useApiPanel() && showContactLayerApi(pkg)) ||
+                run {
+                    val p = panel ?: InboxPanelView(this).also { panel = it }
+                    showContactLayer(p, pkg)
+                    true
+                }
         } else {
-            val p = panel ?: InboxPanelView(this).also { panel = it }
-            if (layer == 2) showContactLayer(p, pkg) else showAppLayer(p)
-            true
+            showAppPanelPreferred() || run {
+                val p = panel ?: InboxPanelView(this).also { panel = it }
+                showAppLayer(p)
+                true
+            }
         }
         if (!ok) {
             // 层是空的（测试数据被上一条清掉了）：把状态写清楚，别静默
@@ -1973,7 +2057,7 @@ class IslandOverlayService : Service() {
         island.setBadge(n)
         DockBus.setBadge(n)
         DockBus.panelEntryDelayMs = 0L
-        val ok = if (useApiPanel()) showAppLayerApi() else {
+        val ok = if (useApiPanel()) showAppPanelPreferred() else {
             val p = panel ?: InboxPanelView(this).also { panel = it }
             showAppLayer(p)
             true
@@ -1992,6 +2076,13 @@ class IslandOverlayService : Service() {
         config: IslandPrefs.Snapshot,
         preview: Boolean
     ) {
+        if (!legacyFallbackAllowed()) {
+            IslandTapDiag.recordEvent(
+                this, "SKIP", "本地兜底胶囊", "IslandView(旧)",
+                "Flyme 禁用旧岛窗兜底 pkg=$pkg preview=$preview"
+            )
+            return
+        }
         // 最后一级兜底：旧岛窗，固定接，不再看开关。
         island.setBadge(IslandInbox.size)
         island.show(
@@ -2084,14 +2175,21 @@ class IslandOverlayService : Service() {
                     )
                     if (!shown) {
                         svc.hostPanelActive = false
-                        // 宿主画不出来：退回 App 自己的悬浮窗，别让点花变成没反应
-                        val p = svc.panel ?: InboxPanelView(svc).also { svc.panel = it }
-                        svc.showAppLayer(p)
-                        p.bindSharedTimer()
-                        if (p.isShowing()) {
-                            CapsuleCountdown.showPanel(
-                                p, { p.hide("计时") }, IslandPrefs.load(svc).messageDwellMs
-                            )
+                        // 宿主画不出来：先落公开 API（Flyme 上这是唯一可靠的本地承载）；
+                        // API 也失败才用 App 整块面板兜底。
+                        val apiOk = when (svc.panelMode) {
+                            2 -> svc.showContactLayerApi(svc.panelPkg, svc.panelUser)
+                            else -> svc.showAppLayerApi()
+                        }
+                        if (!apiOk) {
+                            val p = svc.panel ?: InboxPanelView(svc).also { svc.panel = it }
+                            svc.showAppLayer(p)
+                            p.bindSharedTimer()
+                            if (p.isShowing()) {
+                                CapsuleCountdown.showPanel(
+                                    p, { p.hide("计时") }, IslandPrefs.load(svc).messageDwellMs
+                                )
+                            }
                         }
                     }
                     return

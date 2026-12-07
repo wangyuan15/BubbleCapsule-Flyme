@@ -2503,8 +2503,16 @@ class MediaIslandView(private val context: Context) {
             resetRow(musicBlock)
             resetRow(messageRow)
         }
-        // 收成花时先把这扇窗口从花展开回完整大面板；展开失败才回落旧路径。
-        if (docked && !expandForMessage()) return false
+        // 收成花时先把这扇窗口从花展开回完整大面板。
+        // root 为空时 expandForMessage() 会失败，但这时正该重新 ensureWindow；
+        // 旧写法直接 return false，会把一条能显示的消息推给旧岛窗。
+        if (docked && !expandForMessage()) {
+            IslandTapDiag.recordEvent(
+                context, "RECOVER", "大胶囊面板", "MediaIslandView",
+                "docked 但主窗为空，强制重建"
+            )
+            docked = false
+        }
         val holdPanel = root == null && onEntered != null && DockBus.smallPanelShowing
         if (holdPanel) DockBus.holdPanelYield = true
         if (root == null) {
