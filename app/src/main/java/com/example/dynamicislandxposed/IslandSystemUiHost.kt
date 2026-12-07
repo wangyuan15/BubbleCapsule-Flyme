@@ -473,7 +473,8 @@ object IslandSystemUiHost {
         pkg: String,
         pendingIntent: PendingIntent?,
         preview: Boolean,
-        snapshot: IslandPrefs.Snapshot
+        snapshot: IslandPrefs.Snapshot,
+        badge: Int = -1
     ): Boolean {
         lastSnapshot = snapshot
         CapsuleSwipe.animationsEnabled = snapshot.animationsEnabled
@@ -493,8 +494,10 @@ object IslandSystemUiHost {
         // 自建窗口优先。状态栏注入只能画进状态栏那条 ~34dp 高的窗口表面，
         // 62dp 的胶囊下半截会被裁掉（就是「小花被主界面遮住」的样子）。
         val view = ensure(ctx)
+        // 宿主自己的 IslandInbox 只有它收到的那几条；面板/花上的总数必须用 App 带过来的。
+        val badgeCount = if (badge >= 0) badge else IslandInbox.size
         // 预览不要带角标：宿主自己那份队列是落盘旧快照，预览上顶个「×N」很怪
-        view.setBadge(if (preview) 0 else IslandInbox.size)
+        view.setBadge(if (preview) 0 else badgeCount)
         if (view.show(title, text, pkg, pendingIntent, snapshot, preview, animated = true)) {
             windowEverCreated = true
             // 窗口接管了显示就不要再让注入层留花，一朵就够；
@@ -506,7 +509,7 @@ object IslandSystemUiHost {
 
         if (StatusBarIsland.isReady) {
             bindStatusBarIsland(ctx)
-            StatusBarIsland.setBadge(IslandInbox.size)
+            StatusBarIsland.setBadge(badgeCount)
             if (StatusBarIsland.show(ctx, title, text, pkg, pendingIntent, preview, snapshot)) {
                 return true
             }

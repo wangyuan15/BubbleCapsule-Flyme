@@ -375,6 +375,7 @@ class DynamicIslandHook {
             config = snapshot
             val pending = readPendingIntent(intent)
             val seq = intent.getLongExtra(IslandBridge.EXTRA_HOST_SHOW_SEQ, 0L)
+            val badge = intent.getIntExtra(IslandBridge.EXTRA_BADGE, -1)
             val ok = IslandSystemUiHost.show(
                 ctx = ctx,
                 title = intent.getStringExtra(IslandBridge.EXTRA_TITLE).orEmpty(),
@@ -382,7 +383,8 @@ class DynamicIslandHook {
                 pkg = intent.getStringExtra(IslandBridge.EXTRA_PKG).orEmpty(),
                 pendingIntent = pending,
                 preview = intent.getBooleanExtra(IslandBridge.EXTRA_PREVIEW, false),
-                snapshot = snapshot
+                snapshot = snapshot,
+                badge = badge
             )
             IslandSystemUiHost.ackNow(ctx)
             // 只有真的画出来才回 show_ack；App 等不到就会往 API/旧窗回落。

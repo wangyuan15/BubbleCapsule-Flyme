@@ -486,12 +486,14 @@ object IslandBridge {
         pendingIntent: android.app.PendingIntent?,
         preview: Boolean,
         snapshot: IslandPrefs.Snapshot,
-        seq: Long = 0L
+        seq: Long = 0L,
+        badge: Int = -1
     ) {
         broadcast(
             context,
             Intent(ACTION_SHOW_TO_HOST).apply {
                 if (seq != 0L) putExtra(EXTRA_HOST_SHOW_SEQ, seq)
+                if (badge >= 0) putExtra(EXTRA_BADGE, badge)
                 putExtra(EXTRA_TITLE, title)
                 putExtra(EXTRA_TEXT, text)
                 putExtra(EXTRA_PKG, pkg)

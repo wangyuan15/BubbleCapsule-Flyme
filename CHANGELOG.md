@@ -1,3 +1,10 @@
+## dev-331（测331，未发布）— 宿主优先时面板同步新行与角标
+
+- 面板展开、消息交宿主前，先把 App 侧面板行刷一遍（`showAppLayer` / `showContactLayer`），角标同步 `IslandInbox.size`；避免「宿主胶囊有了，面板还是旧三行」。
+- `showToHost` 新增 `badge`，宿主 `IslandSystemUiHost.show` 用它设花/胶囊角标，不再拿宿主自己那份 `IslandInbox` 的数量（宿主只收到过其中几条）。
+- 宿主失败落 API 时只补面板让位，不重复刷行，避免新增行动画播两遍。
+- 版本日志 `BUILD 版本｜测331 / dev-331 / vc340`。
+
 ## dev-330（测330，未发布）— 消息回落顺序：UI 注入 → API → 旧岛窗
 
 - 宿主注入可用时，新消息先交 `StatusBarIsland`（UI 注入）；宿主 500ms 没回 `HOST_SHOW_ACK` 才落 API 大面板，API 也失败才画旧 `IslandView`。

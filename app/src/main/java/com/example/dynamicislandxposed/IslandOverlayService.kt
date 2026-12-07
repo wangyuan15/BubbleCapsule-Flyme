@@ -134,7 +134,7 @@ class IslandOverlayService : Service() {
         island = IslandView(this, systemWindow = false)
         // 日志自报家门：所有测包 versionCode 都是 337，光看日志分不清装的是哪一版
         EntryQueue.ctx = applicationContext
-        IslandTapDiag.recordEvent(this, "BUILD", "版本", "App", "测330 / dev-330 / vc340")
+        IslandTapDiag.recordEvent(this, "BUILD", "版本", "App", "测331 / dev-331 / vc340")
         IslandInbox.restore(this)
         CapsuleSwipe.animationsEnabled = IslandPrefs.animationsEnabled(this)
         IslandTapDiag.recordEvent(
@@ -1418,7 +1418,7 @@ class IslandOverlayService : Service() {
         )
         IslandBridge.showToHost(
             this, message.title, message.text, message.pkg, message.pending,
-            preview = false, snapshot = prefs, seq = seq
+            preview = false, snapshot = prefs, seq = seq, badge = IslandInbox.size
         )
         handler.postDelayed({
             if (pendingHostSeq != seq || hostShowAckAt != 0L) return@postDelayed
@@ -1588,15 +1588,36 @@ class IslandOverlayService : Service() {
                         // 面板展开时也遵守同一顺序：宿主在就先交宿主；宿主 500ms 没回执，
                         // 再由 showMessageOnHostFirst 落 API，并把面板重新让位。
                         if (IslandPrefs.systemUiHost(this) && IslandPrefs.hostInjected(this)) {
+                            // 宿主胶囊画在状态栏，面板里的行/角标仍归 App：
+                            // 先把这条刷新进面板，再交宿主，避免「胶囊有了、面板还是旧的三行」。
+                            island.setBadge(IslandInbox.size)
+                            DockBus.setBadge(IslandInbox.size)
+                            if (hostShowing && p != null) {
+                                p.cancelHideForNewMessage()
+                                when (panelMode) {
+                                    2 -> showContactLayer(p, panelPkg, panelUser)
+                                    else -> showAppLayer(p)
+                                }
+                                p.postAfterLayout { if (p.isShowing()) p.reposition() }
+                            }
+                            if (apiShowing) {
+                                refreshApiPanel()
+                                rowPanel?.let { rp ->
+                                    rp.setGeometry(hostPanelY(), hostPanelWidth(), repositionNow = false)
+                                    rp.reposition(animated = true)
+                                }
+                                scheduleRowPanelGeometry()
+                            }
                             showMessageOnHostFirst(message) {
+                                // 宿主失败落 API 时行已经刷过，这里只补让位
                                 if (hostShowing) {
                                     p?.postAfterLayout { if (p.isShowing()) p.reposition() }
                                 }
-                                if (apiShowing && rowPanel?.isShowing() == true) {
-                                    refreshApiPanel()
-                                    rowPanel?.setGeometry(hostPanelY(), hostPanelWidth(), repositionNow = false)
-                                    rowPanel?.reposition(animated = true)
-                                    scheduleRowPanelGeometry()
+                                if (apiShowing) {
+                                    rowPanel?.let { rp ->
+                                        rp.setGeometry(hostPanelY(), hostPanelWidth(), repositionNow = false)
+                                        rp.reposition(animated = true)
+                                    }
                                 }
                             }
                             return START_STICKY
