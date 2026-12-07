@@ -690,6 +690,47 @@ class DynamicIslandHook {
 
     // ---------------------------------------------------------------- 配置接收器
 
+    /**
+     * 统一生命周期命令的宿主端：只做两件事——执行 CLOSE，回 ACK。
+     * BIG=只收宿主大胶囊（保留小面板），SMALL=只收宿主小面板，ALL=两者都收。
+     * 旧 HIDE_CAPSULE / PANEL_HIDE 接收端仍保留，升级期旧 App 发来的裸广播也能走。
+     */
+    private fun handleCapsuleCommand(ctx: Context?, intent: Intent) {
+        val id = intent.getStringExtra(CapsuleCommandBus.EXTRA_ID).orEmpty()
+        val command = intent.getIntExtra(CapsuleCommandBus.EXTRA_COMMAND, 0)
+        if (!CapsuleCommandBus.accept(id, command)) {
+            log("capsule command duplicate cmd=$command id=$id")
+            return
+        }
+        val origin = intent.getStringExtra(CapsuleCommandBus.EXTRA_ORIGIN).orEmpty()
+        val target = intent.getIntExtra(CapsuleCommandBus.EXTRA_TARGET, 0)
+        val reason = intent.getStringExtra(CapsuleCommandBus.EXTRA_REASON).orEmpty()
+        log(
+            "capsule command from=$origin ${CapsuleCommandBus.commandName(command)}" +
+                " target=${CapsuleCommandBus.targetName(target)} id=$id reason=$reason"
+        )
+        if (command == CapsuleCommandBus.CMD_ACK) return
+        if (command != CapsuleCommandBus.CMD_CLOSE) return
+        val c = ctx ?: appContext ?: resolveContext(null) ?: return
+        handler.post {
+            runCatching {
+                when (target) {
+                    CapsuleCommandBus.TARGET_BIG -> IslandSystemUiHost.hideCapsuleOnly()
+                    CapsuleCommandBus.TARGET_SMALL -> HostInboxPanel.hide("命令收起小面板[$reason]")
+                    CapsuleCommandBus.TARGET_ALL -> {
+                        IslandSystemUiHost.hideCapsuleOnly()
+                        HostInboxPanel.hide("命令收起全部[$reason]")
+                    }
+                }
+            }.onFailure { log("capsule command close failed: ${it.message}") }
+            CapsuleCommandBus.send(
+                c, toSystemUi = false, origin = CapsuleCommandBus.ORIGIN_HOST,
+                target = target, command = CapsuleCommandBus.CMD_ACK,
+                reason = "ack:$reason", commandId = id
+            )
+        }
+    }
+
     private fun ensureReceiverRegistered(context: Context) {
         if (isReceiverRegistered) return
         synchronized(this) {
@@ -697,6 +738,10 @@ class DynamicIslandHook {
             val receiver = object : BroadcastReceiver() {
                 override fun onReceive(ctx: Context?, intent: Intent?) {
                     val action = intent?.action ?: return
+                    if (action == CapsuleCommandBus.ACTION) {
+                        handleCapsuleCommand(ctx, intent)
+                        return
+                    }
                     when (action) {
                         IslandBridge.ACTION_CAPSULE_TIMER -> {
                             val event = intent.getIntExtra(IslandBridge.EXTRA_CAPSULE_EVENT, 0)
@@ -950,6 +995,7 @@ class DynamicIslandHook {
                 addAction(IslandBridge.ACTION_PREVIEW)
                 addAction(IslandBridge.ACTION_HIDE)
                 addAction(IslandBridge.ACTION_HIDE_CAPSULE)
+                addAction(CapsuleCommandBus.ACTION)
                 addAction(IslandBridge.ACTION_HIDE_PREVIEW)
                 addAction(IslandBridge.ACTION_HOST_MODE)
                 addAction(IslandBridge.ACTION_SHOW_TO_HOST)

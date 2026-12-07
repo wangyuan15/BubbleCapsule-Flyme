@@ -1,3 +1,12 @@
+## dev-361（测361，未发布）— App / SystemUI 统一 close/ack 命令总线
+
+- 新增 `CapsuleCommandBus`：`CLOSE` / `ACK` 两种命令，`target=BIG/SMALL/ALL`，带 `origin`、`reason` 和同一个 `commandId`；App 与 SystemUI 各有唯一的 CLOSE/ACK 命令入口，旧 action 只保留兼容接收。
+- `IslandBridge.panelHide()`、`hideCapsule()`、`hostBigClosed()` 三个发送方全部改走命令总线；旧 `ACTION_PANEL_HIDE`、`ACTION_HIDE_CAPSULE`、`ACTION_HOST_BIG_CLOSED` 接收端保留，升级期旧进程发来的裸广播仍能处理。
+- App 侧 `IslandOverlayService` 收到 `CLOSE BIG` 时先看 `CapsuleRouter.appBigPanelActive()`，避免宿主单条收起误伤 App 大面板；`CLOSE ALL` 走 `handleHostBigClosed()`，统一收小承载和本地旧大承载。`ACK` 只记账，不再反向触发 close。
+- 宿主侧 `DynamicIslandHook` 收到 `CLOSE BIG` 走 `IslandSystemUiHost.hideCapsuleOnly()`，`CLOSE SMALL` 走 `HostInboxPanel.hide()`，`CLOSE ALL` 两者都收；处理完用同一个 `commandId` 回 `ACK`。
+- `CapsuleCommandBus` 内置 64 条 `(commandId, command)` 去重和进程间显式包名路由（App→`com.android.systemui`，宿主→本模块包），避免广播回环和重复收起。
+- 保留 dev360 的“通话/消息入场不摘音乐 action、按音乐→下载→消息上→下回收”，以及 dev359 的宿主生命周期/真实 carrier；`CHANGELOG.md` / `README.md` 同步到 vc361。
+
 ## dev-360（测360，未发布）— 通话/消息入场不再摘掉音乐的同一条 deadline 动作
 
 - 19:10 日志暴露 dev359 的顺序仍不完整：`15.682` 音乐已排 `5000ms`，`15.691` 通话行 `SHOW` 时 `cancelAutoCollapse()` 调 `CapsuleCountdown.hideMusic()` 把音乐 action 摘掉；`15.739` 消息入场又摘一次。到点时只剩下载/消息先收，音乐要等消息退场后 `21.041` 才由「常驻通话不再续音乐」分支补收，日志顺序变成下载→消息→音乐。

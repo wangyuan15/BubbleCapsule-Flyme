@@ -2292,6 +2292,10 @@ class IslandOverlayService : Service() {
                     onRemoteCapsuleTimer(intent)
                     return
                 }
+                if (action == CapsuleCommandBus.ACTION) {
+                    onCapsuleCommand(intent)
+                    return
+                }
                 if (action == IslandBridge.ACTION_CARRIER_STATE) {
                     val snapshot = CarrierSnapshot.fromIntent(intent) ?: return
                     CarrierState.update(snapshot)
@@ -2305,25 +2309,8 @@ class IslandOverlayService : Service() {
                     return
                 }
                 if (action == IslandBridge.ACTION_HOST_BIG_CLOSED) {
-                    val reason = intent.getStringExtra(IslandBridge.EXTRA_REASON).orEmpty()
-                    // App 大面板还在时，宿主那条只是并存的单条；不能拿它的生命周期
-                    // 把 App 大面板下面的小承载一起收掉。
-                    if (CapsuleRouter.appBigPanelActive()) {
-                        IslandTapDiag.recordEvent(
-                            this@IslandOverlayService,
-                            "SKIP", "宿主大胶囊", "IslandBridge",
-                            "收起回告 reason=$reason，但 App 大面板仍在，保留小承载"
-                        )
-                        return
-                    }
-                    IslandTapDiag.recordEvent(
-                        this@IslandOverlayService,
-                        "HOST", "宿主大胶囊", "IslandBridge",
-                        "收起回告 reason=$reason → 收小承载"
-                    )
-                    closeSmallCarriers("宿主大胶囊收起[$reason]")
-                    // 宿主收起时 App 没有 APP_API 大面板；如果还有本地旧岛窗，也走统一大承载入口收掉。
-                    closeBigCarriers("宿主大胶囊收起[$reason]")
+                    // 旧宿主（升级期）仍走旧 action；与 command 走同一个处理函数，避免两套逻辑。
+                    handleHostBigClosed(intent.getStringExtra(IslandBridge.EXTRA_REASON).orEmpty())
                     return
                 }
                 if (action == IslandBridge.ACTION_HOST_BLUR_PROBE) {
@@ -2535,6 +2522,7 @@ class IslandOverlayService : Service() {
             addAction(IslandBridge.ACTION_HOST_SHOW_ACK)
             addAction(IslandBridge.ACTION_CARRIER_STATE)
             addAction(IslandBridge.ACTION_HOST_BIG_CLOSED)
+            addAction(CapsuleCommandBus.ACTION)
             addAction(IslandBridge.ACTION_PONG)
             addAction(IslandBridge.ACTION_CAPSULE_TIMER)
             addAction(IslandBridge.ACTION_STACK_PROBE)
@@ -2565,6 +2553,72 @@ class IslandOverlayService : Service() {
             @Suppress("DEPRECATION")
             intent.getParcelableExtra(EXTRA_PENDING_INTENT)
         }
+
+    /**
+     * 统一命令入口：宿主 → App 的 CLOSE/ACK，或 App 自己的回声 ACK。
+     * 只有 CLOSE 会真正收承载，ACK 只记账，不会再反向触发第二笔 close。
+     */
+    private fun onCapsuleCommand(intent: Intent) {
+        val id = intent.getStringExtra(CapsuleCommandBus.EXTRA_ID).orEmpty()
+        val command = intent.getIntExtra(CapsuleCommandBus.EXTRA_COMMAND, 0)
+        if (!CapsuleCommandBus.accept(id, command)) {
+            IslandTapDiag.recordEvent(
+                this, "SKIP", "跨进程命令", "CapsuleCommand",
+                "重复 command=$command id=$id"
+            )
+            return
+        }
+        val origin = intent.getStringExtra(CapsuleCommandBus.EXTRA_ORIGIN).orEmpty()
+        val target = intent.getIntExtra(CapsuleCommandBus.EXTRA_TARGET, 0)
+        val reason = intent.getStringExtra(CapsuleCommandBus.EXTRA_REASON).orEmpty()
+        IslandTapDiag.recordEvent(
+            this, "CMD", "跨进程命令", "CapsuleCommand",
+            "收到 from=$origin ${CapsuleCommandBus.commandName(command)}" +
+                " target=${CapsuleCommandBus.targetName(target)} id=$id reason=$reason"
+        )
+        if (command == CapsuleCommandBus.CMD_ACK) return
+        if (command != CapsuleCommandBus.CMD_CLOSE) return
+        when (target) {
+            CapsuleCommandBus.TARGET_SMALL -> closeSmallCarriers("命令收起小面板[$reason]")
+            CapsuleCommandBus.TARGET_BIG -> {
+                if (CapsuleRouter.appBigPanelActive()) {
+                    IslandTapDiag.recordEvent(
+                        this, "SKIP", "跨进程命令", "CapsuleCommand",
+                        "CLOSE BIG reason=$reason，App 大面板仍在，保留"
+                    )
+                } else {
+                    closeBigCarriers("命令收起大承载[$reason]")
+                }
+            }
+            CapsuleCommandBus.TARGET_ALL -> handleHostBigClosed(reason)
+        }
+        // 回执用同一个 id、同一个 target；接收端按 (id, ACK) 去重，不会和 CLOSE 撞。
+        CapsuleCommandBus.send(
+            this, toSystemUi = true, origin = CapsuleCommandBus.ORIGIN_APP,
+            target = target, command = CapsuleCommandBus.CMD_ACK,
+            reason = "ack:$reason", commandId = id
+        )
+    }
+
+    /** 宿主大胶囊/注入胶囊收起：App 小承载和本地旧大承载按同一生命周期收。 */
+    private fun handleHostBigClosed(reason: String) {
+        // App 大面板还在时，宿主那条只是并存的单条；不能拿它的生命周期
+        // 把 App 大面板下面的小承载一起收掉。
+        if (CapsuleRouter.appBigPanelActive()) {
+            IslandTapDiag.recordEvent(
+                this, "SKIP", "宿主大胶囊", "CapsuleLifecycle",
+                "收起回告 reason=$reason，但 App 大面板仍在，保留小承载"
+            )
+            return
+        }
+        IslandTapDiag.recordEvent(
+            this, "HOST", "宿主大胶囊", "CapsuleLifecycle",
+            "收起回告 reason=$reason → 收小承载"
+        )
+        closeSmallCarriers("宿主大胶囊收起[$reason]")
+        // 宿主收起时 App 没有 APP_API 大面板；如果还有本地旧岛窗，也走统一大承载入口收掉。
+        closeBigCarriers("宿主大胶囊收起[$reason]")
+    }
 
     /**
      * 小承载统一收起入口：App 小面板、行面板、登记表里的 SMALL_ROW/INJECT_PANEL、宿主小面板。

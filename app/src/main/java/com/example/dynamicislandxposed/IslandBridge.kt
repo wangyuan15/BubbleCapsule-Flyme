@@ -587,7 +587,12 @@ object IslandBridge {
     }
 
     fun panelHide(context: Context) {
-        broadcast(context, Intent(ACTION_PANEL_HIDE))
+        // 统一生命周期命令：App → 宿主，只收小面板；旧 ACTION_PANEL_HIDE 仅保留接收端兜底。
+        CapsuleCommandBus.send(
+            context, toSystemUi = true, origin = CapsuleCommandBus.ORIGIN_APP,
+            target = CapsuleCommandBus.TARGET_SMALL, command = CapsuleCommandBus.CMD_CLOSE,
+            reason = "panelHide"
+        )
     }
 
     /** App → 宿主：只更新面板 y / 宽度（面板已经画出来之后用） */
@@ -722,16 +727,22 @@ object IslandBridge {
     }
 
     fun hideCapsule(context: Context) {
-        broadcast(context, Intent(ACTION_HIDE_CAPSULE))
+        // 统一生命周期命令：App → 宿主，只收宿主大胶囊（保留小面板）。
+        CapsuleCommandBus.send(
+            context, toSystemUi = true, origin = CapsuleCommandBus.ORIGIN_APP,
+            target = CapsuleCommandBus.TARGET_BIG, command = CapsuleCommandBus.CMD_CLOSE,
+            reason = "hideCapsule"
+        )
     }
 
     /** 宿主大胶囊/注入胶囊收起后回告 App，避免 App 小面板还按旧的 carrier 留在屏上。 */
     fun hostBigClosed(context: Context, reason: String) {
-        broadcast(
-            context,
-            Intent(ACTION_HOST_BIG_CLOSED).apply {
-                putExtra(EXTRA_REASON, reason)
-            }
+        // 统一生命周期命令：宿主 → App，BIG/SMALL 都要按同一生命周期收；
+        // App 侧仍用 CapsuleRouter 判断 App 大面板是否还在，避免误伤并存的单条。
+        CapsuleCommandBus.send(
+            context, toSystemUi = false, origin = CapsuleCommandBus.ORIGIN_HOST,
+            target = CapsuleCommandBus.TARGET_ALL, command = CapsuleCommandBus.CMD_CLOSE,
+            reason = reason
         )
     }
 
