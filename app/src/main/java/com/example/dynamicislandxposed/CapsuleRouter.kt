@@ -25,9 +25,19 @@ internal object CapsuleRouter {
         RowWindowRegistry.has("BIG_PANEL", "APP_API") &&
             BigCapsulePanelHost.peek()?.hasWindow() == true
 
+    /**
+     * 生命周期/让位用的“App 侧大承载是否还在”：除了 APP_API 大面板，也算本地旧岛窗
+     * （BIG_PANEL/APP_LEGACY）。旧岛窗不是可以追加行的 App 大面板，所以
+     * [shouldAppendBigPanel] 仍只认 APP_API；这里只给 close/host-closed 的回声判断用。
+     */
+    fun appBigCarrierActive(): Boolean =
+        appBigPanelActive() ||
+            (RowWindowRegistry.has("BIG_PANEL", "APP_LEGACY") &&
+                CarrierState.appBigBottom() > 0)
+
     /** 当前大胶囊承载：APP_BIG / HOST / NONE，诊断和路由共用 */
     fun bigCarrier(context: Context): String = when {
-        appBigPanelActive() -> "APP_BIG"
+        appBigCarrierActive() -> "APP_BIG"
         hostAvailable(context) -> "HOST"
         else -> "NONE"
     }

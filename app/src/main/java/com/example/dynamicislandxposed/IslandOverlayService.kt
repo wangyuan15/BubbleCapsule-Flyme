@@ -2601,7 +2601,7 @@ class IslandOverlayService : Service() {
         when (target) {
             CapsuleCommandBus.TARGET_SMALL -> closeSmallCarriers("命令收起小面板[$reason]")
             CapsuleCommandBus.TARGET_BIG -> {
-                if (CapsuleRouter.appBigPanelActive()) {
+                if (CapsuleRouter.appBigCarrierActive()) {
                     IslandTapDiag.recordEvent(
                         this, "SKIP", "跨进程命令", "CapsuleCommand",
                         "CLOSE BIG reason=$reason，App 大面板仍在，保留"
@@ -2622,9 +2622,9 @@ class IslandOverlayService : Service() {
 
     /** 宿主大胶囊/注入胶囊收起：App 小承载和本地旧大承载按同一生命周期收。 */
     private fun handleHostBigClosed(reason: String) {
-        // App 大面板还在时，宿主那条只是并存的单条；不能拿它的生命周期
-        // 把 App 大面板下面的小承载一起收掉。
-        if (CapsuleRouter.appBigPanelActive()) {
+        // App 侧大承载还在时，宿主那条只是并存的单条；不能拿它的生命周期
+        // 把 App 大面板/旧岛窗下面的小承载一起收掉。
+        if (CapsuleRouter.appBigCarrierActive()) {
             IslandTapDiag.recordEvent(
                 this, "SKIP", "宿主大胶囊", "CapsuleLifecycle",
                 "收起回告 reason=$reason，但 App 大面板仍在，保留小承载"

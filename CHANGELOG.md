@@ -1,3 +1,10 @@
+## dev-365（测365，未发布）— 旧岛窗接进统一几何与生命周期判断
+
+- `CarrierState.appBigBottom()` / `appBigWidth()` 增加 `BIG_PANEL / APP_LEGACY` 回落：旧岛窗单独在屏时，宿主小面板也能拿到真实底边/宽度，不再只退回 dp 估算。
+- `CapsuleRouter` 新增 `appBigCarrierActive()`：包含 `APP_API` 大面板和 `APP_LEGACY` 旧岛窗；`bigCarrier()`、`CLOSE BIG` 回声判断、宿主大胶囊收起回告都改看这个口径，避免旧岛窗还在屏上时被宿主收起误伤。
+- `shouldAppendBigPanel()` 仍只认 `APP_API`：旧岛窗是单条承载，不能把新消息追加成多行；追加能力仍只属于 App 大面板。
+- `CHANGELOG.md` / `README.md` 同步到 vc365。
+
 ## dev-364（测364，未发布）— 拆窗右出补逐颗日志
 
 - 19:47 日志里 `29.939 右出 rows=0 拆窗=2` / `35.824 右出 rows=0 拆窗=1` 走的是 `CapsuleRowWindow.exitRight()` 拆窗路径，之前这条路径没有逐颗 `EXIT` 日志，所以看不到 60ms 的 0/60 间隔。

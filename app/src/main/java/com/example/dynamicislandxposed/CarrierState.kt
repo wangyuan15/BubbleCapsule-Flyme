@@ -127,10 +127,20 @@ internal object CarrierState {
             ?: findBig(host, "STATUSBAR_INJECTION")?.frame?.width
             ?: 0
 
-    /** App 大面板的实际底边；面板收进花/根窗后为 0。 */
-    fun appBigBottom(): Int = findBig(app, "APP_API")?.frame?.bottom ?: 0
+    /**
+     * App 侧大承载的实际底边：优先 APP_API 大面板，旧岛窗（APP_LEGACY）作为回落。
+     * 旧岛窗也登记在 BIG_PANEL/APP_LEGACY，并且一直有真实 carrier；以前这里只读
+     * APP_API，旧岛窗单独在屏时宿主小面板只能退回 dp 估算，几何就断了一条。
+     */
+    fun appBigBottom(): Int =
+        findBig(app, "APP_API")?.frame?.bottom
+            ?: findBig(app, "APP_LEGACY")?.frame?.bottom
+            ?: 0
 
-    fun appBigWidth(): Int = findBig(app, "APP_API")?.frame?.width ?: 0
+    fun appBigWidth(): Int =
+        findBig(app, "APP_API")?.frame?.width
+            ?: findBig(app, "APP_LEGACY")?.frame?.width
+            ?: 0
 
     fun summary(): String {
         fun fmt(map: Map<String, CarrierSnapshot>): String =
