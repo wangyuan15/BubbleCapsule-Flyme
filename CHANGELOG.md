@@ -1,3 +1,11 @@
+## dev-353（测353，未发布）— 时间链统一：小面板底边取真实窗底，收起只跟大面板生命周期
+
+- 17:56:39.669 日志：`宿主小面板 y=780 大高=186dp 底=758`，但同一拍 `记录校验 实测底=934`；下载行已经退出、消息行还在右出，`visibleBottomPx()` 只按 `panelRows()` 算目标底边（758），宿主小面板提前上跳 175px，等 39.725 消息行回主窗才又跳到 604。
+- 统一几何口径：`MediaIslandView.visibleBottomPx()` 改为 `max(按行数算出的目标底边, 主窗当前真实底边, 拆窗真实底边)`。`DockBus.liveBigBottomPx`、`CarrierState`、`IslandOverlayService.hostPanelY` 都只读这一条，行退场 230ms 内小面板先停在真实底边，不再先上跳再回落。
+- 小面板收起只跟大面板生命周期：`requestHostPanelHide()` 在大面板 `hasWindow()` 时直接返回，不再 1s 轮询；`MediaIslandView.teardown()` 的 `onBigPanelClosed` 统一收 App 小面板/登记表 `SMALL_ROW`/`INJECT_PANEL`/宿主小面板。这样不会出现“通话刚结束、大面板还在右出，小面板先被自己的计时收掉”。
+- `MediaIslandView.teardown()` 顺序改为先 `onBigPanelClosed` 再 `onMediaLayoutChanged`，避免 17:56:49.650 的 `y=247 大高=0dp` 先把小面板挪到顶部、2ms 后才 hide 的闪动。
+- `GEOM 宿主小面板` 日志补 `记录底` / `实底`，`GEOM 记录校验` 补 `可见底`，下一轮可直接核对三者是否同拍。
+
 ## dev-352（测352，未发布）— 统一回收：大面板收起连带收小面板/API 行/宿主面板，下载行进整组计时
 
 - 17:16 日志：大面板到点只出现 `HIDE 大胶囊面板｜原因=hide keepMessage=false`，后面没有 `HIDE 小胶囊面板`；宿主小面板原来只靠 App `panelAction` 的 5 秒计时，单独到点没有统一的“大面板没了就一起收”入口。

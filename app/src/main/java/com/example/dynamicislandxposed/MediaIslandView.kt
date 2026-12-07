@@ -2195,13 +2195,14 @@ class MediaIslandView(private val context: Context) {
                     }
                 }
             }
-            // 必须等 root/字段都清完再通知：否则小面板判高度会以为大胶囊还在，反而多让 58dp
-            DockBus.onMediaLayoutChanged?.invoke()
-            // 大胶囊整块没了，小面板不能还挂着自己的 5 秒计时赖在屏上：
-            // 17:16 日志里 `HIDE 大胶囊面板` 之后没有 `HIDE 小胶囊面板`，就是这里只收了大的。
+            // 统一生命周期：先收小面板，再通知大胶囊让位重排。
+            // 反过来的话 `onMediaLayoutChanged` 会先按 0 高把宿主小面板挪到 y=247，
+            // 两毫秒后才 hide，屏上会多一次「先跳上去再消失」。
             if (!keepMessage) {
                 runCatching { DockBus.onBigPanelClosed?.invoke() }
             }
+            // 必须等 root/字段都清完再通知：否则小面板判高度会以为大胶囊还在，反而多让 58dp
+            DockBus.onMediaLayoutChanged?.invoke()
         }
         val preAnimated = exitAnimatedBeforeHide
         exitAnimatedBeforeHide = false
@@ -2465,7 +2466,16 @@ class MediaIslandView(private val context: Context) {
         if (!hasWindow() || docked) return 0
         // 必须按整块面板算：拆到独立窗的消息行不占主窗 stack 高度，
         // 只算 stackHeightDp 会把底边报短，小面板正好压在那条消息行上。
-        return p.y + dp(panelHeightDp())
+        val targetBottom = p.y + dp(panelHeightDp())
+        // 行退场后的 230ms 里，窗口还停在旧高度，但 panelRows() 已经按“还活着的行”变少：
+        // 只报 targetBottom 会让小面板提前上跳（17:56:39 日志里 实测底=934 / 报 758，
+        // 小面板先贴到 y=780，等消息行收完再跳到 y=604）。实际窗口底边和拆窗底边取最大，
+        // 让面板先留在真实底边，等窗真的收上去再跟着走。
+        val actualMainBottom = p.y + p.height
+        val actualSplitBottom = splitWins.mapNotNull { runCatching { it.bottomPx() }.getOrNull() }
+            .filter { it > 0 }.maxOrNull() ?: Int.MIN_VALUE
+        val actualBottom = maxOf(actualMainBottom, actualSplitBottom)
+        return maxOf(targetBottom, actualBottom)
     }
 
     private fun musicRowVisible(): Boolean = musicBlock?.visibility == View.VISIBLE
@@ -3643,7 +3653,7 @@ class MediaIslandView(private val context: Context) {
             IslandTapDiag.recordEvent(
                 context, "GEOM", "记录校验", "MediaIslandView",
                 "行数=${panelRows().size} 记录底=${DockBus.bigPanelBottomPx} 实测底=$realBottom " +
-                    "记录高=${DockBus.bigPanelHeightDp}dp"
+                    "记录高=${DockBus.bigPanelHeightDp}dp 可见底=${runCatching { visibleBottomPx() }.getOrDefault(0)}"
             )
         }
         // 只有音乐行在时才算「音乐展开」；纯消息面板不要再让旧宿主消息按 68dp 让位

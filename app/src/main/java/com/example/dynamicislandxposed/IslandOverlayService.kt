@@ -208,7 +208,6 @@ class IslandOverlayService : Service() {
         }
         DockBus.onBigPanelClosed = {
             // 大胶囊整块收起 = 小面板/API 行/宿主面板一起收，不能各自等自己的 5 秒。
-            cancelHostPanelHideRetry()
             IslandTapDiag.recordEvent(
                 this, "HIDE", "小胶囊面板", "CapsuleLifecycle",
                 "大面板收起，统一连带收小面板"
@@ -653,7 +652,8 @@ class IslandOverlayService : Service() {
         lastHostGeomW = w
         IslandTapDiag.recordEvent(
             this, "GEOM", "宿主小面板", "IslandOverlayService",
-            "y=$y w=$w 大高=${DockBus.bigPanelHeightDp}dp 底=${DockBus.bigPanelBottomPx}"
+            "y=$y w=$w 大高=${DockBus.bigPanelHeightDp}dp 记录底=${DockBus.bigPanelBottomPx} " +
+                "实底=${runCatching { DockBus.liveBigBottomPx() }.getOrDefault(0)}"
         )
         IslandBridge.panelGeom(this, y, w)
     }
@@ -671,7 +671,8 @@ class IslandOverlayService : Service() {
                     lastY = y
                     IslandTapDiag.recordEvent(
                         this, "GEOM", "宿主小面板", "补对齐",
-                        "y=$y 大高=${DockBus.bigPanelHeightDp}dp 底=${DockBus.bigPanelBottomPx}"
+                        "y=$y 大高=${DockBus.bigPanelHeightDp}dp 记录底=${DockBus.bigPanelBottomPx} " +
+                            "实底=${runCatching { DockBus.liveBigBottomPx() }.getOrDefault(0)}"
                     )
                     IslandBridge.panelGeom(this, y, hostPanelWidth())
                 }
@@ -691,7 +692,6 @@ class IslandOverlayService : Service() {
 
     private fun showAppLayerOnHost(resetTimer: Boolean = false): Boolean {
         if (!hostPanelAvailable()) return false
-        cancelHostPanelHideRetry()
         val rows = appRows()
         if (rows.isEmpty()) return false
         panelMode = 1
@@ -963,7 +963,7 @@ class IslandOverlayService : Service() {
             if (bigPanel?.holdsAutoCollapse() == true) {
                 IslandTapDiag.recordEvent(
                     this, "TIMER", "宿主小面板", "CapsuleCountdown",
-                    "常驻行仍在，1s 后重试宿主 panelHide"
+                    "常驻行仍在，等大面板关闭统一收"
                 )
                 requestHostPanelHide("常驻行释放后")
             } else {
@@ -981,29 +981,28 @@ class IslandOverlayService : Service() {
     /** 宿主面板的计时归属标记：CapsuleCountdown 只认 owner 身份，不需要真的面板实例 */
     private val hostPanelOwner = Any()
 
-    /** 常驻通话把 panelHide 挡下后，不能把这次到点直接吞掉；每秒回看一次，通话走了再收 */
-    private var hostPanelHideRetry: Runnable? = null
-
-    private fun cancelHostPanelHideRetry() {
-        hostPanelHideRetry?.let { handler.removeCallbacks(it) }
-        hostPanelHideRetry = null
-    }
-
+    /**
+     * 宿主小面板的收起只跟大面板生命周期走：大面板还在窗上时，panelAction 不单独收面板，
+     * 等 MediaIslandView.teardown() 的 onBigPanelClosed 统一收；大面板已经不在时，
+     * 这里只负责清掉孤儿面板。常驻通话不再靠 1s 轮询，避免通话刚结束、大面板还在右出时
+     * 小面板先被独立计时收掉。
+     */
     private fun requestHostPanelHide(reason: String) {
         val big = BigCapsulePanelHost.peek()
-        if (big?.holdsAutoCollapse() == true) {
-            cancelHostPanelHideRetry()
-            val r = object : Runnable {
-                override fun run() {
-                    hostPanelHideRetry = null
-                    if (hostPanelActive) requestHostPanelHide(reason)
-                }
-            }
-            hostPanelHideRetry = r
-            handler.postDelayed(r, 1000L)
+        if (big?.hasWindow() == true) {
+            IslandTapDiag.recordEvent(
+                this, "TIMER", "宿主小面板", "CapsuleLifecycle",
+                "大面板还在，panelHide 交给关闭回调 reason=$reason"
+            )
             return
         }
-        cancelHostPanelHideRetry()
+        if (big?.holdsAutoCollapse() == true) {
+            IslandTapDiag.recordEvent(
+                this, "TIMER", "宿主小面板", "CapsuleLifecycle",
+                "无窗但常驻行仍在，跳过 panelHide"
+            )
+            return
+        }
         if (hostPanelActive) {
             IslandTapDiag.recordEvent(
                 this, "HIDE", "宿主小面板", "CapsuleLifecycle",
@@ -2586,7 +2585,6 @@ class IslandOverlayService : Service() {
         }
 
     override fun onDestroy() {
-        cancelHostPanelHideRetry()
         DockBus.onBigPanelClosed = null
         ackReceiver?.let { runCatching { unregisterReceiver(it) } }
         ackReceiver = null
