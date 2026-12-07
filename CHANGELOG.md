@@ -1,3 +1,12 @@
+## dev-362（测362，未发布）— 小面板也按整栈从上到下最后收
+
+- 19:37 日志暴露：`59.607 HIDE 宿主小面板` 比 `59.611 音乐 → 59.614 下载 → 59.616 消息` 还早，整栈仍是最底下的小面板先消失。
+- `CapsuleCountdown.fire()` 与 `remoteCollapse()` 的动作顺序统一为「音乐 → 下载 → 消息 → 小面板」；小面板 `pa` 从第一位移到最后，和视觉行序一致。
+- `IslandOverlayService.requestHostPanelHide(reason)` 在大面板仍 `hasWindow()` 时，把真正 `IslandBridge.panelHide()` 延后 `3 × EXIT_STEP_MS = 120ms`，让大胶囊三行先按 0/40/80ms 起跑；大面板已收（`onBigPanelClosed` 等）时仍立即收，不额外拖。
+- 延迟分支带 `hostPanelEpoch` 代际校验：120ms 内新通知重新 `panelShow` 会递增 epoch，旧一代的延迟收起只记 `SKIP 延迟收起已过期`，不会把新面板误收。
+- 日志里 `HIDE 宿主小面板` 现在会带 `delay=120ms`；如果只看到 `delay=0ms`，说明走的是大面板已收的立即分支。
+- 保留 dev361 的 `CapsuleCommandBus` 与 dev360 的通话/消息入场同 deadline 修复；`CHANGELOG.md` / `README.md` 同步到 vc362。
+
 ## dev-361（测361，未发布）— App / SystemUI 统一 close/ack 命令总线
 
 - 新增 `CapsuleCommandBus`：`CLOSE` / `ACK` 两种命令，`target=BIG/SMALL/ALL`，带 `origin`、`reason` 和同一个 `commandId`；App 与 SystemUI 各有唯一的 CLOSE/ACK 命令入口，旧 action 只保留兼容接收。

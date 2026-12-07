@@ -332,11 +332,12 @@ internal object CapsuleCountdown {
         groupStartAt = 0L
         groupBornAt = 0L
         lastContentAt = 0L
-        // 另一个进程到点，本进程也按从上到下收：音乐→下载→消息。
-        pa?.invoke()
+        // 另一个进程到点，本进程也按从上到下收：音乐→下载→消息→小面板。
+        // 小面板在整栈最底，必须最后收；否则日志里又是“小面板先没、大行还在”。
         mu?.invoke()
         da?.invoke()
         m?.invoke()
+        pa?.invoke()
         closeVisible?.invoke()
     }
 
@@ -500,13 +501,14 @@ internal object CapsuleCountdown {
         lastContentAt = 0L
         lastFireAt = now
         nextFireAt = 0L
-        // 大胶囊按视觉顺序从上往下收：小面板先让位，然后音乐（最上），
-        // 再下载，最后消息。每行自己的 exitRowUnified 会继续按 40ms 波次错峰，
-        // 因此这里只负责动作顺序，不再让消息先飞、音乐最后收。
-        pa?.invoke()
+        // 整栈按视觉顺序从上往下收：音乐（最上）→下载→消息→小面板（最底）。
+        // 每行自己的 exitRowUnified 会继续按 40ms 波次错峰；小面板的 action
+        // 在 IslandOverlayService.requestHostPanelHide() 里还会再让 120ms，
+        // 等大胶囊三行先起跑，避免“最底下的小面板先消失”。
         mu?.invoke()
         da?.invoke()
         m?.invoke()
+        pa?.invoke()
         // 兜底只在没有任何注册动作时跑：动作已经各自收行了，closeVisible 再整块一次
         // 会把 action 特意留下的行（音乐/通话）一并带走，就是「上滑消息把音乐也收了」。
         if (!hasWork) closeVisible?.invoke()
