@@ -2631,6 +2631,9 @@ class MediaIslandView(private val context: Context) {
      * 相同的 y：22:17:10 日志里 `下载行 y=423` 和 `音乐行 y=423` 就是叠在一起，
      * 599 槽空着、775 直接给了消息行。
      */
+    /** 槽位重排被系统吞掉后的二次校正次数：最多补 3 轮，32ms 一轮 */
+    private var splitRelayoutRetry = 0
+
     private fun relayoutSplitWindows() {
         if (SINGLE_WINDOW) return
         // 窗高还在收（230/190ms 曲线）时不要重排：这段时间每一帧 reconcile 都会再叫一次，
@@ -2647,6 +2650,7 @@ class MediaIslandView(private val context: Context) {
         if (ordered.isEmpty()) return
         splitOrder = ordered
         var moved = false
+        var mismatch = false
         splitSlots.forEach { slot ->
             val row = slot.row ?: return@forEach
             val win = slot.win ?: return@forEach
@@ -2665,14 +2669,46 @@ class MediaIslandView(private val context: Context) {
             if (now == Int.MIN_VALUE || kotlin.math.abs(now - y) <= 2) return@forEach
             win.moveTo(y)
             val back = runCatching { win.yNow() }.getOrDefault(Int.MIN_VALUE)
+            val failed = back != Int.MIN_VALUE && kotlin.math.abs(back - y) > 2
+            if (failed) {
+                // 清掉目标缓存：否则二次校正会在 `lastTargetY == y` 那一步直接跳过
+                slot.lastTargetY = Int.MIN_VALUE
+                mismatch = true
+            }
             IslandTapDiag.recordEvent(
                 context, "STACK", slot.label, "MediaIslandView",
-                "槽位重排 第${index}槽 $now → $y" +
-                    if (back != Int.MIN_VALUE && kotlin.math.abs(back - y) > 2) "（回读=$back 未生效）" else ""
+                "槽位重排 第${index}槽 $now → $y" + if (failed) "（回读=$back 未生效）" else ""
             )
             moved = true
         }
         if (moved) applyRowGaps()
+        // 调用方兜底：`CapsuleRowWindow.moveTo` 内部有补写，但它可能压根没进去
+        //（目标已等于 lp.y、或 moveAnimator 正在跑同目标），回读就会停在旧 y 上。
+        // 08:49 `音乐行 423 → 247（回读=423 未生效）` 之后一条补写日志都没有，就是这种情况。
+        // 这里不看内部路径，直接整轮再排一次：重排是幂等的，对上了就不再动。
+        if (mismatch) {
+            if (splitRelayoutRetry < 3) {
+                splitRelayoutRetry++
+                val n = splitRelayoutRetry
+                handler.postDelayed({
+                    if (splitWins.isNotEmpty()) {
+                        IslandTapDiag.recordEvent(
+                            context, "STACK", "槽位重排", "MediaIslandView",
+                            "二次校正 第${n}轮"
+                        )
+                        relayoutSplitWindows()
+                    }
+                }, 32L)
+            } else {
+                IslandTapDiag.recordEvent(
+                    context, "STACK", "槽位重排", "MediaIslandView",
+                    "二次校正放弃：连续 ${splitRelayoutRetry} 轮仍未生效"
+                )
+                splitRelayoutRetry = 0
+            }
+        } else {
+            splitRelayoutRetry = 0
+        }
     }
 
     /** 下载任务：作为大胶囊的一行显示；回缩口径与音乐/消息一致，跟整块一起收 */
