@@ -641,9 +641,12 @@ class AppRowPanel(private val context: Context) {
             // y/x/height/flags 才会真的落到窗上（逐帧跟手也走这条路）
             val w = dialog?.window ?: return
             runCatching { w.attributes = lp }
-            // 重叠自检：只观测。大胶囊四扇窗报"大胶囊"，这里报"小面板"，
-            // 两组之间的交叠（大胶囊压住第一行）才抓得到。
-            if (probeKey.isNotEmpty()) {
+            // 重叠自检：只观测。只报「停稳」的窗——入场左入、右出、补位滑动这几段
+            // 本来就会短暂压在一起（09:36 层切换时 159px、补位时 27/38px 全是动画中间态），
+            // 把这些算成交叠，真正的静止重叠就被淹了。三个动画器都空 + 窗已在落点 + 不透明才报。
+            val settledNow = enterAnimator == null && backAnimator == null && moveAnimator == null &&
+                !shredding && kotlin.math.abs(lp.x) < 2 && alphaNow() >= 0.98f
+            if (probeKey.isNotEmpty() && settledNow) {
                 CapsuleOverlapProbe.report("小面板", probeKey, lp.y, lp.height)
             }
         }
