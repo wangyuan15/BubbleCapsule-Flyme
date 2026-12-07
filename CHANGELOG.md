@@ -1,3 +1,10 @@
+## dev-343（测343，未发布）— 拆窗注销登记表，停掉孤儿窗刷屏
+
+- `CapsuleRowWindow.dismiss()` 真正撤窗后补 `RowWindowRegistry.unregister(this)`；`finishPendingDismiss()` 同样注销。以前只 `dialog.dismiss()`、不注销，旧拆窗实例永远留在登记表里，每次 `reconcileSplitSlots()` 都被当成孤儿重新“拆”一遍，所以日志里同一条 `REG 清退孤儿窗` 会按 36s/21s/15s/6s 一轮轮刷，`oldestAgeMs` 也一直虚高。
+- 这样孤儿窗第一次被清退就真的从表里消失；`splitWins` 只反映当前槽位，不再被历史实例污染。
+- `CarrierState` 的 0x0 修复继续保留：App 大面板建窗后发布真实矩形，宿主小面板按真实底边贴。
+- 版本日志 `BUILD 版本｜测343 / dev-343 / vc343`。
+
 ## dev-342（测342，未发布）— 修正 App 大面板 carrier 0x0
 
 - 修 `MediaIslandView.show()` 的发布时序：`publishCarrierState()` 原来在 `params = p` 之前调用，`carrierFrame()` 因 `params == null` 返回 0x0，宿主一直收到「APP/BIG_PANEL/APP_API 大面板 收起 @(0,0) 0x0」。现在 `params`/`root` 都落好后再发布，第一帧就是真实矩形。

@@ -769,6 +769,10 @@ open class RowWindowCore(private val context: Context) {
         runCatching { dialog?.dismiss() }
         dialog = null
         host = null
+        // 真正撤掉才注销。以前这里只 dismiss 不注销，登记表里的旧实例永远不会消失，
+        // 每次 reconcile 都会把它们当孤儿重新“拆”一遍，日志里刷几十条，
+        // 也让 oldestAgeMs 一直虚高。
+        RowWindowRegistry.unregister(this)
     }
 
     /** 手势结束后补撤被推迟的窗 */
@@ -779,6 +783,7 @@ open class RowWindowCore(private val context: Context) {
         runCatching { dialog?.dismiss() }
         dialog = null
         host = null
+        RowWindowRegistry.unregister(this)
     }
 
     /** 无条件撤窗（show 复用实例前用）：不能用会推迟的那条路，否则旧窗留成透明幽灵 */
