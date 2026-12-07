@@ -142,8 +142,7 @@ class MainActivity : AppCompatActivity() {
         CrashLog.install(this)
         super.onCreate(savedInstanceState)
         BlurProbe.load(this)
-        // 1.03.67 测136：大/小胶囊统一走公开 API，老配置里关着的一次性打开
-        IslandPrefs.capsulesUseApi(this)
+        // 1.04.01 起大/小胶囊固定走公开 API，不再读旧开关
         val prefs = getSharedPreferences(prefsName, Context.MODE_PRIVATE)
         savedSet = prefs.getStringSet(keyPackages, setOf("com.tencent.mm"))?.toMutableSet()
             ?: mutableSetOf("com.tencent.mm")
@@ -1338,17 +1337,6 @@ class MainActivity : AppCompatActivity() {
                 syncPackagesToSystemServer(savedSet)
             }
         }
-        val apiSwitch = Switch(this@MainActivity).apply {
-            isChecked = IslandPrefs.capsulesUseApi(this@MainActivity)
-            setOnCheckedChangeListener { _, checked ->
-                sp.edit().putBoolean(IslandPrefs.KEY_ROW_API, checked).apply()
-                Toast.makeText(
-                    this@MainActivity,
-                    if (checked) "大 / 小胶囊已改为公开 API 承载" else "已关闭公开 API 承载",
-                    Toast.LENGTH_SHORT
-                ).show()
-            }
-        }
         addView(sectionTitle("系统注入"))
         addView(card {
             addView(
@@ -1362,13 +1350,13 @@ class MainActivity : AppCompatActivity() {
         })
         addView(sectionTitle("胶囊承载"))
         addView(card {
-            addView(
-                settingRow(
-                    "🧱", "大 / 小胶囊走公开 API",
-                    "大胶囊：MediaIslandView 主窗 + CapsuleRowWindow 行窗；小胶囊：AppRowPanel 一行一窗。两边共用这个开关。",
-                    apiSwitch, null
-                )
-            )
+            addView(settingRow("🧱", "大 / 小胶囊走公开 API", null, null, null))
+            addView(TextView(this@MainActivity).apply {
+                text = "已固定启用：大胶囊 MediaIslandView 主窗 + CapsuleRowWindow 行窗；小胶囊 AppRowPanel 一行一窗。回落由内部统一管理。"
+                textSize = 13f
+                setTextColor(0xFF6B7280.toInt())
+                setPadding(dp(58), 0, dp(16), dp(14))
+            })
         })
         addView(sectionTitle("让改动生效"))
         addView(card {

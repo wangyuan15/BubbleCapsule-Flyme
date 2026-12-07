@@ -1,3 +1,12 @@
+## dev-333（测333，未发布）— 取消开关，回落链固定一套
+
+- 设置页删除「大 / 小胶囊走公开 API」开关，改为静态说明；`capsulesUseApi()` 固定返回 true，不再读写旧 SP 键，也不再做迁移。
+- 删除旧岛窗开关 `legacyIsland()` 与 `KEY_LEGACY_ISLAND`，旧 `IslandView` 固定作为最后一级兜底，不再出现「没有 API 也没有宿主就直接没有胶囊」。
+- 回落链统一为：UI 注入（宿主 `StatusBarIsland`）→ 公开 API（`BigCapsulePanelHost` / 行窗）→ 旧岛窗自绘。三条入口（无面板新消息、点花、面板展开）共用 `showMessageOnHostFirst()`，宿主 1200ms 不回执才往下落。
+- 点花路径和 `renderLocal()` 的旧岛窗闸门一并移除；`showBigMessage()` 里「开关关闭」死分支删掉。
+- 测试台文案改为「公开 API 面板（App 自绘，固定启用）」「旧岛窗：最终兜底（固定）」。
+- 版本日志 `BUILD 版本｜测333 / dev-333 / vc340`。
+
 ## dev-332（测332，未发布）— 宿主回执等待 500→1200ms，消掉旧岛窗闪一下
 
 - 14:22 日志：seq=6 在 500ms 到点时没回执，落 API 时又发现公开 API 开关关闭，于是画旧岛窗；19ms 后宿主迟到回执/ACK 又把旧窗撤掉，形成一闪。

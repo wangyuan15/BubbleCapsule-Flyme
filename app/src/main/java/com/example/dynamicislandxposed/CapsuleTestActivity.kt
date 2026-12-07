@@ -214,15 +214,9 @@ class CapsuleTestActivity : AppCompatActivity() {
     }
 
     private fun refreshInfo() {
-        val api = IslandPrefs.capsulesUseApi(this)
-        val host = IslandPrefs.systemUiHost(this) && IslandPrefs.hostInjected(this)
-        val carrier = when {
-            api -> "公开 API 面板（App 自绘）"
-            host -> "宿主注入"
-            else -> "App 悬浮窗"
-        }
+        val carrier = "公开 API 面板（App 自绘，固定启用）"
         info.text = "承载：$carrier\n队列：${IslandInbox.size} 条（含测试）" +
-            "\n旧岛窗：${if (IslandPrefs.legacyIsland(this)) "已启用" else "已停用"}"
+            "\n旧岛窗：最终兜底（固定）"
     }
 
     private fun rounded(color: Int, radiusDp: Float): GradientDrawable =

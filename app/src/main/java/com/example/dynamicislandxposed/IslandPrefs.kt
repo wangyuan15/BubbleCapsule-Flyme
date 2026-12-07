@@ -387,31 +387,12 @@ object IslandPrefs {
      */
     const val KEY_ROW_API = "row_panel_api"
 
-    /** 只做一次：老配置里开关是关的，1.03.67 测136 起统一打开，之后仍尊重用户手关 */
-    private const val KEY_CAPSULE_API_MIGRATED = "capsule_api_migrated_v136"
-
-    fun capsulesUseApi(context: Context): Boolean {
-        val sp = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-        if (!sp.getBoolean(KEY_CAPSULE_API_MIGRATED, false)) {
-            sp.edit()
-                .putBoolean(KEY_ROW_API, true)
-                .putBoolean(KEY_CAPSULE_API_MIGRATED, true)
-                .apply()
-        }
-        return sp.getBoolean(KEY_ROW_API, true)
-    }
-
     /**
-     * 旧岛窗（IslandView）总闸。它是 1.03.6x 之前那套"实心胶囊 + 花"的兜底渲染，
-     * 只有在「大胶囊不走公开 API」或「注入失败也不回落 App 花窗」时才有意义。
-     * 默认关：这两条兜底都还有各自的路径，旧岛窗再画一遍只会多一扇实心窗压在胶囊下面。
+     * 1.04.01 起取消「公开 API」开关：大/小胶囊固定走 App 公开 API。
+     * 回落顺序由 IslandOverlayService 统一管：UI 注入 → API → 旧岛窗。
+     * 老配置里的 KEY_ROW_API 保留只为兼容，不再读取。
      */
-    fun legacyIsland(context: Context): Boolean {
-        val sp = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-        return sp.getBoolean(KEY_LEGACY_ISLAND, false)
-    }
-
-    const val KEY_LEGACY_ISLAND = "legacy_island_window"
+    fun capsulesUseApi(context: Context): Boolean = true
 
     fun systemUiHost(context: Context): Boolean {
         if (RomCompat.isHarmonyOS) return false

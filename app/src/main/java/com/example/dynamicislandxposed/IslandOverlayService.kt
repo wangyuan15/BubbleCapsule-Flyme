@@ -27,8 +27,7 @@ class IslandOverlayService : Service() {
     /** 测120 临时强制：小面板回 SystemUI 注入路径。测123 起恢复由「小胶囊走公开 API」开关决定 */
     private val forceHostPanel = false
 
-    private fun useApiPanel(): Boolean =
-        !forceHostPanel && IslandPrefs.capsulesUseApi(this)
+    private fun useApiPanel(): Boolean = !forceHostPanel
 
     private lateinit var island: IslandView
     private var panel: InboxPanelView? = null
@@ -134,7 +133,7 @@ class IslandOverlayService : Service() {
         island = IslandView(this, systemWindow = false)
         // 日志自报家门：所有测包 versionCode 都是 337，光看日志分不清装的是哪一版
         EntryQueue.ctx = applicationContext
-        IslandTapDiag.recordEvent(this, "BUILD", "版本", "App", "测332 / dev-332 / vc340")
+        IslandTapDiag.recordEvent(this, "BUILD", "版本", "App", "测333 / dev-333 / vc340")
         IslandInbox.restore(this)
         CapsuleSwipe.animationsEnabled = IslandPrefs.animationsEnabled(this)
         IslandTapDiag.recordEvent(
@@ -507,29 +506,21 @@ class IslandOverlayService : Service() {
             holdFlowerWhileExpanded()
             return
         }
-        if (IslandPrefs.capsulesUseApi(this) && showBigMessage(msg)) {
+        if (showBigMessage(msg)) {
             // 大胶囊统一走公开 API：和正常消息同一条承载，按住/松手也归同一个计时
             holdFlowerWhileExpanded()
             return
         }
-        if (!IslandPrefs.legacyIsland(this)) {
-            // 旧岛窗已停用（默认）：没有公开 API、也没有宿主时，不画那扇实心窗，
-            // 只把消息留在队列里，点花时走小胶囊面板看。
-            IslandTapDiag.recordEvent(
-                this, "SHOW", "独立大胶囊", "IslandView(旧)",
-                "已停用，跳过建窗（公开API关 + 无宿主）pkg=${msg.pkg}"
-            )
-        } else {
-            island.show(
-                title = msg.title,
-                text = msg.text,
-                pkg = msg.pkg,
-                pendingIntent = msg.pending,
-                config = prefs,
-                preview = false,
-                animated = true
-            )
-        }
+        // 最后一级兜底：旧岛窗。没有开关，统一由这里接。
+        island.show(
+            title = msg.title,
+            text = msg.text,
+            pkg = msg.pkg,
+            pendingIntent = msg.pending,
+            config = prefs,
+            preview = false,
+            animated = true
+        )
     }
 
     // ------------------------------------------------------- 宿主面板（SystemUI 进程）
@@ -1401,7 +1392,7 @@ class IslandOverlayService : Service() {
      * 消息回落顺序：UI 注入（宿主）→ 公开 API 大面板 → 旧岛窗自绘。
      *
      * 宿主这条是异步广播，不能同步知道成败：发出去带一个 seq，宿主真画出来才回
-     * [IslandBridge.ACTION_HOST_SHOW_ACK]；500ms 没等到就往下落。
+     * [IslandBridge.ACTION_HOST_SHOW_ACK]；1200ms 没等到就往下落。
      * 宿主没注入时根本不会进这里，直接由调用方走 API。
      */
     private fun showMessageOnHostFirst(
@@ -1445,13 +1436,6 @@ class IslandOverlayService : Service() {
         message: IslandMessage,
         onEntered: (() -> Unit)? = null
     ): Boolean {
-        if (!IslandPrefs.capsulesUseApi(this)) {
-            IslandTapDiag.recordEvent(
-                this, "FALLBACK", "大胶囊", "App",
-                "公开 API 开关关闭，消息大胶囊回落旧岛窗 pkg=${message.pkg}"
-            )
-            return false
-        }
         // 大胶囊面板是进程级唯一实例：监听器没连上也能由服务建，
         // 之后监听器接入音乐时复用同一块 rootStack，不再另开一扇消息窗。
         val bigPanel = BigCapsulePanelHost.obtain(this)
@@ -2003,16 +1987,7 @@ class IslandOverlayService : Service() {
         config: IslandPrefs.Snapshot,
         preview: Boolean
     ) {
-        // 旧岛窗总闸关着时，这里不再造那扇实心 #0A0A0C 窗：
-        // 走不到公开 API、也没有宿主，就是「没有胶囊」而不是「换一种胶囊」。
-        // 留着这条日志，是为了以后再看链路时能认出「不是丢了，是这条兜底被关掉了」。
-        if (!IslandPrefs.legacyIsland(this)) {
-            IslandTapDiag.recordEvent(
-                this, "SHOW", "本地兜底胶囊", "IslandView(旧)",
-                "已停用，跳过建窗 pkg=$pkg preview=$preview"
-            )
-            return
-        }
+        // 最后一级兜底：旧岛窗，固定接，不再看开关。
         island.setBadge(IslandInbox.size)
         island.show(
             title = title,
