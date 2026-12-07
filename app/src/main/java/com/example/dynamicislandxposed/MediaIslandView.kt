@@ -3135,11 +3135,45 @@ class MediaIslandView(private val context: Context) {
                 leavingRows.remove(row)
                 leavingAfters.remove(row)?.forEach { cb -> runCatching { cb() } }
             } else {
+                // 窗已经被手势淡到 0（横滑释放后 leaveSplitRow 的淡出把 exitRight 的
+                // animator 顶掉了，第一条 onEnd 永远不会来）：这时候没有"动画还在跑"，
+                // 直接按收尾处理，否则这一行就钉在"正在退场"里，屏上留一扇透明壳，
+                // 下次手势只能并队列（10:10:04 下载行僵尸 3927ms 就是这么来的）。
+                val winAlpha = splitWinOf(row)?.alphaNow() ?: 1f
+                if (winAlpha <= 0.02f) {
+                    IslandTapDiag.recordEvent(
+                        context, "EXIT", splitSlots.firstOrNull { it.row === row }?.label ?: "行",
+                        "MediaIslandView", "重复退场请求｜窗已淡到 0 → 直接收尾"
+                    )
+                    exitInFlight.remove(row)
+                    exitStartedAt.remove(row)
+                    leavingRows.remove(row)
+                    leavingAfters.remove(row)?.forEach { cb -> runCatching { cb() } }
+                    runCatching { then() }
+                    runCatching { splitWinOf(row)?.dismiss() }
+                    return
+                }
                 leavingAfters.getOrPut(row) { mutableListOf() }.add(then)
                 IslandTapDiag.recordEvent(
                     context, "EXIT", splitSlots.firstOrNull { it.row === row }?.label ?: "行",
                     "MediaIslandView", "重复退场请求，并入当前退场 队列=${leavingAfters[row]?.size}"
                 )
+                // 并队列之后必须有兜底：动画被打断时 onEnd 不会回来，这条行会永远挂着。
+                // 到点还在 in-flight 就强制收尾（只跑收尾回调，不再重起动画）。
+                handler.postDelayed({
+                    if (!exitInFlight.contains(row)) return@postDelayed
+                    val ageNow = SystemClock.uptimeMillis() - (exitStartedAt[row] ?: 0L)
+                    if (ageNow <= CapsuleSwipe.EXIT_MS + 600L) return@postDelayed
+                    IslandTapDiag.recordEvent(
+                        context, "EXIT", splitSlots.firstOrNull { it.row === row }?.label ?: "行",
+                        "MediaIslandView", "僵尸退场（并入后超时） age=${ageNow}ms → 强制收尾"
+                    )
+                    exitInFlight.remove(row)
+                    exitStartedAt.remove(row)
+                    leavingRows.remove(row)
+                    leavingAfters.remove(row)?.forEach { cb -> runCatching { cb() } }
+                    runCatching { splitWinOf(row)?.dismiss() }
+                }, CapsuleSwipe.EXIT_MS + 650L)
                 return
             }
         }
