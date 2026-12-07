@@ -110,7 +110,10 @@ internal object CarrierState {
 
     private fun findBig(map: Map<String, CarrierSnapshot>, kind: String): CarrierSnapshot? =
         map.values.firstOrNull {
-            it.visible && it.role == "BIG_PANEL" && it.kind == kind
+            it.visible && it.role == "BIG_PANEL" && it.kind == kind &&
+                // 建窗第一拍 params.height 还是 0 时不能当底边用：否则 247+0 会被小面板
+                // 当成「大胶囊底边=247」，面板直接贴到胶囊顶上，看起来像压住整块。
+                it.frame.width > 0 && it.frame.height > 0
         }
 
     /** 宿主大胶囊的实际底边；宿主没有窗口/在花态时返回 0。 */

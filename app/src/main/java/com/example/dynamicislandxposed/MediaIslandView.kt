@@ -2366,10 +2366,13 @@ class MediaIslandView(private val context: Context) {
 
     fun publishCarrierState() {
         val f = carrierFrame()
+        // 建窗第一拍高度可能还是 0：不能发「在屏 247 底」这种零高矩形，
+        // 宿主小面板会把它当真实底边，直接贴到胶囊顶上。
+        val valid = f != null && f.width > 0 && f.height > 0
         CarrierState.publish(
             context, "APP", "BIG_PANEL", "APP_API", "大面板", "root",
             f ?: CarrierFrame(0, 0, 0, 0),
-            visible = f != null && hasWindow() && !closing
+            visible = valid && hasWindow() && !closing
         )
     }
 

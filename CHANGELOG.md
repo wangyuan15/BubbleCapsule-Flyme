@@ -1,3 +1,11 @@
+## dev-344（测344，未发布）— 零尺寸 carrier 不再当作真底边
+
+- 复现：16:19:25 日志出现 `宿主小面板｜补对齐｜y=269 大高=250dp 底=934`，但 App 大面板 carrier 是 `@(100,247)`，即高度还是 0、底边被算成 247，宿主小面板因此贴到了大胶囊顶部。
+- `MediaIslandView.publishCarrierState()` 现在只在 `width > 0 && height > 0` 时发布 `visible=true`；建窗第一拍仍保持收起/零帧，不再发“在屏但零高”的假矩形。
+- `CarrierState.findBig()` 也只接受有宽高的快照，App/宿主两边的 `*BigBottom()` 不会再把 y 当成底边。
+- 单条统一大面板、拆窗注销、左入右出等口径不变。
+- 版本日志 `BUILD 版本｜测344 / dev-344 / vc344`。
+
 ## dev-343（测343，未发布）— 拆窗注销登记表，停掉孤儿窗刷屏
 
 - `CapsuleRowWindow.dismiss()` 真正撤窗后补 `RowWindowRegistry.unregister(this)`；`finishPendingDismiss()` 同样注销。以前只 `dialog.dismiss()`、不注销，旧拆窗实例永远留在登记表里，每次 `reconcileSplitSlots()` 都被当成孤儿重新“拆”一遍，所以日志里同一条 `REG 清退孤儿窗` 会按 36s/21s/15s/6s 一轮轮刷，`oldestAgeMs` 也一直虚高。
