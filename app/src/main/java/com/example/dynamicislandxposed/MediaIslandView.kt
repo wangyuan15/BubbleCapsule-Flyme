@@ -476,15 +476,13 @@ class MediaIslandView(private val context: Context) {
             SplitSlot(
                 "通话行独立窗", { callRow }, { callShowing },
                 { callOpenAction?.invoke() },
-                // 通话上滑：收起整块但**不挂断**（用户明确口径），和当初主窗带货时一致。
-                // 以前这里是 null（上滑只回弹），那是对「通话在主窗里」的说法；
-                // 全拆窗之后每颗胶囊自己收自己的手势，必须显式接住这一条。
+                // 通话上滑（12-07 口径更新）：**只收起通话行，不挂断**，也不带走音乐/消息/下载。
+                // 以前这里是「整块收 + callEndRequested=true」，等于上滑一下就把别的行也收了；
+                // 现在和左右划同一条路——只摘这一行的窗，通话继续，其余行不动。
                 {
                     markSplitGuard()
-                    // 手动上滑 = 用户自己收掉整块（不挂断），属于「显式结束」，放行 hide()
                     leaveSplitRow(callRow, splitWinOf(callRow), up = true) {
-                        callEndRequested = true
-                        hide(keepMessage = false)
+                        hideCall("上滑收起")
                     }
                 },
                 {

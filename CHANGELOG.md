@@ -1,3 +1,9 @@
+## dev-319（测319，未发布）— 通话上滑只收行，不挂断
+
+- 口径更新（12-07）：通话胶囊上滑 = 只收起通话行，**不挂断**，也不带走音乐/消息/下载。
+- 拆窗通话槽 `up=true` 分支从「`callEndRequested=true; hide(keepMessage=false)`」改为「`hideCall("上滑收起")`」，和左右划走同一条收行路径。
+- 副作用修正：以前上滑一下会把整块面板收掉（`hide keepMessage=false`），音乐/消息/下载跟着消失；现在其余行原地不动。
+
 ## dev-318（测318，未发布）— 第二步后半：登记表接管孤儿判定
 
 - `RowWindowRegistry` 新增 `orphansOf(owner, alive) / ageMs / tagOf`。
