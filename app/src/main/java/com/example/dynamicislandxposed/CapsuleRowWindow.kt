@@ -244,6 +244,12 @@ open class RowWindowCore(private val context: Context) {
         // 整窗入场期间建出来的拆窗，show() 那一刻主窗 alpha 还是 0，克隆出来的 baseAlpha 是 0：
         // 直接用它做淡入就是「0 → 0」，看得见窗、看不见东西。这里允许显式给一个基准透明度。
         val baseAlphaUsed = if (alphaOverride >= 0f) alphaOverride else baseAlpha
+        // 必须写回字段！以前 baseAlphaUsed 只当局部变量用，字段还是建窗那一刻克隆来的值，
+        // 而拆窗是在主窗整窗入场之前建的、那时主窗 p.alpha 还是 0 —— 于是：
+        //   跟手 alpha = baseAlpha(0) × 任何比例 = 0  → 第一次 MOVE 窗就全透明
+        //   回弹 toAlpha = baseAlpha(0)              → 没过门槛松手胶囊直接不见
+        // 屏上看到的就是「一划就没，没有任何淡出」，而日志里 230ms 的动画跑得好好的（0→0）。
+        baseAlpha = baseAlphaUsed
         // 落点 x 必须由调用方按「当前布局位置」显式给出。建窗是从主窗 LayoutParams 克隆的，
         // 主窗整窗入场准备阶段（p.x 已被写成屏外 fromX，但还没真正起跑）克隆出来就是 -1080：
         // 这扇窗于是「从屏外飞到屏外」，320ms 里一点看不见，动画一结束又被 syncSplitWindowX
@@ -335,6 +341,9 @@ open class RowWindowCore(private val context: Context) {
 
     /** 当前落位 y（屏幕 px）；没窗返回 Int.MIN_VALUE */
     fun yNow(): Int = dialog?.window?.attributes?.y ?: Int.MIN_VALUE
+
+    /** 当前窗口透明度；没窗返回 1（当作不透明，别让调用方误判成「已经淡没了」） */
+    fun alphaNow(): Float = dialog?.window?.attributes?.alpha ?: 1f
 
     fun offsetY(y: Int) {
         val w = dialog?.window ?: return
@@ -809,7 +818,8 @@ open class RowWindowCore(private val context: Context) {
                     DockBus.panelGroupDrag?.invoke(0)
                     IslandTapDiag.recordEvent(
                         context, "TOUCH", tagLabel, "RowWindowCore",
-                        "DOWN (${e.rawX.toInt()},${e.rawY.toInt()})"
+                        "DOWN (${e.rawX.toInt()},${e.rawY.toInt()}) base=${"%.2f".format(baseAlpha)} " +
+                            "win=${"%.2f".format(attr.alpha)}"
                     )
                 }
                 MotionEvent.ACTION_MOVE -> {
@@ -855,7 +865,9 @@ open class RowWindowCore(private val context: Context) {
                     val phantom = cancel || (e.rawX == 0f && e.rawY == 0f && gesture.moved)
                     IslandTapDiag.recordEvent(
                         context, "TOUCH", tagLabel, "RowWindowCore",
-                        "${if (cancel) "CANCEL" else "UP"} dx=${dx.toInt()} dy=${dy.toInt()} moved=${gesture.moved}" +
+                        // alpha 放最前面：这行在状态栏里会被按宽度截断，放末尾等于没打
+                        "${if (cancel) "CANCEL" else "UP"} a=${"%.2f".format(attr.alpha)} " +
+                            "dx=${dx.toInt()} dy=${dy.toInt()} moved=${gesture.moved}" +
                             if (phantom && cancel) "（手势被系统中断）" else ""
                     )
                     touching = false

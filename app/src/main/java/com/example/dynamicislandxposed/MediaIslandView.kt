@@ -2200,6 +2200,15 @@ class MediaIslandView(private val context: Context) {
                 slot.win = null
                 if (win == null) {
                     finishOne()
+                } else if (win.alphaNow() <= 0.01f) {
+                    // 这一行是自己上滑/横滑走的，动画已经把它淡到 0：再跑一遍 230ms 右出
+                    // 是纯空转（0→0），屏上表现为「没了之后还要等 230ms 花才重排」。
+                    IslandTapDiag.recordEvent(
+                        context, "HIDE", slot.label, "MediaIslandView",
+                        "分组右出跳过（已被单行动画淡到 0）"
+                    )
+                    runCatching { win.dismiss() }
+                    finishOne()
                 } else {
                     val delay = i * CapsuleSwipe.EXIT_STEP_MS
                     IslandTapDiag.recordEvent(

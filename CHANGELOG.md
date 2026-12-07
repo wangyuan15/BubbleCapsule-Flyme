@@ -1,3 +1,37 @@
+## dev-302（测302，未发布）— 「跟手不淡」的真凶：baseAlpha 从来没被写回
+
+08:08 那组日志把问题钉死了。时间上完全正常：
+
+- `36.134 UP` → `36.372 HIDE`：237ms，正好是 `fadeUpOut` 的 230ms
+- `38.630 UP` → `38.866 HIDE`：236ms，正好是 `swipeOut` 的 230ms
+
+**动画一直在跑，只是跑在 0→0 上。** 根因在 `CapsuleRowWindow`：
+
+`baseAlpha` 字段只在建窗那一刻赋一次值（`baseAlpha = w.attributes.alpha`），而拆窗是在
+**主窗整窗入场之前**建出来的 —— 那时主窗 `p.alpha` 还是 0。`enterIn()` 里算了个
+`baseAlphaUsed = alphaOverride`（正确值 1），但这个变量只被传给了 `RowMotion.enter`，
+**从来没有写回字段**。于是字段永远停在 0，后续一切跟手都乘 0：
+
+- 跟手：`attr.alpha = baseAlpha(0) × upAlpha(...) = 0` → 第一次 MOVE 窗口就全透明
+- 没过门槛回弹：`toAlpha = baseAlpha(0)` → 松手直接把胶囊淡没
+- 松手淡出：`fromA` 读到的是已经 0 的窗口 alpha → 230ms 跑了个寂寞
+
+修：`enterIn()` 里把 `baseAlpha` 写回 `baseAlphaUsed`。一行。
+
+顺带两处：
+
+1. **空转的第二次退场**：单行上滑淡到 0 之后，`hide()` 还会再跑一次 230ms 右出
+   （0→0，屏上看不见），花要等这 230ms 才重排 —— 就是「没了之后还顿一下」。
+   现在 `alphaNow() <= 0.01` 的窗直接摘，不再空跑。
+2. **诊断补字段**：`DOWN` 带 `base=` 和 `win=`，`UP` 把 `a=` 提到最前面
+   （原来放在行尾，被状态栏按宽度截掉，正好截掉最关键那段）。
+
+---
+这一版只要看这两个数：
+
+- `DOWN ... base=1.00 win=1.00` —— 基准对了
+- `UP a=0.4x` —— 跟手真的淡到一半了
+
 ## dev-301（测301，未发布）— 小面板接上手势层 + 修诊断里会骗人的 alpha 字段
 
 07:56 的诊断里，小面板那行是 `UP dx=-227 dy=-341 moved=true ... a=1.00`，
