@@ -146,7 +146,7 @@ class IslandOverlayService : Service() {
         island = IslandView(this, systemWindow = false)
         // 日志自报家门：所有测包 versionCode 都是 337，光看日志分不清装的是哪一版
         EntryQueue.ctx = applicationContext
-        IslandTapDiag.recordEvent(this, "BUILD", "版本", "App", "测349 / dev-349 / vc349")
+        IslandTapDiag.recordEvent(this, "BUILD", "版本", "App", "测350 / dev-350 / vc350")
         IslandInbox.restore(this)
         CapsuleSwipe.animationsEnabled = IslandPrefs.animationsEnabled(this)
         IslandTapDiag.recordEvent(
@@ -669,7 +669,12 @@ class IslandOverlayService : Service() {
         panelUser = 0
         val gy = hostPanelY()
         val gw = hostPanelWidth()
-        IslandBridge.panelShow(this, 1, "", 0, rows, gy, gw, hostPanelLeadMs())
+        val lead = hostPanelLeadMs()
+        IslandTapDiag.recordEvent(
+            this, "ENTRY", "宿主小面板", "App",
+            "panelShow lead=${lead}ms rows=${rows.size} 几何 y=$gy w=$gw"
+        )
+        IslandBridge.panelShow(this, 1, "", 0, rows, gy, gw, lead)
         lastHostGeomY = gy
         lastHostGeomW = gw
         hostPanelActive = true
@@ -689,7 +694,12 @@ class IslandOverlayService : Service() {
         panelUser = user
         val gy = hostPanelY()
         val gw = hostPanelWidth()
-        IslandBridge.panelShow(this, 2, pkg, user, rows, gy, gw, hostPanelLeadMs())
+        val lead = hostPanelLeadMs()
+        IslandTapDiag.recordEvent(
+            this, "ENTRY", "宿主小面板", "App",
+            "panelShow lead=${lead}ms rows=${rows.size} 联系人层 y=$gy w=$gw"
+        )
+        IslandBridge.panelShow(this, 2, pkg, user, rows, gy, gw, lead)
         lastHostGeomY = gy
         lastHostGeomW = gw
         hostPanelActive = true
@@ -917,8 +927,19 @@ class IslandOverlayService : Service() {
             runCatching { p.forceHide("交给宿主") }
         }
         val action = {
-            IslandBridge.panelHide(this)
-            hostPanelActive = false
+            // 整组到点时如果 App 大面板还有通话这类常驻行，面板动作也不能把宿主小面板带走：
+            // 16:54:58 / 17:12:26 日志里 HOST/INJECT_PANEL 先“收起”再“在屏”，
+            // 就是这里无条件 panelHide 造成的，不是宿主自己收的。
+            val bigPanel = BigCapsulePanelHost.peek()
+            if (bigPanel?.holdsAutoCollapse() == true) {
+                IslandTapDiag.recordEvent(
+                    this, "TIMER", "宿主小面板", "CapsuleCountdown",
+                    "常驻行仍在，跳过宿主 panelHide"
+                )
+            } else {
+                IslandBridge.panelHide(this)
+                hostPanelActive = false
+            }
         }
         val duration = IslandPrefs.load(this).messageDwellMs
         if (fresh) {

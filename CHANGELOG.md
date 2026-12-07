@@ -1,3 +1,11 @@
+## dev-350（测350，未发布）— 常驻通话时宿主面板不再被 panelHide / 补 panelShow lead 日志
+
+- 17:12:26 日志：`TIMER 整组｜常驻行仍在，跳过宿主整组收` 已经生效，但 14ms 后仍出现 `HOST/INJECT_PANEL 收起`，250ms 后才回到 `在屏`。
+- 根因不在 `fireRelay`，而在 App 进程 `resumeSharedTimerForHost()` 注册的 `panelAction`：到点先无条件 `IslandBridge.panelHide(this)`，把宿主小面板收掉，之后几何/数据刷新又把它重新推回来。
+- 现在 `panelAction` 先查 `BigCapsulePanelHost.peek().holdsAutoCollapse()`；通话常驻时只记 `TIMER 宿主小面板｜常驻行仍在，跳过宿主 panelHide`，不发 `panelHide`。
+- 新增 App 侧 `ENTRY 宿主小面板｜panelShow lead=... rows=...` 日志：宿主进程的 `ENTRY 宿主小面板` 不一定回传，先在 App 日志确认 panelShow 带过去的接力值。
+- 保留 dev349 的收批补记颗数；大胶囊左入 0/90/180/270、小面板 360/450/540/630 的口径不变。
+
 ## dev-349（测349，未发布）— 收批期间补记后到的行，4大4小才真正接在 360ms
 
 - 17:03 日志：`EntryQueue 大胶囊起跑 rows=4 面板接=360ms` 已经对了，但 `宿主小面板` 仍在 05.485 画出，实际小面板行还是按固定 90ms 起跑。
