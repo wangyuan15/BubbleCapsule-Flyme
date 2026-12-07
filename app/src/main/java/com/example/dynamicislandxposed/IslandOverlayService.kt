@@ -625,7 +625,7 @@ class IslandOverlayService : Service() {
     /** 推应用层给宿主；不可用/空列表返回 false，调用方退回本地面板 */
     /** 面板此刻到底谁在画：宿主画=true。删除/清空后决定「收谁的面板」「撤回交给谁」全靠它 */
     private var hostPanelActive = false
-    /** 小面板每次新露面/重推都递增：延迟收起只能收发起时那一代，不能误伤 180ms 内新来的面板 */
+    /** 小面板每次新露面/重推都递增：延迟收起只能收发起时那一代，不能误伤延迟窗口内新来的面板 */
     private var hostPanelEpoch = 0
     /**
      * 处理宿主发来的 CLOSE 时，禁止 App 再把 panelHide/hideCapsule 发回宿主。
@@ -975,19 +975,25 @@ class IslandOverlayService : Service() {
      * 大面板提前收起时由 onBigPanelClosed 直接收，不等自己的 5s。
      */
     private fun requestHostPanelHide(reason: String) {
-        // 小面板在整栈最底：大胶囊三行还在时，不能和大面板同一拍立刻消失。
-        // 3 个 EXIT_STEP_MS（当前 60ms → 180ms），刚好让音乐(0)/下载(60)/消息(120)先起跑；
+        // 小面板在整栈最底：大胶囊逐行右出时，不能和大面板同一拍立刻消失。
+        // 延迟 = 最后一行的起跑时刻 + 该行自己的 230ms 退场 + 60ms 尾巴；
+        // 通话常驻不参与这个行数，不能为了等它把已到点的小面板一直挂在屏上。
         // 大面板已经不在（onBigPanelClosed 等）时立即收，不额外拖。
+        val exitRows = CapsuleCountdown.autoExitRowsForPanel.coerceAtLeast(0)
         val delay = if (hostPanelActive &&
-            BigCapsulePanelHost.peek()?.hasWindow() == true
-        ) CapsuleSwipe.EXIT_STEP_MS * 3L else 0L
+            BigCapsulePanelHost.peek()?.hasWindow() == true &&
+            exitRows > 0
+        ) {
+            (exitRows - 1).toLong() * CapsuleSwipe.EXIT_STEP_MS +
+                CapsuleSwipe.EXIT_MS + CapsuleSwipe.PANEL_EXIT_GAP_MS
+        } else 0L
         val epoch = hostPanelEpoch
         val hideNow = {
-            // 180ms 内可能来新通知并重新 panelShow：旧一代的延迟收起不能把新面板收掉。
+            // 延迟窗口内可能来新通知并重新 panelShow：旧一代的延迟收起不能把新面板收掉。
             if (hostPanelActive && hostPanelEpoch == epoch) {
                 IslandTapDiag.recordEvent(
                     this, "HIDE", "宿主小面板", "CapsuleLifecycle",
-                    "统一收起 reason=$reason delay=${delay}ms"
+                    "统一收起 reason=$reason exitRows=$exitRows delay=${delay}ms"
                 )
                 IslandBridge.panelHide(this)
                 hostPanelActive = false

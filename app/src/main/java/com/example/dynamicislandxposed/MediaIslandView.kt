@@ -3650,6 +3650,9 @@ class MediaIslandView(private val context: Context) {
         return list
     }
 
+    /** 本轮会随整组自动退出的行数（通话常驻不算），给小面板计算“最后一行退完 + 60ms” */
+    fun autoExitRowCount(): Int = panelRows().count { it != callRow }
+
     /** 整块面板的可见高度（dp）：消息行拆到独立窗时也要算进去，否则小面板会压上来 */
     private fun panelHeightDp(): Int {
         val n = panelRows().size

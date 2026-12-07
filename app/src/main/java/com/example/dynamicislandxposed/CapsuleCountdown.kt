@@ -21,6 +21,11 @@ internal object CapsuleCountdown {
     private var messageOwner: Any? = null
     /** B 方案的应用分组面板；和消息胶囊分开存，避免新消息把面板的 action 覆盖掉 */
     private var panelAction: (() -> Unit)? = null
+
+    /** fire()/remoteCollapse() 拍下的“本轮自动退出行数”（不含通话常驻），仅用于给小面板算尾随延迟 */
+    @Volatile
+    var autoExitRowsForPanel: Int = 0
+        private set
     private var panelOwner: Any? = null
     private var musicAction: (() -> Unit)? = null
     /** 下载行也进整组：它不能再用本地 Handler 单独数 5s，否则新消息重置了整组，下载仍按自己出现时刻先收。 */
@@ -334,10 +339,12 @@ internal object CapsuleCountdown {
         lastContentAt = 0L
         // 另一个进程到点，本进程也按从上到下收：音乐→下载→消息→小面板。
         // 小面板在整栈最底，必须最后收；否则日志里又是“小面板先没、大行还在”。
+        autoExitRowsForPanel = BigCapsulePanelHost.peek()?.autoExitRowCount() ?: 0
         mu?.invoke()
         da?.invoke()
         m?.invoke()
         pa?.invoke()
+        autoExitRowsForPanel = 0
         closeVisible?.invoke()
     }
 
@@ -503,12 +510,14 @@ internal object CapsuleCountdown {
         nextFireAt = 0L
         // 整栈按视觉顺序从上往下收：音乐（最上）→下载→消息→小面板（最底）。
         // 每行自己的 exitRowUnified 会继续按 60ms 波次错峰；小面板的 action
-        // 在 IslandOverlayService.requestHostPanelHide() 里还会再让 180ms，
-        // 等大胶囊三行先起跑，避免“最底下的小面板先消失”。
+        // 在 IslandOverlayService.requestHostPanelHide() 里会等到最后一行退完再 +60ms，
+        // 避免“最底下的小面板先消失”。
+        autoExitRowsForPanel = BigCapsulePanelHost.peek()?.autoExitRowCount() ?: 0
         mu?.invoke()
         da?.invoke()
         m?.invoke()
         pa?.invoke()
+        autoExitRowsForPanel = 0
         // 兜底只在没有任何注册动作时跑：动作已经各自收行了，closeVisible 再整块一次
         // 会把 action 特意留下的行（音乐/通话）一并带走，就是「上滑消息把音乐也收了」。
         if (!hasWork) closeVisible?.invoke()

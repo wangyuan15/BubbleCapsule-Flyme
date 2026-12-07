@@ -37,6 +37,8 @@ internal object CapsuleSwipe {
      * 退场也按视觉顺序自上而下（顶上一颗先走），和入场方向一致，不再自下而上。
      */
     const val EXIT_STEP_MS = 60L
+    /** 大胶囊最后一行退完后，小面板再等这么久才回缩（用户口径：60ms） */
+    const val PANEL_EXIT_GAP_MS = 60L
     /** 花朵展开（胶囊从中间往两边长） */
     const val FLOWER_REVEAL_MS = 240L
 
