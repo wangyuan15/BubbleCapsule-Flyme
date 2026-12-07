@@ -218,20 +218,69 @@ object GlassStyle {
         if (light(context)) Color.parseColor("#F2101214") else Color.parseColor("#F0FFFFFF")
 
     fun applyTextContrast(view: View) {
+        // 先按当前配置给一版；窗口挂上后再按真实背景快照采一次。
+        // 只看 tint 的 RGB 不够：默认近黑底 + 低浓度叠在白壁纸上，实际是一块浅灰，
+        // 再配白字就会“字和底一个亮度”（小胶囊在白色背景上看不清就是这个场景）。
+        paintTextContrast(view, light(view.context))
+        view.post {
+            if (!view.isAttachedToWindow) return@post
+            val sampled = sampledBackgroundLight(view)
+            if (sampled != null && sampled != light(view.context)) {
+                paintTextContrast(view, sampled)
+            }
+        }
+    }
+
+    private fun paintTextContrast(view: View, lightBackground: Boolean) {
         val ctx = view.context
         val density = ctx.resources.displayMetrics.density
         // 深底白字配黑影、浅底深字配白影：两种底都能把字从背景里分出来
-        val halo = if (light(ctx)) 0x66FFFFFF else 0x70000000
+        val halo = if (lightBackground) 0xB0FFFFFF.toInt() else 0xB0000000.toInt()
+        val title = if (lightBackground) Color.parseColor("#FF101014") else Color.WHITE
+        val sub = if (lightBackground) Color.parseColor("#F2101214") else Color.parseColor("#F0FFFFFF")
         var titleDone = false
         walkText(view) { tv ->
-            tv.setShadowLayer(1.8f * density, 0f, 1f * density, halo)
+            tv.setShadowLayer(2.4f * density, 0f, 1f * density, halo)
             if (!titleDone) {
-                tv.setTextColor(textColor(ctx))
+                tv.setTextColor(title)
                 titleDone = true
             } else {
-                tv.setTextColor(subTextColor(ctx))
+                tv.setTextColor(sub)
             }
         }
+    }
+
+    /**
+     * 从磨砂快照里量这行胶囊背后的真实明暗。
+     * 不依赖 tint RGB：白壁纸 + 低浓度深色底的实际合成色可能很浅。
+     * 快照不可用 / 还没排版时返回 null，保留配置推导出的颜色。
+     */
+    private fun sampledBackgroundLight(view: View): Boolean? {
+        val bmp = GlassSnapshot.bitmap ?: return null
+        if (view.width <= 0 || view.height <= 0 || !view.isAttachedToWindow) return null
+        val loc = IntArray(2)
+        runCatching { view.getLocationOnScreen(loc) }.onFailure { return null }
+        val s = GlassSnapshot.scale.coerceAtLeast(0.0001f)
+        val l = (loc[0] * s).toInt().coerceIn(0, bmp.width - 1)
+        val t = (loc[1] * s).toInt().coerceIn(0, bmp.height - 1)
+        val r = ((loc[0] + view.width) * s).toInt().coerceIn(l + 1, bmp.width)
+        val b = ((loc[1] + view.height) * s).toInt().coerceIn(t + 1, bmp.height)
+        // 只取 5×3 个点：足够判断明暗，不要为了一个字色把整行像素遍历一遍。
+        var sum = 0.0
+        var n = 0
+        for (yi in 0 until 3) {
+            val y = (t + (b - t) * (yi + 0.5f) / 3f).toInt().coerceIn(t, b - 1)
+            for (xi in 0 until 5) {
+                val x = (l + (r - l) * (xi + 0.5f) / 5f).toInt().coerceIn(l, r - 1)
+                val c = bmp.getPixel(x, y)
+                val rr = (c ushr 16 and 255) / 255.0
+                val gg = (c ushr 8 and 255) / 255.0
+                val bb = (c and 255) / 255.0
+                sum += 0.299 * rr + 0.587 * gg + 0.114 * bb
+                n++
+            }
+        }
+        return if (n == 0) null else (sum / n) > 0.62
     }
 
     private fun walkText(view: View, out: (android.widget.TextView) -> Unit) {

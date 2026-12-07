@@ -30,10 +30,12 @@ internal object CapsuleRouter {
      * （BIG_PANEL/APP_LEGACY）。旧岛窗不是可以追加行的 App 大面板，所以
      * [shouldAppendBigPanel] 仍只认 APP_API；这里只给 close/host-closed 的回声判断用。
      */
+    fun legacyBigActive(): Boolean =
+        RowWindowRegistry.has("BIG_PANEL", "APP_LEGACY") &&
+            CarrierState.appBigBottom() > 0
+
     fun appBigCarrierActive(): Boolean =
-        appBigPanelActive() ||
-            (RowWindowRegistry.has("BIG_PANEL", "APP_LEGACY") &&
-                CarrierState.appBigBottom() > 0)
+        appBigPanelActive() || legacyBigActive()
 
     /** 当前大胶囊承载：APP_BIG / HOST / NONE，诊断和路由共用 */
     fun bigCarrier(context: Context): String = when {
@@ -42,7 +44,11 @@ internal object CapsuleRouter {
         else -> "NONE"
     }
 
-    /** 路由决策：有 App 大面板就追加行 */
+    /**
+     * 路由决策：只有 APP_API 大面板能追加行。
+     * APP_LEGACY 是单窗旧岛，不能追加；调用方在 API 失败时应回到旧岛窗更新当前条，
+     * 不能因为“大承载还在”就再开一扇宿主 2038。
+     */
     fun shouldAppendBigPanel(): Boolean = appBigPanelActive()
 
     /**

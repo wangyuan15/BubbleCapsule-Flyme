@@ -4847,10 +4847,10 @@ class MediaIslandView(private val context: Context) {
                     useSystemWindow = false
                 )
                 if (!DockBus.isShowing()) {
-                    // 一次没画出来就再来一次：第一次常败在「岛窗口标记还是 true」或建窗抢锁，
-                    // 直接放弃就变成「音乐收了、唱片盘没有」
+                    // 一次没画出来就再来一次：第一次常败在陈旧岛窗承载或建窗抢锁，
+                    // 直接放弃就变成「音乐收了、唱片盘没有」。
+                    // DockBus 会按 FlowerCarrier 登记事实自己清陈旧承载。
                     IslandNotificationListener.record("收花第一次没出来，重试一次")
-                    DockBus.islandOwnsFlower = false
                     DockBus.dock(
                         context = context,
                         sizeDp = snapshot.dockDp.coerceIn(14, 72),

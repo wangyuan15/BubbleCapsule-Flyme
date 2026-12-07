@@ -7,7 +7,7 @@ import android.content.Context
  *
  * 以前花有三套家：DockBus 自己的花窗、IslandView 岛窗里的花、StatusBarIsland
  * 状态栏注入花。三边各自维护 container / flowerMode / outBox，谁在屏只能靠
- * DockBus.islandOwnsFlower 和 hostInjected 猜。这里先把「谁登记、谁在屏、谁负责收」
+ * DockBus 的布尔标记和 hostInjected 猜。这里先把「谁登记、谁在屏、谁负责收」
  * 收到一张表里；绘制、落点仍由原来的三套窗口完成，视觉不动。
  */
 internal object FlowerCarrier {
@@ -150,6 +150,32 @@ internal object FlowerCarrier {
             ctx, "FLOWER", "花", "FlowerCarrier",
             "统一收起 reason=$reason"
         )
+    }
+
+    /** 某类花承载是否已登记（窗口刚建、还没量到 frame 时也算，避免同一帧再开第二朵）。 */
+    @Synchronized
+    fun isRegistered(kind: String): Boolean = slots.values.any { it.kind == kind }
+
+    /** 某类花承载此刻是否真的在屏（登记过且 frame 宽高 > 0）。 */
+    @Synchronized
+    fun isVisible(kind: String): Boolean =
+        slots.values.any { slot ->
+            slot.kind == kind && lastFrame[slot.key]?.let { it.width > 0 && it.height > 0 } == true
+        }
+
+    /** 当前在屏的花承载种类，诊断和“只认一张表”的路由共用。 */
+    @Synchronized
+    fun visibleKinds(): Set<String> =
+        slots.values.mapNotNull { slot ->
+            val f = lastFrame[slot.key]
+            if (f != null && f.width > 0 && f.height > 0) slot.kind else null
+        }.toSet()
+
+    /** 某类承载整体注销；给“岛窗已经没了、标记还活着”这种陈旧状态兜底。 */
+    @Synchronized
+    fun unregisterKind(kind: String, reason: String) {
+        val keys = slots.values.filter { it.kind == kind }.map { it.key }
+        keys.forEach { unregister(it, reason) }
     }
 
     @Synchronized

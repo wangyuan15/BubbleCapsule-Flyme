@@ -36,6 +36,7 @@ object DockBus {
     private var previewBox: FrameLayout? = null
     private var previewFlowerView: FlowerView? = null
     private val flowerCarrierKey = Any()
+    private val previewCarrierKey = Any()
     private val mainHandler = android.os.Handler(android.os.Looper.getMainLooper())
 
     /** 点这朵花要做什么：唯一入口，由服务挂上，不再按形态分情况 */
@@ -210,14 +211,11 @@ object DockBus {
     /** 由当前画花的那一方注册：play/pause 时重排花的窗口宽度 */
     var onMusicLiveChanged: ((Boolean) -> Unit)? = null
 
-    /** 灵动岛窗口自己变成花时置 true：它的花也算「有花」 */
-    @Volatile
-    var islandOwnsFlower = false
-
     /** 由 IslandView 注册：把花画进它自己的窗口里，成功返回 true */
     var islandFlowerShow: ((Int) -> Boolean)? = null
 
-    fun isShowing(): Boolean = container != null || islandOwnsFlower
+    fun isShowing(): Boolean = container != null ||
+        FlowerCarrier.isRegistered(FlowerCarrier.KIND_ISLAND)
 
     /** 花是不是画在 DockBus 自己这扇小窗里（岛窗承载时为 false，那一份由岛窗自己收） */
     fun hasOwnWindow(): Boolean = container != null
@@ -260,9 +258,9 @@ object DockBus {
         }
     }
 
-    /** 诊断用：本地小花窗当前真实几何；islandOwnsFlower 时几何在 IslandView 那一侧 */
+    /** 诊断用：本地小花窗当前真实几何；岛窗开花时几何在 IslandView 那一侧 */
     fun liveGeometry(): String {
-        val p = params ?: return if (islandOwnsFlower) "岛窗承载" else "无窗"
+        val p = params ?: return if (FlowerCarrier.isVisible(FlowerCarrier.KIND_ISLAND)) "岛窗承载" else "无窗"
         val fv = flower
         val shape = if (fv == null) "无花视图" else
             "${if (fv.isPill) "胶囊" else "圆"}${fv.width}x${fv.height}"
@@ -313,17 +311,16 @@ object DockBus {
             return
         }
         // 单窗口方案：消息胶囊的灵动岛窗口自己缩成了花，这里绝不能再开第二个窗口。
-        // 但这个标记可能是上一轮留下的：窗口早就没了、标记还是 true，
-        // 那样这里 return 就会让花彻底没人画（「收起后没有唱片盘」就是这个场景）。
-        if (islandOwnsFlower) {
+        // 是否在屏只认 FlowerCarrier 的登记事实，不再维护第二份布尔标记。
+        if (FlowerCarrier.isRegistered(FlowerCarrier.KIND_ISLAND)) {
             val islandNow = islandFlowerShow
             if (islandNow != null && islandNow(badge)) {
                 Log.d(TAG, "flower hosted by island window badge=$badge")
                 IslandTapDiag.recordEvent(lastCtx, "FLOWER", "花", "DockBus", "落花交给岛窗 badge=$badge")
                 return
             }
-            islandOwnsFlower = false
-            Log.d(TAG, "stale islandOwnsFlower cleared (island window gone)")
+            FlowerCarrier.unregisterKind(FlowerCarrier.KIND_ISLAND, "岛窗承载已失效")
+            Log.d(TAG, "stale island flower carrier cleared (renderer missing)")
         }
         val ctx = context.applicationContext ?: context
         // 宿主接管：花只由宿主那扇灵动岛窗口画，App 进程绝不再开第二朵（就是「两个小花」的来源）。
@@ -528,9 +525,11 @@ object DockBus {
 
     /** play/pause 换形态：本地小花窗自己重排，岛窗承载时让它重新进花态（那边会重算宽度） */
     private fun reflowMusicShape() {
-        if (islandOwnsFlower) {
-            islandFlowerShow?.invoke(badge)
-            return
+        if (FlowerCarrier.isRegistered(FlowerCarrier.KIND_ISLAND)) {
+            val render = islandFlowerShow
+            if (render != null && render(badge)) return
+            // 表里说在屏、渲染回调却没了：先把陈旧承载注销，再让 DockBus 自己接住。
+            FlowerCarrier.unregisterKind(FlowerCarrier.KIND_ISLAND, "岛窗渲染回调丢失")
         }
         reflowForReserve()
     }
@@ -578,6 +577,7 @@ object DockBus {
                 p.y = g.top
                 runCatching { mgr.updateViewLayout(box, p) }
             }
+            FlowerCarrier.update(previewCarrierKey, true)
             // 拖动滑杆时每 140ms 进来一次：几何原地改，绝不重开窗。
             // 重开窗等于换一块 Surface，旧的那块要等合成器收，连起来就是残影。
             mainHandler.postDelayed({ if (token == previewToken) removePreview() }, keepMs)
@@ -619,14 +619,31 @@ object DockBus {
             previewBox = nbox
             previewFlowerView = nf
             previewWm = mgr
+            FlowerCarrier.register(
+                previewCarrierKey, FlowerCarrier.KIND_PREVIEW, "设置页预览", appCtx,
+                visible = true,
+                frame = { currentPreviewFrame() },
+                dismiss = { removePreview() }
+            )
+            nbox.post { FlowerCarrier.update(previewCarrierKey, true) }
             // 只认最后一次的计时：以前每拖一下都挂一个 2.5 秒的 remove，先到的那次会把
             // 后面新开的预览一起撤掉，看着就是「花闪一下没了」
             mainHandler.postDelayed({ if (token == previewToken) removePreview() }, keepMs)
         }
     }
 
+    /** 设置页预览花的真实屏幕矩形；未挂载/未量到尺寸时返回 null。 */
+    private fun currentPreviewFrame(): CarrierFrame? {
+        val v = previewView ?: return null
+        if (!v.isAttachedToWindow || v.width <= 0 || v.height <= 0) return null
+        val loc = IntArray(2)
+        runCatching { v.getLocationOnScreen(loc) }
+        return CarrierFrame(loc[0], loc[1], v.width, v.height)
+    }
+
     fun removePreview() {
         previewToken++
+        FlowerCarrier.unregister(previewCarrierKey, "设置页预览收窗")
         previewView?.let { v -> runCatching { previewWm?.removeView(v) } }
         previewView = null
         previewBox = null
@@ -640,7 +657,7 @@ object DockBus {
 
     fun setBadge(count: Int) {
         badge = count.coerceIn(0, 99)
-        if (islandOwnsFlower) return
+        if (FlowerCarrier.isRegistered(FlowerCarrier.KIND_ISLAND)) return
         flower?.setBadge(badge)
         // 角标数变了不影响形态（胶囊只看有没有音乐），但窗口宽度可能刚从圆形变过来，顺手对齐一次
         if (container != null) reflowForReserve()

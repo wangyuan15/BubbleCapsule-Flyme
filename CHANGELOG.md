@@ -1,3 +1,13 @@
+## dev-373（测373，未发布）— 收掉最后几处未统一：预览花、岛窗标记、旧岛窗回落、到点兜底
+
+- 设置页 `previewPlate` 的花现在登记为 `FLOWER/PREVIEW`，和 App 花窗、岛窗花、注入花共用同一张承载表；预览重排/收窗会同步 `FlowerCarrier`，`onDestroy` 和 `hideAll` 也能统一清到它。窗口仍独立（预览不是真实消息），但不再游离在登记表之外。
+- 删除 `DockBus.islandOwnsFlower` 这份第二状态：岛窗花是否在屏只认 `FlowerCarrier.isRegistered/isVisible(FLOWER/ISLAND_WINDOW)`；`DockBus`、看门狗、`MediaIslandView` 不再各自维护布尔标记。
+- `DockBus.islandFlowerShow` 保留为纯渲染回调，不再兼作状态机；岛窗退出花态后不清回调，只有窗口真正销毁（`cleanupView`）才清，避免「花态退出后再落花没有承载」。
+- `APP_LEGACY` 路由补完整：`CapsuleRouter.legacyBigActive()` 单独判定旧岛窗；API 大面板失败时，旧岛窗还在屏就更新旧窗，不再另开宿主 2038；旧窗被禁用时保持 App 承载并留 ROUTE 日志。
+- `CapsuleCountdown.closeVisible` 到点兜底改走 `closeVisibleCarriers()`：App API 大面板、旧岛窗展开态、小面板/行面板/INJECT_PANEL 统一收；通话等常驻行仍在时跳过大面板，不把通话行带走。
+- 小胶囊/大胶囊文字对比度改为「先按 tint 给一版，窗口挂上后再按磨砂快照的真实背景亮度采样修正」：白壁纸 + 低浓度深色底不再出现白字压白底；浅底转深字，深底保持白字，并加重反差描影。
+- `CHANGELOG.md` / `README.md` 同步到 vc373。
+
 ## dev-372（测372，未发布）— 横滑暂停真正落地，花状态日志拆开
 
 - 修「音乐行横滑后约 2.2 秒自己弹回来」：`pausedAway` 不再只看 `sessionStatePlaying()`。刚划走时 `pause()` 还是异步的，以前状态仍为 playing，就被误判成用户重新播放。

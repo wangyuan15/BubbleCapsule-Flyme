@@ -527,7 +527,6 @@ class IslandView(
         if (flowerMode) {
             if (badgeCount <= 0 && !mediaHome()) {
                 flowerMode = false
-                DockBus.islandOwnsFlower = false
                 cleanupView()
             }
             return
@@ -565,9 +564,11 @@ class IslandView(
         // force = 调用方已经确认「宿主这条通路不成立」（注入就绪但一扇窗都没有），
         // 这时花必须由 App 画，硬闸要让路，否则两边都不画。
         if (!force && !systemWindow && IslandPrefs.hostInjected(context)) {
-            DockBus.islandOwnsFlower = false
             // 必须把 badge 推给宿主：宿主现在用「注入状态栏」那条画花（花是状态栏的子 View，点得到）。
             // 以前这里只是不画，等宿主自己开花；宿主没有自己的消息队列时花就永远不出来。
+            FlowerCarrier.unregister(flowerCarrierKey, "花让位给宿主注入层")
+            flowerMode = false
+            if (islandView != null) cleanupView()
             IslandBridge.hostFlower(context, badge)
             log("flower delegated to host injection badge=$badge")
             IslandTapDiag.record(context, "花让位给宿主注入层 badge=$badge")
@@ -576,10 +577,9 @@ class IslandView(
         // 设置要求「注入失败时回落到 App 花窗」：岛窗不抢这朵花，
         // 先把自己这朵收干净再返回 false，由 DockBus 开那扇上下各 12dp 透明边的独立窗。
         // 这样花心落点和注入侧完全一致，不会被 +30dp 触条整体压低 15dp。
-        // 注意这里先把 islandOwnsFlower 置 false 再 dismissQuietly：DockBus 那扇窗要是已经在画，
-        // 这次让位就是纯重排，不能连窗一起撤了再开 —— 那就是「新消息一弹、胶囊盘闪一下」。
+        // 让位给 App 花窗：DockBus 那扇窗要是已经在画，这次就是纯重排，
+        // 不能连窗一起撤了再开 —— 那就是「新消息一弹、胶囊盘闪一下」。
         if (!systemWindow && IslandPrefs.flowerFallbackApp(context)) {
-            DockBus.islandOwnsFlower = false
             if (islandView != null) dismissQuietly()
             IslandTapDiag.recordEvent(
                 context, "FLOWER", "花", windowLabel,
@@ -590,7 +590,6 @@ class IslandView(
         badgeCount = badge.coerceIn(0, 99)
         if (badgeCount <= 0 && !keepForMedia) {
             // 空花没有存在意义，直接撤掉窗口
-            DockBus.islandOwnsFlower = false
             cleanupView()
             IslandTapDiag.record(context, "空花撤窗 badge=0 media=false")
             return true
@@ -622,10 +621,9 @@ class IslandView(
         stackAnimator?.cancel()
         isCollapsing = false
         // 只清「岛窗承载的那朵花」。DockBus 自己那扇花窗是另一朵花的家：
-        // 这朵花根本没在岛窗里（islandOwnsFlower=false）时，撤它等于把屏上活着的那朵撤掉，
+        // 这朵花根本没在岛窗里时，撤它等于把屏上活着的那朵撤掉，
         // 调用方（新消息进大胶囊 / 看门狗补花 / 宿主接管）下一帧再重开 —— 就是「胶囊盘闪一下」。
-        if (DockBus.islandOwnsFlower) {
-            DockBus.islandOwnsFlower = false
+        if (flowerMode || FlowerCarrier.isVisible(FlowerCarrier.KIND_ISLAND)) {
             DockBus.removeOwnWindow("岛窗退场，岛窗承载的花随窗撤")
         }
         cleanupView()
@@ -932,7 +930,6 @@ class IslandView(
         if (!systemWindow && IslandPrefs.hostInjected(context) && IslandPrefs.systemUiHost(context)) {
             IslandBridge.hostFlower(context, badgeCount)
             flowerMode = false
-            DockBus.islandOwnsFlower = false
             cleanupView()
             log("skip local flower: host owns it")
             return true
@@ -944,7 +941,6 @@ class IslandView(
             // 一律交给注入层：它是状态栏的子 View，点得到；这扇 2038 窗口整窗隐藏。
             // badge=0 时也交（此时注入层画的是唱片花），避免「窗口一朵 + 注入一朵」两个盘。
             flowerMode = false
-            DockBus.islandOwnsFlower = false
             StatusBarIsland.setBadge(badgeCount)
             StatusBarIsland.setMediaDocked(badgeCount <= 0 && mediaHome())
             islandView?.visibility = View.GONE
@@ -964,7 +960,6 @@ class IslandView(
         // 状态机：没有未读、也没把播放器收在这里 → 花没有存在意义，直接撤窗
         if (badgeCount <= 0 && !mediaHome()) {
             flowerMode = false
-            DockBus.islandOwnsFlower = false
             cleanupView()
             log("no flower: badge=0 and no media docked")
             return true
@@ -973,7 +968,6 @@ class IslandView(
         // 拿默认值画出来就是「花的位置和设置不一样、还会突然跳到别处」——所以没有位置就先别画
         if (systemWindow && !IslandSystemUiHost.configReceived) {
             flowerMode = false
-            DockBus.islandOwnsFlower = false
             cleanupView()
             IslandBridge.requestConfig(context)
             log("flower deferred: no config yet")
@@ -1037,8 +1031,8 @@ class IslandView(
         if (!systemWindow) {
             IslandTapDiag.record(context, "花窗落位(岛窗) y=${params.y} x=${params.x} 实况=忽略")
         }
-        // 花已经在这扇窗口里：把 DockBus 自己的小花窗口收掉，避免双花
-        DockBus.islandOwnsFlower = true
+        // 花已经在这扇窗口里：把 DockBus 自己的小花窗口收掉，避免双花。
+        // 是否“岛窗在开花”只看 FlowerCarrier 登记，不再另维护 islandOwnsFlower。
         DockBus.removeOwnWindow("岛窗接管这朵花，避免双花")
         FlowerCarrier.register(
             flowerCarrierKey, FlowerCarrier.KIND_ISLAND, windowLabel, context,
@@ -1070,13 +1064,10 @@ class IslandView(
         flowerHitPad?.visibility = View.GONE
         setIslandPlate(visible = true)
         if (!flowerMode) {
-            DockBus.islandOwnsFlower = false
             return
         }
         flowerMode = false
-        DockBus.islandOwnsFlower = false
         FlowerCarrier.unregister(flowerCarrierKey, "岛窗退出花态")
-        if (DockBus.islandFlowerShow != null) DockBus.islandFlowerShow = null
         flowerView?.stopSpin()
         flowerView?.visibility = View.GONE
         appIconView?.visibility = View.VISIBLE
@@ -1251,7 +1242,7 @@ class IslandView(
         flowerHitPad = null
         docked = false
         flowerMode = false
-        DockBus.islandOwnsFlower = false
+        DockBus.islandFlowerShow = null
         islandPlate = null
         islandPlateGradient = null
         wmParams = null

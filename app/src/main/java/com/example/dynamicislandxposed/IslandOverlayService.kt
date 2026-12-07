@@ -133,15 +133,7 @@ class IslandOverlayService : Service() {
             }
         }
         CapsuleCountdown.closeVisible = {
-            IslandTapDiag.recordEvent(
-                this, "TIMER", "整组", "CapsuleCountdown",
-                "到点 closeVisible 兜底"
-            )
-            // 音乐岛由 musicAction 自己收；这里兜底 App 侧消息胶囊和面板
-            if (::island.isInitialized) runCatching { island.hide() }
-            panel?.let { runCatching { it.hide("整组兜底") } }
-            // 面板画在宿主里时，App 侧那块本来就不存在，得单独通知宿主收
-            if (IslandPrefs.hostInjected(this)) runCatching { IslandBridge.panelHide(this) }
+            closeVisibleCarriers("到点兜底")
         }
         island = IslandView(this, systemWindow = false)
         // 日志自报家门：所有测包 versionCode 都是 337，光看日志分不清装的是哪一版
@@ -304,7 +296,7 @@ class IslandOverlayService : Service() {
                     // 只看本地三样会永远判「屏上没有」，于是每 2.5s 重复落位一次（10:53 日志六连）。
                     // 宿主每次开/收花都会回一条 host_flower_visible，直接采信它。
                     val onScreen = IslandPrefs.hostFlowerVisible(this@IslandOverlayService) ||
-                        DockBus.hasOwnWindow() || DockBus.islandOwnsFlower ||
+                        DockBus.hasOwnWindow() || FlowerCarrier.isVisible(FlowerCarrier.KIND_ISLAND) ||
                         (::island.isInitialized && island.showsFlower())
                     // 花不隐藏（dev-211）：展开层在屏时也要把花补回来，
                     // 以前这里还要求 !expandedAnywhere()，于是胶囊一弹、花被摘掉后就再没人管它。
@@ -1559,8 +1551,25 @@ class IslandOverlayService : Service() {
             }
             IslandTapDiag.recordEvent(
                 this, "ROUTE", "大胶囊", "CapsuleRouter",
-                "App 大面板失败，回落宿主 pkg=${message.pkg}"
+                "App 大面板失败，准备回落 pkg=${message.pkg}"
             )
+            // APP_LEGACY 还在屏时，真正的回落目标是旧岛窗，不是再开一扇宿主 2038。
+            // 旧岛窗只能显示当前一条，不能追加行；这里先把新消息更新进去。
+            if (CapsuleRouter.legacyBigActive() && legacyFallbackAllowed()) {
+                IslandTapDiag.recordEvent(
+                    this, "ROUTE", "大胶囊", "CapsuleRouter",
+                    "APP_LEGACY 仍在，更新旧岛窗，不再另开宿主 pkg=${message.pkg}"
+                )
+                showMessage(message, preview = false)
+                return
+            }
+            if (CapsuleRouter.legacyBigActive()) {
+                IslandTapDiag.recordEvent(
+                    this, "ROUTE", "大胶囊", "CapsuleRouter",
+                    "APP_LEGACY 仍在但本机禁用旧窗，保持 App 承载 pkg=${message.pkg}"
+                )
+                return
+            }
         }
         val seq = ++hostShowSeq
         pendingHostSeq = seq
@@ -2697,6 +2706,37 @@ class IslandOverlayService : Service() {
 
     private fun hostEchoSuppressed(): Boolean =
         android.os.SystemClock.uptimeMillis() < hostEchoSuppressedUntil
+
+    /**
+     * 整组计时到点的统一兜底：不再直接 island.hide() / panel.hide() 各收各的。
+     * 先收 App API 大面板，再收旧岛窗展开态（花态保留），小承载走 closeSmallCarriers，
+     * 宿主那份只发一条 hideCapsule/panelHide，避免和各 action 的收起路径重复。
+     */
+    private fun closeVisibleCarriers(reason: String) {
+        IslandTapDiag.recordEvent(
+            this, "TIMER", "整组", "CapsuleLifecycle",
+            "到点统一兜底 reason=$reason 登记=${CapsuleRouter.registrySummary()}"
+        )
+        val big = BigCapsulePanelHost.peek()
+        if (big?.holdsAutoCollapse() == true) {
+            // 通话这类常驻行还在：到点兜底只能收小面板，不能把整块大胶囊带走。
+            IslandTapDiag.recordEvent(
+                this, "TIMER", "整组", "CapsuleLifecycle",
+                "常驻行仍在，跳过 App 大面板兜底"
+            )
+        } else if (big?.hasWindow() == true) {
+            runCatching { big.dismissAll() }
+        }
+        if (::island.isInitialized && island.hasWindow() && !island.isFlowerMode()) {
+            runCatching { island.hide() }
+        }
+        // 小面板/行面板/INJECT_PANEL 统一入口；到点兜底不向宿主回声。
+        closeSmallCarriers(reason, notifyHost = false)
+        if (IslandPrefs.hostInjected(this)) {
+            runCatching { IslandBridge.hideCapsule(this) }
+            runCatching { IslandBridge.panelHide(this) }
+        }
+    }
 
     /**
      * 小承载统一收起入口：App 小面板、行面板、登记表里的 SMALL_ROW/INJECT_PANEL、宿主小面板。
