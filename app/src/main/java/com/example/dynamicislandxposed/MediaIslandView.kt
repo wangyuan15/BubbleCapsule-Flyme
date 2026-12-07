@@ -2680,7 +2680,18 @@ class MediaIslandView(private val context: Context) {
             )
             moved = true
         }
-        if (pending.isNotEmpty()) CapsuleLayoutArbiter.applyAll("拆窗", pending)
+        // 下发顺序按移动方向定：整体下移时从最下面那颗开始写，整体上移时从最上面开始。
+        // 按槽位顺序写会出现「上面那颗先落进来、下面那颗还没让开」的一帧重叠——
+        // 09:32:41 满 6 行时探针就抓到 27/38px 交叠（小面板·微信 与 懒人听书/闲鱼）。
+        if (pending.isNotEmpty()) {
+            val downCount = pending.count { it.targetY > runCatching { it.read() }.getOrDefault(0) }
+            val queue = if (downCount * 2 >= pending.size) {
+                pending.sortedByDescending { it.targetY }
+            } else {
+                pending.sortedBy { it.targetY }
+            }
+            CapsuleLayoutArbiter.applyAll("拆窗", queue)
+        }
         if (moved) applyRowGaps()
         syncBottomRecordByRows()
         // 补写/放弃的节奏统一在 CapsuleLayoutArbiter 里（32ms 一轮、最多 3 轮），
