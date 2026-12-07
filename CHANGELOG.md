@@ -1,3 +1,10 @@
+## dev-329（测329，未发布）— 花看门狗认宿主回执，注入时不再每 2.5 秒重复落位
+
+- 10:53 日志：`RESTOR 花看门狗｜应有花但屏上没有，重新落位` 每 2.5 秒一条，角标 16、花其实由宿主画着（音乐=false，`want` 来自 musicLive）。
+- 原因：看门狗只认 App 侧三样（`DockBus.hasOwnWindow` / `islandOwnsFlower` / `island.showsFlower`）；注入后花在 SystemUI 进程，这三样全 false，永远判「屏上没有」。
+- 修法：`onScreen` 并入 `IslandPrefs.hostFlowerVisible(this)`（宿主开/收花都会回 `ACTION_HOST_FLOWER_STATE`，`hostInjected` 时有效）。
+- 版本日志 `BUILD 版本｜测329 / dev-329 / vc337`。
+
 ## dev-328（测328，未发布）— 撤回胶囊改原地淡入淡出，不再右出
 
 - 入场：`showUndo` 末尾 `fadeInUndo()`，root alpha 0→1、230ms，不左入、不位移；重开撤回层（复用旧窗）同样走这条。

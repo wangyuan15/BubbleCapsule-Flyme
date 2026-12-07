@@ -125,7 +125,7 @@ class IslandOverlayService : Service() {
         island = IslandView(this, systemWindow = false)
         // 日志自报家门：所有测包 versionCode 都是 337，光看日志分不清装的是哪一版
         EntryQueue.ctx = applicationContext
-        IslandTapDiag.recordEvent(this, "BUILD", "版本", "App", "测328 / dev-328 / vc337")
+        IslandTapDiag.recordEvent(this, "BUILD", "版本", "App", "测329 / dev-329 / vc337")
         IslandInbox.restore(this)
         CapsuleSwipe.animationsEnabled = IslandPrefs.animationsEnabled(this)
         IslandTapDiag.recordEvent(
@@ -267,7 +267,11 @@ class IslandOverlayService : Service() {
                     // 花体检：窗在但被状态栏压住 / alpha 掉了 / 没挂住，写一条链路说明白
                     DockBus.ensureFlowerVisible()
                     val want = IslandInbox.size > 0 || DockBus.mediaDocked || DockBus.musicLive
-                    val onScreen = DockBus.hasOwnWindow() || DockBus.islandOwnsFlower ||
+                    // 注入时花画在 SystemUI 进程，App 这边既没有自己的窗、island 也不会 show，
+                    // 只看本地三样会永远判「屏上没有」，于是每 2.5s 重复落位一次（10:53 日志六连）。
+                    // 宿主每次开/收花都会回一条 host_flower_visible，直接采信它。
+                    val onScreen = IslandPrefs.hostFlowerVisible(this@IslandOverlayService) ||
+                        DockBus.hasOwnWindow() || DockBus.islandOwnsFlower ||
                         (::island.isInitialized && island.showsFlower())
                     // 花不隐藏（dev-211）：展开层在屏时也要把花补回来，
                     // 以前这里还要求 !expandedAnywhere()，于是胶囊一弹、花被摘掉后就再没人管它。
