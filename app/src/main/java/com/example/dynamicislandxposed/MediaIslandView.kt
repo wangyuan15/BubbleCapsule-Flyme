@@ -4079,6 +4079,10 @@ class MediaIslandView(private val context: Context) {
                 dropPendingSplitEnters()
             } else {
                 DockBus.bigCapsuleEntering = true
+                // 小面板要靠这两个值算「接在第几颗之后」，必须和进入 true 同一拍写，
+                // 否则它读到的还是上一轮的旧时刻。
+                DockBus.bigEnterStartedAt = SystemClock.uptimeMillis()
+                DockBus.bigEnterRowCount = visibleRowList().size
                 // 主窗这一刻才算真起跑：把收批期间攒下的拆窗入场统一放行，
                 // 四扇窗从这里同一个基准算 0/80/160/240，才是「依次左入」。
                 flushPendingSplitEnters()

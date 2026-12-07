@@ -1663,11 +1663,10 @@ class AppRowPanel(private val context: Context) {
                     if (wasVisible) {
                         // 面板已经在屏上、又正好赶上大胶囊在排队/在飞：下排要等上排落位，
                         // 否则「先动的是下面那排」——和「大胶囊先落位，随后小胶囊」的口径相反。
-                        val bigWait = when {
-                            DockBus.bigCapsuleEnterQueued -> CapsuleSwipe.ENTER_MS + CapsuleSwipe.CASCADE_LEAD_MS
-                            DockBus.bigCapsuleEntering -> CapsuleSwipe.CASCADE_LEAD_MS.toLong()
-                            else -> 0L
-                        }
+                        // 和大胶囊这条流水对齐：等它 N 颗跑完，新行接在第 N*90。
+                        val bigWait = if (DockBus.bigCapsuleEnterQueued) {
+                            CapsuleSwipe.ENTER_MS + CapsuleSwipe.CASCADE_LEAD_MS
+                        } else DockBus.bigEnterLeadMs()
                         win.enterIn(
                             leadMs = if (layerSwitch) CapsuleSwipe.EXIT_MS / 2 else bigWait,
                             order = freshOrder,

@@ -11,6 +11,7 @@ import android.view.Gravity
 import android.view.View
 import android.view.WindowManager
 import android.widget.FrameLayout
+import android.os.SystemClock
 
 /**
  * 共用的「收纳花朵」：音乐胶囊和消息胶囊收起来时都停靠到这里，全屏只有一个花。
@@ -118,6 +119,26 @@ object DockBus {
     var bigCapsuleEntering: Boolean
         get() = CapsuleEntry.bigCapsuleEntering
         set(value) { CapsuleEntry.bigCapsuleEntering = value }
+
+    /** 大胶囊整窗起跑的时刻（uptime）与这一组的颗数：小面板据此对齐流水 */
+    @Volatile
+    var bigEnterStartedAt: Long = 0L
+
+    @Volatile
+    var bigEnterRowCount: Int = 0
+
+    /**
+     * 小面板第一条应该比「大胶囊这一刻」晚多少毫秒：
+     * 大胶囊 N 颗按 0/90/…/(N-1)*90 起跑，小面板第一条接在第 N*90，
+     * 正好接在最后一颗后面 90ms，整条流水自上而下不断档。
+     * 还没起跑（收批里）时返回 0，由调用方按「等起跑」处理。
+     */
+    fun bigEnterLeadMs(): Long {
+        if (!bigCapsuleEntering || bigEnterStartedAt <= 0L) return 0L
+        val n = bigEnterRowCount.coerceAtLeast(1)
+        val target = bigEnterStartedAt + n * CapsuleEntry.ENTRY_STEP_MS
+        return (target - SystemClock.uptimeMillis()).coerceAtLeast(0L)
+    }
 
     /** 小胶囊列表上方是否有大胶囊：决定它是否要为大胶囊让出那 70ms 的节奏 */
     val bigCapsuleAbove: Boolean

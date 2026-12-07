@@ -3,6 +3,7 @@ package com.example.dynamicislandxposed
 import android.content.Context
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 
 /**
  * 顶部这一组胶囊的**入场时序**，统一在这里管。
@@ -116,6 +117,9 @@ object CapsuleEntry {
     class Step(
         val name: String,
         val gapAfterMs: Long = GAP_MS,
+        /** 这步跑完还要等这个条件成立才进下一步（大胶囊要等它真起跑） */
+        val waitFor: (() -> Boolean)? = null,
+        val waitTimeoutMs: Long = 700L,
         val run: () -> Boolean
     )
 
@@ -144,6 +148,30 @@ object CapsuleEntry {
         step(tag, steps, 0, my)
     }
 
+    /** 16ms 轮询一个条件，超时也放行（大胶囊建窗失败时不能让面板永远等） */
+    private fun awaitCondition(
+        cond: () -> Boolean,
+        timeoutMs: Long,
+        my: Int,
+        then: () -> Unit
+    ) {
+        val deadline = SystemClock.uptimeMillis() + timeoutMs
+        val poll = object : Runnable {
+            override fun run() {
+                if (my != gen) return
+                val ok = runCatching { cond() }.getOrDefault(true)
+                if (ok) { then(); return }
+                if (SystemClock.uptimeMillis() >= deadline) {
+                    IslandTapDiag.record(ctx, "ENTRY 等大胶囊超时 ${timeoutMs}ms，直接放行小面板")
+                    then()
+                    return
+                }
+                stepHandler.postDelayed(this, 16L)
+            }
+        }
+        stepHandler.post(poll)
+    }
+
     private fun step(tag: String, steps: Array<out Step>, i: Int, my: Int) {
         if (my != gen) return
         if (i >= steps.size) {
@@ -164,6 +192,15 @@ object CapsuleEntry {
         IslandTapDiag.recordEvent(
             ctx, "ENTRY", "入场", "CapsuleEntry", "${s.name} 已入场"
         )
+        val wait = s.waitFor
+        if (wait != null) {
+            // 大胶囊这一步只负责「把窗建起来」，真正起跑可能在 100~300ms 之后
+            //（收批 32ms + 建窗的同步开销）。小面板必须等到它真起跑再排，
+            // 否则下排会抢在上排前面 —— 08:30 日志里小面板 15.581 就起跑、
+            // 大胶囊 15.736 才飞，整条流水是从下往上的。
+            awaitCondition(wait, s.waitTimeoutMs, my) { step(tag, steps, i + 1, my) }
+            return
+        }
         stepHandler.postDelayed({ step(tag, steps, i + 1, my) }, s.gapAfterMs)
     }
 }

@@ -388,7 +388,13 @@ class IslandOverlayService : Service() {
             if (hasMessages) "点花展开（带消息）" else "点花展开（只音乐）",
             // 第一步不等：小面板的建窗立刻并行开始（建窗有 ~300ms 成本），
             // 行的左入由 panelEntryDelayMs 压到"大胶囊落定那一刻"，中间不留空拍。
-            CapsuleEntry.Step("大胶囊左入", 0L) {
+            CapsuleEntry.Step(
+                "大胶囊左入", 0L,
+                // 这一步只负责建窗：真正起跑要等收批（32ms 起步，08:30 实测 223ms）。
+                // 不等就会走到下一步 —— 小面板 15.581 先飞、大胶囊 15.736 才飞，
+                // 整条流水从下往上。等 entering 起来再放行，顺序才是自上而下。
+                waitFor = { DockBus.bigCapsuleEntering || !DockBus.bigCapsuleEnterQueued }
+            ) {
                 val t0 = android.os.SystemClock.elapsedRealtime()
                 val mediaShown = runCatching { IslandNotificationListener.ensureMediaVisible() }
                     .getOrDefault(false)
@@ -411,8 +417,13 @@ class IslandOverlayService : Service() {
             CapsuleEntry.Step("小面板逐行左入", CapsuleEntry.ENTER_MS) {
                 if (!hasMessages) return@Step false
                 // 上面真有东西才对齐它的落定时刻；没有就立刻起跑
-                // 统一间隔：大胶囊落地后隔一个 ENTRY_STEP 就轮到第一条小胶囊
-                DockBus.panelEntryDelayMs = if (bigEntered) CapsuleEntry.ENTRY_STEP_MS else 0L
+                // 统一间隔：大胶囊 N 颗按 0/90/… 起跑，小面板第一条接在第 N*90，
+                // 正好压在最后一颗后面 90ms。大胶囊已起跑时这里算的是「还差多少毫秒」；
+                // 这轮没有大胶囊就是 0，面板立刻走。
+                val bigNow = bigEntered || DockBus.bigCapsuleEntering
+                DockBus.panelEntryDelayMs = if (bigNow) {
+                    DockBus.bigEnterLeadMs().coerceAtLeast(CapsuleEntry.ENTRY_STEP_MS)
+                } else 0L
                 // 应用盘和音乐盘一个待遇：展开期间不撤，留在屏上。
                 // 以前这里一句 abandonLocalWindow()，点一下花就没了，面板关掉才由看门狗补回来，
                 // 看起来像「点一下花就消失了」。音乐盘之所以一直在，是因为它画在胶囊自己那一行里。
