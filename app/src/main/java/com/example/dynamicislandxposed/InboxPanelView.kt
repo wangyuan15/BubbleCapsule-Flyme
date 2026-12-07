@@ -2793,13 +2793,15 @@ class InboxPanelView(private val context: Context, private val systemWindow: Boo
         autoHideRunnable?.let { handler.removeCallbacks(it) }
         autoHideRunnable = null
         shownAt = android.os.SystemClock.uptimeMillis()
-        val guardMs = 5000L
+        // 撤回胶囊自己的计时（12-07 口径）：保护期 = 3s，到点就走「撤回超时」收起。
+        // 以前是 5000+800 的宽限，撤回按钮会比其他胶囊多赖 0.8 秒。
+        val guardMs = 3000L
         // 固定贴屏幕正中：清几条、面板原来在哪都不影响它的位置
         params?.let { p ->
             p.y = undoY()
             relayout()
         }
-        undoGuardUntil = android.os.SystemClock.uptimeMillis() + guardMs + 800L
+        undoGuardUntil = android.os.SystemClock.uptimeMillis() + guardMs
         autoHideRunnable?.let { handler.removeCallbacks(it) }
         autoHideRunnable = Runnable { hide("撤回超时") }
         handler.postDelayed(autoHideRunnable!!, guardMs)

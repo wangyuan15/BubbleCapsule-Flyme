@@ -20,8 +20,9 @@ import android.widget.TextView
  * 以前这三处各摆一遍，字号、内边距、省略号策略各写一份。
  *
  * 现在统一到这里，两套密度用 [Preset] 表达，值全部取自原实现，观感不变：
- * - [Preset.PANEL]：小面板 58dp 行，图标 22dp，标题 15sp，副标题 #99FFFFFF。
+ * - [Preset.PANEL]：小面板 58dp 行，图标 22dp，标题 16sp，副标题 #99FFFFFF。
  * - [Preset.CAPSULE]：大胶囊消息行，图标 32dp 带底，标题 16sp，副标题 #B3FFFFFF。
+ *   12-07 口径：两档标题统一 16sp，不再一小一大。
  *
  * 行高、圆角、背景仍由调用方决定（窗背景走 outline），这里只管行内排版。
  */

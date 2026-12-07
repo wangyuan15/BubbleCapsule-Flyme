@@ -514,6 +514,23 @@ class MediaIslandView(private val context: Context) {
                 null
             ),
             SplitSlot(
+                "导航行独立窗", { navRow }, { navShowing },
+                { navOpenAction?.invoke() },
+                {
+                    markSplitGuard()
+                    leaveSplitRow(navRow, splitWinOf(navRow), up = true) {
+                        hideNav("上滑")
+                    }
+                },
+                {
+                    markSplitGuard()
+                    leaveSplitRow(navRow, splitWinOf(navRow), up = false) {
+                        hideNav("横滑收起")
+                    }
+                },
+                null
+            ),
+            SplitSlot(
                 "消息行独立窗", { messageRow }, { messageShowing },
                 { messageTap?.invoke() },
                 {
@@ -2361,6 +2378,7 @@ class MediaIslandView(private val context: Context) {
         musicBlock?.takeIf { it.visibility == View.VISIBLE }?.let { list.add(it) }
         downloadRow?.takeIf { downloadShowing && it.visibility == View.VISIBLE }?.let { list.add(it) }
         messageRow?.takeIf { messageShowing && it.visibility == View.VISIBLE }?.let { list.add(it) }
+        navRow?.takeIf { navShowing && it.visibility == View.VISIBLE }?.let { list.add(it) }
         // 已拆进独立窗的行不占主窗高度，否则主窗会多算一条 58dp，底部留空槽。
         val splitRows = splitSlots.mapNotNull { if (it.win != null) it.row else null }.toSet()
         return list.filter { it !in splitRows }
@@ -2908,17 +2926,25 @@ class MediaIslandView(private val context: Context) {
         val row = navRow
         val removedTop = row?.top ?: 0
         val before = topsBeforeHidden(row)
-        flyExtraRowOut(row) {
+        val inSplitWin = splitSlots.any { it.row != null && it.row === row && it.win != null }
+        val finish = {
             navShowing = false
             navKey = null
             row?.let { resetRow(it); it.visibility = View.GONE }
-            if (visibleRowList().isEmpty()) {
+            // 导航已拆窗：必须摘槽，否则登记表会留一扇空窗
+            splitSlots.firstOrNull { it.row != null && it.row === row }?.let {
+                detachSlot(it, returnToStack = false)
+            }
+            // 按面板行数判断，不能按主窗可见行：其余行都拆走时 visibleRowList 是空的
+            if (panelRows().isEmpty()) {
                 hide(keepMessage = false)
             } else {
                 afterExtraRowChanged(shrink = true)
                 animateRowReflow(before, removedTop)
             }
         }
+        // 拆窗行已经由 leaveSplitRow 淡出到 0，不能再跑一次右出（会拖 230ms 才摘窗）
+        if (inSplitWin) finish() else flyExtraRowOut(row, finish)
     }
 
     fun isNavShowing(): Boolean = navShowing
@@ -3495,6 +3521,8 @@ class MediaIslandView(private val context: Context) {
         musicBlock?.takeIf { it.visibility == View.VISIBLE }?.let { list.add(it) }
         downloadRow?.takeIf { downloadShowing }?.let { list.add(it) }
         messageRow?.takeIf { messageShowing }?.let { list.add(it) }
+        // 导航行也是拆窗槽位（12-07）：不纳入这里就没有 y、没有窗，会和上一条同 y 叠住。
+        navRow?.takeIf { navShowing }?.let { list.add(it) }
         return list
     }
 

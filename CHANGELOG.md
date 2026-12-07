@@ -1,3 +1,11 @@
+## dev-323（测323，未发布）— 撤回单独 3 秒、导航补拆窗槽位、Preset 标题统一 16sp
+
+- 撤回胶囊保护期从 5000+800ms 宽限改成独立 3 秒：`guardMs=3000`，`undoGuardUntil` 不再额外 +800，到点照旧走「撤回超时」；它仍然不参与整组倒计时（`detachPanelForUndo`）。
+- 导航行补上 `SplitSlot`（第五槽，竖排最后）：`buildSplitOrder`/`panelRows`/`visibleRowList` 都纳入 `navRow`，以前它只在单窗顺序里，没有槽位就会和上一行同 y 叠住。上滑/横滑走 `leaveSplitRow` 原地淡出后 `hideNav`，不右出。
+- `hideNav` 适配拆窗：已在拆窗里的行不再跑二次 `flyExtraRowOut`（避免多等 230ms 才摘窗），收完 `detachSlot`；「是否整块收」从 `visibleRowList()` 改成 `panelRows()`，其余行全拆走时不会再误收整块。
+- `RowMetrics.TITLE_SP` 15→16，`Preset.PANEL` 与 `Preset.CAPSULE` 两档标题统一 16sp（副标题不变）。
+- 版本日志 `BUILD 版本｜测323 / dev-323 / vc337`。
+
 ## dev-322（测322，未发布）— 淡出后被并入的僵尸退场，当场收尾
 
 - 10:10 日志复现：下载行 00.689 超时右出 → 00.747 手指横滑释放，`leaveSplitRow` 的淡出把 `exitRight` 的 animator 顶掉，第一条 onEnd 不再回来 → 00.984 第二次请求只能「并入当前退场 队列=1」，行钉在屏上（04.226 还能摸到），直到 04.616 第三次划才 `僵尸退场 age=3927ms` 强制收尾，并打出两条重复的「收起完成」。

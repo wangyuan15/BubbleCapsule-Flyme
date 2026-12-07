@@ -28,7 +28,7 @@ object RowMetrics {
     const val ICON_DP = 24
 
     /** 标题字号（sp） */
-    const val TITLE_SP = 15f
+    const val TITLE_SP = 16f
 
     /** 副标题 / 次字号（sp） */
     const val SUB_SP = 12.5f
