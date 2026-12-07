@@ -113,11 +113,24 @@ class IslandOverlayService : Service() {
         registerAckReceiver()
         // 计时到点后主动通知宿主，保证消息胶囊和音乐岛同一帧收起
         CapsuleCountdown.fireRelay = {
-            IslandTapDiag.recordEvent(
-                this, "TIMER", "整组", "CapsuleCountdown",
-                "到点通知宿主一起收"
-            )
-            IslandBridge.capsuleTimer(this, IslandBridge.CAPSULE_EVENT_COLLAPSE, CapsuleSwipe.AUTO_COLLAPSE_MS, true)
+            // 通话这类常驻行还在时，App 大面板不会整块收；这时绝不能通知宿主把
+            // 小面板一起收掉（16:46:45 日志：TIMER 一响，宿主面板先没了，大面板
+            // 还留着通话/音乐，后面只能靠 PAUSE 重新计时，屏上少了一整块）。
+            val bigPanel = BigCapsulePanelHost.peek()
+            if (bigPanel?.holdsAutoCollapse() == true) {
+                IslandTapDiag.recordEvent(
+                    this, "TIMER", "整组", "CapsuleCountdown",
+                    "常驻行仍在，跳过宿主整组收"
+                )
+            } else {
+                IslandTapDiag.recordEvent(
+                    this, "TIMER", "整组", "CapsuleCountdown",
+                    "到点通知宿主一起收"
+                )
+                IslandBridge.capsuleTimer(
+                    this, IslandBridge.CAPSULE_EVENT_COLLAPSE, CapsuleSwipe.AUTO_COLLAPSE_MS, true
+                )
+            }
         }
         CapsuleCountdown.closeVisible = {
             IslandTapDiag.recordEvent(
@@ -133,7 +146,7 @@ class IslandOverlayService : Service() {
         island = IslandView(this, systemWindow = false)
         // 日志自报家门：所有测包 versionCode 都是 337，光看日志分不清装的是哪一版
         EntryQueue.ctx = applicationContext
-        IslandTapDiag.recordEvent(this, "BUILD", "版本", "App", "测346 / dev-346 / vc346")
+        IslandTapDiag.recordEvent(this, "BUILD", "版本", "App", "测347 / dev-347 / vc347")
         IslandInbox.restore(this)
         CapsuleSwipe.animationsEnabled = IslandPrefs.animationsEnabled(this)
         IslandTapDiag.recordEvent(

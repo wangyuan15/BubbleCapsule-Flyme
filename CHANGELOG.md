@@ -1,3 +1,10 @@
+## dev-347（测347，未发布）— 常驻通话时宿主面板不提前收 / carrier 按全拆窗整块高度
+
+- 16:46:45 日志：`TIMER 整组到点通知宿主一起收` 后宿主小面板立刻 `收起`，但 App 大面板还有通话+音乐，45.381 才 `PAUSE 常驻行=通话，整块不收`。现在 `CapsuleCountdown.fireRelay` 先问 `BigCapsulePanelHost.peek().holdsAutoCollapse()`；通话常驻时只在本进程收消息/下载行，不再通知宿主把面板带走。
+- `MediaIslandView.carrierFrame()` 高度改为 `max(p.height, dp(panelHeightDp()))`：全拆窗时主窗高度会收成 0，以前 carrier 只报主窗高度，宿主会收到 `APP 收起 @(100,247)`；现在按整块面板（含拆窗行）报真实底边。
+- 保留测346 的「4大→4小接续」测试键；同拍测试仍可用。
+- 版本日志 `BUILD 版本｜测347 / dev-347 / vc347`。
+
 ## dev-346（测346，未发布）— 新增“4大→4小接续”满载时序
 
 - 测试台新增「4大→4小接续」按钮，对应 `kind=burst_seq`：先让音乐 / 通话 / 下载 / 消息四行大面板起跑，1600ms 后再 seed 4 个应用、16 条联系人行并打开小面板。

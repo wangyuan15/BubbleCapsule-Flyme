@@ -2361,7 +2361,11 @@ class MediaIslandView(private val context: Context) {
         if (v.parent == null) return null
         val sw = context.resources.displayMetrics.widthPixels
         val left = (sw - p.width) / 2 + p.x
-        return CarrierFrame(left, p.y, p.width, p.height)
+        // 全拆窗时主窗高度会被收成 0（每行都在自己的独立窗里），只报 p.height
+        // 会让宿主以为大面板已收起（16:46:45 APP 收起 @(100,247)）。
+        // carrier 必须按整块面板算：主窗高度和所有拆窗行高度取最大。
+        val overallHeight = maxOf(p.height, dp(panelHeightDp()))
+        return CarrierFrame(left, p.y, p.width, overallHeight)
     }
 
     fun publishCarrierState() {
