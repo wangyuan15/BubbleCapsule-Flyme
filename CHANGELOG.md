@@ -1,3 +1,13 @@
+## dev-352（测352，未发布）— 统一回收：大面板收起连带收小面板/API 行/宿主面板，下载行进整组计时
+
+- 17:16 日志：大面板到点只出现 `HIDE 大胶囊面板｜原因=hide keepMessage=false`，后面没有 `HIDE 小胶囊面板`；宿主小面板原来只靠 App `panelAction` 的 5 秒计时，单独到点没有统一的“大面板没了就一起收”入口。
+- `DockBus` 新增 `onBigPanelClosed`；`MediaIslandView` 的最终 `teardown()` 在 `keepMessage=false` 时回调一次。`IslandOverlayService` 在这里统一：收 App 行面板、按 `RowWindowRegistry.dismissRoles(SMALL_ROW, INJECT_PANEL)` 清退登记表里的小胶囊、给宿主发 `panelHide`、撤掉 `hostPanelOwner` 的 panelAction，并记 `HIDE 小胶囊面板｜大面板收起，统一连带收小面板`。
+- `RowWindowRegistry` 新增 `dismissRoles(roles)`：先摘登记再 dismiss，专门给“大面板收起”这种整组清退用，避免某一扇窗没接住 hide 就留在屏上；仍保留各窗自己的动画/模糊收尾。
+- `resumeSharedTimerForHost()` 的 `panelAction` 不再在常驻通话时把这次到点直接吞掉：`requestHostPanelHide()` 每秒回看，`holdsAutoCollapse()` 释放后补发 `panelHide`；大面板收起/新面板显示时会取消重试，避免收错新面板。
+- 下载行不再自己 `handler.postDelayed`：`armDownloadTimer()` 改走 `CapsuleCountdown.showDownload()`，`disarmDownloadTimer()` 走 `hideDownload()`；`CapsuleCountdown.fire()` 同时摘 `downloadAction`，下载/消息/音乐/面板共用同一条 deadline，后到消息重置整组时下载不会按自己出现时刻先收。
+- `MediaIslandView.hide()` 整块收起时补 `CapsuleCountdown.hideDownload(this)`：下载内容可以留存等下次挂回，但它的整组 action 必须当场摘掉，不能留到下一块面板再回调。
+- 回收日志新增 `SCHED 下载行｜排整组回收 ...（与消息/音乐/面板同 deadline）`、`HIDE 小胶囊面板｜大面板收起，统一连带收小面板`、`HIDE 宿主小面板｜统一收起 reason=...`，便于下一轮日志直接验证。
+
 ## dev-351（测351，未发布）— 小面板几何不抢跑：入场按目标行高、收起按实测底边
 
 - 17:16:52 日志：`宿主小面板 y=429 大高=58dp 底=0`，28ms 后才变 `y=604 大高=122dp 底=582`；小面板先贴在旧高度上，再被顶下去。

@@ -206,6 +206,30 @@ class IslandOverlayService : Service() {
             )
             runCatching { BigCapsulePanelHost.peek()?.startDeferredEnter() }
         }
+        DockBus.onBigPanelClosed = {
+            // 大胶囊整块收起 = 小面板/API 行/宿主面板一起收，不能各自等自己的 5 秒。
+            cancelHostPanelHideRetry()
+            IslandTapDiag.recordEvent(
+                this, "HIDE", "小胶囊面板", "CapsuleLifecycle",
+                "大面板收起，统一连带收小面板"
+            )
+            runCatching { panel?.hide("大面板收起") }
+            runCatching { rowPanel?.hide("大面板收起") }
+            // 登记表兜底：面板实例以外的 SMALL_ROW/INJECT_PANEL 也一起清，
+            // 不让某一扇没来得及接 hide 的窗留在屏上。
+            val swept = RowWindowRegistry.dismissRoles(setOf("SMALL_ROW", "INJECT_PANEL"))
+            if (swept > 0) {
+                IslandTapDiag.recordEvent(
+                    this, "REG", "小胶囊", "CapsuleLifecycle",
+                    "登记表连带清退 $swept 扇"
+                )
+            }
+            if (IslandPrefs.hostInjected(this)) {
+                runCatching { IslandBridge.panelHide(this) }
+            }
+            CapsuleCountdown.hidePanel(hostPanelOwner)
+            hostPanelActive = false
+        }
         DockBus.onPanelClosed = {
             // 面板一收，入场时间轴上还没跑的那几步立刻作废：否则会对着已经关掉的窗继续入场
             CapsuleEntry.cancel("小面板收起")
@@ -667,6 +691,7 @@ class IslandOverlayService : Service() {
 
     private fun showAppLayerOnHost(resetTimer: Boolean = false): Boolean {
         if (!hostPanelAvailable()) return false
+        cancelHostPanelHideRetry()
         val rows = appRows()
         if (rows.isEmpty()) return false
         panelMode = 1
@@ -932,18 +957,17 @@ class IslandOverlayService : Service() {
             runCatching { p.forceHide("交给宿主") }
         }
         val action = {
-            // 整组到点时如果 App 大面板还有通话这类常驻行，面板动作也不能把宿主小面板带走：
-            // 16:54:58 / 17:12:26 日志里 HOST/INJECT_PANEL 先“收起”再“在屏”，
-            // 就是这里无条件 panelHide 造成的，不是宿主自己收的。
+            // 常驻行在时不能把宿主面板带走；也不能把这次到点吞掉，
+            // 交给 requestHostPanelHide 在通话结束后补收。
             val bigPanel = BigCapsulePanelHost.peek()
             if (bigPanel?.holdsAutoCollapse() == true) {
                 IslandTapDiag.recordEvent(
                     this, "TIMER", "宿主小面板", "CapsuleCountdown",
-                    "常驻行仍在，跳过宿主 panelHide"
+                    "常驻行仍在，1s 后重试宿主 panelHide"
                 )
+                requestHostPanelHide("常驻行释放后")
             } else {
-                IslandBridge.panelHide(this)
-                hostPanelActive = false
+                requestHostPanelHide("整组到点")
             }
         }
         val duration = IslandPrefs.load(this).messageDwellMs
@@ -956,6 +980,40 @@ class IslandOverlayService : Service() {
 
     /** 宿主面板的计时归属标记：CapsuleCountdown 只认 owner 身份，不需要真的面板实例 */
     private val hostPanelOwner = Any()
+
+    /** 常驻通话把 panelHide 挡下后，不能把这次到点直接吞掉；每秒回看一次，通话走了再收 */
+    private var hostPanelHideRetry: Runnable? = null
+
+    private fun cancelHostPanelHideRetry() {
+        hostPanelHideRetry?.let { handler.removeCallbacks(it) }
+        hostPanelHideRetry = null
+    }
+
+    private fun requestHostPanelHide(reason: String) {
+        val big = BigCapsulePanelHost.peek()
+        if (big?.holdsAutoCollapse() == true) {
+            cancelHostPanelHideRetry()
+            val r = object : Runnable {
+                override fun run() {
+                    hostPanelHideRetry = null
+                    if (hostPanelActive) requestHostPanelHide(reason)
+                }
+            }
+            hostPanelHideRetry = r
+            handler.postDelayed(r, 1000L)
+            return
+        }
+        cancelHostPanelHideRetry()
+        if (hostPanelActive) {
+            IslandTapDiag.recordEvent(
+                this, "HIDE", "宿主小面板", "CapsuleLifecycle",
+                "统一收起 reason=$reason"
+            )
+            IslandBridge.panelHide(this)
+            hostPanelActive = false
+        }
+        CapsuleCountdown.hidePanel(hostPanelOwner)
+    }
 
     /** 宿主面板事件：真正改数据的还是 App */
     private fun onHostPanelEvent(intent: Intent) {
@@ -2528,6 +2586,8 @@ class IslandOverlayService : Service() {
         }
 
     override fun onDestroy() {
+        cancelHostPanelHideRetry()
+        DockBus.onBigPanelClosed = null
         ackReceiver?.let { runCatching { unregisterReceiver(it) } }
         ackReceiver = null
         panel?.destroy()

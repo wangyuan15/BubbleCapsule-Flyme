@@ -96,6 +96,22 @@ object RowWindowRegistry {
         return SystemClock.uptimeMillis() - born
     }
 
+    /**
+     * 按角色统一清退：大胶囊整块收起时，小面板/注入面板不能各自等自己的 5 秒。
+     * 先摘登记再 dismiss，避免 dismiss 内部再 unregister 造成并发修改。
+     */
+    fun dismissRoles(roles: Set<String>): Int {
+        val snapshot = entries.entries.filter { it.value.role in roles }
+        var n = 0
+        snapshot.forEach { (key, e) ->
+            if (entries.remove(key) != null) {
+                n++
+                runCatching { e.dismiss() }
+            }
+        }
+        return n
+    }
+
     /** 全量清退（服务销毁/兜底）：各自 dismiss，随后清表；返回清退了几扇 */
     fun dismissAll(): Int {
         val snapshot = entries.toList()

@@ -23,6 +23,9 @@ internal object CapsuleCountdown {
     private var panelAction: (() -> Unit)? = null
     private var panelOwner: Any? = null
     private var musicAction: (() -> Unit)? = null
+    /** 下载行也进整组：它不能再用本地 Handler 单独数 5s，否则新消息重置了整组，下载仍按自己出现时刻先收。 */
+    private var downloadAction: (() -> Unit)? = null
+    private var downloadOwner: Any? = null
     private var durationMs = CapsuleSwipe.AUTO_COLLAPSE_MS
     private var paused = false
     /** 按住那一刻的 uptime：用来识别「漏了 UP 的暂停」，超时自动解除 */
@@ -141,6 +144,34 @@ internal object CapsuleCountdown {
         restart()
     }
 
+    /** 下载行开始显示：和消息/音乐/面板同一条 deadline，新内容刷新时一起往后排 */
+    fun showDownload(owner: Any? = null, action: () -> Unit, duration: Long) {
+        val had = downloadAction != null && (owner == null || downloadOwner == owner) && isPending()
+        downloadAction = action
+        downloadOwner = owner
+        durationMs = duration
+        if (!had) {
+            markContent()
+            beginEpisode()
+            restart()
+        }
+    }
+
+    /** 下载行已经收起：只撤自己；别的动作还在就重新排同一组 */
+    fun hideDownload(owner: Any? = null) {
+        if (owner != null && downloadOwner != owner) return
+        val had = downloadAction != null
+        downloadAction = null
+        downloadOwner = null
+        if (had) {
+            if (messageAction != null || musicAction != null || panelAction != null) {
+                if (!paused) restart()
+            } else {
+                cancelTimer()
+            }
+        }
+    }
+
     /** 收纳面板开始显示：单独占一个 action，不和消息胶囊互相覆盖 */
     fun showPanel(owner: Any? = null, action: () -> Unit, duration: Long) {
         // 「上一轮留下的 action」不能算作本轮已排：那条计时器早被 cancelTimer 摘掉了，
@@ -198,7 +229,7 @@ internal object CapsuleCountdown {
         panelAction = null
         panelOwner = null
         if (had) {
-            if (messageAction != null || musicAction != null) {
+            if (messageAction != null || musicAction != null || downloadAction != null) {
                 if (!paused) restart()
             } else {
                 // 面板是最后一个在场动作时，旧 Runnable 不能继续挂着：
@@ -213,7 +244,7 @@ internal object CapsuleCountdown {
         if (owner != null && panelOwner != owner) return
         panelAction = null
         panelOwner = null
-        if (messageAction == null && musicAction == null) cancelTimer()
+        if (messageAction == null && musicAction == null && downloadAction == null) cancelTimer()
     }
 
     /** 消息胶囊已经手动收起/被点掉：撤掉它的动作，别让计时到点再 hide 一次 */
@@ -224,14 +255,14 @@ internal object CapsuleCountdown {
         val had = messageAction != null
         messageAction = null
         messageOwner = null
-        if (had && (panelAction != null || musicAction != null) && !paused) restart()
+        if (had && (panelAction != null || musicAction != null || downloadAction != null) && !paused) restart()
     }
 
     /** 音乐岛已经收起：撤掉它的动作 */
     fun hideMusic() {
         val had = musicAction != null
         musicAction = null
-        if (had && (messageAction != null || panelAction != null) && !paused) restart()
+        if (had && (messageAction != null || panelAction != null || downloadAction != null) && !paused) restart()
     }
 
     /** 手指按到任意胶囊：整组暂停 */
@@ -271,11 +302,14 @@ internal object CapsuleCountdown {
         val m = messageAction
         val mu = musicAction
         val pa = panelAction
+        val da = downloadAction
         messageAction = null
         messageOwner = null
         musicAction = null
         panelAction = null
         panelOwner = null
+        downloadAction = null
+        downloadOwner = null
         sessionDeadlineMs = 0L
         sessionValidUntil = 0L
         paused = false
@@ -283,6 +317,7 @@ internal object CapsuleCountdown {
         groupBornAt = 0L
         lastContentAt = 0L
         pa?.invoke()
+        da?.invoke()
         m?.invoke()
         mu?.invoke()
         closeVisible?.invoke()
@@ -341,7 +376,7 @@ internal object CapsuleCountdown {
                 return
             }
         }
-        if (messageAction == null && musicAction == null && panelAction == null) return
+        if (messageAction == null && musicAction == null && panelAction == null && downloadAction == null) return
         val r = Runnable { fire() }
         runnable = r
         val duration = durationMs.coerceIn(1000L, 10_000L)
@@ -388,6 +423,8 @@ internal object CapsuleCountdown {
         panelAction = null
         panelOwner = null
         musicAction = null
+        downloadAction = null
+        downloadOwner = null
         paused = false
         pausedAt = 0L
         groupStartAt = 0L
@@ -399,7 +436,7 @@ internal object CapsuleCountdown {
     private fun fire() {
         runnable = null
         val now = SystemClock.uptimeMillis()
-        val hasWork = messageAction != null || musicAction != null || panelAction != null
+        val hasWork = messageAction != null || musicAction != null || panelAction != null || downloadAction != null
         // 最小驻留：内容刚刷新过（新消息换字、新行入场）就至少让它完整露面 MIN_DWELL_MS 再收。
         // 以前闹钟到点立刻把三方 action 一起摘空，落在这一帧的新内容等于「刚出来就没」。
         // 但最小驻留不能越过硬顶：否则「每条消息都刷新 lastContentAt」会让它无限推迟，
@@ -422,16 +459,20 @@ internal object CapsuleCountdown {
         val m = messageAction
         val mu = musicAction
         val pa = panelAction
+        val da = downloadAction
         messageAction = null
         messageOwner = null
         musicAction = null
         panelAction = null
         panelOwner = null
+        downloadAction = null
+        downloadOwner = null
         groupStartAt = 0L
         groupBornAt = 0L
         lastContentAt = 0L
         nextFireAt = 0L
         pa?.invoke()
+        da?.invoke()
         m?.invoke()
         mu?.invoke()
         // 兜底只在没有任何注册动作时跑：动作已经各自收行了，closeVisible 再整块一次

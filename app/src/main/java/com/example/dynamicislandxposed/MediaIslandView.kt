@@ -2074,6 +2074,9 @@ class MediaIslandView(private val context: Context) {
                 "随面板收起，内容留存，等展开时挂回"
             )
         }
+        // 面板整块收掉时也要把下载行从整组计时里摘掉：否则下载 action 还挂在
+        // CapsuleCountdown 里，5 秒后会对已经关掉的面板回调一次，下一块面板也可能被它误收。
+        CapsuleCountdown.hideDownload(this)
         // 附加行一起清：通话/下载不参与小胶囊，窗口撤掉就都收干净
         callShowing = false
         downloadShowing = false
@@ -2194,6 +2197,11 @@ class MediaIslandView(private val context: Context) {
             }
             // 必须等 root/字段都清完再通知：否则小面板判高度会以为大胶囊还在，反而多让 58dp
             DockBus.onMediaLayoutChanged?.invoke()
+            // 大胶囊整块没了，小面板不能还挂着自己的 5 秒计时赖在屏上：
+            // 17:16 日志里 `HIDE 大胶囊面板` 之后没有 `HIDE 小胶囊面板`，就是这里只收了大的。
+            if (!keepMessage) {
+                runCatching { DockBus.onBigPanelClosed?.invoke() }
+            }
         }
         val preAnimated = exitAnimatedBeforeHide
         exitAnimatedBeforeHide = false
@@ -2840,32 +2848,25 @@ class MediaIslandView(private val context: Context) {
      * 到点只把下载行收起来（keep=true，内容留在 downloadContent 里），
      * 真正完成/取消/通知消失时由 hideDownload(reason, keep=false) 彻底清掉。
      */
-    private var downloadTimerAt = 0L
-    private val downloadTimer: Runnable = object : Runnable {
-        override fun run() {
-            downloadTimerAt = 0L
-            if (!downloadShowing) return
-            // 口径：下载行和大胶囊停留同值（5s）到点就收成「内容留存」，
-            // 通话这类常驻行只管自己常驻，不替下载行无限续命。
-            // 以前这里被 blocksAutoCollapse() 挡住，一次通话在就能把下载行挂十几秒。
-            hideDownload("超时（内容留存）", keep = true)
-        }
-    }
-
     private fun armDownloadTimer() {
         val delay = (lastSnapshot.messageDwellMs).coerceIn(1000L, 20_000L)
-        downloadTimerAt = SystemClock.uptimeMillis() + delay
-        handler.removeCallbacks(downloadTimer)
-        handler.postDelayed(downloadTimer, delay)
+        // 下载行不再自己 postDelayed：它和消息/音乐/面板共用 CapsuleCountdown。
+        // 否则 17:16 这类「先有下载、后到消息」的场景里，消息把整组重置到 5s，
+        // 下载仍按自己出现时刻先到点，三行回收时间对不上。
+        CapsuleCountdown.showDownload(
+            this,
+            { hideDownload("超时（内容留存）", keep = true) },
+            delay
+        )
         IslandTapDiag.recordEvent(
             context, "SCHED", "下载行", "MediaIslandView",
-            "排自动回收 ${delay}ms（与消息/音乐/面板同值）"
+            "排整组回收 ${delay}ms（与消息/音乐/面板同 deadline）"
         )
     }
 
     private fun disarmDownloadTimer() {
-        downloadTimerAt = 0L
-        handler.removeCallbacks(downloadTimer)
+        // 进度刷新不重启；真正收起时从整组摘掉自己的 action。
+        CapsuleCountdown.hideDownload(this)
     }
 
     /** 同一个下载的进度刷新：只换文字和进度条，不重建行 */
