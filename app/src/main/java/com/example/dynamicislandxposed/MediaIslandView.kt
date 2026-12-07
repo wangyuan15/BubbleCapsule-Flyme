@@ -6001,14 +6001,24 @@ class MediaIslandView(private val context: Context) {
             // 以前这里直接 return，音乐就永远没有 deadline —— 通话在屏时音乐岛一直不收，
             // 用户说的「电话胶囊和音乐岛一起时，音乐岛收起时间不对」就是这个。
             if (musicRowVisible()) {
-                CapsuleCountdown.showMusic({
-                    // 到点只收音乐这一行：通话常驻不动，整块撤窗由 hideMusicOnly 内部判空处理
-                    hideMusicOnly("超时", manual = false)
-                }, lastSnapshot.mediaCollapseMs)
-                IslandTapDiag.recordEvent(
-                    context, "PAUSE", "大胶囊面板", "MediaIslandView",
-                    "常驻行=${blockingLabels()}，整块不收，音乐单独计时 ${lastSnapshot.mediaCollapseMs}ms"
-                )
+                if (CapsuleCountdown.firedSinceContent()) {
+                    // 整组刚在 5s 到点（消息/下载/小面板已收），不能因为通话常驻又给音乐
+                    // 重新排一轮 5s：那会让音乐从 5s 变成 10s，和「除通话外都 5s」冲突。
+                    IslandTapDiag.recordEvent(
+                        context, "HIDE", "音乐行", "MediaIslandView",
+                        "整组已到点，常驻通话不再续音乐 5s"
+                    )
+                    hideMusicOnly("超时（整组已到点）", manual = false)
+                } else {
+                    CapsuleCountdown.showMusic({
+                        // 到点只收音乐这一行：通话常驻不动，整块撤窗由 hideMusicOnly 内部判空处理
+                        hideMusicOnly("超时", manual = false)
+                    }, lastSnapshot.mediaCollapseMs)
+                    IslandTapDiag.recordEvent(
+                        context, "PAUSE", "大胶囊面板", "MediaIslandView",
+                        "常驻行=${blockingLabels()}，整块不收，音乐单独计时 ${lastSnapshot.mediaCollapseMs}ms"
+                    )
+                }
             } else {
                 IslandTapDiag.recordEvent(
                     context, "PAUSE", "大胶囊面板", "MediaIslandView",

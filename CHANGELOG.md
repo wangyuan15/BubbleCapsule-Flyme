@@ -1,3 +1,12 @@
+## dev-354（测354，未发布）— 小面板/音乐都按 5 秒统一回缩，通话仍是唯一常驻例外
+
+- 18:11:43.040 日志：`TIMER 宿主小面板｜整组计时｜常驻行仍在，等大面板关闭统一收`，随后 `requestHostPanelHide` 因大面板还在窗上直接返回；小面板一直留到 `18:11:53.216` 大面板收起，实际回缩时间约 **15.18s**，不是 5s。
+- 18:11:43.345 日志：`PAUSE 大胶囊面板｜常驻行=通话，整块不收，音乐单独计时 5000ms`；音乐又排了一轮，`18:11:48.346` 才收，实际从 38.3 起约 **10s**。这不是“除通话外统一 5s”。
+- `IslandOverlayService.requestHostPanelHide()` 不再因大面板 `hasWindow()` 跳过：小面板不是通话胶囊，`panelAction` 5s 到点就发 `panelHide`，大面板提前收起时仍由 `onBigPanelClosed` 提前统一收。
+- `CapsuleCountdown` 新增 `lastFireAt` / `firedSinceContent()`：整组 5s 刚点过、之后没有新内容时，`MediaIslandView.scheduleAutoCollapse()` 不再给音乐重新排 5s，直接 `hideMusicOnly("超时（整组已到点）")`；新音乐仍通过 `showMusic()` 的 `markContent()` 获得完整 5s。
+- 预期时间链：消息 / 下载 / 音乐 / 小面板统一在首个 deadline 收起；通话继续常驻，直到挂断或用户手动结束。
+- `BUILD` 版本日志改为读 `BuildConfig.VERSION_CODE`，后续不再硬编码测号。
+
 ## dev-353（测353，未发布）— 时间链统一：小面板底边取真实窗底，收起只跟大面板生命周期
 
 - 17:56:39.669 日志：`宿主小面板 y=780 大高=186dp 底=758`，但同一拍 `记录校验 实测底=934`；下载行已经退出、消息行还在右出，`visibleBottomPx()` 只按 `panelRows()` 算目标底边（758），宿主小面板提前上跳 175px，等 39.725 消息行回主窗才又跳到 604。

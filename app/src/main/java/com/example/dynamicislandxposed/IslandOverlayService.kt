@@ -146,7 +146,10 @@ class IslandOverlayService : Service() {
         island = IslandView(this, systemWindow = false)
         // 日志自报家门：所有测包 versionCode 都是 337，光看日志分不清装的是哪一版
         EntryQueue.ctx = applicationContext
-        IslandTapDiag.recordEvent(this, "BUILD", "版本", "App", "测351 / dev-351 / vc351")
+        IslandTapDiag.recordEvent(
+            this, "BUILD", "版本", "App",
+            "测${BuildConfig.VERSION_CODE} / dev-${BuildConfig.VERSION_CODE} / vc${BuildConfig.VERSION_CODE}"
+        )
         IslandInbox.restore(this)
         CapsuleSwipe.animationsEnabled = IslandPrefs.animationsEnabled(this)
         IslandTapDiag.recordEvent(
@@ -957,18 +960,9 @@ class IslandOverlayService : Service() {
             runCatching { p.forceHide("交给宿主") }
         }
         val action = {
-            // 常驻行在时不能把宿主面板带走；也不能把这次到点吞掉，
-            // 交给 requestHostPanelHide 在通话结束后补收。
-            val bigPanel = BigCapsulePanelHost.peek()
-            if (bigPanel?.holdsAutoCollapse() == true) {
-                IslandTapDiag.recordEvent(
-                    this, "TIMER", "宿主小面板", "CapsuleCountdown",
-                    "常驻行仍在，等大面板关闭统一收"
-                )
-                requestHostPanelHide("常驻行释放后")
-            } else {
-                requestHostPanelHide("整组到点")
-            }
+            // 小面板不是通话胶囊：到 5s 就收，不管大面板里还有没有通话常驻。
+            // 通话常驻只挡大面板整块回缩，不能把小面板一起续命。
+            requestHostPanelHide("整组到点")
         }
         val duration = IslandPrefs.load(this).messageDwellMs
         if (fresh) {
@@ -982,27 +976,10 @@ class IslandOverlayService : Service() {
     private val hostPanelOwner = Any()
 
     /**
-     * 宿主小面板的收起只跟大面板生命周期走：大面板还在窗上时，panelAction 不单独收面板，
-     * 等 MediaIslandView.teardown() 的 onBigPanelClosed 统一收；大面板已经不在时，
-     * 这里只负责清掉孤儿面板。常驻通话不再靠 1s 轮询，避免通话刚结束、大面板还在右出时
-     * 小面板先被独立计时收掉。
+     * 小面板 5s 到点统一入口：通话常驻只挡大面板，不挡小面板。
+     * 大面板提前收起时由 onBigPanelClosed 直接收，不等自己的 5s。
      */
     private fun requestHostPanelHide(reason: String) {
-        val big = BigCapsulePanelHost.peek()
-        if (big?.hasWindow() == true) {
-            IslandTapDiag.recordEvent(
-                this, "TIMER", "宿主小面板", "CapsuleLifecycle",
-                "大面板还在，panelHide 交给关闭回调 reason=$reason"
-            )
-            return
-        }
-        if (big?.holdsAutoCollapse() == true) {
-            IslandTapDiag.recordEvent(
-                this, "TIMER", "宿主小面板", "CapsuleLifecycle",
-                "无窗但常驻行仍在，跳过 panelHide"
-            )
-            return
-        }
         if (hostPanelActive) {
             IslandTapDiag.recordEvent(
                 this, "HIDE", "宿主小面板", "CapsuleLifecycle",

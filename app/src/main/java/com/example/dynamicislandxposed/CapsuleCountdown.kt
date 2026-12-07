@@ -39,6 +39,8 @@ internal object CapsuleCountdown {
     fun isPaused(): Boolean = paused
     /** 最后一次「内容更新」的时刻：新消息入场/换字、新面板弹出都算 */
     private var lastContentAt = 0L
+    /** 上一次整组到点的时刻：用来阻止到点后又被常驻行重新排一轮 5s */
+    private var lastFireAt = 0L
     /**
      * 本轮停留的起点：**每来一条新消息都重置**。
      * 以前这里只在整组第一次出现时记一次，6 秒硬顶一到，不管新消息刚露头多久都直接收 ——
@@ -139,8 +141,12 @@ internal object CapsuleCountdown {
 
     /** 音乐岛开始显示：注册它的回缩动作，并重置整组 */
     fun showMusic(action: () -> Unit, duration: Long) {
+        val had = musicAction != null && isPending()
         musicAction = action
         durationMs = duration
+        // 新音乐（不是同一轮原地刷新）算一次内容更新：整组刚被通话常驻挡下后，
+        // 下一首新歌仍应有完整的 5s，而不是被上一轮的 lastFireAt 直接判死。
+        if (!had) markContent()
         restart()
     }
 
@@ -404,6 +410,16 @@ internal object CapsuleCountdown {
     /** 本进程这一组胶囊现在到底有没有排上到点动作 */
     fun isPending(): Boolean = nextFireAt > 0L
 
+    /**
+     * 上一次到点之后有没有新内容；没有就别让常驻行把同一轮再续 5s。
+     * 只看到点后 1s 内：更久的 lastFireAt 不能拿来判新出现的音乐，
+     * 否则用户过一会儿重新放歌会被当成「上一轮还没收」直接隐藏。
+     */
+    fun firedSinceContent(): Boolean {
+        if (lastFireAt <= 0L || lastContentAt > lastFireAt) return false
+        return SystemClock.uptimeMillis() - lastFireAt <= 1000L
+    }
+
     fun diagText(): String {
         val now = SystemClock.uptimeMillis()
         val left = if (nextFireAt > 0L && nextFireAt > now) (nextFireAt - now) / 1000f else -1f
@@ -430,6 +446,7 @@ internal object CapsuleCountdown {
         groupStartAt = 0L
         groupBornAt = 0L
         lastContentAt = 0L
+        lastFireAt = 0L
         cancelTimer()
     }
 
@@ -470,6 +487,7 @@ internal object CapsuleCountdown {
         groupStartAt = 0L
         groupBornAt = 0L
         lastContentAt = 0L
+        lastFireAt = now
         nextFireAt = 0L
         pa?.invoke()
         da?.invoke()
