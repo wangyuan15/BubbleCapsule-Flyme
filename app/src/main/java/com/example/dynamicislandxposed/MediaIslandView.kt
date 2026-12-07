@@ -3626,7 +3626,10 @@ class MediaIslandView(private val context: Context) {
         // 只有音乐行在时才算「音乐展开」；纯消息面板不要再让旧宿主消息按 68dp 让位
         DockBus.mediaExpanded = music
         val p = params ?: return
-        if (p.height == target) return
+        if (p.height == target) {
+            publishCarrierState()
+            return
+        }
         // 变高也要平滑：以前只有「变矮」走曲线，加一行就是一次瞬跳，
         // 一屏里连加三行就是「抽条」三下（21:09 日志 57 → 117 → 176 → 235dp 三连跳）。
         // 入场期例外：收批已经把这一波行收齐了，这时的高度变化应当瞬时、不能边飞边长。
@@ -3643,6 +3646,7 @@ class MediaIslandView(private val context: Context) {
             heightAnimating = false
             p.height = target
             root?.let { runCatching { relayout(it, p) } }
+            publishCarrierState()
             if (relayoutPendingWhileAnimating) {
                 relayoutPendingWhileAnimating = false
                 relayoutSplitWindows()
@@ -3666,6 +3670,7 @@ class MediaIslandView(private val context: Context) {
                     heightAnimating = false
                     p.height = target
                     root?.let { runCatching { relayout(it, p) } }
+                    publishCarrierState()
                     // 曲线期间攒下的重排在这里补一次：只补一次，且落在终点值上
                     if (relayoutPendingWhileAnimating) {
                         relayoutPendingWhileAnimating = false
@@ -4146,7 +4151,8 @@ class MediaIslandView(private val context: Context) {
             this, "大面板", "root",
             role = "BIG_PANEL", kind = "APP_API"
         ) { hide(keepMessage = false) }
-        publishCarrierState()
+        // carrier 要等 params/root 都赋值后再发布：以前这里在 params=p 之前调用，
+        // carrierFrame() 拿不到矩形，宿主一直收到 0x0「大面板已收起」。
         // 材质回到系统模糊：模糊由窗口现算，跟画面同步，不需要在屏补拍快照
         GlassSnapshot.stopLive()
         // 行到这行才挂齐：材质各行自绘，不再需要量行高下发圆角区域；
@@ -4158,6 +4164,7 @@ class MediaIslandView(private val context: Context) {
         messageRow = msgRow
         row = inner
         params = p
+        publishCarrierState()
         background = musicBlock.background as? GradientDrawable
         progressBar = seek
         artView = art

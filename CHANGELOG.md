@@ -1,3 +1,10 @@
+## dev-342（测342，未发布）— 修正 App 大面板 carrier 0x0
+
+- 修 `MediaIslandView.show()` 的发布时序：`publishCarrierState()` 原来在 `params = p` 之前调用，`carrierFrame()` 因 `params == null` 返回 0x0，宿主一直收到「APP/BIG_PANEL/APP_API 大面板 收起 @(0,0) 0x0」。现在 `params`/`root` 都落好后再发布，第一帧就是真实矩形。
+- `syncWindowHeight()` 在高度落定/高度动画结束时补发 carrier：面板加行、拆窗、收起后，宿主小面板能按新底边重新贴，不再只认建窗那一次的假 0。
+- 单条消息并统一大面板的路由保持不变：App 大面板优先，宿主 2038 只在 API 失败时兜底。
+- 版本日志 `BUILD 版本｜测342 / dev-342 / vc342`。
+
 ## dev-341（测341，未发布）— 单条新消息并入统一大面板
 
 - 单条消息不再特例走宿主 2038：`showMessageOnHostFirst()` 改为先走 App 大面板（`MediaIslandView`，单条就是一块只有一行的面板）。只有 App API 建窗失败才回落宿主广播；宿主回执超时再走旧岛窗。单条和音乐/多行现在共用同一套 `CapsuleEntry`、`CapsuleLayoutArbiter`、`CapsuleCountdown`，入场仍是左入、退场仍是右出/入花。
