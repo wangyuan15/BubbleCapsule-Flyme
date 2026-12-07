@@ -210,27 +210,7 @@ class IslandOverlayService : Service() {
             runCatching { BigCapsulePanelHost.peek()?.startDeferredEnter() }
         }
         DockBus.onBigPanelClosed = {
-            // 大胶囊整块收起 = 小面板/API 行/宿主面板一起收，不能各自等自己的 5 秒。
-            IslandTapDiag.recordEvent(
-                this, "HIDE", "小胶囊面板", "CapsuleLifecycle",
-                "大面板收起，统一连带收小面板"
-            )
-            runCatching { panel?.hide("大面板收起") }
-            runCatching { rowPanel?.hide("大面板收起") }
-            // 登记表兜底：面板实例以外的 SMALL_ROW/INJECT_PANEL 也一起清，
-            // 不让某一扇没来得及接 hide 的窗留在屏上。
-            val swept = RowWindowRegistry.dismissRoles(setOf("SMALL_ROW", "INJECT_PANEL"))
-            if (swept > 0) {
-                IslandTapDiag.recordEvent(
-                    this, "REG", "小胶囊", "CapsuleLifecycle",
-                    "登记表连带清退 $swept 扇"
-                )
-            }
-            if (IslandPrefs.hostInjected(this)) {
-                runCatching { IslandBridge.panelHide(this) }
-            }
-            CapsuleCountdown.hidePanel(hostPanelOwner)
-            hostPanelActive = false
+            closeSmallCarriers("大面板收起")
         }
         DockBus.onPanelClosed = {
             // 面板一收，入场时间轴上还没跑的那几步立刻作废：否则会对着已经关掉的窗继续入场
@@ -2040,15 +2020,13 @@ class IslandOverlayService : Service() {
                 testCallHangup = null
                 CapsuleTest.clearSeed(this)
                 CapsuleTest.stopMusic()
-                runCatching { big?.dismissAll() }
-                runCatching { island.dismissQuietly() }
+                // 统一入口：大承载先收，onBigPanelClosed 会接住小承载；再显式补一次小承载，
+                // 保证宿主大胶囊/本地旧窗路径也走同一套，不再逐个 dismiss。
+                closeBigCarriers("测试清空")
+                closeSmallCarriers("测试清空")
                 island.setBadge(IslandInbox.size)
                 DockBus.setBadge(IslandInbox.size)
                 if (IslandInbox.size == 0) DockBus.remove()
-                panel?.hide("测试清空")
-                rowPanel?.hide("测试清空")
-                runCatching { IslandBridge.panelHide(this) }
-                runCatching { IslandBridge.hideCapsule(this) }
                 IslandTapDiag.recordEvent(
                     this, "TEST", "测试台", "CapsuleTest",
                     "清空：队列=${IslandInbox.size} 大面板/宿主面板/行面板已收"
@@ -2561,7 +2539,49 @@ class IslandOverlayService : Service() {
             intent.getParcelableExtra(EXTRA_PENDING_INTENT)
         }
 
+    /**
+     * 小承载统一收起入口：App 小面板、行面板、登记表里的 SMALL_ROW/INJECT_PANEL、宿主小面板。
+     * 所有“大面板收起/测试清空/服务销毁”都从这里走，不再各自拼 panelHide/dismiss。
+     */
+    private fun closeSmallCarriers(reason: String) {
+        IslandTapDiag.recordEvent(
+            this, "HIDE", "小胶囊面板", "CapsuleLifecycle",
+            "统一收起 reason=$reason"
+        )
+        runCatching { panel?.hide(reason) }
+        runCatching { rowPanel?.hide(reason) }
+        val swept = RowWindowRegistry.dismissRoles(setOf("SMALL_ROW", "INJECT_PANEL"))
+        if (swept > 0) {
+            IslandTapDiag.recordEvent(
+                this, "REG", "小胶囊", "CapsuleLifecycle",
+                "登记表连带清退 $swept 扇"
+            )
+        }
+        // 宿主面板不在 App 登记表里：统一用广播收；没有面板时宿主会忽略。
+        runCatching { IslandBridge.panelHide(this) }
+        CapsuleCountdown.hidePanel(hostPanelOwner)
+        hostPanelActive = false
+    }
+
+    /**
+     * 大承载统一收起入口：App 大面板、本地旧岛窗、宿主大胶囊。
+     * 先取消整组计时，再交给各自窗口收尾；小面板由 onBigPanelClosed 回调统一接住。
+     */
+    private fun closeBigCarriers(reason: String) {
+        IslandTapDiag.recordEvent(
+            this, "HIDE", "大胶囊", "CapsuleLifecycle",
+            "统一收起 reason=$reason"
+        )
+        CapsuleCountdown.cancelAll()
+        runCatching { BigCapsulePanelHost.peek()?.dismissAll() }
+        runCatching { island.dismissQuietly() }
+        runCatching { IslandBridge.hideCapsule(this) }
+    }
+
     override fun onDestroy() {
+        CapsuleCountdown.cancelAll()
+        runCatching { IslandBridge.panelHide(this) }
+        runCatching { IslandBridge.hideCapsule(this) }
         DockBus.onBigPanelClosed = null
         ackReceiver?.let { runCatching { unregisterReceiver(it) } }
         ackReceiver = null

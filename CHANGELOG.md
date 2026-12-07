@@ -1,3 +1,13 @@
+## dev-356（测356，未发布）— 路由看登记表，大小承载统一关闭入口
+
+- `RowWindowRegistry` 新增 `count(role, kind)` / `has(role, kind)`；`CapsuleRouter.appBigPanelActive()` 不再只问 `BigCapsulePanelHost.peek()?.hasWindow()`，改为「登记表有 `BIG_PANEL/APP_API` 且窗口实际存活」。登记表开始承担路由事实，不再只是账本。
+- `IslandOverlayService` 新增两个唯一关闭入口：
+  - `closeSmallCarriers(reason)`：App 小面板、行面板、`SMALL_ROW`/`INJECT_PANEL` 登记项、宿主小面板、`hostPanelOwner` 计时，一次收完。
+  - `closeBigCarriers(reason)`：先 `CapsuleCountdown.cancelAll()`，再收 App 大面板、本地旧岛窗、宿主大胶囊。
+- `DockBus.onBigPanelClosed`、测试台“清空数据”、`onDestroy` 都改走这两个入口；测试台不再逐个 `big.dismissAll()`、`island.dismissQuietly()`、`panel.hide()`、`panelHide()`、`hideCapsule()`。
+- `onDestroy` 先取消整组计时，再广播收宿主面板/宿主大胶囊，最后登记表兜底清退；避免服务退出时计时器还在回调已经销毁的窗。
+- 这样关闭路径只剩两类：小承载 `closeSmallCarriers`、大承载 `closeBigCarriers`；超时/手势/测试/服务销毁都从同一入口进，不再各写一套。
+
 ## dev-355（测355，未发布）— 小面板 5 秒收起后不再被迟到的几何报“在屏”，音乐不重复退场
 
 - 18:21:54.530 小面板已经按 5 秒统一收起（`HIDE 宿主小面板｜统一收起 reason=整组到点`），54.548 carrier 也已报 `收起`；但 54.806 / 54.816 又出现 `HOST/INJECT_PANEL 在屏`，屏上会多一帧残影。

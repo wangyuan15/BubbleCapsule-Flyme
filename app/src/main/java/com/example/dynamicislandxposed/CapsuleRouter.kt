@@ -15,9 +15,15 @@ internal object CapsuleRouter {
     fun hostAvailable(context: Context): Boolean =
         IslandPrefs.systemUiHost(context) && IslandPrefs.hostInjected(context)
 
-    /** App 进程里的大面板根窗是否真的在屏上（不是花态、不是退场中） */
+    /**
+     * App 进程里的大面板根窗是否真的在屏上（不是花态、不是退场中）。
+     * 路由事实以登记表为准：`BIG_PANEL/APP_API` 必须在册，再看窗口实际存活。
+     * 以前只问 `BigCapsulePanelHost.peek()?.hasWindow()`，登记表只是账本，
+     * 出现“表里没有、路由却认为大面板还在”时就无法统一清退。
+     */
     fun appBigPanelActive(): Boolean =
-        BigCapsulePanelHost.peek()?.hasWindow() == true
+        RowWindowRegistry.has("BIG_PANEL", "APP_API") &&
+            BigCapsulePanelHost.peek()?.hasWindow() == true
 
     /** 当前大胶囊承载：APP_BIG / HOST / NONE，诊断和路由共用 */
     fun bigCarrier(context: Context): String = when {

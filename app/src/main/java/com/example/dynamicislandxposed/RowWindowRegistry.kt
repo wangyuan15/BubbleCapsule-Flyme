@@ -57,6 +57,14 @@ object RowWindowRegistry {
     fun count(owner: String? = null): Int =
         if (owner == null) entries.size else entries.count { it.value.owner == owner }
 
+    /** 按角色+类型计数：路由/清退不再只认 owner 字符串 */
+    fun count(role: String, kind: String): Int =
+        entries.values.count { it.role == role && it.kind == kind }
+
+    /** 某个角色+类型是否还登记着（CapsuleRouter 的唯一路由事实） */
+    fun has(role: String, kind: String): Boolean =
+        entries.values.any { it.role == role && it.kind == kind }
+
     /** 某个 owner 下「还登记着、但不在存活集合里」的窗 */
     fun orphansOf(owner: String, alive: Set<Any>): List<Any> =
         entries.entries.filter { it.value.owner == owner && it.key !in alive }
