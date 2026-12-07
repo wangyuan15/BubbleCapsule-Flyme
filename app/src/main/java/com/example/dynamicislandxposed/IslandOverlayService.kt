@@ -2132,6 +2132,38 @@ class IslandOverlayService : Service() {
                 val cleared = runCatching { big?.clearTestDownload() == true }.getOrDefault(false)
                 IslandTapDiag.recordEvent(this, "TEST", "下载行", "CapsuleTest", "测试清除=$cleared")
             }
+            "host_close_small", "host_close_all" -> {
+                // 模拟宿主来源的 CLOSE：广播仍发到模块包，由 App 自己的命令入口处理。
+                // 这不是实际宿主操作，只验证“App 收到 from=HOST CLOSE 后不回发”的 366 分支。
+                val target = if (kind == "host_close_small") {
+                    CapsuleCommandBus.TARGET_SMALL
+                } else {
+                    CapsuleCommandBus.TARGET_ALL
+                }
+                // 两步：先让真实宿主收掉自己那份（App→HOST，origin=APP），
+                // 再模拟宿主把 CLOSE 回执到 App（origin=HOST），验证 366 的 App 侧不回发。
+                val hostId = CapsuleCommandBus.send(
+                    this,
+                    toSystemUi = true,
+                    origin = CapsuleCommandBus.ORIGIN_APP,
+                    target = target,
+                    command = CapsuleCommandBus.CMD_CLOSE,
+                    reason = "测试台先让宿主收 $kind"
+                )
+                val appId = CapsuleCommandBus.send(
+                    this,
+                    toSystemUi = false,
+                    origin = CapsuleCommandBus.ORIGIN_HOST,
+                    target = target,
+                    command = CapsuleCommandBus.CMD_CLOSE,
+                    reason = "测试台模拟宿主回执 $kind"
+                )
+                IslandTapDiag.recordEvent(
+                    this, "TEST", "测试台", "CapsuleCommand",
+                    "模拟宿主 CLOSE target=${CapsuleCommandBus.targetName(target)} " +
+                        "hostId=$hostId appId=$appId"
+                )
+            }
         }
     }
 

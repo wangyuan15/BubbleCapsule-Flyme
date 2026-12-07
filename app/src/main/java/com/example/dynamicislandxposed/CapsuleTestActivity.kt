@@ -181,6 +181,13 @@ class CapsuleTestActivity : AppCompatActivity() {
                 "收掉下载" to "download_off"
             )
         ), rowParams(extraTop = dp(10)))
+        // 模拟宿主发 CLOSE：专门验收 366 的“宿主来源不再回声”，不是真实宿主操作。
+        root.addView(buttonRow(
+            listOf(
+                "模拟宿主收小" to "host_close_small",
+                "模拟宿主收全部" to "host_close_all"
+            )
+        ), rowParams(extraTop = dp(10)))
         return root
     }
 

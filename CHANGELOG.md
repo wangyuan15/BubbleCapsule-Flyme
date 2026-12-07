@@ -1,3 +1,10 @@
+## dev-368（测368，未发布）— 测试台增加宿主 CLOSE 模拟入口
+
+- 测试台新增「模拟宿主收小」「模拟宿主收全部」两键：先由 App 发 `origin=APP` 的 CLOSE 到真实宿主，让宿主收掉自己那份并回 ACK；再由模块包发 `origin=HOST` 的同一 CLOSE 到 App，专门验收 366 的“宿主来源不回发”分支。
+- 这样宿主面板会真的收起，App 侧也能看到 `from=HOST CLOSE` 后是否只回 ACK、是否出现第二轮 App→宿主 CLOSE。
+- `CLOSE ALL` 在 App 大面板仍活跃时会按现有路由记 `SKIP ... appBigCarrierActive`，这是预期；要测实际收起，先让大面板/小面板处于可收状态。
+- `CHANGELOG.md` / `README.md` 同步到 vc368。
+
 ## dev-367（测367，未发布）— 命令总线补发送侧日志，回声可验收
 
 - `CapsuleCommandBus.send()` 增加 `CMD 发送 from=... CLOSE/ACK target=... id=... reason=...` 诊断行；以前只有接收端 `CMD 收到`，日志里只能看到 ACK，无法判断 CLOSE 是谁发的、366 的回声抑制有没有生效。
