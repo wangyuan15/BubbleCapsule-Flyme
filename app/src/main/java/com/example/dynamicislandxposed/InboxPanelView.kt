@@ -1813,6 +1813,11 @@ class InboxPanelView(private val context: Context, private val systemWindow: Boo
             "DynamicIsland",
             "链路 HOSTENTRY 面板级联 lead=${lead}ms 宿主带=${hostLead}ms 行=${rows.size}"
         )
+        IslandTapDiag.recordEvent(
+            context, "ENTRY", "宿主小面板", "InboxPanelView",
+            "逐行左入 lead=${lead}ms 行=${rows.size} 间隔=${CapsuleSwipe.CASCADE_STAGGER_MS}ms " +
+                "方向=左入"
+        )
         // 起跑点 = 左侧 16dp，和大胶囊 rowEnter / CapsuleRowWindow.enterIn /
         // API 行窗 enterIn 完全同一口径（以前这里是 -(宽+16dp) 的整幅飞入，
         // 点花后小面板像从屏外甩进来，和大胶囊的轻微左入不是一个观感）

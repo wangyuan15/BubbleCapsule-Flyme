@@ -4323,9 +4323,16 @@ class MediaIslandView(private val context: Context) {
     private var enterStartDebounce: Runnable? = null
 
     private fun scheduleEnterStart(start: () -> Unit) {
-        // 排队期间告诉小面板「大胶囊还没落位」，新增行等它落地再动
+        // 排队期间告诉小面板「大胶囊还没落位」，新增行等它落地再动。
+        // 颗数必须在这时就记进队列：小面板 panelShow 会早于 EntryQueue.start，
+        // 只等 start 才记 rows，面板会读到 0 并按固定 90ms 抢跑。
         DockBus.bigCapsuleEnterQueued = true
-        EntryQueue.beginBatch()
+        val plannedRows = maxOf(
+            splitSlots.count { it.win != null },
+            visibleRowList().size,
+            residencyRules().count { it.showing }
+        )
+        EntryQueue.beginBatch(plannedRows)
         enterStartDebounce?.let { handler.removeCallbacks(it) }
         val r = Runnable {
             enterStartDebounce = null

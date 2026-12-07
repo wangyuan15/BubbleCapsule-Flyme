@@ -38,11 +38,11 @@ object EntryQueue {
 
     private val waiters = ArrayList<Waiter>()
 
-    /** 收批开始：窗已建好、还没起跑 */
-    fun beginBatch() {
+    /** 收批开始：窗已建好、还没起跑。[rowCount] 是这一批真正在屏的颗数 */
+    fun beginBatch(rowCount: Int = 0) {
         queued = true
         startedAt = 0L
-        rows = 0
+        rows = rowCount.coerceAtLeast(0)
     }
 
     /** 收批结束、主窗真的要飞了 */
@@ -84,9 +84,17 @@ object EntryQueue {
      * 大胶囊 N 颗跑完后，面板第一条接在第 N*STEP 的位置。
      */
     fun panelLeadMs(): Long {
-        if (!running || startedAt <= 0L) return 0L
-        val target = startedAt + rows * STEP_MS
-        return (target - SystemClock.uptimeMillis()).coerceAtLeast(0L)
+        if (rows <= 0) return 0L
+        val now = SystemClock.uptimeMillis()
+        // 收批还没起跑：以"现在"为基准给出整段 N*90；
+        // 起跑后：以真实起跑时刻为基准，返回还差多少。
+        val base = when {
+            running && startedAt > 0L -> startedAt
+            queued -> now
+            else -> return 0L
+        }
+        val target = base + rows * STEP_MS
+        return (target - now).coerceAtLeast(0L)
     }
 
     /**

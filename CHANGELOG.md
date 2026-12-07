@@ -1,3 +1,11 @@
+## dev-348（测348，未发布）— 4大4小接续：小面板第一条接在第 N*90，不再抢跑
+
+- 16:54 日志：大胶囊四行按 0/90/180/270ms 起跑，但 `宿主小面板` 在 53.122 就画出，小面板行只按固定 90ms 起跑，第一行比大胶囊第 2 行还早，整体看起来是「4大4小同时出现」。
+- 根因：`EntryQueue.beginBatch()` 起跑前把 `rows` 清成 0，而小面板 `panelShow` 往往早于 `EntryQueue.start` 几毫秒，`hostPanelLeadMs()` 拿到 0，`InboxPanelView` 退回固定 `CASCADE_LEAD_MS=90ms`。
+- 现在 `beginBatch(rowCount)` 在收批时就记下这一批颗数（拆窗数/可见行数/常驻行规则取最大）；`panelLeadMs()` 在 queued 阶段以当前时刻为基准返回完整 `N*90ms`；`hostPanelLeadMs()` 收批中也读队列。这样大胶囊第 4 颗 270ms 起跑后，小面板第一行接在 360ms，后续 450/540/630ms，自上而下依次左入。
+- `InboxPanelView.animateRowsInFromLeft()` 增加 `ENTRY 宿主小面板｜逐行左入 lead=... 行=... 间隔=90ms` 日志，方便对照。
+- 保留 dev347 的「常驻通话时跳过宿主整组收」和 carrier 整块高度。
+
 ## dev-347（测347，未发布）— 常驻通话时宿主面板不提前收 / carrier 按全拆窗整块高度
 
 - 16:46:45 日志：`TIMER 整组到点通知宿主一起收` 后宿主小面板立刻 `收起`，但 App 大面板还有通话+音乐，45.381 才 `PAUSE 常驻行=通话，整块不收`。现在 `CapsuleCountdown.fireRelay` 先问 `BigCapsulePanelHost.peek().holdsAutoCollapse()`；通话常驻时只在本进程收消息/下载行，不再通知宿主把面板带走。

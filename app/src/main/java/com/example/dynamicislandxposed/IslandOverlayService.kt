@@ -146,7 +146,7 @@ class IslandOverlayService : Service() {
         island = IslandView(this, systemWindow = false)
         // 日志自报家门：所有测包 versionCode 都是 337，光看日志分不清装的是哪一版
         EntryQueue.ctx = applicationContext
-        IslandTapDiag.recordEvent(this, "BUILD", "版本", "App", "测347 / dev-347 / vc347")
+        IslandTapDiag.recordEvent(this, "BUILD", "版本", "App", "测348 / dev-348 / vc348")
         IslandInbox.restore(this)
         CapsuleSwipe.animationsEnabled = IslandPrefs.animationsEnabled(this)
         IslandTapDiag.recordEvent(
@@ -656,7 +656,9 @@ class IslandOverlayService : Service() {
      * 大胶囊没在入场（running=false）时给 0，让宿主退回固定 90ms。
      */
     private fun hostPanelLeadMs(): Long =
-        if (EntryQueue.running) EntryQueue.panelLeadMs() else 0L
+        // 收批中（queued）也要算：小面板的 panelShow 经常在大胶囊 EntryQueue.start
+        // 之前几毫秒发出，只看 running 会拿到 0，面板就按固定 90ms 抢跑。
+        if (EntryQueue.running || EntryQueue.queued) EntryQueue.panelLeadMs() else 0L
 
     private fun showAppLayerOnHost(resetTimer: Boolean = false): Boolean {
         if (!hostPanelAvailable()) return false
