@@ -1,3 +1,10 @@
+## dev-324（测324，未发布）— 撤掉导航槽位：导航走实况，自绘行永远不显示
+
+- 澄清后的口径：导航由 `LiveNavCapsule` 推给 Flyme 系统实况胶囊，自绘大胶囊不画导航行；`MediaIslandView.showNav()` 本来就是空实现（直接 return false），未注入时连实况都没有。
+- 所以 dev-323 加的第五个导航 `SplitSlot` 永远建不了窗：已整体回退（槽位、`panelRows`、`visibleRowList`、`hideNav` 的拆窗分支），避免 `panelRows` 里留一条恒假的判断、几何按 5 行算。
+- dev-323 的另外两项保留：撤回胶囊保护期独立 3 秒；`Preset` 行标题统一 16sp。
+- 版本日志 `BUILD 版本｜测324 / dev-324 / vc337`。
+
 ## dev-323（测323，未发布）— 撤回单独 3 秒、导航补拆窗槽位、Preset 标题统一 16sp
 
 - 撤回胶囊保护期从 5000+800ms 宽限改成独立 3 秒：`guardMs=3000`，`undoGuardUntil` 不再额外 +800，到点照旧走「撤回超时」；它仍然不参与整组倒计时（`detachPanelForUndo`）。
