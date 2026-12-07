@@ -1915,8 +1915,9 @@ class MediaIslandView(private val context: Context) {
      * 消息行自动升到第一行，面板高度从 122 回到 58，小面板跟着上移。
      */
     private fun hideMusicOnly(reason: String = "音乐结束", manual: Boolean = false) {
-        // 幂等：拆窗上滑是「先播完淡出再回调收行」，期间可能被别处再叫一次
-        if (!musicRowVisible()) return
+        // 幂等：拆窗上滑是「先播完淡出再回调收行」，期间可能被别处再叫一次；
+        // 已在退场队列里也不能再起第二条 230ms 右出（18:21:54.535 / .838 的重复音乐 EXIT）。
+        if (!musicRowVisible() || isLeaving(musicBlock)) return
         // 本轮手动结束：作废点花那次的整组截止时间，别让旧 deadline 给音乐续命/提前收
         CapsuleCountdown.clearSession()
         if (manual) musicRowHiddenByUser = true
@@ -6000,7 +6001,7 @@ class MediaIslandView(private val context: Context) {
             // 通话这类常驻行在场：整块不撤，但音乐岛自己的回缩计时必须照常走完。
             // 以前这里直接 return，音乐就永远没有 deadline —— 通话在屏时音乐岛一直不收，
             // 用户说的「电话胶囊和音乐岛一起时，音乐岛收起时间不对」就是这个。
-            if (musicRowVisible()) {
+            if (musicRowVisible() && musicBlock?.let { !isLeaving(it) } == true) {
                 if (CapsuleCountdown.firedSinceContent()) {
                     // 整组刚在 5s 到点（消息/下载/小面板已收），不能因为通话常驻又给音乐
                     // 重新排一轮 5s：那会让音乐从 5s 变成 10s，和「除通话外都 5s」冲突。

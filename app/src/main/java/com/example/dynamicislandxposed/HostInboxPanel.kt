@@ -203,6 +203,9 @@ internal object HostInboxPanel {
     fun updateGeometry(yPx: Int, widthPx: Int) {
         if (yPx > 0) fallbackY = yPx
         val p = panel ?: return
+        // 面板已经在收起动画里：迟到的 panelGeom / 宿主胶囊让位不能再把它报成“在屏”，
+        // 否则日志会出现 54.548 收起、54.806 又“在屏”，屏上也会多一帧透明残影。
+        if (p.isHiding() || !p.isShowing()) return
         val hostBottom = hostCapsuleBottom()
         val appBottom = CarrierState.appBigBottom()
         val hostWidth = IslandSystemUiHost.capsuleWidthPx()
@@ -245,6 +248,9 @@ internal object HostInboxPanel {
 
     private fun publishCarrier(p: InboxPanelView, visible: Boolean) {
         val ctx = appCtx ?: return
+        // 收起动画期间任何迟到的 publishCarrier(true) 都必须作废；
+        // 唯一允许的“在屏”是 show() 完成后的那一次。
+        if (visible && (p.isHiding() || !p.isShowing())) return
         val f = p.carrierFrame() ?: return
         CarrierState.publish(
             ctx, "HOST", "INJECT_PANEL", "HOST_PANEL",

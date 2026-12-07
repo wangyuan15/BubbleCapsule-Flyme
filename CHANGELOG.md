@@ -1,3 +1,11 @@
+## dev-355（测355，未发布）— 小面板 5 秒收起后不再被迟到的几何报“在屏”，音乐不重复退场
+
+- 18:21:54.530 小面板已经按 5 秒统一收起（`HIDE 宿主小面板｜统一收起 reason=整组到点`），54.548 carrier 也已报 `收起`；但 54.806 / 54.816 又出现 `HOST/INJECT_PANEL 在屏`，屏上会多一帧残影。
+- 根因：`HostInboxPanel.updateGeometry()` / `followHostCapsule()` 在收起动画期间仍会执行 `publishCarrier(p, true)`，迟到的 `panelGeom` 把已经 `hiding` 的面板重新报成在屏。现在 `updateGeometry()` 在 `isHiding() || !isShowing()` 时直接返回，`publishCarrier(true)` 也统一拦掉收起中的面板；只有 `show()` 完成后的那一拍允许报在屏。
+- 18:21:54.535 音乐行已开始 `EXIT ... 延迟=80ms`，54.837 又出现一次 `HIDE 音乐行｜整组已到点...` 和第二条 `EXIT ... 延迟=0ms`；根因是 `scheduleAutoCollapse()` 在音乐已经进入退场队列后又走了一次 `hideMusicOnly()`。
+- `hideMusicOnly()` 增加 `isLeaving(musicBlock)` 幂等判断；`scheduleAutoCollapse()` 只在音乐不在退场队列时才排“整组已到点”的收行。音乐只保留一条 230ms 右出。
+- 小面板本身仍是 5 秒到点；这次只修“收起后又被报在屏”和“音乐重复退场”。
+
 ## dev-354（测354，未发布）— 小面板/音乐都按 5 秒统一回缩，通话仍是唯一常驻例外
 
 - 18:11:43.040 日志：`TIMER 宿主小面板｜整组计时｜常驻行仍在，等大面板关闭统一收`，随后 `requestHostPanelHide` 因大面板还在窗上直接返回；小面板一直留到 `18:11:53.216` 大面板收起，实际回缩时间约 **15.18s**，不是 5s。
