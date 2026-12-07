@@ -60,6 +60,12 @@ class IslandOverlayService : Service() {
     /** SystemUI 宿主的回执时间，用于判断要不要退回本地渲染 */
     @Volatile
     private var hostAckAt = 0L
+    /** 宿主消息「真的画出来了」的专用回执，和心跳/存活回执分开 */
+    @Volatile
+    private var hostShowAckAt = 0L
+    private var hostShowSeq = 0L
+    @Volatile
+    private var pendingHostSeq = 0L
 
     private var ackReceiver: BroadcastReceiver? = null
 
@@ -68,6 +74,9 @@ class IslandOverlayService : Service() {
         const val ACTION_HIDE_ISLAND = "com.example.dynamicislandxposed.HIDE_ISLAND_FALLBACK"
         /** 只收位置页预览；真实消息和收纳面板保持不动 */
         const val ACTION_HIDE_PREVIEW = "com.example.dynamicislandxposed.HIDE_PREVIEW_FALLBACK"
+
+        /** 宿主画出消息的等待上限；到点没回执就按 UI注入→API→旧岛窗 往下落 */
+        private const val HOST_SHOW_ACK_MS = 500L
 
         /** 测试台：一个 kind 一步，全部走真实渲染链路，不另铺一套假窗 */
         const val ACTION_TEST_CAPSULE = "com.example.dynamicislandxposed.TEST_CAPSULE"
@@ -125,7 +134,7 @@ class IslandOverlayService : Service() {
         island = IslandView(this, systemWindow = false)
         // 日志自报家门：所有测包 versionCode 都是 337，光看日志分不清装的是哪一版
         EntryQueue.ctx = applicationContext
-        IslandTapDiag.recordEvent(this, "BUILD", "版本", "App", "1.04.01 / vc340")
+        IslandTapDiag.recordEvent(this, "BUILD", "版本", "App", "测330 / dev-330 / vc340")
         IslandInbox.restore(this)
         CapsuleSwipe.animationsEnabled = IslandPrefs.animationsEnabled(this)
         IslandTapDiag.recordEvent(
@@ -492,18 +501,18 @@ class IslandOverlayService : Service() {
         val msg = IslandInbox.current() ?: return
         val prefs = IslandPrefs.load(this)
         island.setBadge(IslandInbox.size)
+        if (IslandPrefs.systemUiHost(this) && IslandPrefs.hostInjected(this)) {
+            // 回落顺序：UI 注入 → API → 旧岛窗。宿主在就直接先交宿主。
+            showMessageOnHostFirst(msg)
+            holdFlowerWhileExpanded()
+            return
+        }
         if (IslandPrefs.capsulesUseApi(this) && showBigMessage(msg)) {
             // 大胶囊统一走公开 API：和正常消息同一条承载，按住/松手也归同一个计时
             holdFlowerWhileExpanded()
             return
         }
-        if (IslandPrefs.systemUiHost(this) && IslandPrefs.hostInjected(this)) {
-            // 和正常通知一样交给宿主：宿主窗口/注入胶囊会注册 CapsuleCountdown
-            IslandBridge.showToHost(
-                this, msg.title, msg.text, msg.pkg, msg.pending,
-                preview = false, snapshot = prefs
-            )
-        } else if (!IslandPrefs.legacyIsland(this)) {
+        if (!IslandPrefs.legacyIsland(this)) {
             // 旧岛窗已停用（默认）：没有公开 API、也没有宿主时，不画那扇实心窗，
             // 只把消息留在队列里，点花时走小胶囊面板看。
             IslandTapDiag.recordEvent(
@@ -1389,6 +1398,46 @@ class IslandOverlayService : Service() {
     }
 
     /**
+     * 消息回落顺序：UI 注入（宿主）→ 公开 API 大面板 → 旧岛窗自绘。
+     *
+     * 宿主这条是异步广播，不能同步知道成败：发出去带一个 seq，宿主真画出来才回
+     * [IslandBridge.ACTION_HOST_SHOW_ACK]；500ms 没等到就往下落。
+     * 宿主没注入时根本不会进这里，直接由调用方走 API。
+     */
+    private fun showMessageOnHostFirst(
+        message: IslandMessage,
+        onApiShown: (() -> Unit)? = null
+    ) {
+        val seq = ++hostShowSeq
+        pendingHostSeq = seq
+        hostShowAckAt = 0L
+        val prefs = IslandPrefs.load(this)
+        IslandTapDiag.recordEvent(
+            this, "HOST", "大胶囊", "App",
+            "先交宿主注入 seq=$seq pkg=${message.pkg}"
+        )
+        IslandBridge.showToHost(
+            this, message.title, message.text, message.pkg, message.pending,
+            preview = false, snapshot = prefs, seq = seq
+        )
+        handler.postDelayed({
+            if (pendingHostSeq != seq || hostShowAckAt != 0L) return@postDelayed
+            pendingHostSeq = 0L
+            IslandTapDiag.recordEvent(
+                this, "HOST", "大胶囊", "App",
+                "${HOST_SHOW_ACK_MS}ms 没等到宿主回执，回落 API pkg=${message.pkg}"
+            )
+            if (!showBigMessage(message, onApiShown)) {
+                IslandTapDiag.recordEvent(
+                    this, "HOST", "大胶囊", "App",
+                    "API 也没画出来，回落旧岛窗 pkg=${message.pkg}"
+                )
+                showMessage(message, preview = false)
+            }
+        }, HOST_SHOW_ACK_MS)
+    }
+
+    /**
      * 大胶囊统一入口：音乐在时消息挂在音乐下面，音乐不在时消息自己占一行；
      * 两条都收在同一扇大胶囊面板里。成功时静默撤掉旧的独立消息窗口。
      */
@@ -1536,6 +1585,22 @@ class IslandOverlayService : Service() {
                     val hostShowing = p?.isShowing() == true
                     val apiShowing = rowApiActive && rowPanel?.isShowing() == true
                     if ((hostShowing || apiShowing) && !preview) {
+                        // 面板展开时也遵守同一顺序：宿主在就先交宿主；宿主 500ms 没回执，
+                        // 再由 showMessageOnHostFirst 落 API，并把面板重新让位。
+                        if (IslandPrefs.systemUiHost(this) && IslandPrefs.hostInjected(this)) {
+                            showMessageOnHostFirst(message) {
+                                if (hostShowing) {
+                                    p?.postAfterLayout { if (p.isShowing()) p.reposition() }
+                                }
+                                if (apiShowing && rowPanel?.isShowing() == true) {
+                                    refreshApiPanel()
+                                    rowPanel?.setGeometry(hostPanelY(), hostPanelWidth(), repositionNow = false)
+                                    rowPanel?.reposition(animated = true)
+                                    scheduleRowPanelGeometry()
+                                }
+                            }
+                            return START_STICKY
+                        }
                         island.setBadge(IslandInbox.size)
                         DockBus.setBadge(IslandInbox.size)
                         // 已经在下移/收起的途中又来了新消息：先把收起撤掉，
@@ -1607,6 +1672,11 @@ class IslandOverlayService : Service() {
                         return START_STICKY
                     }
 
+                    // 没有面板时：宿主注入在就先交宿主，失败再 API，最后旧岛窗。
+                    if (IslandPrefs.systemUiHost(this) && IslandPrefs.hostInjected(this)) {
+                        showMessageOnHostFirst(message)
+                        return START_STICKY
+                    }
                     // 没有面板时也一样：消息进大胶囊面板，不再另开一扇消息窗口。
                     // 监听器没起来时才继续走宿主/本地旧路径。
                     if (showBigMessage(message)) return START_STICKY
@@ -2025,6 +2095,18 @@ class IslandOverlayService : Service() {
                     }
                     return
                 }
+                if (action == IslandBridge.ACTION_HOST_SHOW_ACK) {
+                    val seq = intent.getLongExtra(IslandBridge.EXTRA_HOST_SHOW_SEQ, 0L)
+                    if (seq != 0L && seq == pendingHostSeq) {
+                        hostShowAckAt = System.currentTimeMillis()
+                        pendingHostSeq = 0L
+                        IslandTapDiag.recordEvent(
+                            this@IslandOverlayService, "HOST", "大胶囊", "宿主",
+                            "宿主已画出，停止回落 seq=$seq"
+                        )
+                    }
+                    return
+                }
                 if (action == IslandBridge.ACTION_HOST_ACK ||
                     action == IslandBridge.ACTION_PONG
                 ) {
@@ -2157,6 +2239,7 @@ class IslandOverlayService : Service() {
         ackReceiver = receiver
         val filter = IntentFilter().apply {
             addAction(IslandBridge.ACTION_HOST_ACK)
+            addAction(IslandBridge.ACTION_HOST_SHOW_ACK)
             addAction(IslandBridge.ACTION_PONG)
             addAction(IslandBridge.ACTION_CAPSULE_TIMER)
             addAction(IslandBridge.ACTION_STACK_PROBE)

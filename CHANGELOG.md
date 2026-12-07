@@ -1,3 +1,11 @@
+## dev-330（测330，未发布）— 消息回落顺序：UI 注入 → API → 旧岛窗
+
+- 宿主注入可用时，新消息先交 `StatusBarIsland`（UI 注入）；宿主 500ms 没回 `HOST_SHOW_ACK` 才落 API 大面板，API 也失败才画旧 `IslandView`。
+- 新增 `ACTION_HOST_SHOW_ACK` + `EXTRA_HOST_SHOW_SEQ`：宿主只有真的把消息画出来才回执；`dispatchToHost` 不再无条件 ack 当成成功。
+- 无面板新消息、点花、面板展开三条入口都按这个顺序；面板展开时宿主失败落 API 后会重新让位（`p.reposition()` / `rowPanel` 几何）。
+- 保留 `CapsuleCountdown` 共享计时；宿主/旧岛窗仍不参与 App 的布局仲裁、窗口登记、入场队列（单窗承载）。
+- 版本日志 `BUILD 版本｜测330 / dev-330 / vc340`。
+
 ## 1.04.01 / vc340（正式版）— 拆窗统一管理收口
 
 - 从 1.03.69（337）起的累积更新，dev-241～dev-329 全部并入；主线是把拆窗后的布局仲裁、窗口登记、入场队列收进同一套管理。

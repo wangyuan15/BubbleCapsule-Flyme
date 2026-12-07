@@ -31,6 +31,9 @@ object IslandBridge {
 
     /** SystemUI → App：宿主收到了渲染请求（用于判断是否要退回本地渲染） */
     const val ACTION_HOST_ACK = "com.example.dynamicislandxposed.HOST_ACK"
+    /** SystemUI → App：这条消息宿主真的画出来了（带 seq；失败/没接不发） */
+    const val ACTION_HOST_SHOW_ACK = "com.example.dynamicislandxposed.HOST_SHOW_ACK"
+    const val EXTRA_HOST_SHOW_SEQ = "extra_host_show_seq"
 
     /** App → SystemUI：开关「接管状态栏」与挖孔黑边 */
     const val ACTION_HOST_MODE = "com.example.dynamicislandxposed.HOST_MODE"
@@ -482,11 +485,13 @@ object IslandBridge {
         pkg: String,
         pendingIntent: android.app.PendingIntent?,
         preview: Boolean,
-        snapshot: IslandPrefs.Snapshot
+        snapshot: IslandPrefs.Snapshot,
+        seq: Long = 0L
     ) {
         broadcast(
             context,
             Intent(ACTION_SHOW_TO_HOST).apply {
+                if (seq != 0L) putExtra(EXTRA_HOST_SHOW_SEQ, seq)
                 putExtra(EXTRA_TITLE, title)
                 putExtra(EXTRA_TEXT, text)
                 putExtra(EXTRA_PKG, pkg)
@@ -638,6 +643,15 @@ object IslandBridge {
                 putExtra(EXTRA_PKG, pkg)
                 putExtra(EXTRA_TEXT, text)
             }
+        )
+    }
+
+    /** SystemUI 侧回执：这条消息宿主真的画出来了，App 据此停止往 API 回落 */
+    fun hostShowAck(context: Context, seq: Long) {
+        if (seq == 0L) return
+        broadcast(
+            context,
+            Intent(ACTION_HOST_SHOW_ACK).apply { putExtra(EXTRA_HOST_SHOW_SEQ, seq) }
         )
     }
 

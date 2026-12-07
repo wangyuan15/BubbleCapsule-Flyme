@@ -374,7 +374,8 @@ class DynamicIslandHook {
             val snapshot = readSnapshot(intent, config)
             config = snapshot
             val pending = readPendingIntent(intent)
-            IslandSystemUiHost.show(
+            val seq = intent.getLongExtra(IslandBridge.EXTRA_HOST_SHOW_SEQ, 0L)
+            val ok = IslandSystemUiHost.show(
                 ctx = ctx,
                 title = intent.getStringExtra(IslandBridge.EXTRA_TITLE).orEmpty(),
                 text = intent.getStringExtra(IslandBridge.EXTRA_TEXT).orEmpty(),
@@ -384,7 +385,9 @@ class DynamicIslandHook {
                 snapshot = snapshot
             )
             IslandSystemUiHost.ackNow(ctx)
-            log("host: island shown in systemui")
+            // 只有真的画出来才回 show_ack；App 等不到就会往 API/旧窗回落。
+            if (ok) IslandBridge.hostShowAck(ctx, seq)
+            log(if (ok) "host: island shown in systemui seq=$seq" else "host: island show failed seq=$seq")
         }.onFailure { log("host show failed: ${it.message}") }
     }
 
