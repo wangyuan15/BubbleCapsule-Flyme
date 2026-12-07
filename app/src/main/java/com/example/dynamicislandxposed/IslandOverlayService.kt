@@ -146,7 +146,7 @@ class IslandOverlayService : Service() {
         island = IslandView(this, systemWindow = false)
         // 日志自报家门：所有测包 versionCode 都是 337，光看日志分不清装的是哪一版
         EntryQueue.ctx = applicationContext
-        IslandTapDiag.recordEvent(this, "BUILD", "版本", "App", "测348 / dev-348 / vc348")
+        IslandTapDiag.recordEvent(this, "BUILD", "版本", "App", "测349 / dev-349 / vc349")
         IslandInbox.restore(this)
         CapsuleSwipe.animationsEnabled = IslandPrefs.animationsEnabled(this)
         IslandTapDiag.recordEvent(

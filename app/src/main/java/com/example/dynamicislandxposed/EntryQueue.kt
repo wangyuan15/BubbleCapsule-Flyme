@@ -45,6 +45,16 @@ object EntryQueue {
         rows = rowCount.coerceAtLeast(0)
     }
 
+    /**
+     * 收批期间又接进来一行（4 大是陆续 show 的，不是一次到齐）：
+     * 只增不减地把颗数补进队列。否则最早只看到 1 行就 beginBatch(1)，
+     * 小面板会按 90ms 抢跑，而不是等第 4 颗后的 360ms。
+     */
+    fun planRows(rowCount: Int) {
+        if (!queued) return
+        rows = maxOf(rows, rowCount.coerceAtLeast(0))
+    }
+
     /** 收批结束、主窗真的要飞了 */
     fun dequeued() {
         queued = false

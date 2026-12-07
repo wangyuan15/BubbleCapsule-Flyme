@@ -817,6 +817,15 @@ class MediaIslandView(private val context: Context) {
      * 主窗只留一行，其余在屏行各自拆进自己那扇窗；主 occupant 让位时再回栈。
      */
     private fun reconcileSplitSlots() {
+        // 先按当前真实行数把收批颗数补进队列：四行是陆续 show 的，
+        // 最早 beginBatch 只看到 1 行，不补就会让小面板按 90ms 抢跑。
+        EntryQueue.planRows(
+            maxOf(
+                splitSlots.count { it.win != null },
+                visibleRowList().size,
+                residencyRules().count { it.showing }
+            )
+        )
         if (SINGLE_WINDOW) {
             // 单窗：行一律回主窗，只维护 stack 里的顺序、间距和可见性。
             // 拆窗那条路（attachSlot / splitYFor / syncSplitWindowX）整条不再进入。
