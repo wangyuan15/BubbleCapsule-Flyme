@@ -142,6 +142,18 @@ internal object CarrierState {
             ?: findBig(app, "APP_LEGACY")?.frame?.width
             ?: 0
 
+    /** 当前登记为在屏的花承载；App/Host 都算，按最近一次发布排序。 */
+    fun flowers(): List<CarrierSnapshot> =
+        (app.values + host.values)
+            .filter { it.visible && it.role == "FLOWER" && it.frame.width > 0 && it.frame.height > 0 }
+            .sortedByDescending { it.at }
+
+    fun flowerFrame(process: String? = null): CarrierFrame? =
+        flowers().firstOrNull { process == null || it.process == process }?.frame
+
+    fun flowerVisible(process: String? = null): Boolean =
+        flowers().any { process == null || it.process == process }
+
     fun summary(): String {
         fun fmt(map: Map<String, CarrierSnapshot>): String =
             if (map.isEmpty()) "无" else map.values.joinToString(" | ") { it.summary() }

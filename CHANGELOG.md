@@ -1,3 +1,13 @@
+## dev-371（测371，未发布）— 岛花开始统一承载与 show/hide
+
+- 新增 `FlowerCarrier`：把「App 花窗 / IslandView 岛窗花 / 状态栏注入花」统一登记为 `FLOWER` 承载，`RowWindowRegistry` 里第一次真正出现 `FLOWER` 条目，不再只有打点。
+- `CarrierState` 增加花查询：`flowers()`、`flowerFrame()`、`flowerVisible()`；花的真实窗口矩形开始进跨进程承载表。
+- `DockBus`、`IslandView`、`StatusBarIsland` 在三处建花/收花时注册、更新、注销；`CarrierState` 的 `CARRIE` 链路能看到花。
+- `syncHostFlower()` 的主展示/隐藏改走 `FlowerCarrier.show()` / `FlowerCarrier.hide()`：宿主优先 → 岛窗 → App 花窗的唯一路由仍保持；无消息无音乐时统一收本地两套并通知宿主。
+- `onDestroy` 用 `FlowerCarrier.hideAll()` 统一清退本地花承载，`RowWindowRegistry` 兜底仍然保留。
+- 视觉、落点、FlowerSlot 几何、点击行为本版不改；设置页预览花仍是独立窗口，下一步再收。
+- `CHANGELOG.md` / `README.md` 同步到 vc371。
+
 ## dev-370（测370，未发布）— 小面板改为最后一颗大胶囊起跑后 60ms 起跑
 
 - 按用户口径修正 369 的尾随算法：不是等最后一行 230ms 退完，而是最后一颗大胶囊**开始回缩后 60ms**，第一颗小胶囊就开始回缩。

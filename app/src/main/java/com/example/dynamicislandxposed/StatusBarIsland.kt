@@ -49,6 +49,7 @@ object StatusBarIsland {
     private var textView: TextView? = null
     private var flower: FlowerView? = null
     private var flowerHit: FrameLayout? = null
+    private val flowerCarrierKey = Any()
 
     // 状态栏窗口只有一条 30dp 的带子，胶囊（96×30dp）必然超出这条带子，
     // 画在状态栏视图里会被窗口边界裁掉 —— 这就是「预览能看见、真机没有」的原因。
@@ -1068,9 +1069,24 @@ object StatusBarIsland {
         fl.visibility = View.VISIBLE
         fl.startSpin()
         outBox?.visibility = View.VISIBLE
+        FlowerCarrier.register(
+            flowerCarrierKey, FlowerCarrier.KIND_HOST, "状态栏注入花", ctx,
+            visible = true,
+            frame = { currentFlowerFrame() },
+            dismiss = { hideAll() }
+        )
+    }
+
+    /** 注入层这朵花的真实窗口矩形；窗口已摘/不可见时返回 null。 */
+    private fun currentFlowerFrame(): CarrierFrame? {
+        val box = outBox ?: return null
+        val p = outParams ?: return null
+        if (box.visibility != View.VISIBLE || p.width <= 0 || p.height <= 0) return null
+        return CarrierFrame(p.x, p.y, p.width, p.height)
     }
 
     private fun removeOverlayFlower() {
+        FlowerCarrier.unregister(flowerCarrierKey, "removeOverlayFlower")
         val box = outBox ?: return
         outFlower?.stopSpin()
         runCatching { outWm?.removeViewImmediate(box) }

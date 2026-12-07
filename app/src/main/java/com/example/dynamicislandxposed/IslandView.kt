@@ -68,6 +68,7 @@ class IslandView(
     private var flowerView: FlowerView? = null
     private var flowerPlate: View? = null
     private var flowerHitPad: View? = null
+    private val flowerCarrierKey = Any()
     private var docked = false
 
     /** 窗口自己已经缩成顶部那朵花（单窗口方案），此时不再另开小花窗口 */
@@ -1039,6 +1040,13 @@ class IslandView(
         // 花已经在这扇窗口里：把 DockBus 自己的小花窗口收掉，避免双花
         DockBus.islandOwnsFlower = true
         DockBus.removeOwnWindow("岛窗接管这朵花，避免双花")
+        FlowerCarrier.register(
+            flowerCarrierKey, FlowerCarrier.KIND_ISLAND, windowLabel, context,
+            visible = true,
+            frame = { currentFlowerFrame() },
+            dismiss = { dismissQuietly() }
+        )
+        view.post { FlowerCarrier.update(flowerCarrierKey, true) }
         log("flower mode on island window size=${snap.dockDp}dp badge=$badgeCount")
         return true
     }
@@ -1067,10 +1075,20 @@ class IslandView(
         }
         flowerMode = false
         DockBus.islandOwnsFlower = false
+        FlowerCarrier.unregister(flowerCarrierKey, "岛窗退出花态")
         if (DockBus.islandFlowerShow != null) DockBus.islandFlowerShow = null
         flowerView?.stopSpin()
         flowerView?.visibility = View.GONE
         appIconView?.visibility = View.VISIBLE
+    }
+
+    /** 岛窗里那朵花的真实屏幕矩形；未挂载/还没量到尺寸时返回 null。 */
+    private fun currentFlowerFrame(): CarrierFrame? {
+        val v = islandView ?: return null
+        if (!v.isAttachedToWindow || v.width <= 0 || v.height <= 0) return null
+        val loc = IntArray(2)
+        runCatching { v.getLocationOnScreen(loc) }
+        return CarrierFrame(loc[0], loc[1], v.width, v.height)
     }
 
     /** 窗口点击统一入口：花朵态与胶囊态分开走 */
@@ -1209,6 +1227,7 @@ class IslandView(
     }
 
     private fun cleanupView() {
+        FlowerCarrier.unregister(flowerCarrierKey, "岛窗 cleanupView")
         RowWindowRegistry.unregister(this)
         publishCarrierHidden()
         runCatching { LiveReserve.unobserve(reserveHook) }

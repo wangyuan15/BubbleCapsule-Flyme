@@ -1431,35 +1431,26 @@ class IslandOverlayService : Service() {
             this,
             "画花通路=${if (hostOwns) "宿主" else "App"} 角标=$count 音乐收花=${DockBus.mediaDocked}"
         )
-        if (hostOwns) {
-            // 宿主独家：App 一丝窗口都不留
-            island.dismissQuietly()
-            if (IslandPrefs.systemUiHost(this)) {
-                if (want) IslandBridge.hostFlower(this, count, DockBus.mediaDocked, DockBus.musicLive)
-                else IslandBridge.hostFlower(this, -1, false, false)
-            }
+        if (!want) {
+            // 没有消息、也没有音乐：不用再按宿主/App 分支各收一遍，统一入口收本地两套 + 通知宿主。
+            FlowerCarrier.hide(this, island, "无消息且无音乐")
             return
         }
-        // App 独家：宿主那条路不通，也不再尝试让宿主画，避免两边各画一朵
-        if (IslandPrefs.systemUiHost(this)) IslandBridge.hostFlower(this, -1, false, false)
-        if (want) {
-            // 点花的回调必须在这里挂上：开了「注入失败回落到 App 花窗」之后，
-            // 岛窗 showFlower 会直接让位返回 false，花由 DockBus 自己那扇窗画，
-            // 而那扇窗的点击只认 DockBus.messageTap —— 以前只有广播那两条支路顺手设过，
-            // 这条主路没设，于是「回落到 App 花窗」时点胶囊盘毫无反应。
-            DockBus.messageTap = { openPanelFromFlower() }
-            if (DockBus.mediaDocked || DockBus.musicLive) {
-                DockBus.mediaTap = { openPanelFromFlower() }
-            }
-            island.setBadge(count)
-            // 岛窗按设置让位（回落到 App 花窗）时会返回 false：这里补开本地花窗，别让花没了
-            if (!island.showFlower(count, DockBus.mediaDocked || DockBus.musicLive, force = true)) {
-                DockBus.dock(this, IslandPrefs.load(this).dockDp, count, useSystemWindow = false)
-            }
-        } else {
-            island.setBadge(0)
-            island.dismissQuietly()
+        if (hostOwns) {
+            // 宿主独家：App 一丝窗口都不留；FlowerCarrier 只负责把这次展示交给宿主。
+            FlowerCarrier.show(this, island, count, DockBus.mediaDocked || DockBus.musicLive)
+            return
         }
+        // 点花的回调必须在这里挂上：开了「注入失败回落到 App 花窗」之后，
+        // 岛窗 showFlower 会直接让位返回 false，花由 DockBus 自己那扇窗画，
+        // 而那扇窗的点击只认 DockBus.messageTap —— 以前只有广播那两条支路顺手设过，
+        // 这条主路没设，于是「回落到 App 花窗」时点胶囊盘毫无反应。
+        DockBus.messageTap = { openPanelFromFlower() }
+        if (DockBus.mediaDocked || DockBus.musicLive) {
+            DockBus.mediaTap = { openPanelFromFlower() }
+        }
+        // App 独家：宿主那条路不通，FlowerCarrier 会先明确收掉宿主那份，再优先岛窗、回落 DockBus。
+        FlowerCarrier.show(this, island, count, DockBus.mediaDocked || DockBus.musicLive)
     }
 
     /**
@@ -2790,6 +2781,7 @@ class IslandOverlayService : Service() {
         rowPanel = null
         controlPanel?.destroy()
         controlPanel = null
+        FlowerCarrier.hideAll(this, "Service onDestroy")
         island.destroy()
         // 登记表兜底：destroy 之后还挂着的窗（收尾没回来的）统一清一遍，
         // 否则服务重启时它们会变成没人认领的透明壳

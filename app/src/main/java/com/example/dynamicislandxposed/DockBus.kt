@@ -35,6 +35,7 @@ object DockBus {
     private var previewWm: WindowManager? = null
     private var previewBox: FrameLayout? = null
     private var previewFlowerView: FlowerView? = null
+    private val flowerCarrierKey = Any()
     private val mainHandler = android.os.Handler(android.os.Looper.getMainLooper())
 
     /** 点这朵花要做什么：唯一入口，由服务挂上，不再按形态分情况 */
@@ -350,6 +351,7 @@ object DockBus {
             // 花已经在屏幕上：设置改了（比如位置页拖了「胶囊盒垂直偏移」）也要就地跟上，
             // 以前这里只改角标，花就一直停在旧位置，和新开出来的花不是一个地方 —— 看着就是「花在乱跑」
             reflowForReserve()
+            FlowerCarrier.update(flowerCarrierKey, true)
             // 这条以前是静默的：链路里看不到「该落花」却没落花记录，会被误读成花丢了
             IslandTapDiag.recordEvent(lastCtx, "FLOWER", "花", "DockBus", "花已在屏，就地重排 badge=$badge")
             return
@@ -441,6 +443,13 @@ object DockBus {
         ConfigWatch.observe(appCtx, reserveHook)
         registerConfigReceiver(appCtx)
         fv.startSpin()
+        FlowerCarrier.register(
+            flowerCarrierKey, FlowerCarrier.KIND_DOCK, "App花窗", appCtx,
+            visible = true,
+            frame = { currentFrame() },
+            dismiss = { removeOwnWindow("FlowerCarrier 统一清退") }
+        )
+        hitBox.post { FlowerCarrier.update(flowerCarrierKey, true) }
         // 以前这里是 record()（只留最后一句人话），链路里根本看不到落花，
         // 「该落花没落花」和「花丢了」就分不清了。
         IslandTapDiag.recordEvent(
@@ -504,6 +513,17 @@ object DockBus {
         p.x = g.xOffset(appCtx.resources.displayMetrics.widthPixels)
         p.y = g.top - pad
         runCatching { (wm ?: return).updateViewLayout(c, p) }
+        FlowerCarrier.update(flowerCarrierKey, true)
+    }
+
+    /** 花窗在屏幕上的真实矩形；还没量到尺寸时返回 null，别把 0x0 当在屏。 */
+    private fun currentFrame(): CarrierFrame? {
+        val c = container ?: return null
+        if (!c.isAttachedToWindow || c.width <= 0 || c.height <= 0) return null
+        val loc = IntArray(2)
+        runCatching { c.getLocationOnScreen(loc) }
+        if (loc[0] == 0 && loc[1] == 0 && c.width <= 0) return null
+        return CarrierFrame(loc[0], loc[1], c.width, c.height)
     }
 
     /** play/pause 换形态：本地小花窗自己重排，岛窗承载时让它重新进花态（那边会重算宽度） */
@@ -789,6 +809,7 @@ object DockBus {
 
     /** 只摘掉 DockBus 自己的小花窗口，不动灵动岛那扇窗口。why 会进链路，撤花窗一律留痕 */
     fun removeOwnWindow(why: String = "") {
+        FlowerCarrier.unregister(flowerCarrierKey, why.ifBlank { "removeOwnWindow" })
         runCatching { ConfigWatch.unobserve(reserveHook) }
         configReceiver?.let { r -> runCatching { configCtx?.unregisterReceiver(r) } }
         configReceiver = null
