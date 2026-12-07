@@ -133,7 +133,7 @@ class IslandOverlayService : Service() {
         island = IslandView(this, systemWindow = false)
         // 日志自报家门：所有测包 versionCode 都是 337，光看日志分不清装的是哪一版
         EntryQueue.ctx = applicationContext
-        IslandTapDiag.recordEvent(this, "BUILD", "版本", "App", "测340 / dev-340 / vc340")
+        IslandTapDiag.recordEvent(this, "BUILD", "版本", "App", "测341 / dev-341 / vc341")
         IslandInbox.restore(this)
         CapsuleSwipe.animationsEnabled = IslandPrefs.animationsEnabled(this)
         IslandTapDiag.recordEvent(
@@ -511,7 +511,7 @@ class IslandOverlayService : Service() {
         val msg = IslandInbox.current() ?: return
         island.setBadge(IslandInbox.size)
         if (CapsuleRouter.hostAvailable(this)) {
-            // 回落顺序：UI 注入 → API → 旧岛窗。宿主在就直接先交宿主。
+            // 统一承载：先归 App 大面板，API 失败才回落宿主/旧岛窗。
             showMessageOnHostFirst(msg)
             holdFlowerWhileExpanded()
             return
@@ -557,7 +557,10 @@ class IslandOverlayService : Service() {
 
     /** 宿主面板的几何：宿主读不到 App 的 prefs，位置和宽度只能 App 算好带过去 */
     private fun hostPanelY(): Int {
-        // 跨进程事实优先：宿主大胶囊自己上报的实际底边，不再由 App 用 dp 猜。
+        // 统一承载后单条也画在 App 大面板里：小面板先贴 App 大面板实际底边。
+        val appBottom = CarrierState.appBigBottom()
+        if (appBottom > 0) return appBottom + dp(8)
+        // 没走 App 大面板时，再用宿主大胶囊自己上报的实际底边。
         val hostBottom = CarrierState.hostBigBottom()
         if (hostBottom > 0) return hostBottom + dp(8)
         val snap = IslandPrefs.load(this)
@@ -578,6 +581,8 @@ class IslandOverlayService : Service() {
     }
 
     private fun hostPanelWidth(): Int {
+        val appWidth = CarrierState.appBigWidth()
+        if (appWidth > 0) return appWidth.coerceAtMost(dp(320))
         val hostWidth = CarrierState.hostBigWidth()
         if (hostWidth > 0) return hostWidth.coerceAtMost(dp(320))
         val percent = IslandPrefs.load(this).widthPercent.coerceIn(60, 100)
@@ -1426,11 +1431,12 @@ class IslandOverlayService : Service() {
     }
 
     /**
-     * 消息回落顺序：UI 注入（宿主）→ 公开 API 大面板 → 旧岛窗自绘。
+     * 消息统一承载：App 大面板 → 宿主 2038 → 旧岛窗自绘（非魅族）。
      *
-     * 宿主这条是异步广播，不能同步知道成败：发出去带一个 seq，宿主真画出来才回
-     * [IslandBridge.ACTION_HOST_SHOW_ACK]；1200ms 没等到就往下落。
-     * 宿主没注入时根本不会进这里，直接由调用方走 API。
+     * 单条消息不再特例走宿主：`showBigMessage` 先建一块只有一行的 MediaIslandView，
+     * 和音乐/多行共用 CapsuleEntry、CapsuleLayoutArbiter、CapsuleCountdown。
+     * 只有 App API 建窗失败才回到宿主广播；宿主回执超时再走旧岛窗。
+     * 函数名保留，调用方不用跟着改。
      */
     private fun showMessageOnHostFirst(
         message: IslandMessage,
@@ -1447,6 +1453,29 @@ class IslandOverlayService : Service() {
             IslandTapDiag.recordEvent(
                 this, "ROUTE", "大胶囊", "CapsuleRouter",
                 "追加失败，继续宿主回落 pkg=${message.pkg}"
+            )
+        }
+        // 统一承载：单条也先归 App 大面板，不再因为只有一条就另开宿主 2038。
+        if (CapsuleRouter.preferUnifiedBigPanelForMessage()) {
+            IslandTapDiag.recordEvent(
+                this, "ROUTE", "大胶囊", "CapsuleRouter",
+                "统一大面板优先，单条也走 API pkg=${message.pkg}"
+            )
+            if (showBigMessage(message, onApiShown)) {
+                // 宿主旧单条如果还挂着，收掉，避免屏上同时两枚
+                if (CapsuleRouter.hostAvailable(this)) {
+                    IslandTapDiag.recordEvent(
+                        this, "ROUTE", "大胶囊", "CapsuleRouter",
+                        "统一大面板已起，撤宿主单条 pkg=${message.pkg}"
+                    )
+                    // 只撤宿主胶囊，宿主小面板若开着要保留；整扇 hide 会连面板一起收掉。
+                    runCatching { IslandBridge.hideCapsule(this) }
+                }
+                return
+            }
+            IslandTapDiag.recordEvent(
+                this, "ROUTE", "大胶囊", "CapsuleRouter",
+                "App 大面板失败，回落宿主 pkg=${message.pkg}"
             )
         }
         val seq = ++hostShowSeq
@@ -2007,7 +2036,7 @@ class IslandOverlayService : Service() {
         IslandInbox.persist(this)
         island.setBadge(IslandInbox.size)
         DockBus.setBadge(IslandInbox.size)
-        // 测试台也必须走真实回落链，否则 UI 注入开着时会被这条测试反向走成「API 优先、宿主兜底」。
+        // 测试台也走真实统一链：单条先归 App 大面板，API 失败才回落宿主。
         if (CapsuleRouter.hostAvailable(this)) {
             showMessageOnHostFirst(msg)
         } else if (!showBigMessage(msg)) {
@@ -2174,6 +2203,9 @@ class IslandOverlayService : Service() {
                         this@IslandOverlayService, "CARRIER", "跨进程承载", "CarrierState",
                         snapshot.summary()
                     )
+                    if (snapshot.process == "APP" && snapshot.role == "BIG_PANEL") {
+                        scheduleRowPanelGeometry()
+                    }
                     return
                 }
                 if (action == IslandBridge.ACTION_HOST_BLUR_PROBE) {

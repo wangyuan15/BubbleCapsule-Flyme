@@ -623,8 +623,13 @@ object IslandSystemUiHost {
         StatusBarIsland.hidePreview()
     }
 
-    fun hide() {
-        panel?.hide()
+    fun hide() = hide(keepPanel = false)
+
+    /** 统一大面板接管单条时只收宿主胶囊，宿主小面板还开着就留着。 */
+    fun hideCapsuleOnly() = hide(keepPanel = true)
+
+    private fun hide(keepPanel: Boolean) {
+        if (!keepPanel) panel?.hide()
         // 关键：角标以 App 下发的 lastBadge 为准。
         // 宿主自己的 IslandInbox 只有「这次经宿主显示的那条」，拿它判 0 会把 App 里
         // 16 条消息的花当成空花 hideAll 掉 —— 表现就是「点一次花之后花再也没回来」。

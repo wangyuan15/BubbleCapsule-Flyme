@@ -217,7 +217,7 @@ class CapsuleTestActivity : AppCompatActivity() {
 
     private fun refreshInfo() {
         val host = IslandPrefs.systemUiHost(this) && IslandPrefs.hostInjected(this)
-        val carrier = if (host) "UI 注入（宿主），失败回落公开 API" else "公开 API（App 自绘）"
+        val carrier = if (host) "统一大面板（单条也走同一块），失败回落宿主/旧岛窗" else "公开 API（App 自绘）"
         info.text = "承载：$carrier\n队列：${IslandInbox.size} 条（含测试）" +
             "\n旧岛窗：最终兜底（固定）"
     }

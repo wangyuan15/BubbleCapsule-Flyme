@@ -118,6 +118,11 @@ internal object CarrierState {
 
     fun hostBigWidth(): Int = findBig(host, "HOST_WINDOW")?.frame?.width ?: 0
 
+    /** App 大面板的实际底边；面板收进花/根窗后为 0。 */
+    fun appBigBottom(): Int = findBig(app, "APP_API")?.frame?.bottom ?: 0
+
+    fun appBigWidth(): Int = findBig(app, "APP_API")?.frame?.width ?: 0
+
     fun summary(): String {
         fun fmt(map: Map<String, CarrierSnapshot>): String =
             if (map.isEmpty()) "无" else map.values.joinToString(" | ") { it.summary() }

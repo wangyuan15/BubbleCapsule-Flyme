@@ -26,8 +26,14 @@ internal object CapsuleRouter {
         else -> "NONE"
     }
 
-    /** 路由决策：有 App 大面板就追加行，没有才允许另开宿主/API 单条窗 */
+    /** 路由决策：有 App 大面板就追加行 */
     fun shouldAppendBigPanel(): Boolean = appBigPanelActive()
+
+    /**
+     * 单条消息也不再单独走宿主 2038：先归 App 大面板（单条就是一块只有一行的面板），
+     * 只有 App API 画不出来时才回落宿主。这样单条和音乐/多行共用同一套入场、计时和退场。
+     */
+    fun preferUnifiedBigPanelForMessage(): Boolean = true
 
     /** 诊断用：当前登记表里各角色的承载数量 */
     fun registrySummary(): String = RowWindowRegistry.roleSummary()

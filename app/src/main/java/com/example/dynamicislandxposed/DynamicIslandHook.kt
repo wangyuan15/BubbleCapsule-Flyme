@@ -832,6 +832,13 @@ class DynamicIslandHook {
                             val snapshot = CarrierSnapshot.fromIntent(intent) ?: return
                             CarrierState.update(snapshot)
                             log("carrier ${snapshot.summary()}")
+                            // App 大面板动了，宿主小面板要按它的真实底边跟过去；
+                            // 单条消息现在也画在 App 大面板里，不能再等宿主自己的 onMediaLayout。
+                            if (snapshot.process == "APP" && snapshot.role == "BIG_PANEL") {
+                                handler.post {
+                                    runCatching { IslandSystemUiHost.syncHostPanelGeometry() }
+                                }
+                            }
                         }
                         IslandBridge.ACTION_PANEL_SHOW -> {
                             val c = ctx ?: appContext ?: currentApp() ?: return
@@ -913,6 +920,12 @@ class DynamicIslandHook {
                                     .onFailure { log("hide preview failed: ${it.message}") }
                             }
                         }
+                        IslandBridge.ACTION_HIDE_CAPSULE -> {
+                            handler.post {
+                                runCatching { IslandSystemUiHost.hideCapsuleOnly() }
+                                    .onFailure { log("hide capsule failed: ${it.message}") }
+                            }
+                        }
                         IslandBridge.ACTION_HIDE -> {
                             val c = ctx ?: return
                             handler.post {
@@ -936,6 +949,7 @@ class DynamicIslandHook {
                 addAction(IslandBridge.ACTION_CONFIG)
                 addAction(IslandBridge.ACTION_PREVIEW)
                 addAction(IslandBridge.ACTION_HIDE)
+                addAction(IslandBridge.ACTION_HIDE_CAPSULE)
                 addAction(IslandBridge.ACTION_HIDE_PREVIEW)
                 addAction(IslandBridge.ACTION_HOST_MODE)
                 addAction(IslandBridge.ACTION_SHOW_TO_HOST)

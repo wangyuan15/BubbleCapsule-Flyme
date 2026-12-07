@@ -1,3 +1,13 @@
+## dev-341（测341，未发布）— 单条新消息并入统一大面板
+
+- 单条消息不再特例走宿主 2038：`showMessageOnHostFirst()` 改为先走 App 大面板（`MediaIslandView`，单条就是一块只有一行的面板）。只有 App API 建窗失败才回落宿主广播；宿主回执超时再走旧岛窗。单条和音乐/多行现在共用同一套 `CapsuleEntry`、`CapsuleLayoutArbiter`、`CapsuleCountdown`，入场仍是左入、退场仍是右出/入花。
+- 统一大面板起来后，如果宿主还挂着一枚旧单条胶囊，App 发 `ACTION_HIDE_CAPSULE` 只收宿主胶囊，**不连宿主小面板一起收**；新增 `IslandSystemUiHost.hideCapsuleOnly()` 和对应广播。
+- `CarrierState` 增加 `appBigBottom()` / `appBigWidth()`。App 的 `hostPanelY()` / `hostPanelWidth()` 先贴 App 大面板真实底边和宽度，没有再回退宿主大胶囊；宿主 `HostInboxPanel.resolveY/updateGeometry/followHostCapsule` 也优先读宿主自己的胶囊，宿主无窗时读 App 大面板的 carrier，而不是继续用 dp 猜。
+- 宿主收到 App `BIG_PANEL/APP_API` carrier 后调用 `IslandSystemUiHost.syncHostPanelGeometry()`，小面板跟着单条大面板换位；App 收到自己的 carrier 后也会重新调度 `AppRowPanel` 几何。
+- 测试台承载文案改为「统一大面板（单条也走同一块），失败回落宿主/旧岛窗」；单条测试不再因为宿主可用就被反向路由成宿主 2038。
+- 边界：App API 失败时仍保留宿主 2038 兜底；状态栏注入层仍没有独立窗口矩形；`RowWindowRegistry` 仍是各进程内表，跨进程只同步 carrier 快照。
+- 版本日志 `BUILD 版本｜测341 / dev-341 / vc341`。
+
 ## dev-340（测340，未发布）— 跨进程 carrier state + 宿主几何接管
 
 - 新增 `CarrierState` / `CarrierSnapshot`：App 与 SystemUI 用 `ACTION_CARRIER_STATE` 同步“谁在屏、实际矩形多少”。按 `role/kind/owner/tag` 分槽保存，不再一进程只有一个 last 值；宿主大胶囊和宿主小面板可以同时存在。

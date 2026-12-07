@@ -23,6 +23,9 @@ object IslandBridge {
     val MODULE_PACKAGE: String = BuildConfig.APPLICATION_ID
     const val ACTION_PREVIEW = "com.example.dynamicislandxposed.PREVIEW"
     const val ACTION_HIDE = "com.example.dynamicislandxposed.HIDE_ISLAND"
+
+    /** 只收宿主大胶囊，保留宿主小面板（统一大面板接管单条时用）。 */
+    const val ACTION_HIDE_CAPSULE = "com.example.dynamicislandxposed.HIDE_HOST_CAPSULE"
     /** 只收位置页预览，不碰真实消息；位置页退出/回到设置页时发 */
     const val ACTION_HIDE_PREVIEW = "com.example.dynamicislandxposed.HIDE_PREVIEW"
 
@@ -714,6 +717,10 @@ object IslandBridge {
 
     fun hide(context: Context) {
         broadcast(context, Intent(ACTION_HIDE))
+    }
+
+    fun hideCapsule(context: Context) {
+        broadcast(context, Intent(ACTION_HIDE_CAPSULE))
     }
 
     /** 只让宿主收掉位置页预览；不影响正在显示的真实消息 */

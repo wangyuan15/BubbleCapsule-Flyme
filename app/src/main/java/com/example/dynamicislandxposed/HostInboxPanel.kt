@@ -189,6 +189,9 @@ internal object HostInboxPanel {
     private fun resolveY(context: Context): Int {
         val hostBottom = hostCapsuleBottom()
         if (hostBottom > 0) return hostBottom + dp(context, 8)
+        // App 大面板（单条消息现在也画在这里）通过 CarrierState 上报真实底边。
+        val appBottom = CarrierState.appBigBottom()
+        if (appBottom > 0) return appBottom + dp(context, 8)
         val bottom = runCatching { BigCapsulePanelHost.peek()?.visibleBottomPx() ?: 0 }.getOrDefault(0)
         if (bottom > 0) {
             val d = context.resources.displayMetrics.density
@@ -201,13 +204,20 @@ internal object HostInboxPanel {
         if (yPx > 0) fallbackY = yPx
         val p = panel ?: return
         val hostBottom = hostCapsuleBottom()
+        val appBottom = CarrierState.appBigBottom()
         val hostWidth = IslandSystemUiHost.capsuleWidthPx()
+        val appWidth = CarrierState.appBigWidth()
         val y = when {
             hostBottom > 0 -> hostBottom + dp(appCtx ?: return, 8)
+            appBottom > 0 -> appBottom + dp(appCtx ?: return, 8)
             yPx > 0 -> yPx
             else -> resolveY(appCtx ?: return)
         }
-        val w = if (hostWidth > 0) hostWidth else widthPx
+        val w = when {
+            hostWidth > 0 -> hostWidth
+            appWidth > 0 -> appWidth
+            else -> widthPx
+        }
         if (y > 0) p.setHostGeometry(y, w)
         p.applyHostGeometry()
         publishCarrier(p, true)
@@ -217,9 +227,11 @@ internal object HostInboxPanel {
     fun followHostCapsule() {
         val ctx = appCtx ?: return
         val p = panel ?: return
-        val bottom = hostCapsuleBottom()
+        val hostBottom = hostCapsuleBottom()
+        val bottom = if (hostBottom > 0) hostBottom else CarrierState.appBigBottom()
         if (bottom <= 0) return
-        val width = IslandSystemUiHost.capsuleWidthPx()
+        val hostWidth = IslandSystemUiHost.capsuleWidthPx()
+        val width = if (hostWidth > 0) hostWidth else CarrierState.appBigWidth()
         p.setHostGeometry(bottom + dp(ctx, 8), width)
         p.applyHostGeometry()
         publishCarrier(p, true)
