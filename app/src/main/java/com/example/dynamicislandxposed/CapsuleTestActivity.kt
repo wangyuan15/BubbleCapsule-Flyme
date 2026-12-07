@@ -82,9 +82,12 @@ class CapsuleTestActivity : AppCompatActivity() {
             setTextColor(0xFF6B7280.toInt())
             setPadding(dp(10), dp(6), dp(4), dp(6))
             setOnClickListener {
-                CapsuleTest.clearSeed(this@CapsuleTestActivity)
-                CapsuleTest.stopMusic()
-                BigCapsulePanelHost.peek()?.clearTestDownload()
+                // 清数据不能只清队列：测试留下的通话/音乐/下载大胶囊、宿主小面板
+                // 和 App 行面板也要一起收，否则会看到“已清空”但屏上还挂着一堆旧窗。
+                startService(Intent(this@CapsuleTestActivity, IslandOverlayService::class.java).apply {
+                    action = IslandOverlayService.ACTION_TEST_CAPSULE
+                    putExtra(IslandOverlayService.EXTRA_TEST_KIND, "clear")
+                })
                 toast("测试数据已清空")
                 refreshInfo()
             }

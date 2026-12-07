@@ -133,7 +133,7 @@ class IslandOverlayService : Service() {
         island = IslandView(this, systemWindow = false)
         // 日志自报家门：所有测包 versionCode 都是 337，光看日志分不清装的是哪一版
         EntryQueue.ctx = applicationContext
-        IslandTapDiag.recordEvent(this, "BUILD", "版本", "App", "测344 / dev-344 / vc344")
+        IslandTapDiag.recordEvent(this, "BUILD", "版本", "App", "测345 / dev-345 / vc345")
         IslandInbox.restore(this)
         CapsuleSwipe.animationsEnabled = IslandPrefs.animationsEnabled(this)
         IslandTapDiag.recordEvent(
@@ -1958,6 +1958,27 @@ class IslandOverlayService : Service() {
         val big = runCatching { BigCapsulePanelHost.obtain(this) }.getOrNull()
         IslandTapDiag.recordEvent(this, "TEST", "测试台", "CapsuleTest", "kind=$kind")
         when (kind) {
+            "clear" -> {
+                // 测试台“清空数据”：把测试消息、通话、音乐、下载和两套小面板一起收掉。
+                // 只清队列不清窗，会出现截图里那种“已清空但大胶囊/小面板还挂着”的状态。
+                testCallHangup?.let { handler.removeCallbacks(it) }
+                testCallHangup = null
+                CapsuleTest.clearSeed(this)
+                CapsuleTest.stopMusic()
+                runCatching { big?.dismissAll() }
+                runCatching { island.dismissQuietly() }
+                island.setBadge(IslandInbox.size)
+                DockBus.setBadge(IslandInbox.size)
+                if (IslandInbox.size == 0) DockBus.remove()
+                panel?.hide("测试清空")
+                rowPanel?.hide("测试清空")
+                runCatching { IslandBridge.panelHide(this) }
+                runCatching { IslandBridge.hideCapsule(this) }
+                IslandTapDiag.recordEvent(
+                    this, "TEST", "测试台", "CapsuleTest",
+                    "清空：队列=${IslandInbox.size} 大面板/宿主面板/行面板已收"
+                )
+            }
             "music" -> {
                 val ctrl = CapsuleTest.startMusic(this)
                 val ok = ctrl != null && big?.showBest(
