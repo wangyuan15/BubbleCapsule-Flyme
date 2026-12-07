@@ -1,3 +1,11 @@
+## dev-372（测372，未发布）— 横滑暂停真正落地，花状态日志拆开
+
+- 修「音乐行横滑后约 2.2 秒自己弹回来」：`pausedAway` 不再只看 `sessionStatePlaying()`。刚划走时 `pause()` 还是异步的，以前状态仍为 playing，就被误判成用户重新播放。
+- 新增 `pausedAwaySawPaused` / `pausedAwayPkg`：必须真的观察过一次非播放态，后面的 playing 才允许解除抑制；划走后 450ms 补一次 `pause()` 并复查，仍未暂停就继续压住自动重建。
+- `hide()` 收起时不再把 `DockBus.musicLive` 写成 `sessionStatePlaying()` 的瞬时值；横滑路径下保持 false，避免花被「假在播」留在屏上。
+- 花日志拆成 `收花=`（`DockBus.mediaDocked`）与 `在播=`（`DockBus.musicLive`）：`FlowerCarrier`、`syncHostFlower`、花看门狗统一口径，不再把两个状态混成一个「音乐」。
+- `CHANGELOG.md` / `README.md` 同步到 vc372。
+
 ## dev-371（测371，未发布）— 岛花开始统一承载与 show/hide
 
 - 新增 `FlowerCarrier`：把「App 花窗 / IslandView 岛窗花 / 状态栏注入花」统一登记为 `FLOWER` 承载，`RowWindowRegistry` 里第一次真正出现 `FLOWER` 条目，不再只有打点。

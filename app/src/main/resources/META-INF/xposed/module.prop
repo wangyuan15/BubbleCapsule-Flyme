@@ -1,7 +1,7 @@
 id=io.github.wangyuan15.bubblecapsule
 name=气泡胶囊
 version=1.04.01
-versionCode=371
+versionCode=372
 author=island
 description=支持应用白名单实时勾选的灵动岛通知模块
 minApiVersion=102

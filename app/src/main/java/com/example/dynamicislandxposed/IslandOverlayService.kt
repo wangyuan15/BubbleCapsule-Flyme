@@ -314,7 +314,7 @@ class IslandOverlayService : Service() {
                         if (DockBus.isSuppressed()) DockBus.setSuppressed(false)
                         IslandTapDiag.recordEvent(
                             this@IslandOverlayService, "RESTORE", "花看门狗", "App",
-                            "应有花但屏上没有，重新落位 角标=${IslandInbox.size} 音乐=${DockBus.mediaDocked}"
+                            "应有花但屏上没有，重新落位 角标=${IslandInbox.size} 收花=${DockBus.mediaDocked} 在播=${DockBus.musicLive}"
                         )
                         syncHostFlower()
                     }
@@ -1429,7 +1429,7 @@ class IslandOverlayService : Service() {
         }
         IslandTapDiag.record(
             this,
-            "画花通路=${if (hostOwns) "宿主" else "App"} 角标=$count 音乐收花=${DockBus.mediaDocked}"
+            "画花通路=${if (hostOwns) "宿主" else "App"} 角标=$count 收花=${DockBus.mediaDocked} 在播=${DockBus.musicLive}"
         )
         if (!want) {
             // 没有消息、也没有音乐：不用再按宿主/App 分支各收一遍，统一入口收本地两套 + 通知宿主。

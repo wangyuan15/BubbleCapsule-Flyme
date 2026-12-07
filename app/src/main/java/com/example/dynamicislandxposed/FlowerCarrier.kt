@@ -112,7 +112,7 @@ internal object FlowerCarrier {
             }
             IslandTapDiag.recordEvent(
                 ctx, "FLOWER", "花", "FlowerCarrier",
-                "展示交给宿主 badge=$badge media=$keepForMedia"
+                "展示交给宿主 badge=$badge 收花=${DockBus.mediaDocked} 在播=${DockBus.musicLive}"
             )
             return true
         }
@@ -124,14 +124,14 @@ internal object FlowerCarrier {
         if (island.showFlower(badge, keepForMedia, force = true)) {
             IslandTapDiag.recordEvent(
                 ctx, "FLOWER", "花", "FlowerCarrier",
-                "展示交给岛窗 badge=$badge media=$keepForMedia"
+                "展示交给岛窗 badge=$badge 收花=${DockBus.mediaDocked} 在播=${DockBus.musicLive}"
             )
             return true
         }
         DockBus.dock(ctx, IslandPrefs.load(ctx).dockDp, badge, useSystemWindow = false)
         IslandTapDiag.recordEvent(
             ctx, "FLOWER", "花", "FlowerCarrier",
-            "展示回落到 App 花窗 badge=$badge media=$keepForMedia"
+            "展示回落到 App 花窗 badge=$badge 收花=${DockBus.mediaDocked} 在播=${DockBus.musicLive}"
         )
         return false
     }

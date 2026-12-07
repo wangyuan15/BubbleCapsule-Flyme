@@ -460,13 +460,7 @@ class MediaIslandView(private val context: Context) {
                     // 横滑 = 「扔掉」，和主窗那条完全一致：**先暂停再飞**。
                     // 拆窗重构时这三行没搬过来，横滑只剩「收掉」，歌照放、而且过了 230ms
                     // 播放器一刷新又把音乐岛建回来（pausedAway 这道门也没设）。
-                    pausedAway = true
-                    DockBus.musicLive = false
-                    runCatching { controller?.transportControls?.pause() }
-                    IslandTapDiag.recordEvent(
-                        context, "SWIPE", "音乐行", "MediaIslandView",
-                        "横滑=暂停并关岛 pausedAway=true"
-                    )
+                    markPausedAway("音乐行独立窗横滑")
                     leaveSplitRow(musicBlock, splitWinOf(musicBlock), up = false) {
                         hideMusicOnly("横滑", manual = true)
                     }
@@ -1272,6 +1266,9 @@ class MediaIslandView(private val context: Context) {
 
     /** 左右滑 = 暂停并关岛之后置位，直到音乐真的重新开始播才允许再弹 */
     private var pausedAway = false
+    /** 划走后必须真的看到一次暂停，才承认后面的 playing 是用户重新播放 */
+    private var pausedAwaySawPaused = false
+    private var pausedAwayPkg = ""
 
     /**
      * 用户手动把音乐行滑走、但消息行还在：只压住音乐行，
@@ -1437,6 +1434,8 @@ class MediaIslandView(private val context: Context) {
         }
         if (force) {
             pausedAway = false
+            pausedAwaySawPaused = false
+            pausedAwayPkg = ""
             collapsed = false
             manuallyCollapsed = false
             suppressed = false
@@ -1448,13 +1447,26 @@ class MediaIslandView(private val context: Context) {
             // 之后 scheduleAutoCollapse() 一路 return，胶囊就再也不回缩了。
         }
 
-        // 左右滑「暂停 + 关岛」之后，暂停状态的刷新通知不能再把岛拉回来
+        // 左右滑「暂停 + 关岛」之后，暂停状态的刷新通知不能再把岛拉回来。
+        // 关键：不能只看 sessionStatePlaying()——pause() 是异步的，刚划走时状态可能还是 playing，
+        // 以前这里就把它当成「用户重新播放」，2 秒后音乐岛又自己弹回来（20:52:19.137）。
+        if (pausedAway && pausedAwayPkg.isNotEmpty() && pausedAwayPkg != pkg) {
+            pausedAway = false
+            pausedAwaySawPaused = false
+        }
         if (pausedAway && !force) {
             if (!sessionStatePlaying()) {
+                pausedAwaySawPaused = true
+                lastPlayingSeen = false
                 IslandNotificationListener.record("$pkg 已划走暂停，忽略暂停态刷新")
                 return false
             }
+            if (!pausedAwaySawPaused) {
+                IslandNotificationListener.record("$pkg 横滑 pause 尚未落地，忽略同一轮播放刷新")
+                return false
+            }
             pausedAway = false
+            pausedAwaySawPaused = false
         }
 
         // 设置页「开始播放时自动弹出」：关掉时没有窗口就不再自己建，
@@ -1608,15 +1620,29 @@ class MediaIslandView(private val context: Context) {
                 "$pkg 暂停→播放（会话），解除 dismissFor 抑制"
             )
         }
+        if (pausedAway && pausedAwayPkg.isNotEmpty() && pausedAwayPkg != pkg) {
+            pausedAway = false
+            pausedAwaySawPaused = false
+        }
         if (pausedAway && !force) {
             val playing = runCatching {
                 controller.playbackState?.state == PlaybackState.STATE_PLAYING ||
-                    controller.playbackState?.state == PlaybackState.STATE_BUFFERING
+                    controller.playbackState?.state == PlaybackState.STATE_BUFFERING ||
+                    controller.playbackState?.state == PlaybackState.STATE_CONNECTING
             }.getOrDefault(false)
-            if (!playing) return false
+            if (!playing) {
+                pausedAwaySawPaused = true
+                lastPlayingSeen = false
+                return false
+            }
+            if (!pausedAwaySawPaused) return false
             pausedAway = false
+            pausedAwaySawPaused = false
         }
         if (force) {
+            pausedAway = false
+            pausedAwaySawPaused = false
+            pausedAwayPkg = ""
             collapsed = false
             manuallyCollapsed = false
             suppressed = false
@@ -2171,8 +2197,10 @@ class MediaIslandView(private val context: Context) {
         messageTap = null
         messageRow?.visibility = View.GONE
         DockBus.mediaMessageExpanded = false
-        // 控制器还绑着时先记一次「是否真在播」：展开/收起都算有音乐，暂停才算没有
-        DockBus.musicLive = sessionStatePlaying()
+        // 控制器还绑着时先记一次「是否真在播」：展开/收起都算有音乐，暂停才算没有。
+        // 但横滑暂停是异步的，刚划走时 sessionStatePlaying() 可能还是 true；此时不能再把
+        // musicLive 写成 true，否则花会被这声“假在播”留在屏上（20:52:19.288 那类闪花）。
+        DockBus.musicLive = !pausedAway && sessionStatePlaying()
         // 收起时记住此刻的播放态，下一次要靠它识别「暂停 → 播放」的跃迁
         lastPlayingSeen = DockBus.musicLive
         stopTick()
@@ -5374,9 +5402,7 @@ class MediaIslandView(private val context: Context) {
                                 if (!(onMessage && messageShowing)) {
                                     // 音乐行横滑 = 暂停并只收音乐行；先改状态再让它飞出去，
                                     // 免得动画期间行内容被下一次会话刷新成新歌
-                                    pausedAway = true
-                                    DockBus.musicLive = false
-                                    runCatching { controller?.transportControls?.pause() }
+                                    markPausedAway("音乐行主窗横滑")
                                 }
                                 // 原地淡出（用户口径 12-07：手势一律淡出，不接右出）
                                 dismissed = true
@@ -6167,6 +6193,37 @@ class MediaIslandView(private val context: Context) {
             context, IslandBridge.CAPSULE_EVENT_UP, d, true,
             CapsuleCountdown.deadlineFor(d)
         )
+    }
+
+    /**
+     * 横滑音乐行：先暂停、关岛，并记下这次划走。
+     * pause() 是异步的；这里 450ms 后补看一眼，真看到暂停才允许后续的 playing 被当成“重新播放”。
+     */
+    private fun markPausedAway(reason: String) {
+        pausedAway = true
+        pausedAwaySawPaused = false
+        pausedAwayPkg = currentPkg
+        lastPlayingSeen = false
+        DockBus.musicLive = false
+        runCatching { controller?.transportControls?.pause() }
+        IslandTapDiag.recordEvent(
+            context, "SWIPE", "音乐行", "MediaIslandView",
+            "$reason=暂停并关岛 pausedAway=true"
+        )
+        handler.postDelayed({
+            if (!pausedAway || pausedAwayPkg != currentPkg) return@postDelayed
+            if (sessionStatePlaying()) {
+                // 播放器还没真正暂停：再补一次，但绝不把 pausedAway 清掉。
+                runCatching { controller?.transportControls?.pause() }
+                IslandTapDiag.recordEvent(
+                    context, "SWIPE", "音乐行", "MediaIslandView",
+                    "划走后仍在播，补一次 pause；继续压住自动重建"
+                )
+            } else {
+                pausedAwaySawPaused = true
+                lastPlayingSeen = false
+            }
+        }, 450L)
     }
 
     private fun sessionStatePlaying(): Boolean {
