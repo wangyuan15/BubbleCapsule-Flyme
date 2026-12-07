@@ -1,3 +1,11 @@
+## dev-317（测317，未发布）— 第二步开工：窗口登记表上线
+
+- 第一步（布局仲裁）验收通过：09:42 日志里 `记录底` 已改成「按行数先行」——33.103 `行数=3 记录底=758 实测底=934`（记录先落到新位置，实测还在旧位置），33.221 实测追平；37.411 `记录底=582 实测底=758` → 37.532 两边都是 582。整段无 OVERLAP。
+- 新增 `RowWindowRegistry`：全 App 一张表，建窗登记、拆窗注销，记 owner/tag/出生时间，提供 `summary()`（`大胶囊=4 小面板=4 注入=1`）、`oldestAgeMs()`、`dismissAll()`。
+- 接入三套清单：`CapsuleRowWindow.show/dismiss/forceDismiss`、`AppRowPanel.RowWindow.add/dismiss`、`InboxPanelView` 的 Dialog 建/拆。只记不杀，清退仍走各自 dismiss（它们还要撤模糊、还原手势）。
+- `SWEEP 窗清点` 行尾追加 `登记[大胶囊=N 小面板=N 注入=N] 最久=Nms`，一眼看出有没有收尾没回来的老窗。
+- `IslandOverlayService.onDestroy` 兜底 `dismissAll()`，服务重启不再留透明壳。
+
 ## dev-316（测316，未发布）— 记录底边收敛到 syncWindowHeight + 日志自报版本
 
 - 09:38 日志里 `记录底=934 实测底=582 / 大胶囊高=249dp`（下载行、通话行走后各一次）说明只修 `afterExtraRowChanged` 一条路不够：别的调用方（收起、重排、入场）仍会把实测值写回记录。

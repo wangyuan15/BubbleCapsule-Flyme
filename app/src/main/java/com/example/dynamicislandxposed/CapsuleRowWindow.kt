@@ -795,6 +795,7 @@ open class RowWindowCore(private val context: Context) {
         runCatching { dialog?.dismiss() }
         dialog = null
         host = null
+        RowWindowRegistry.unregister(this)
     }
 
     /** 未过阈值：窗带着行平滑回到拖拽起点（x/y/透明度一起收），和主窗同一口径 */

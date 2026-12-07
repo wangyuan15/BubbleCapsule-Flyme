@@ -1389,6 +1389,9 @@ class InboxPanelView(private val context: Context, private val systemWindow: Boo
         var ok = false
         if (dlg != null) {
             dialog = dlg
+            RowWindowRegistry.register(this, "注入面板", "面板") {
+                hide(animate = false, reason = "登记表清退")
+            }
             ok = true
         } else {
             ok = runCatching { wm.addView(container, p) }.isSuccess
@@ -1647,6 +1650,7 @@ class InboxPanelView(private val context: Context, private val systemWindow: Boo
                 }, 400L)
             }
             dialog = null
+            RowWindowRegistry.unregister(this)
         } else {
             for ((view, p) in targets) {
                 // 先压成 1px、透明、不可触摸：万一 removeView 被系统拒绝，也不会再盖着应用留残影
