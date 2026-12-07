@@ -942,12 +942,16 @@ class MediaIslandView(private val context: Context) {
      */
     @Volatile private var separateLook = SINGLE_WINDOW
     private var lastHeightLoggedDp = -1
+    private var lastRecordLogSig = ""
     private var lastHeightLoggedRows = -1
 
     /** 把当前可见行各自糊成一枚胶囊；关掉开关就什么都不做（走整窗模糊那条路） */
     private fun pumpRowRegions() {
         val d = dialog ?: return
         if (!GlassStyle.rowRegions(context) || regionFailed) return
+        // 收起/退场途中高度已经归 0：这时候量不出行，不能算「逐行区域失败」，
+        // 否则一次退场就把 regionFailed 永久钉死（09:51:25 每次整组收都刷一条）
+        if (closing || exiting || (params?.height ?: 0) <= dp(1)) return
         val rows = visibleRowList()
         if (rows.isEmpty()) return
         // 几何没变就别重复下发：这是每帧泵，一次 show 里会跑几十次
@@ -2694,6 +2698,20 @@ class MediaIslandView(private val context: Context) {
         }
         if (moved) applyRowGaps()
         syncBottomRecordByRows()
+        // 登记表对账：槽位里已经没有这扇窗、它还登记着，超过 3s 就是收尾没回来的孤儿。
+        // 以前这类窗只能等到下次整块收起才可能被带走，屏上会留一枚不更新的空壳。
+        run {
+            val aliveWins = splitSlots.mapNotNull { it.win }.toHashSet<Any>()
+            val stale = RowWindowRegistry.orphansOf("大胶囊", aliveWins)
+                .filter { RowWindowRegistry.ageMs(it) > 3000L }
+            stale.forEach { w ->
+                IslandTapDiag.recordEvent(
+                    context, "REG", "清退孤儿窗", "大胶囊",
+                    "tag=${RowWindowRegistry.tagOf(w)} 活得=${RowWindowRegistry.ageMs(w)}ms 槽位里没有 → 拆"
+                )
+                (w as? CapsuleRowWindow)?.dismiss()
+            }
+        }
         // 补写/放弃的节奏统一在 CapsuleLayoutArbiter 里（32ms 一轮、最多 3 轮），
         // 这里不再自己排第二轮重排：两条补写路径并排跑只会互相覆盖。
     }
@@ -3513,11 +3531,15 @@ class MediaIslandView(private val context: Context) {
         // 实测只留在上面的 realBottom 里做诊断对照。
         syncBottomRecordByRows()
         val density = context.resources.displayMetrics.density
-        IslandTapDiag.recordEvent(
-            context, "GEOM", "记录校验", "MediaIslandView",
-            "行数=${panelRows().size} 记录底=${DockBus.bigPanelBottomPx} 实测底=$realBottom " +
-                "记录高=${DockBus.bigPanelHeightDp}dp"
-        )
+        val recSig = "${panelRows().size}/${DockBus.bigPanelBottomPx}/$realBottom/${DockBus.bigPanelHeightDp}"
+        if (recSig != lastRecordLogSig) {
+            lastRecordLogSig = recSig
+            IslandTapDiag.recordEvent(
+                context, "GEOM", "记录校验", "MediaIslandView",
+                "行数=${panelRows().size} 记录底=${DockBus.bigPanelBottomPx} 实测底=$realBottom " +
+                    "记录高=${DockBus.bigPanelHeightDp}dp"
+            )
+        }
         // 只有音乐行在时才算「音乐展开」；纯消息面板不要再让旧宿主消息按 68dp 让位
         DockBus.mediaExpanded = music
         val p = params ?: return

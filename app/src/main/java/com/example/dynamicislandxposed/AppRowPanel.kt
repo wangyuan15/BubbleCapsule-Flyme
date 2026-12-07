@@ -1884,6 +1884,15 @@ class AppRowPanel(private val context: Context) {
             )
             // 空跑这一拍也顺手比一次交叠：窗静止时不会再报到，靠这里补心跳
             CapsuleOverlapProbe.check("清扫:$reason")
+            val regN = RowWindowRegistry.count("小面板")
+            if (regN != liveWindows.size) {
+                IslandTapDiag.recordEvent(
+                    context, "REG", "对账不一致", "小面板",
+                    "reason=$reason 登记=$regN 活窗=${liveWindows.size} 明明[${
+                        liveWindows.joinToString(",") { RowWindowRegistry.tagOf(it) }
+                    }]"
+                )
+            }
             return
         }
         orphans.forEach { w ->

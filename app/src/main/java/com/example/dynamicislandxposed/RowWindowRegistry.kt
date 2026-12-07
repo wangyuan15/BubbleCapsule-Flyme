@@ -33,6 +33,18 @@ object RowWindowRegistry {
     fun count(owner: String? = null): Int =
         if (owner == null) entries.size else entries.count { it.value.owner == owner }
 
+    /** 某个 owner 下「还登记着、但不在存活集合里」的窗 */
+    fun orphansOf(owner: String, alive: Set<Any>): List<Any> =
+        entries.entries.filter { it.value.owner == owner && it.key !in alive }
+            .map { it.key }
+
+    fun ageMs(window: Any): Long {
+        val e = entries[window] ?: return 0L
+        return SystemClock.uptimeMillis() - e.bornAt
+    }
+
+    fun tagOf(window: Any): String = entries[window]?.tag ?: "?"
+
     /** 给日志用的一句话：`大胶囊=4 小面板=4 注入=1` */
     fun summary(): String {
         if (entries.isEmpty()) return "空"
