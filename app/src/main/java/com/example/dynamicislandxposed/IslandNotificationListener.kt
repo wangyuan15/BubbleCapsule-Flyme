@@ -711,17 +711,17 @@ class IslandNotificationListener : NotificationListenerService() {
                 DockBus.musicLive = playing != null
                 // 没在放就把封面清掉：不然暂停后圆形花里还挂着一张旧专辑图
                 if (playing == null) NowArt.clear()
-                if (wasLive != DockBus.musicLive && IslandPrefs.hostInjected(this@IslandNotificationListener)) {
-                    // 播放/暂停切换：唱片层要在/不要立刻通知宿主，不能等 2 分钟心跳
+                if (wasLive != DockBus.musicLive) {
+                    // 播放/暂停切换：统一走花门面，宿主/岛窗/DockBus 的选择不再在这里重写。
+                    val keep = DockBus.mediaDocked || DockBus.musicLive
                     if (DockBus.musicLive || IslandInbox.size > 0) {
-                        IslandBridge.hostFlower(
+                        FlowerCarrier.show(
                             this@IslandNotificationListener,
                             IslandInbox.size,
-                            DockBus.mediaDocked,
-                            DockBus.musicLive
+                            keep
                         )
                     } else {
-                        IslandBridge.hostFlower(this@IslandNotificationListener, -1, false, false)
+                        FlowerCarrier.hide(this@IslandNotificationListener, "轮询：播放结束且无消息")
                     }
                 }
                 if (playing == null && IslandInbox.size == 0) {

@@ -90,6 +90,21 @@ object IslandSystemUiHost {
         HostInboxPanel.followHostCapsule()
     }
 
+    /**
+     * 宿主进程的到点统一兜底：窗口态胶囊走淡出/入花，注入态胶囊由 StatusBarIsland 收。
+     * 以前两个 closeVisible 各写一遍，宿主侧没有和 App 对称的收口点。
+     */
+    private fun closeVisibleHostCarriers(reason: String) {
+        IslandTapDiag.recordEvent(
+            context ?: return, "TIMER", "整组", "CapsuleLifecycle",
+            "宿主到点统一兜底 reason=$reason 窗口=${island?.hasWindow == true} 注入=${StatusBarIsland.isReady}"
+        )
+        // 到点不是“啪一下摘窗”：走和手动收起同一条淡出/入花动画，
+        // 单条宿主大胶囊才不会在 5 秒时像闪一下消失。
+        island?.let { runCatching { it.hide(animateCollapse = true) } }
+        if (StatusBarIsland.isReady) runCatching { StatusBarIsland.hide() }
+    }
+
     /** 状态栏视图树挂好之后，把三层收纳的回调绑到注入模式上 */
     fun bindStatusBarIsland(ctx: Context) {
         val appCtx = ctx.applicationContext ?: ctx
@@ -98,10 +113,7 @@ object IslandSystemUiHost {
             IslandBridge.capsuleTimer(appCtx, IslandBridge.CAPSULE_EVENT_COLLAPSE, CapsuleSwipe.AUTO_COLLAPSE_MS, false)
         }
         CapsuleCountdown.closeVisible = {
-            // 到点不是“啪一下摘窗”：走和手动收起同一条淡出/入花动画，
-            // 单条宿主大胶囊才不会在 5 秒时像闪一下消失。
-            island?.let { runCatching { it.hide(animateCollapse = true) } }
-            if (StatusBarIsland.isReady) runCatching { StatusBarIsland.hide() }
+            closeVisibleHostCarriers("宿主到点兜底")
         }
         StatusBarIsland.onFlowerTap = {
             noteStatusBarFlowerTap()
@@ -181,10 +193,7 @@ object IslandSystemUiHost {
             IslandBridge.capsuleTimer(appCtx, IslandBridge.CAPSULE_EVENT_COLLAPSE, CapsuleSwipe.AUTO_COLLAPSE_MS, false)
         }
         CapsuleCountdown.closeVisible = {
-            // 到点不是“啪一下摘窗”：走和手动收起同一条淡出/入花动画，
-            // 单条宿主大胶囊才不会在 5 秒时像闪一下消失。
-            island?.let { runCatching { it.hide(animateCollapse = true) } }
-            if (StatusBarIsland.isReady) runCatching { StatusBarIsland.hide() }
+            closeVisibleHostCarriers("宿主到点兜底")
         }
         // 这一进程还没收到过 CONFIG：花/胶囊只能按默认值画（「初始状态没读取设置」就是这个）
         if (!configReceived) IslandBridge.requestConfig(appCtx)

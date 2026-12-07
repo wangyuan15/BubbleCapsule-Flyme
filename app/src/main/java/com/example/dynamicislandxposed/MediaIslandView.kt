@@ -3843,8 +3843,11 @@ class MediaIslandView(private val context: Context) {
             hide(keepMessage = false)
         }
         DockBus.mediaTap = null
-        DockBus.setBadge(IslandInbox.size)
-        if (IslandInbox.size == 0) DockBus.remove()
+        if (IslandInbox.size > 0) {
+            FlowerCarrier.show(context, IslandInbox.size, DockBus.mediaDocked || DockBus.musicLive)
+        } else {
+            FlowerCarrier.hide(context, "dismissFor 通知被撤且无消息")
+        }
         IslandTapDiag.recordEvent(
             context, "HIDE", "大胶囊面板", "MediaIslandView",
             "dismissFor($pkg) 只收窗，保留 collapsed 与 lastTokenId"
@@ -4259,10 +4262,10 @@ class MediaIslandView(private val context: Context) {
         // 不能等 syncWindowHeight 才第一次写高度，否则它会和音乐岛同 y。
         DockBus.bigPanelHeightDp = HEIGHT_DP
         DockBus.musicLive = sessionStatePlaying()
-        // 音乐重新展开：只撤「只有音乐」的那一份；队列里还有消息就把角标推回去，
-        // 不能一律 -1，否则宿主会把消息花一起 hideAll。
+        // 音乐重新展开：宿主接管时把真实角标/播放态推回宿主；本地承载不在这里重开，
+        // 避免和下面 attachWindow 的垫底花抢同一层。
         if (IslandPrefs.hostInjected(context)) {
-            IslandBridge.hostFlower(context, if (IslandInbox.size > 0) IslandInbox.size else -1)
+            FlowerCarrier.show(context, IslandInbox.size, DockBus.mediaDocked || DockBus.musicLive)
         }
         DockBus.onMediaLayoutChanged?.invoke()
 
@@ -4821,42 +4824,15 @@ class MediaIslandView(private val context: Context) {
             DockBus.mediaDocked = stillPlaying
             DockBus.musicLive = stillPlaying
             if (!stillPlaying) DockBus.mediaTap = null
-            if (hosted) {
-                // 请宿主把花亮出来：App 进程不再自己画一朵，避免双花
-                if (stillPlaying || IslandInbox.size > 0) {
-                    IslandBridge.hostFlower(context, IslandInbox.size, stillPlaying)
-                } else {
-                    IslandBridge.hostFlower(context, -1, false, false)
-                }
-                // 收花广播偶发丢失：0.9 秒后花还没出来就再推一次（幂等）。
-                // 以前一次没发到就是「音乐收了、唱片盘没有」，只能等下一次通知。
-                autoCollapseHandler.postDelayed({
-                    if (collapsed && root == null && !docked) {
-                        if (stillPlaying || IslandInbox.size > 0) {
-                            IslandBridge.hostFlower(context, IslandInbox.size, stillPlaying)
-                        } else {
-                            IslandBridge.hostFlower(context, -1, false, false)
-                        }
-                    }
-                }, 900L)
-            } else if (stillPlaying || IslandInbox.size > 0) {
-                DockBus.dock(
-                    context = context,
-                    sizeDp = snapshot.dockDp.coerceIn(14, 72),
-                    badgeCount = IslandInbox.size,
-                    useSystemWindow = false
-                )
-                if (!DockBus.isShowing()) {
+            if (stillPlaying || IslandInbox.size > 0) {
+                // 统一落花入口：宿主/岛窗/DockBus 的选择不再在这里重写一遍。
+                FlowerCarrier.show(context, IslandInbox.size, stillPlaying)
+                if (!hosted && !DockBus.isShowing()) {
                     // 一次没画出来就再来一次：第一次常败在陈旧岛窗承载或建窗抢锁，
                     // 直接放弃就变成「音乐收了、唱片盘没有」。
-                    // DockBus 会按 FlowerCarrier 登记事实自己清陈旧承载。
+                    // FlowerCarrier / DockBus 会按登记事实自己清陈旧承载。
                     IslandNotificationListener.record("收花第一次没出来，重试一次")
-                    DockBus.dock(
-                        context = context,
-                        sizeDp = snapshot.dockDp.coerceIn(14, 72),
-                        badgeCount = IslandInbox.size,
-                        useSystemWindow = false
-                    )
+                    FlowerCarrier.show(context, IslandInbox.size, stillPlaying)
                     if (!DockBus.isShowing()) {
                         IslandNotificationListener.record("收花失败：本地窗口没开出来（无唱片盘）")
                     } else {
@@ -4865,8 +4841,7 @@ class MediaIslandView(private val context: Context) {
                 }
             } else {
                 // 没消息、也没在播：收起就是纯收起，不留任何花
-                DockBus.setBadge(0)
-                DockBus.remove()
+                FlowerCarrier.hide(context, "音乐收起且队列为空")
                 IslandNotificationListener.record("收起不留花：未播放且队列为空")
             }
             Unit
@@ -5955,8 +5930,11 @@ class MediaIslandView(private val context: Context) {
                     hide()
                     DockBus.musicLive = false
                     NowArt.clear()
-                    DockBus.setBadge(IslandInbox.size)
-                    if (IslandInbox.size == 0) DockBus.remove()
+                    if (IslandInbox.size > 0) {
+                        FlowerCarrier.show(context, IslandInbox.size, false)
+                    } else {
+                        FlowerCarrier.hide(context, "暂停收起且无消息")
+                    }
                     onDismissed?.invoke()
                 } else {
                     markDismissed()

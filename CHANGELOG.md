@@ -1,3 +1,13 @@
+## dev-374（测374，未发布）— 展示入口统一：花不再由各处自己 dock / hostFlower
+
+- `FlowerCarrier` 增加 `bindIsland()` 和「不带 IslandView」的 `show/hide` 重载：App 进程只认 Service 绑定的那一个岛窗，调用方不再各自传窗、各自判宿主。
+- `MediaIslandView` 的收起落花、`dismissFor()`、暂停收窗、音乐重新展开全部改走 `FlowerCarrier.show/hide`；只有「花压在胶囊下面」的垫底绘制仍保留 `DockBus.dock`，因为那是同一扇窗的层序实现，不是用户入口。
+- `IslandNotificationListener` 播放态切换、`DockBus.clearMediaDock()` 不再直接 `hostFlower`/`dock`，统一按「有消息或在播 → show；都没有 → hide」。
+- `IslandOverlayService` 的 `ACTION_HIDE_ISLAND`、`ACTION_SHOW_FLOWER`、宿主 ACK/心跳（type=9999）、`hostWindows==0` 补花、测试清空、花上滑清空全部收进门面；`onDestroy` 先解绑再 `hideAll`。
+- `IslandSystemUiHost` 新增 `closeVisibleHostCarriers()`，两处 `CapsuleCountdown.closeVisible` 共用同一宿主收口，不再各写一套 `island.hide + StatusBarIsland.hide`。
+- 底层落地仍保留：`DockBus.dock()` 里的宿主通知、`IslandView.showFlower()/enterFlowerMode()` 的宿主让位、`StatusBarIsland.setBadge()` 的注入绘制，都是门面最终的实现层，避免反向调用 `FlowerCarrier` 造成递归。
+- `CHANGELOG.md` / `README.md` 同步到 vc374。
+
 ## dev-373（测373，未发布）— 收掉最后几处未统一：预览花、岛窗标记、旧岛窗回落、到点兜底
 
 - 设置页 `previewPlate` 的花现在登记为 `FLOWER/PREVIEW`，和 App 花窗、岛窗花、注入花共用同一张承载表；预览重排/收窗会同步 `FlowerCarrier`，`onDestroy` 和 `hideAll` 也能统一清到它。窗口仍独立（预览不是真实消息），但不再游离在登记表之外。

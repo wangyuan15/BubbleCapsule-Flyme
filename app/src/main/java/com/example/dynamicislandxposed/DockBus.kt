@@ -276,27 +276,12 @@ object DockBus {
         mediaDocked = false
         mediaTap = null
         val ctx = context.applicationContext ?: context
-        if (IslandPrefs.hostInjected(ctx)) {
-            // 只撤音乐那一份：队列里还有消息就把角标继续推给宿主，
-            // 以前一律 -1，宿主会把消息花也一起 hideAll，就成了「花突然没了」。
-            if (badge > 0) IslandBridge.hostFlower(ctx, badge, false, false)
-            else IslandBridge.hostFlower(ctx, -1, false, false)
-        } else if (IslandPrefs.systemUiHost(ctx)) {
-            IslandBridge.hostFlower(ctx, -1, false, false)
-            // 宿主这条通路现在不成立（未注入/没窗）：也把本地这朵「唱片花」换成纯消息花
-            val islandNow = islandFlowerShow
-            val shown = islandNow != null && islandNow(badge)
-            if (!shown) {
-                if (badge > 0) dock(ctx, IslandPrefs.load(ctx).dockDp, badge, false) else remove()
-            }
+        // 只撤音乐那一份：有消息就换成纯消息花，没消息就收花。
+        // 宿主/岛窗/DockBus 的选择交给 FlowerCarrier，不再在这里重写三套分支。
+        if (badge > 0) {
+            FlowerCarrier.show(ctx, badge, false)
         } else {
-            // 岛窗口承载时让它自己改形态：有消息就是图标环，没消息就撤窗
-            val islandNow = islandFlowerShow
-            val shown = islandNow != null && islandNow(badge)
-            if (!shown) {
-                // 岛窗按设置让位（回落到 App 花窗）或本来就不在：本地花窗自己接手
-                if (badge > 0) dock(ctx, IslandPrefs.load(ctx).dockDp, badge, false) else remove()
-            }
+            FlowerCarrier.hide(ctx, "媒体停且无消息")
         }
         Log.d(TAG, "media dock cleared (nothing playing)")
     }

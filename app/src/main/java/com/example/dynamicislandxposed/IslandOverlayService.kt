@@ -136,6 +136,7 @@ class IslandOverlayService : Service() {
             closeVisibleCarriers("到点兜底")
         }
         island = IslandView(this, systemWindow = false)
+        FlowerCarrier.bindIsland(island)
         // 日志自报家门：所有测包 versionCode 都是 337，光看日志分不清装的是哪一版
         EntryQueue.ctx = applicationContext
         IslandTapDiag.recordEvent(
@@ -231,10 +232,7 @@ class IslandOverlayService : Service() {
         island.onFlowerSwipe = {
             IslandTapDiag.record(this, "花上滑删：清空收纳")
             IslandInbox.wipe(this)
-            island.setBadge(0)
-            DockBus.setBadge(0)
-            island.dismissQuietly()
-            if (IslandPrefs.hostInjected(this)) IslandBridge.hostFlower(this, -1, false, false)
+            FlowerCarrier.hide(this, "花上滑清空收纳")
         }
 
         island.onDismissed = {
@@ -1425,12 +1423,12 @@ class IslandOverlayService : Service() {
         )
         if (!want) {
             // 没有消息、也没有音乐：不用再按宿主/App 分支各收一遍，统一入口收本地两套 + 通知宿主。
-            FlowerCarrier.hide(this, island, "无消息且无音乐")
+            FlowerCarrier.hide(this, "无消息且无音乐")
             return
         }
         if (hostOwns) {
             // 宿主独家：App 一丝窗口都不留；FlowerCarrier 只负责把这次展示交给宿主。
-            FlowerCarrier.show(this, island, count, DockBus.mediaDocked || DockBus.musicLive)
+            FlowerCarrier.show(this, count, DockBus.mediaDocked || DockBus.musicLive)
             return
         }
         // 点花的回调必须在这里挂上：开了「注入失败回落到 App 花窗」之后，
@@ -1442,7 +1440,7 @@ class IslandOverlayService : Service() {
             DockBus.mediaTap = { openPanelFromFlower() }
         }
         // App 独家：宿主那条路不通，FlowerCarrier 会先明确收掉宿主那份，再优先岛窗、回落 DockBus。
-        FlowerCarrier.show(this, island, count, DockBus.mediaDocked || DockBus.musicLive)
+        FlowerCarrier.show(this, count, DockBus.mediaDocked || DockBus.musicLive)
     }
 
     /**
@@ -1966,12 +1964,11 @@ class IslandOverlayService : Service() {
             ACTION_HIDE_ISLAND -> {
                 panel?.hide()
                 island.hide()
-                if (IslandInbox.size == 0) {
-                    DockBus.setBadge(0)
-                    DockBus.remove()
+                if (IslandInbox.size == 0 && !DockBus.mediaDocked && !DockBus.musicLive) {
+                    FlowerCarrier.hide(this, "隐藏岛且无花可落")
                 } else {
                     DockBus.messageTap = { openPanelFromFlower() }
-                    DockBus.dock(this, IslandPrefs.load(this).dockDp, IslandInbox.size, false)
+                    FlowerCarrier.show(this, IslandInbox.size, DockBus.mediaDocked || DockBus.musicLive)
                 }
             }
             IslandBridge.ACTION_OPEN_PANEL -> toggleControlPanel()
@@ -1988,7 +1985,7 @@ class IslandOverlayService : Service() {
                 }
                 val snapshot = IslandPrefs.load(this)
                 DockBus.messageTap = { openPanelFromFlower() }
-                DockBus.dock(this, snapshot.dockDp, IslandInbox.size, useSystemWindow = false)
+                FlowerCarrier.show(this, IslandInbox.size, DockBus.mediaDocked || DockBus.musicLive)
             }
         }
         return START_NOT_STICKY
@@ -2062,9 +2059,11 @@ class IslandOverlayService : Service() {
                 // 保证宿主大胶囊/本地旧窗路径也走同一套，不再逐个 dismiss。
                 closeBigCarriers("测试清空")
                 closeSmallCarriers("测试清空")
-                island.setBadge(IslandInbox.size)
-                DockBus.setBadge(IslandInbox.size)
-                if (IslandInbox.size == 0) DockBus.remove()
+                if (IslandInbox.size == 0 && !DockBus.mediaDocked && !DockBus.musicLive) {
+                    FlowerCarrier.hide(this, "测试清空")
+                } else {
+                    FlowerCarrier.show(this, IslandInbox.size, DockBus.mediaDocked || DockBus.musicLive)
+                }
                 IslandTapDiag.recordEvent(
                     this, "TEST", "测试台", "CapsuleTest",
                     "清空：队列=${IslandInbox.size} 大面板/宿主面板/行面板已收"
@@ -2492,23 +2491,23 @@ class IslandOverlayService : Service() {
                         // 或者收花广播丢了，都能靠这条把「16 条消息却没花 / 在播却没唱片」补回来。
                         if (type == 9999) {
                             if (want) {
-                                IslandBridge.hostFlower(
+                                FlowerCarrier.show(
                                     this@IslandOverlayService,
                                     IslandInbox.size,
-                                    DockBus.mediaDocked,
-                                    DockBus.musicLive
+                                    DockBus.mediaDocked || DockBus.musicLive
                                 )
                             } else {
-                                IslandBridge.hostFlower(this@IslandOverlayService, -1, false, false)
+                                FlowerCarrier.hide(this@IslandOverlayService, "宿主心跳无花")
                             }
                         }
                     } else if (hostWindows == 0) {
                         IslandTapDiag.record(this@IslandOverlayService, "宿主无活窗且非注入，App 补花")
                         if (want) {
-                            island.setBadge(IslandInbox.size)
-                            if (!island.showFlower(IslandInbox.size, DockBus.mediaDocked, force = true)) {
-                                DockBus.dock(this@IslandOverlayService, IslandPrefs.load(this@IslandOverlayService).dockDp, IslandInbox.size, useSystemWindow = false)
-                            }
+                            FlowerCarrier.show(
+                                this@IslandOverlayService,
+                                IslandInbox.size,
+                                DockBus.mediaDocked || DockBus.musicLive
+                            )
                         }
                     }
                     Log.d("DynamicIsland", "host ${if (action == IslandBridge.ACTION_PONG) "pong" else "ack"} type=$type")
@@ -2821,6 +2820,7 @@ class IslandOverlayService : Service() {
         rowPanel = null
         controlPanel?.destroy()
         controlPanel = null
+        FlowerCarrier.bindIsland(null)
         FlowerCarrier.hideAll(this, "Service onDestroy")
         island.destroy()
         // 登记表兜底：destroy 之后还挂着的窗（收尾没回来的）统一清一遍，

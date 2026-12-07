@@ -31,6 +31,14 @@ internal object FlowerCarrier {
     private val slots = LinkedHashMap<Any, Slot>()
     private val lastFrame = HashMap<Any, CarrierFrame?>()
 
+    /** 当前进程的岛窗实例：由 Service 绑定，供没有 IslandView 引用的调用方走同一门面。 */
+    @Volatile
+    private var boundIsland: IslandView? = null
+
+    fun bindIsland(island: IslandView?) {
+        boundIsland = island
+    }
+
     private fun processOf(kind: String): String =
         if (kind == KIND_HOST) "HOST" else "APP"
 
@@ -97,15 +105,18 @@ internal object FlowerCarrier {
     }
 
     /** 统一展示入口：宿主接管时只通知宿主；否则优先岛窗，岛窗让位再回落 DockBus。 */
+    fun show(context: Context, badge: Int, keepForMedia: Boolean): Boolean =
+        show(context, boundIsland, badge, keepForMedia)
+
     fun show(
         context: Context,
-        island: IslandView,
+        island: IslandView?,
         badge: Int,
         keepForMedia: Boolean
     ): Boolean {
         val ctx = context.applicationContext ?: context
         if (IslandPrefs.hostInjected(ctx)) {
-            island.dismissQuietly()
+            island?.dismissQuietly()
             DockBus.removeOwnWindow("FlowerCarrier 展示交给宿主")
             if (IslandPrefs.systemUiHost(ctx)) {
                 IslandBridge.hostFlower(ctx, badge, DockBus.mediaDocked, DockBus.musicLive)
@@ -120,8 +131,8 @@ internal object FlowerCarrier {
         if (IslandPrefs.systemUiHost(ctx)) {
             IslandBridge.hostFlower(ctx, -1, false, false)
         }
-        island.setBadge(badge)
-        if (island.showFlower(badge, keepForMedia, force = true)) {
+        island?.setBadge(badge)
+        if (island?.showFlower(badge, keepForMedia, force = true) == true) {
             IslandTapDiag.recordEvent(
                 ctx, "FLOWER", "花", "FlowerCarrier",
                 "展示交给岛窗 badge=$badge 收花=${DockBus.mediaDocked} 在播=${DockBus.musicLive}"
@@ -137,13 +148,16 @@ internal object FlowerCarrier {
     }
 
     /** 统一隐藏入口：本地两套承载全收，再通知宿主收它那一份。 */
-    fun hide(context: Context, island: IslandView, reason: String) {
+    fun hide(context: Context, reason: String) =
+        hide(context, boundIsland, reason)
+
+    fun hide(context: Context, island: IslandView?, reason: String) {
         val ctx = context.applicationContext ?: context
         if (IslandPrefs.systemUiHost(ctx)) {
             IslandBridge.hostFlower(ctx, -1, false, false)
         }
-        island.setBadge(0)
-        island.dismissQuietly()
+        island?.setBadge(0)
+        island?.dismissQuietly()
         DockBus.setBadge(0)
         DockBus.remove()
         IslandTapDiag.recordEvent(
