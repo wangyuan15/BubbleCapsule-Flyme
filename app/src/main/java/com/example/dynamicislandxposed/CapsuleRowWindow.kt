@@ -206,6 +206,11 @@ open class RowWindowCore(private val context: Context) {
             GlassStyle.attachFail = "行窗建不起来（${row.javaClass.simpleName}）"
             return false
         }
+        // 317 的登记表当时只接了注销，没接登记；这里补回来，大胶囊行窗才是真在账上
+        RowWindowRegistry.register(
+            this, "大胶囊", tagLabel,
+            role = "BIG_ROW", kind = "APP_API"
+        ) { forceDismiss() }
         return true
     }
 

@@ -1719,7 +1719,7 @@ class AppRowPanel(private val context: Context) {
                 }
                 if (win.add()) {
                     liveWindows.add(win)
-                    RowWindowRegistry.register(win, "小面板", spec.key) { win.dismiss() }
+                    RowWindowRegistry.register(win, "小面板", spec.key, role = "SMALL_ROW", kind = "APP_API") { win.dismiss() }
                     next.add(RowItem(spec.key, spec.row, win, y, spec.group, spec.conv))
                     CapsuleLayoutArbiter.verifyLater(
                         "小面板", spec.key, y,
@@ -1869,7 +1869,9 @@ class AppRowPanel(private val context: Context) {
             IslandTapDiag.recordEvent(
                 context, "SWEEP", "窗清点", "AppRowPanel",
                 "reason=$reason 活窗=${liveWindows.size} 项=${alive.size} 孤儿=0 " +
-                    "登记[${RowWindowRegistry.summary()}] 最久=${RowWindowRegistry.oldestAgeMs()}ms"
+                    "登记[${RowWindowRegistry.summary()}] " +
+                        "角色[${RowWindowRegistry.roleSummary()}] " +
+                        "最久=${RowWindowRegistry.oldestAgeMs()}ms"
             )
             // 空跑这一拍也顺手比一次交叠：窗静止时不会再报到，靠这里补心跳
             CapsuleOverlapProbe.check("清扫:$reason")

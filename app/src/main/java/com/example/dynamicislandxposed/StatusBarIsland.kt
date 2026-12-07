@@ -428,6 +428,10 @@ object StatusBarIsland {
             handler.removeCallbacks(previewHideRunnable)
             handler.postDelayed(previewHideRunnable, 10_000L)
         }
+        RowWindowRegistry.register(
+            this, "状态栏注入", "capsule",
+            role = "BIG_PANEL", kind = "STATUSBAR_INJECTION"
+        ) { hide() }
         return true
     }
 
@@ -602,6 +606,7 @@ object StatusBarIsland {
 
     /** 只收胶囊，花朵（未读角标）保留 —— 通知被别的逻辑 hide 一下不会把花闪没 */
     fun hide() {
+        RowWindowRegistry.unregister(this)
         CapsuleCountdown.hideMessage(this)
         previewShowing = false
         handler.removeCallbacks(previewHideRunnable)

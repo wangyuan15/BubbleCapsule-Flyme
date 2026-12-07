@@ -3,11 +3,12 @@ package com.example.dynamicislandxposed
 import android.os.SystemClock
 
 /**
- * 第二步·窗口登记：全 App 只有这一张表。
+ * 全 App 的胶囊/窗口登记表。
  *
  * 以前三套清单各记各的窗——`CapsuleRowWindow`（大胶囊四行）、`AppRowPanel.RowWindow`（小面板行）、
  * `InboxPanelView`（注入面板）——谁的收尾没回来，谁的窗就成了别人看不见的孤儿。
- * 这里只做一件事：每扇窗建的时候登记、拆的时候注销，任何清点都能一眼看到「现在到底有几扇窗、都是谁的」。
+ * 这里只做一件事：每扇窗/每个逻辑承载建的时候登记、拆的时候注销，任何清点都能一眼看到
+ * 「现在到底有几个承载、都是谁、在哪个进程」。
  *
  * 只记不杀：清退仍由各自的 dismiss 收尾（它们还要撤模糊、还原手势），登记表只负责「谁还活着」。
  */
@@ -16,14 +17,37 @@ object RowWindowRegistry {
     private data class Entry(
         val owner: String,
         val tag: String,
+        /** BIG_PANEL / BIG_ROW / SMALL_ROW / INJECT_PANEL / FLOWER / UNDO / ROW */
+        val role: String,
+        /** HOST_WINDOW / STATUSBAR_INJECTION / APP_API / APP_LEGACY / HOST_PANEL / APP_PANEL */
+        val kind: String,
         val bornAt: Long,
         val dismiss: () -> Unit
     )
 
     private val entries = LinkedHashMap<Any, Entry>()
 
-    fun register(window: Any, owner: String, tag: String, dismiss: () -> Unit) {
-        entries[window] = Entry(owner, tag, SystemClock.uptimeMillis(), dismiss)
+    fun register(
+        window: Any,
+        owner: String,
+        tag: String,
+        role: String = "ROW",
+        kind: String = "APP",
+        dismiss: () -> Unit
+    ) {
+        entries[window] = Entry(owner, tag, role, kind, SystemClock.uptimeMillis(), dismiss)
+    }
+
+    /** 逻辑承载（没有实体 View 的宿主窗口/注入层）也登记，键用调用方自己的单例对象。 */
+    fun registerCarrier(
+        key: Any,
+        owner: String,
+        tag: String,
+        role: String,
+        kind: String,
+        dismiss: () -> Unit
+    ) {
+        register(key, owner, tag, role, kind, dismiss)
     }
 
     fun unregister(window: Any) {
@@ -44,6 +68,20 @@ object RowWindowRegistry {
     }
 
     fun tagOf(window: Any): String = entries[window]?.tag ?: "?"
+
+    fun roleOf(window: Any): String = entries[window]?.role ?: "?"
+
+    fun kindOf(window: Any): String = entries[window]?.kind ?: "?"
+
+    /** 某个角色的承载是否还登记着（路由判断用；只代表“还活着”，不代表一定可见） */
+    fun hasRole(role: String): Boolean = entries.values.any { it.role == role }
+
+    /** 角色汇总：`BIG_PANEL=1 BIG_ROW=4 SMALL_ROW=4 INJECT_PANEL=1` */
+    fun roleSummary(): String {
+        if (entries.isEmpty()) return "空"
+        return entries.values.groupingBy { it.role }.eachCount()
+            .entries.joinToString(" ") { "${it.key}=${it.value}" }
+    }
 
     /** 给日志用的一句话：`大胶囊=4 小面板=4 注入=1` */
     fun summary(): String {

@@ -355,6 +355,13 @@ class IslandView(
             handler.removeCallbacks(previewHideRunnable)
             handler.postDelayed(previewHideRunnable, 10_000L)
         }
+        RowWindowRegistry.register(
+            this,
+            if (systemWindow) "宿主大胶囊" else "本地旧窗",
+            "island",
+            role = "BIG_PANEL",
+            kind = if (systemWindow) "HOST_WINDOW" else "APP_LEGACY"
+        ) { hide(animateCollapse = false) }
         return true
     }
 
@@ -843,9 +850,12 @@ class IslandView(
             StatusBarIsland.setBadge(badgeCount)
             StatusBarIsland.setMediaDocked(badgeCount <= 0 && mediaHome())
             islandView?.visibility = View.GONE
+            // 大胶囊已经交给注入层的花，别再让登记表把它算成活跃大面板
+            RowWindowRegistry.unregister(this)
             log("flower delegated to statusbar injection badge=$badgeCount media=${mediaHome()}")
             return true
         }
+        RowWindowRegistry.unregister(this)
         val view = islandView ?: return false
         val flower = flowerView ?: return false
         // 上划淡出后窗口 alpha 是 0：变花之前必须恢复，否则花是「透明」的，看着像什么都没出现
@@ -1100,6 +1110,7 @@ class IslandView(
     }
 
     private fun cleanupView() {
+        RowWindowRegistry.unregister(this)
         runCatching { LiveReserve.unobserve(reserveHook) }
         runCatching { ConfigWatch.unobserve(configHook) }
         stackAnimator?.cancel()

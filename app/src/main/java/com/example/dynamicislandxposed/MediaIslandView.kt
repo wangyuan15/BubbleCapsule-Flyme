@@ -2138,6 +2138,7 @@ class MediaIslandView(private val context: Context) {
         // 外面（落花、小面板让位）不用等这 230ms 也不会抢窗。
         val exitParams = params
         fun teardown() {
+            RowWindowRegistry.unregister(this)
             val view = root ?: return
             detachWindow(view)
             root = null
@@ -4113,6 +4114,11 @@ class MediaIslandView(private val context: Context) {
         DockBus.mediaDocked = false
         startTick()
         root = container
+        // 根承载也进同一张登记表：路由先看它，不再靠各调用处自己猜“大面板开没开”
+        RowWindowRegistry.register(
+            this, "大面板", "root",
+            role = "BIG_PANEL", kind = "APP_API"
+        ) { hide(keepMessage = false) }
         // 材质回到系统模糊：模糊由窗口现算，跟画面同步，不需要在屏补拍快照
         GlassSnapshot.stopLive()
         // 行到这行才挂齐：材质各行自绘，不再需要量行高下发圆角区域；

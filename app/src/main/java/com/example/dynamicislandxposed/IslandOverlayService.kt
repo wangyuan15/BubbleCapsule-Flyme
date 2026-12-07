@@ -133,7 +133,7 @@ class IslandOverlayService : Service() {
         island = IslandView(this, systemWindow = false)
         // 日志自报家门：所有测包 versionCode 都是 337，光看日志分不清装的是哪一版
         EntryQueue.ctx = applicationContext
-        IslandTapDiag.recordEvent(this, "BUILD", "版本", "App", "测337 / dev-337 / vc340")
+        IslandTapDiag.recordEvent(this, "BUILD", "版本", "App", "测338 / dev-338 / vc340")
         IslandInbox.restore(this)
         CapsuleSwipe.animationsEnabled = IslandPrefs.animationsEnabled(this)
         IslandTapDiag.recordEvent(
@@ -510,7 +510,7 @@ class IslandOverlayService : Service() {
     private fun showLatestMessageForFlower() {
         val msg = IslandInbox.current() ?: return
         island.setBadge(IslandInbox.size)
-        if (IslandPrefs.systemUiHost(this) && IslandPrefs.hostInjected(this)) {
+        if (CapsuleRouter.hostAvailable(this)) {
             // 回落顺序：UI 注入 → API → 旧岛窗。宿主在就直接先交宿主。
             showMessageOnHostFirst(msg)
             holdFlowerWhileExpanded()
@@ -532,8 +532,7 @@ class IslandOverlayService : Service() {
     // 宿主只收行快照负责画，点击/滑动删/清空回传事件，App 执行完再推新的一份。
 
     /** 宿主在画、且这条通路可用 */
-    private fun hostPanelAvailable(): Boolean =
-        IslandPrefs.systemUiHost(this) && IslandPrefs.hostInjected(this)
+    private fun hostPanelAvailable(): Boolean = CapsuleRouter.hostAvailable(this)
 
     private fun appRows(): List<String> = IslandInbox.appGroups().map { g ->
         HostInboxPanel.encodeAppRow(
@@ -1432,6 +1431,19 @@ class IslandOverlayService : Service() {
         message: IslandMessage,
         onApiShown: (() -> Unit)? = null
     ) {
+        // 统一路由：已经有一组大面板时，先追加行，不再另开宿主单条窗。
+        // 点花、测试台、无面板新消息都从这里过，避免只有通知入口修了、别的入口还另开。
+        if (CapsuleRouter.shouldAppendBigPanel()) {
+            IslandTapDiag.recordEvent(
+                this, "ROUTE", "大胶囊", "CapsuleRouter",
+                "宿主优先前发现 App 大面板，追加消息行 pkg=${message.pkg}"
+            )
+            if (showBigMessage(message, onApiShown)) return
+            IslandTapDiag.recordEvent(
+                this, "ROUTE", "大胶囊", "CapsuleRouter",
+                "追加失败，继续宿主回落 pkg=${message.pkg}"
+            )
+        }
         val seq = ++hostShowSeq
         pendingHostSeq = seq
         hostShowAckAt = 0L
@@ -1631,6 +1643,22 @@ class IslandOverlayService : Service() {
                     shown = message
                     IslandInbox.add(message)
                     IslandInbox.persist(this)
+                    // 统一路由：App 大面板已经开着时，新消息必须追加成一行，
+                    // 不能另开宿主 2038。大面板只认 BigCapsulePanelHost 根窗，
+                    // 不再靠 panel / rowPanel 两套局部状态拼判断。
+                    if (!preview && CapsuleRouter.shouldAppendBigPanel()) {
+                        island.setBadge(IslandInbox.size)
+                        DockBus.setBadge(IslandInbox.size)
+                        IslandTapDiag.recordEvent(
+                            this, "ROUTE", "大胶囊", "CapsuleRouter",
+                            "已有 App 大面板，追加消息行 pkg=$pkg 登记=${CapsuleRouter.registrySummary()}"
+                        )
+                        if (showBigMessage(message)) return START_STICKY
+                        IslandTapDiag.recordEvent(
+                            this, "ROUTE", "大胶囊", "CapsuleRouter",
+                            "追加失败，继续走回落 pkg=$pkg"
+                        )
+                    }
                     // B：面板开着时，先把当前层刷成最新（可能多出一行蓝色胶囊），
                     // 等这一帧量完新高度，再把新消息大胶囊放到面板下面，避免它按旧底边落位后
                     // 被新补上来的那一行叠住。
@@ -1640,7 +1668,7 @@ class IslandOverlayService : Service() {
                     if ((hostShowing || apiShowing) && !preview) {
                         // 面板展开时也遵守同一顺序：宿主在就先交宿主；宿主 500ms 没回执，
                         // 再由 showMessageOnHostFirst 落 API，并把面板重新让位。
-                        if (IslandPrefs.systemUiHost(this) && IslandPrefs.hostInjected(this)) {
+                        if (CapsuleRouter.hostAvailable(this)) {
                             // 宿主胶囊画在状态栏，面板里的行/角标仍归 App：
                             // 先把这条刷新进面板，再交宿主，避免「胶囊有了、面板还是旧的三行」。
                             island.setBadge(IslandInbox.size)
@@ -1754,7 +1782,7 @@ class IslandOverlayService : Service() {
                     }
 
                     // 没有面板时：宿主注入在就先交宿主，失败再 API，最后旧岛窗。
-                    if (IslandPrefs.systemUiHost(this) && IslandPrefs.hostInjected(this)) {
+                    if (CapsuleRouter.hostAvailable(this)) {
                         showMessageOnHostFirst(message)
                         return START_STICKY
                     }
@@ -1975,7 +2003,7 @@ class IslandOverlayService : Service() {
         island.setBadge(IslandInbox.size)
         DockBus.setBadge(IslandInbox.size)
         // 测试台也必须走真实回落链，否则 UI 注入开着时会被这条测试反向走成「API 优先、宿主兜底」。
-        if (IslandPrefs.systemUiHost(this) && IslandPrefs.hostInjected(this)) {
+        if (CapsuleRouter.hostAvailable(this)) {
             showMessageOnHostFirst(msg)
         } else if (!showBigMessage(msg)) {
             showMessage(msg, preview = false)

@@ -1,3 +1,13 @@
+## dev-338（测338，未发布）— 全面统一管理第一轮：承载登记与路由收口
+
+- `RowWindowRegistry` 从“只记小面板的两套行窗”扩成带角色/承载类型的登记表：`BIG_PANEL` / `BIG_ROW` / `SMALL_ROW` / `INJECT_PANEL`，类型区分 `APP_API` / `APP_LEGACY` / `HOST_WINDOW` / `STATUSBAR_INJECTION` / `HOST_PANEL` / `APP_PANEL`。登记表仍然只记不杀，清退各窗自己收尾。
+- 补登记：`CapsuleRowWindow`（大胶囊四行拆窗，之前只有 unregister、没有 register，`orphansOf("大胶囊")` 一直空跑）、`MediaIslandView` 大面板根窗、`StatusBarIsland` 注入层、`IslandView` 宿主/本地旧窗、`InboxPanelView` 的 Dialog 与 `wm.addView` 两种建窗路径。
+- `IslandView` 统一登记后，入花态/把花交给注入层时主动注销大面板身份，避免“花已经开着，登记表还显示一枚大面板”。
+- 新增 `CapsuleRouter`：先收口“App 大面板已经开着”这一条事实。消息入口和 `showMessageOnHostFirst()` 都先问它；命中就追加到现有大面板，不再另开宿主 2038。宿主可用判断也收到 `CapsuleRouter.hostAvailable()`，服务里几处重复条件不再各写一份。
+- 效果：15:13 日志里“大面板开着、新消息仍 host_window 2038”的顺序问题，本轮代码已改为同面板追加；单条无面板仍走宿主，4 条大胶囊仍走 App API，小面板承载顺序不变。
+- 边界：登记表仍是进程内表，App 与 SystemUI 各一份；本轮先把每个进程内的账对平，跨进程汇总和宿主几何/入场队列还没并进来。不是“所有窗口已由一个对象统一开关”。
+- 版本日志 `BUILD 版本｜测338 / dev-338 / vc340`。
+
 ## dev-337（测337，未发布）— 大胶囊底板统一，宿主单条不再写死黑板
 
 - 新增 `GlassStyle.capsulePlate()`：宿主 `IslandView`、App 本地旧窗共用同一块底板，不再让渲染器各自写死 `#0A0A0C`。

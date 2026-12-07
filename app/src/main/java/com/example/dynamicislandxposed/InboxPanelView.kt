@@ -1401,14 +1401,19 @@ class InboxPanelView(private val context: Context, private val systemWindow: Boo
         var ok = false
         if (dlg != null) {
             dialog = dlg
-            RowWindowRegistry.register(this, "注入面板", "面板") {
-                hide(animate = false, reason = "登记表清退")
-            }
             ok = true
         } else {
             ok = runCatching { wm.addView(container, p) }.isSuccess
         }
         if (!ok) return
+        // 两种建窗方式都要登记：Dialog 失败回退 wm.addView 时也不能漏账
+        RowWindowRegistry.register(
+            this, "注入面板", "面板",
+            role = "INJECT_PANEL",
+            kind = if (systemWindow) "HOST_PANEL" else "APP_PANEL"
+        ) {
+            hide(animate = false, reason = "登记表清退")
+        }
         liveWindows.add(container to p)
         root = container
         IslandTapDiag.recordEvent(
