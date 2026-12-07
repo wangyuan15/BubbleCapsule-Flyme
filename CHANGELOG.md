@@ -1,3 +1,9 @@
+## dev-326（测326，未发布）— 注入面板标题也 16sp；复核注入侧撤回三条路径
+
+- `HostInboxPanel` 复用的就是 `InboxPanelView`，而它的 `titleText` / `twoLineTexts` 标题还写死 15sp；改为读 `RowMetrics.TITLE_SP`（16sp），注入后的宿主面板与未注入的 API 面板字号终于同档。
+- 复核注入侧撤回：宿主单行删除走 `del_app` / `del_contact` → `showHostUndo`（受「撤回胶囊」开关控制）→ `InboxPanelView.showUndo`，与 App 路径共用同一个 3 秒保护期；清空走 `clearAllMessages` 的 `hostPanelActive` 分支，先 `panelHide` 再决定是否建撤回窗，没有第二条实现。
+- 版本日志 `BUILD 版本｜测326 / dev-326 / vc337`。
+
 ## dev-325（测325，未发布）— 撤回胶囊加开关；单条左右划也给撤回
 
 - 新设置项「撤回胶囊」（`undo_capsule`，默认开）：关掉后清空/划掉即最终，不再建撤回窗；清空、宿主单行删除、API 单行删除三条路径都受同一个开关控制。

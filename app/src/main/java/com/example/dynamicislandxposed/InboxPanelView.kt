@@ -1095,7 +1095,8 @@ class InboxPanelView(private val context: Context, private val systemWindow: Boo
     private fun titleText(value: String, bold: Boolean): TextView = TextView(context).apply {
         text = value
         setTextColor(Color.WHITE)
-        textSize = 15f
+        // 与 RowContent/Preset 同一档 16sp：注入时宿主面板用的就是这套 titleText
+        textSize = RowMetrics.TITLE_SP
         if (bold) setTypeface(typeface, android.graphics.Typeface.BOLD)
         maxLines = 1
         ellipsize = android.text.TextUtils.TruncateAt.END
@@ -1130,7 +1131,7 @@ class InboxPanelView(private val context: Context, private val systemWindow: Boo
         texts.addView(TextView(context).apply {
             text = title
             setTextColor(Color.WHITE)
-            textSize = 15f
+            textSize = RowMetrics.TITLE_SP
             if (boldTitle) setTypeface(typeface, android.graphics.Typeface.BOLD)
             maxLines = 1
             ellipsize = android.text.TextUtils.TruncateAt.END
