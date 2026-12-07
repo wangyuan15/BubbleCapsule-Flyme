@@ -1,3 +1,11 @@
+## dev-358（测358，未发布）— 音乐行整组超时后不再被歌词/进度刷新重建
+
+- 18:49 日志里 `07.469` 音乐行已按整组到点收起，`07.470` 右出，`07.716` 回主窗，但 `08.896` 又出现 `GLASS 音乐行独立窗` / `ENTRY 行窗入场` / `SPLIT 音乐行 y=423`，音乐行自己长了回来，一直留到 `17.149` 通话挂断。
+- 原因：`hideMusicOnly()` 自动收行时只把 `musicBlock` 置 `GONE`，没有记住“本轮已超时收过”；播放器的歌词/进度通知和 1.2s 会话刷新继续走 `show()` / `showFromSession()`，里面无条件 `musicBlock?.visibility = View.VISIBLE`，把刚收掉的行又重建出来。
+- `MediaIslandView` 新增 `musicRowTimedOut`：`hideMusicOnly(manual=false)` 自动收行后置真；`show()` / `showFromSession()` 在同一首歌的刷新里直接 `SKIP 音乐行｜整组已超时收行，忽略刷新重建`，不再重建行、不再重排高度。
+- 解除条件只有三种：换到全新的媒体会话、用户点开（`force`）、暂停→播放（`justStartedPlaying`）。换章/换歌词不再算新播放，不会再把 5 秒收掉的音乐行拉回来。
+- 保留 dev357 的小承载关闭幂等和 dev356 的登记表路由；`CHANGELOG.md` / `README.md` 同步到 vc358。
+
 ## dev-357（测357，未发布）— 小承载关闭入口幂等，已收过不再重复 HIDE / panelHide
 
 - 18:43:32.401 小面板已经按整组 5 秒收起，32.422 carrier 收起；18:43:42.567 大面板收起时 `closeSmallCarriers("大面板收起")` 又打了一条 `HIDE 小胶囊面板`，其实小面板已不在屏上，也没有小承载登记。

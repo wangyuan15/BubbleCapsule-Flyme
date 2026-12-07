@@ -1279,6 +1279,11 @@ class MediaIslandView(private val context: Context) {
      * 只有点花、换播放器/新会话或 dismissAll 才清掉。
      */
     private var musicRowHiddenByUser = false
+    // 整组 5s 到点收掉音乐行后，必须把「行已不在」记成状态：
+    // 播放器的歌词/进度刷新仍会走 show/showFromSession，不能因为 musicBlock 还是 GONE
+    // 就又把它设回 VISIBLE（18:49:07.469 收了，18:49:08.896 又 GLASS/ENTRY 长回来）。
+    // 只有换会话、换歌、用户点开（force）或暂停→播放才解除。
+    private var musicRowTimedOut = false
 
     /** 用户从迷你图标手动展开：展开后短时间内不自动回缩（8 秒后回归自动回缩） */
     private var userExpanded = false
@@ -1436,6 +1441,7 @@ class MediaIslandView(private val context: Context) {
             manuallyCollapsed = false
             suppressed = false
             musicRowHiddenByUser = false
+            musicRowTimedOut = false
             dismissedPkg = null
             // 注意：force 只表示「允许显示」，不代表用户手动点开。
             // 之前这里把它当成用户展开，换歌自动弹出的那一次会把 userExpanded 置真，
@@ -1472,6 +1478,7 @@ class MediaIslandView(private val context: Context) {
             collapsed = false
             manuallyCollapsed = false
             musicRowHiddenByUser = false
+            musicRowTimedOut = false
             userExpanded = false
             dismissedPkg = null
             seekTargetMs = -1L
@@ -1486,9 +1493,24 @@ class MediaIslandView(private val context: Context) {
         // 拿不到会话元数据就一律不算「换歌」：只有用户点开（force）才能重新弹出，
         // 宁可少弹一次，也不许被歌词刷出来
         val tk = trackKeyOf(ctrlHere)
-        val trackChanged = tk != null && !lastTrackKey.isNullOrBlank() && tk != lastTrackKey
         if (tk != null) lastTrackKey = tk
         if (title.isNotBlank()) lastTitle = title
+
+        // 整组超时把音乐行收掉后，同一首歌的歌词/进度刷新不能再把它重建出来。
+        // 换歌、换会话、用户点开才解除；暂停→播放属于一次真实的新播放，也放行。
+        if (musicRowTimedOut && !force) {
+            // 连换章/换歌词（trackKey 变）也不能把行重建：只有真正的新会话、
+            // 用户点开、或暂停→播放才算新的一次播放。
+            if (justStartedPlaying) {
+                musicRowTimedOut = false
+            } else {
+                IslandTapDiag.recordEvent(
+                    context, "SKIP", "音乐行", "MediaIslandView",
+                    "整组已超时收行，忽略刷新重建 pkg=$pkg"
+                )
+                return root != null
+            }
+        }
 
         if (musicRowHiddenByUser && !force) {
             // 只是把音乐行滑走：窗口里若还有消息就保持原样，不再重建音乐行。
@@ -1599,6 +1621,7 @@ class MediaIslandView(private val context: Context) {
             manuallyCollapsed = false
             suppressed = false
             musicRowHiddenByUser = false
+            musicRowTimedOut = false
             dismissedPkg = null
         }
 
@@ -1614,6 +1637,7 @@ class MediaIslandView(private val context: Context) {
             collapsed = false
             manuallyCollapsed = false
             musicRowHiddenByUser = false
+            musicRowTimedOut = false
             userExpanded = false
             dismissedPkg = null
             seekTargetMs = -1L
@@ -1623,8 +1647,21 @@ class MediaIslandView(private val context: Context) {
         currentPkg = pkg
 
         val tk = trackKeyOf(controller)
-        val trackChanged = tk != null && !lastTrackKey.isNullOrBlank() && tk != lastTrackKey
         if (tk != null) lastTrackKey = tk
+
+        // 与 show() 同口径：整组超时收掉音乐行后，同一首歌的会话状态刷新不能把行长回来。
+        if (musicRowTimedOut && !force) {
+            // 同 show()：换章/换歌词不算新播放，只有新会话、点开或暂停→播放才解除。
+            if (justStartedPlaying) {
+                musicRowTimedOut = false
+            } else {
+                IslandTapDiag.recordEvent(
+                    context, "SKIP", "音乐行", "MediaIslandView",
+                    "整组已超时收行，忽略会话刷新重建 pkg=$pkg"
+                )
+                return root != null
+            }
+        }
 
         if (!force) {
             if (collapsed) {
@@ -1920,7 +1957,12 @@ class MediaIslandView(private val context: Context) {
         if (!musicRowVisible() || isLeaving(musicBlock)) return
         // 本轮手动结束：作废点花那次的整组截止时间，别让旧 deadline 给音乐续命/提前收
         CapsuleCountdown.clearSession()
-        if (manual) musicRowHiddenByUser = true
+        if (manual) {
+            musicRowHiddenByUser = true
+        } else {
+            // 自动收行（含整组 5s 到点）之后，同一首歌的刷新不许再把行重建。
+            musicRowTimedOut = true
+        }
         // 音乐可能已经拆到自己的窗里（通话占着第一行时）：这时主窗的几何/透明度
         // 从来没被它带动过，收它只需要摘窗，别再拿主窗 params 做一遍上浮还原。
         val musicInSplitWindow = splitSlots.any { it.row != null && it.row === musicBlock && it.win != null }
