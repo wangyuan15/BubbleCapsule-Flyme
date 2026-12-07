@@ -25,6 +25,7 @@ import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.TextView
 import kotlin.math.abs
+import android.os.SystemClock
 
 /**
  * 小胶囊面板的公开 API 承载（一行一窗，不再注入 SystemUI）。
@@ -379,6 +380,9 @@ class AppRowPanel(private val context: Context) {
         private var moveTargetY = -1
         private var backAnimator: ValueAnimator? = null
         private var enterAnimator: ValueAnimator? = null
+
+        /** 等大胶囊起跑的轮询令牌：窗被复用/摘掉后旧轮询要立刻失效 */
+        private var bigWaitToken = 0
         private var longPress: Runnable? = null
         private val density = context.resources.displayMetrics.density
         private val touchSlop = ViewConfiguration.get(context).scaledTouchSlop.toFloat()
@@ -687,6 +691,51 @@ class AppRowPanel(private val context: Context) {
             leadMs: Long = CapsuleSwipe.CASCADE_LEAD_MS,
             order: Int = index,
             offScreen: Boolean = false
+        ) {
+            if (!added) return
+            // 大胶囊还在建窗（收批几十到两百多毫秒）：这一行先停在屏外，
+            // 等它真起跑再按「第 N*90ms」接上 —— 否则下排会抢在上排前面飞，
+            // 08:34 日志里小面板 15.306 起跑、大胶囊 15.485 才起跑就是这么来的。
+            if (DockBus.bigCapsuleEnterQueued && !DockBus.bigCapsuleEntering &&
+                leadMs < CapsuleSwipe.ENTER_MS
+            ) {
+                // 先压到屏外：等的时候不能让它以 x=0 亮在落点上
+                val parkX = -(lp.width + dp(CapsuleSwipe.ENTER_FROM_GAP_DP))
+                lp.x = parkX
+                lp.alpha = 0f
+                container.alpha = 1f
+                row.translationX = 0f
+                update()
+                waitForBigThenEnter(order, offScreen)
+                return
+            }
+            startEnter(leadMs, order, offScreen)
+        }
+
+        /** 等大胶囊真起跑，再把这一行接在第 N*90 之后（16ms 轮询，700ms 兜底） */
+        private fun waitForBigThenEnter(order: Int, offScreen: Boolean) {
+            val token = ++bigWaitToken
+            val deadline = SystemClock.uptimeMillis() + 700L
+            val poll = object : Runnable {
+                override fun run() {
+                    if (token != bigWaitToken || !added) return
+                    val started = DockBus.bigCapsuleEntering
+                    val timedOut = SystemClock.uptimeMillis() >= deadline
+                    if (started || timedOut || !DockBus.bigCapsuleEnterQueued) {
+                        val lead = if (started) DockBus.bigEnterLeadMs() else 0L
+                        startEnter(lead, order, offScreen)
+                        return
+                    }
+                    container.postDelayed(this, 16L)
+                }
+            }
+            container.postDelayed(poll, 16L)
+        }
+
+        private fun startEnter(
+            leadMs: Long,
+            order: Int,
+            offScreen: Boolean
         ) {
             if (!added) return
             restoreTouchable()
