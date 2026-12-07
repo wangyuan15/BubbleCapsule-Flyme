@@ -116,10 +116,16 @@ internal object CarrierState {
                 it.frame.width > 0 && it.frame.height > 0
         }
 
-    /** 宿主大胶囊的实际底边；宿主没有窗口/在花态时返回 0。 */
-    fun hostBigBottom(): Int = findBig(host, "HOST_WINDOW")?.frame?.bottom ?: 0
+    /** 宿主大胶囊的实际底边；窗口态优先，没有窗口时回落到状态栏注入胶囊。 */
+    fun hostBigBottom(): Int =
+        findBig(host, "HOST_WINDOW")?.frame?.bottom
+            ?: findBig(host, "STATUSBAR_INJECTION")?.frame?.bottom
+            ?: 0
 
-    fun hostBigWidth(): Int = findBig(host, "HOST_WINDOW")?.frame?.width ?: 0
+    fun hostBigWidth(): Int =
+        findBig(host, "HOST_WINDOW")?.frame?.width
+            ?: findBig(host, "STATUSBAR_INJECTION")?.frame?.width
+            ?: 0
 
     /** App 大面板的实际底边；面板收进花/根窗后为 0。 */
     fun appBigBottom(): Int = findBig(app, "APP_API")?.frame?.bottom ?: 0

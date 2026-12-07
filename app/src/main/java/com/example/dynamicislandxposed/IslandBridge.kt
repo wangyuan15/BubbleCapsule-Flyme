@@ -26,6 +26,8 @@ object IslandBridge {
 
     /** 只收宿主大胶囊，保留宿主小面板（统一大面板接管单条时用）。 */
     const val ACTION_HIDE_CAPSULE = "com.example.dynamicislandxposed.HIDE_HOST_CAPSULE"
+    /** SystemUI → App：宿主大胶囊/状态栏注入胶囊已经收起，App 的小承载要按同一条生命周期收掉。 */
+    const val ACTION_HOST_BIG_CLOSED = "com.example.dynamicislandxposed.HOST_BIG_CLOSED"
     /** 只收位置页预览，不碰真实消息；位置页退出/回到设置页时发 */
     const val ACTION_HIDE_PREVIEW = "com.example.dynamicislandxposed.HIDE_PREVIEW"
 
@@ -721,6 +723,16 @@ object IslandBridge {
 
     fun hideCapsule(context: Context) {
         broadcast(context, Intent(ACTION_HIDE_CAPSULE))
+    }
+
+    /** 宿主大胶囊/注入胶囊收起后回告 App，避免 App 小面板还按旧的 carrier 留在屏上。 */
+    fun hostBigClosed(context: Context, reason: String) {
+        broadcast(
+            context,
+            Intent(ACTION_HOST_BIG_CLOSED).apply {
+                putExtra(EXTRA_REASON, reason)
+            }
+        )
     }
 
     /** 只让宿主收掉位置页预览；不影响正在显示的真实消息 */

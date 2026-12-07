@@ -2265,10 +2265,10 @@ class MediaIslandView(private val context: Context) {
             CapsuleAnimator.ENABLED
         ) {
             exiting = true
-            // 退场顺序 = 入场顺序的反向：入场自上而下（0/80/160/240），
-            // 退场自下而上（0/40/80/120）—— 最后出现的那颗先走，顶上的收在最后。
-            val ordered = groupExitSlots.sortedByDescending { slot ->
-                splitOrder.indexOf(slot.row).let { if (it >= 0) it else -1 }
+            // 退场顺序和入场一致：大胶囊从上至下依次收（0/40/80/120），
+            // 顶上的先飞走，下面的补位后再走。用户口径 12-07：不要自下而上反着收。
+            val ordered = groupExitSlots.sortedBy { slot ->
+                splitOrder.indexOf(slot.row).let { if (it >= 0) it else Int.MAX_VALUE }
             }
             val exitWins = ordered.mapNotNull { it.win }
             var left = ordered.size
@@ -2579,7 +2579,7 @@ class MediaIslandView(private val context: Context) {
         DockBus.onMediaLayoutChanged?.invoke()
         IslandTapDiag.recordEvent(
             context, "SHOW", "大胶囊面板", "MediaIslandView",
-            "消息 pkg=${message.pkg} user=${message.user} ×${count} 音乐=${musicRowVisible()} 高=${DockBus.bigPanelHeightDp}dp"
+            "消息 pkg=${message.pkg} user=${message.user} ×${count} 音乐=${musicRowVisible()} 高=${DockBus.bigPanelHeightDp}dp 停留=${durationMs}ms"
         )
         // 消息行不再用本地 Handler 计时：它必须和音乐/小面板注册到同一个
         // CapsuleCountdown 组。这样新消息取消上一轮本地计时、并把组里所有
@@ -4862,6 +4862,8 @@ class MediaIslandView(private val context: Context) {
         // 两边并行退场，都结束后再摘窗收花。
         val activeSplit = splitSlots.filter { slot ->
             slot.win != null && slot.row != null && (single == null || single === slot.row)
+        }.sortedBy { slot ->
+            splitOrder.indexOf(slot.row).let { if (it >= 0) it else Int.MAX_VALUE }
         }
         val splitRows = activeSplit.mapNotNull { it.row }.toSet()
         val rowsAll = if (single != null) listOf(single) else visibleRowList()
@@ -6070,14 +6072,37 @@ class MediaIslandView(private val context: Context) {
             }
             return
         }
-        // 消息行有自己的 5s 计时；消息在时一律不让音乐再起一轮计时，
+        // 消息行有自己的停留计时；消息在时一律不让音乐再另起一轮，
         // 否则音乐先到点会先收音乐、留 58dp，或把整组提前收掉。
         if (messageShowing) {
-            CapsuleCountdown.hideMusic()
-            IslandTapDiag.recordEvent(
-                context, "PAUSE", "音乐计时", "MediaIslandView",
-                "消息行在，音乐计时取消，等消息 5s 整块收"
-            )
+            if (musicRowVisible() && musicBlock?.let { !isLeaving(it) } == true) {
+                if (CapsuleCountdown.isPending()) {
+                    // 不重置 deadline，只把音乐挂到消息这一条停留 deadline 上；
+                    // fire 时按音乐→下载→消息（是从上到下）依次收。
+                    CapsuleCountdown.showMusicCompanion {
+                        hideMusicOnly("超时（整组）", manual = false)
+                    }
+                    IslandTapDiag.recordEvent(
+                        context, "PAUSE", "音乐计时", "MediaIslandView",
+                        "消息行在，音乐挂到同一条停留 deadline，先收音乐再收消息"
+                    )
+                } else {
+                    // 计时器刚被别处摘掉（兜底）：重新给音乐起一轮
+                    CapsuleCountdown.showMusic({
+                        hideMusicOnly("超时（整组）", manual = false)
+                    }, lastSnapshot.mediaCollapseMs)
+                    IslandTapDiag.recordEvent(
+                        context, "PAUSE", "音乐计时", "MediaIslandView",
+                        "消息行在但计时器不在，音乐单独补一轮 ${lastSnapshot.mediaCollapseMs}ms"
+                    )
+                }
+            } else {
+                CapsuleCountdown.hideMusic()
+                IslandTapDiag.recordEvent(
+                    context, "PAUSE", "音乐计时", "MediaIslandView",
+                    "消息行在，音乐行不在，整组只按消息停留"
+                )
+            }
             return
         }
         // 手动点开也不再额外保 8 秒：与消息胶囊一样，点完从零数 3 秒

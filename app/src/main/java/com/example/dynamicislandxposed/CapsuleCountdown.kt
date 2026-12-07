@@ -264,7 +264,17 @@ internal object CapsuleCountdown {
         if (had && (panelAction != null || musicAction != null || downloadAction != null) && !paused) restart()
     }
 
-    /** 音乐岛已经收起：撤掉它的动作 */
+    /**
+     * 消息行已经在屏时，给音乐行挂一个「同一条 deadline」的收行动作。
+     * 不能走 showMusic()：那会重新 markContent/restart，把整组停留时间又往后推；
+     * 这里只登记动作，让 fire() 按音乐→下载→消息的视觉顺序依次收。
+     */
+    fun showMusicCompanion(action: () -> Unit) {
+        // 没有在跑的计时就不要留一个永远不触发的动作；调用方会走单独补一轮。
+        if (!isPending()) return
+        musicAction = action
+    }
+
     fun hideMusic() {
         val had = musicAction != null
         musicAction = null
@@ -322,10 +332,11 @@ internal object CapsuleCountdown {
         groupStartAt = 0L
         groupBornAt = 0L
         lastContentAt = 0L
+        // 另一个进程到点，本进程也按从上到下收：音乐→下载→消息。
         pa?.invoke()
+        mu?.invoke()
         da?.invoke()
         m?.invoke()
-        mu?.invoke()
         closeVisible?.invoke()
     }
 
@@ -489,10 +500,13 @@ internal object CapsuleCountdown {
         lastContentAt = 0L
         lastFireAt = now
         nextFireAt = 0L
+        // 大胶囊按视觉顺序从上往下收：小面板先让位，然后音乐（最上），
+        // 再下载，最后消息。每行自己的 exitRowUnified 会继续按 40ms 波次错峰，
+        // 因此这里只负责动作顺序，不再让消息先飞、音乐最后收。
         pa?.invoke()
+        mu?.invoke()
         da?.invoke()
         m?.invoke()
-        mu?.invoke()
         // 兜底只在没有任何注册动作时跑：动作已经各自收行了，closeVisible 再整块一次
         // 会把 action 特意留下的行（音乐/通话）一并带走，就是「上滑消息把音乐也收了」。
         if (!hasWork) closeVisible?.invoke()

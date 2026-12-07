@@ -1,3 +1,17 @@
+## dev-359（测359，未发布）— 宿主生命周期接通，大胶囊改为从上至下按统一停留时间回收
+
+- 新增 `IslandBridge.ACTION_HOST_BIG_CLOSED`：宿主窗口态 `IslandView` 收起（5s 到点、上划/横滑、点掉最后一条）和状态栏注入 `StatusBarIsland` 收起/收花时，回告 App。
+- App `IslandOverlayService` 收到回告后走 `closeSmallCarriers`，并补 `closeBigCarriers` 收本地旧大承载；若 `CapsuleRouter.appBigPanelActive()` 仍为真则跳过，避免宿主单条收起误伤 App 大面板下的小承载。
+- `DockBus.onBigPanelClosed` 现在除收 App 小承载外，也 `IslandBridge.hideCapsule` 收宿主大胶囊：App 大面板 → 宿主大胶囊不再是单向断开。
+- `IslandSystemUiHost.hideCapsuleOnly()` 加 `suppressCloseNotify`：App 接管单条时只收宿主胶囊，不能回告 App 再把宿主小面板收掉（避免回声）。
+- `StatusBarIsland` 的 `CarrierState` 从 `CarrierFrame(0,0,pill.width,pill.height)` 改为布局后 `getLocationOnScreen` 的真实屏幕矩形；预览/收花/收起一律发 `visible=false`，并在真实 carrier 落表后补 `syncHostPanelGeometry()`。
+- `CarrierState.hostBigBottom/hostBigWidth` 增加 `STATUSBAR_INJECTION` 回落；`HostInboxPanel` 和 `IslandSystemUiHost.capsuleBottomPx/capsuleWidthPx` 同步按窗口态优先、注入态回落。
+- 保留 dev358 的音乐超时抑制、dev357 的小承载关闭幂等、dev356 的登记表路由；`CHANGELOG.md` / `README.md` 同步到 vc359。
+- 大胶囊到点回收改成**同一条停留时间线（当前滑杆 5 秒）、从上至下依次收**：`CapsuleCountdown.fire()` 的动作顺序由「小面板→下载→消息→音乐」改为「小面板→音乐→下载→消息」，正好对应大胶囊面板的行序（音乐在上、下载居中、消息在下）。
+- 消息行在屏时不再 `hideMusic()` 把音乐从整组摘出去：`CapsuleCountdown.showMusicCompanion()` 只把音乐动作挂到消息已有的 deadline 上，不重新起计时；到点由同一拍按音乐→下载→消息依次右出，不再出现「消息先走、音乐晚 300ms」。
+- 拆窗退场排序由 `sortedByDescending`（自下而上）改为按 `splitOrder` 正序（自上而下）；`exitRowsThenFinish` 的拆窗槽位也按同一顺序排，主窗/拆窗混排时先收最上面的行。
+- **电话常驻**：`MediaIslandView.hide()` 原有的 `callShowing && !callEndRequested` 保护继续作为最后一道闸；`collapse(auto)`、`CapsuleCountdown` 到点、`hideMessage("超时")`、`hideMusicOnly`、`hideDownload`、`closeBigCarriers`/`BigCapsulePanelHost.dismissAll()` 都只收非通话行，通话未挂断时面板不整块撤。通话行置顶常驻，其他行仍按统一停留时间由上至下回缩。
+- 「大胶囊停留」滑杆（`message_dwell_s`，默认 5 秒）仍是**大小胶囊唯一停留值**：消息、音乐、下载、收纳小面板、宿主大胶囊/状态栏注入都读同一个 `messageDwellMs`/`mediaCollapseMs`；本版新增的同一 deadline 音乐 companion 也不引入第二个时长，改滑杆后整组按新值收。
 ## dev-358（测358，未发布）— 音乐行整组超时后不再被歌词/进度刷新重建
 
 - 18:49 日志里 `07.469` 音乐行已按整组到点收起，`07.470` 右出，`07.716` 回主窗，但 `08.896` 又出现 `GLASS 音乐行独立窗` / `ENTRY 行窗入场` / `SPLIT 音乐行 y=423`，音乐行自己长了回来，一直留到 `17.149` 通话挂断。

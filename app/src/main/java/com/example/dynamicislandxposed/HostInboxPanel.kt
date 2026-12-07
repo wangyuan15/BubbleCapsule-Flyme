@@ -234,14 +234,21 @@ internal object HostInboxPanel {
         val bottom = if (hostBottom > 0) hostBottom else CarrierState.appBigBottom()
         if (bottom <= 0) return
         val hostWidth = IslandSystemUiHost.capsuleWidthPx()
-        val width = if (hostWidth > 0) hostWidth else CarrierState.appBigWidth()
+        val width = when {
+            hostWidth > 0 -> hostWidth
+            hostBottom > 0 -> CarrierState.hostBigWidth()
+            else -> CarrierState.appBigWidth()
+        }
         p.setHostGeometry(bottom + dp(ctx, 8), width)
         p.applyHostGeometry()
         publishCarrier(p, true)
     }
 
-    private fun hostCapsuleBottom(): Int =
-        runCatching { IslandSystemUiHost.capsuleBottomPx() }.getOrDefault(0)
+    private fun hostCapsuleBottom(): Int {
+        val live = runCatching { IslandSystemUiHost.capsuleBottomPx() }.getOrDefault(0)
+        // 宿主窗口没建起来时大胶囊可能在状态栏注入层；不要只认 window 态返回 0。
+        return if (live > 0) live else CarrierState.hostBigBottom()
+    }
 
     private fun dp(context: Context, value: Int): Int =
         (value * context.resources.displayMetrics.density).toInt()

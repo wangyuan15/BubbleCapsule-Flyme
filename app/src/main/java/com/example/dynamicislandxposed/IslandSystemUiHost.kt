@@ -65,18 +65,24 @@ object IslandSystemUiHost {
         return if (t >= 2000) t else if (StatusBarIsland.isReady) 9999 else 0
     }
 
-    /** 宿主大胶囊的实际底边；花态/收起/无窗时返回 0。 */
+    /** 宿主大胶囊的实际底边；窗口态优先，没有窗口时回落到状态栏注入胶囊。 */
     fun capsuleBottomPx(): Int {
-        val v = island ?: return 0
-        if (!v.visibleForCarrier()) return 0
-        return v.carrierFrame()?.bottom ?: 0
+        val v = island
+        if (v != null && v.visibleForCarrier()) {
+            val bottom = v.carrierFrame()?.bottom ?: 0
+            if (bottom > 0) return bottom
+        }
+        return CarrierState.hostBigBottom()
     }
 
-    /** 宿主大胶囊的实际宽度；无窗时返回 0。 */
+    /** 宿主大胶囊的实际宽度；窗口态优先，没有窗口时回落到状态栏注入胶囊。 */
     fun capsuleWidthPx(): Int {
-        val v = island ?: return 0
-        if (!v.visibleForCarrier()) return 0
-        return v.carrierFrame()?.width ?: 0
+        val v = island
+        if (v != null && v.visibleForCarrier()) {
+            val width = v.carrierFrame()?.width ?: 0
+            if (width > 0) return width
+        }
+        return CarrierState.hostBigWidth()
     }
 
     /** 让宿主面板按宿主大胶囊的真实底边重新贴一次。 */
@@ -625,8 +631,37 @@ object IslandSystemUiHost {
 
     fun hide() = hide(keepPanel = false)
 
+    /** App 主动发的「只收宿主胶囊」：这是接管，不是宿主生命周期结束，不能再回告 App 收小面板。 */
+    private var suppressCloseNotify = false
+
     /** 统一大面板接管单条时只收宿主胶囊，宿主小面板还开着就留着。 */
-    fun hideCapsuleOnly() = hide(keepPanel = true)
+    fun hideCapsuleOnly() {
+        suppressCloseNotify = true
+        try {
+            hide(keepPanel = true)
+        } finally {
+            suppressCloseNotify = false
+        }
+    }
+
+    @Volatile
+    private var lastBigClosedAt = 0L
+
+    /**
+     * 宿主大胶囊（窗口态/状态栏注入态）真正收起时回告 App。
+     * 以前只有 App→宿主方向的 HIDE_CAPSULE；宿主自己 5s 到点、上划/横滑、点掉最后一条时，
+     * App 的小承载完全不知道，仍按旧 carrier 贴在屏上。
+     */
+    fun notifyBigClosed(ctx: Context?, reason: String) {
+        if (suppressCloseNotify) return
+        val now = android.os.SystemClock.uptimeMillis()
+        // 窗口态和注入态可能在同一轮 closeVisible 里先后各收一次，250ms 内只发一条。
+        if (now - lastBigClosedAt < 250L) return
+        lastBigClosedAt = now
+        val c = ctx ?: context ?: return
+        Log.d(TAG, "host big closed -> app: $reason")
+        IslandBridge.hostBigClosed(c, reason)
+    }
 
     private fun hide(keepPanel: Boolean) {
         if (!keepPanel) panel?.hide()

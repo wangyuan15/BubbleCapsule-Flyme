@@ -432,12 +432,44 @@ object StatusBarIsland {
             this, "状态栏注入", "capsule",
             role = "BIG_PANEL", kind = "STATUSBAR_INJECTION"
         ) { hide() }
+        // 以前这里直接发 CarrierFrame(0,0,pill.width,pill.height)：pill 还没布局时是 0x0，
+        // 有尺寸时 y 也永远是 0。宿主小面板拿它当「大胶囊底边」，只能贴到状态栏顶上。
+        // 等这一帧落完，按状态栏视图树里的真实屏幕坐标再发。
+        pill.post {
+            publishCarrier(true)
+            // 注入态没有 IslandView 的 show 路径，不会自动 syncHostPanelGeometry；
+            // 真实 carrier 落表后补一次，宿主小面板才能按注入胶囊的底边跟位。
+            runCatching { IslandSystemUiHost.syncHostPanelGeometry() }
+        }
+        return true
+    }
+
+    /** 把注入胶囊的真实屏幕矩形同步给两侧；预览/已收起一律发 visible=false。 */
+    private fun publishCarrier(visible: Boolean) {
+        val pill = capsule ?: return
+        val ctx = pill.context ?: return
+        if (!visible || !expanded || previewShowing || !pill.isAttachedToWindow) {
+            CarrierState.publish(
+                ctx, "HOST", "BIG_PANEL", "STATUSBAR_INJECTION",
+                "状态栏注入", "capsule", CarrierFrame(0, 0, 0, 0), false
+            )
+            return
+        }
+        val loc = IntArray(2)
+        runCatching { pill.getLocationOnScreen(loc) }
+        val w = pill.width.takeIf { it > 0 } ?: (pill.layoutParams?.width ?: 0)
+        val h = pill.height.takeIf { it > 0 } ?: dp(ctx, EXPANDED_HEIGHT_DP)
+        if (w <= 0 || h <= 0 || loc[0] == 0 && loc[1] == 0) {
+            CarrierState.publish(
+                ctx, "HOST", "BIG_PANEL", "STATUSBAR_INJECTION",
+                "状态栏注入", "capsule", CarrierFrame(0, 0, 0, 0), false
+            )
+            return
+        }
         CarrierState.publish(
             ctx, "HOST", "BIG_PANEL", "STATUSBAR_INJECTION",
-            "状态栏注入", "capsule",
-            CarrierFrame(0, 0, pill.width, pill.height), true
+            "状态栏注入", "capsule", CarrierFrame(loc[0], loc[1], w, h), true
         )
-        return true
     }
 
     /**
@@ -479,6 +511,7 @@ object StatusBarIsland {
         lp.topMargin = (flowerBottom + dp(ctx, 8) + if (expandedNow) dp(ctx, 68) else 0).toInt()
         pill.layoutParams = lp
         pill.requestLayout()
+        pill.post { publishCarrier(true) }
     }
 
     /** 封面从 App 进程补过来了：花是常驻视图，不主动重绘的话画面还停在旧的占位色块 */
@@ -503,11 +536,21 @@ object StatusBarIsland {
     /** 收起：有消息进花朵，没有就整体隐藏 */
     fun collapseToFlower(alreadyFaded: Boolean = false) {
         CapsuleCountdown.hideMessage(this)
+        val wasExpanded = expanded
+        val wasPreview = previewShowing
         previewShowing = false
         handler.removeCallbacks(previewHideRunnable)
         val pill = capsule ?: return
         if (!expanded) return
         expanded = false
+        // 收成花后它不再是「在屏的大胶囊」，登记表必须立刻清掉；
+        // 否则宿主路由还会把 STATUSBAR_INJECTION 当成活承载。
+        RowWindowRegistry.unregister(this)
+        // 整组 5s 到点收成花：大胶囊不在屏了，App 小面板也要按同一条生命周期收。
+        if (wasExpanded && !wasPreview) {
+            IslandSystemUiHost.notifyBigClosed(pill.context, "状态栏注入到点收花")
+        }
+        publishCarrier(false)
         // 和主消息胶囊/音乐岛一样：回缩只淡出，不缩圆
         // 上滑那条已经把它上浮淡到 0，或者它本来就不在：直接收，不要再"从 1 亮一下再滑走"
         if (alreadyFaded || pill.alpha <= 0.02f) {
@@ -611,19 +654,21 @@ object StatusBarIsland {
 
     /** 只收胶囊，花朵（未读角标）保留 —— 通知被别的逻辑 hide 一下不会把花闪没 */
     fun hide() {
+        val wasExpanded = expanded
+        val wasPreview = previewShowing
         RowWindowRegistry.unregister(this)
-        (parent?.context ?: capsule?.context)?.let { c ->
-            CarrierState.publish(
-                c, "HOST", "BIG_PANEL", "STATUSBAR_INJECTION",
-                "状态栏注入", "capsule", CarrierFrame(0, 0, 0, 0), false
-            )
-        }
+        publishCarrier(false)
         CapsuleCountdown.hideMessage(this)
         previewShowing = false
         handler.removeCallbacks(previewHideRunnable)
         hideRunnable?.let { handler.removeCallbacks(it) }
         hideRunnable = null
         expanded = false
+        if (wasExpanded && !wasPreview) {
+            (parent?.context ?: capsule?.context)?.let { c ->
+                IslandSystemUiHost.notifyBigClosed(c, "状态栏注入收起")
+            }
+        }
         capsule?.visibility = View.GONE
         capsule?.isClickable = true
         capsule?.translationX = 0f

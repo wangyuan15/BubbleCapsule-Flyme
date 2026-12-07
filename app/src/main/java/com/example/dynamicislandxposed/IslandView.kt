@@ -498,16 +498,22 @@ class IslandView(
     }
 
     fun hide(animateCollapse: Boolean = true) {
+        val wasPreview = isPreview
+        val wasCapsule = islandView != null && !flowerMode && !wasPreview
         if (islandView != null || flowerMode) {
             IslandTapDiag.recordEvent(
                 context, "HIDE", "独立大胶囊", windowLabel,
                 "flower=$flowerMode badge=$badgeCount animate=$animateCollapse"
             )
         }
+        // 宿主大胶囊真正收起（不是位置页预览）→ 回告 App 收小承载。
+        // 花态已经是「收起来」，不再发，避免和窗口态/注入态的重复回告叠加。
+        if (systemWindow && wasCapsule) {
+            IslandSystemUiHost.notifyBigClosed(context, "宿主大胶囊收起")
+        }
         heldDown = false
         CapsuleCountdown.hideMessage(this)
         handler.removeCallbacks(previewHideRunnable)
-        val wasPreview = isPreview
         isPreview = false
         // 角标必须听 App 的：宿主进程里的 IslandInbox 是它自己那份（消息在 App 里被点掉后它不会跟着减），
         // 拿它算角标就会出现「队列 1 条、花上写 7」。
@@ -1636,6 +1642,9 @@ class IslandView(
 
     private fun swipeOutAndRemove(params: WindowManager.LayoutParams, direction: Int) {
         val view = islandView ?: return
+        if (!isPreview) {
+            IslandSystemUiHost.notifyBigClosed(context, "宿主大胶囊横滑移除")
+        }
         isCollapsing = true
         hideRunnable?.let { handler.removeCallbacks(it) }
         lingerRunnable?.let { handler.removeCallbacks(it) }

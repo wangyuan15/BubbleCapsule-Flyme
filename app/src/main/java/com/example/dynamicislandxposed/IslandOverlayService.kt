@@ -211,6 +211,10 @@ class IslandOverlayService : Service() {
         }
         DockBus.onBigPanelClosed = {
             closeSmallCarriers("大面板收起")
+            // App 大面板收起也要把宿主那条大胶囊一起收：两边现在共用同一条
+            // 生命周期，不能只收 App 小面板、让宿主单条还挂在屏上。
+            // hideCapsule 走宿主 hideCapsuleOnly（只收胶囊，不回告 App，避免回声）。
+            runCatching { IslandBridge.hideCapsule(this) }
         }
         DockBus.onPanelClosed = {
             // 面板一收，入场时间轴上还没跑的那几步立刻作废：否则会对着已经关掉的窗继续入场
@@ -2300,6 +2304,28 @@ class IslandOverlayService : Service() {
                     }
                     return
                 }
+                if (action == IslandBridge.ACTION_HOST_BIG_CLOSED) {
+                    val reason = intent.getStringExtra(IslandBridge.EXTRA_REASON).orEmpty()
+                    // App 大面板还在时，宿主那条只是并存的单条；不能拿它的生命周期
+                    // 把 App 大面板下面的小承载一起收掉。
+                    if (CapsuleRouter.appBigPanelActive()) {
+                        IslandTapDiag.recordEvent(
+                            this@IslandOverlayService,
+                            "SKIP", "宿主大胶囊", "IslandBridge",
+                            "收起回告 reason=$reason，但 App 大面板仍在，保留小承载"
+                        )
+                        return
+                    }
+                    IslandTapDiag.recordEvent(
+                        this@IslandOverlayService,
+                        "HOST", "宿主大胶囊", "IslandBridge",
+                        "收起回告 reason=$reason → 收小承载"
+                    )
+                    closeSmallCarriers("宿主大胶囊收起[$reason]")
+                    // 宿主收起时 App 没有 APP_API 大面板；如果还有本地旧岛窗，也走统一大承载入口收掉。
+                    closeBigCarriers("宿主大胶囊收起[$reason]")
+                    return
+                }
                 if (action == IslandBridge.ACTION_HOST_BLUR_PROBE) {
                     val text = intent.getStringExtra(IslandBridge.EXTRA_HOST_BLUR_PROBE)
                     if (!text.isNullOrBlank()) {
@@ -2508,6 +2534,7 @@ class IslandOverlayService : Service() {
             addAction(IslandBridge.ACTION_HOST_ACK)
             addAction(IslandBridge.ACTION_HOST_SHOW_ACK)
             addAction(IslandBridge.ACTION_CARRIER_STATE)
+            addAction(IslandBridge.ACTION_HOST_BIG_CLOSED)
             addAction(IslandBridge.ACTION_PONG)
             addAction(IslandBridge.ACTION_CAPSULE_TIMER)
             addAction(IslandBridge.ACTION_STACK_PROBE)
