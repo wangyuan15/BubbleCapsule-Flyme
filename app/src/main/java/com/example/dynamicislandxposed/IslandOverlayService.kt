@@ -133,7 +133,7 @@ class IslandOverlayService : Service() {
         island = IslandView(this, systemWindow = false)
         // 日志自报家门：所有测包 versionCode 都是 337，光看日志分不清装的是哪一版
         EntryQueue.ctx = applicationContext
-        IslandTapDiag.recordEvent(this, "BUILD", "版本", "App", "测336 / dev-336 / vc340")
+        IslandTapDiag.recordEvent(this, "BUILD", "版本", "App", "测337 / dev-337 / vc340")
         IslandInbox.restore(this)
         CapsuleSwipe.animationsEnabled = IslandPrefs.animationsEnabled(this)
         IslandTapDiag.recordEvent(
@@ -230,8 +230,8 @@ class IslandOverlayService : Service() {
         }
 
         // 进程重建后如果队列里还有消息，先用新的统一大胶囊弹一下再收进花朵。
-        // 宿主已接管时绝不能再走旧 IslandView(旧)：那扇窗是实心 #0A0A0C，
-        // 既没有玻璃材质，又不知道宿主小面板的落点，会直接压在小面板第一行上。
+        // 宿主已接管时绝不能再走 App 本地旧窗：那扇窗不知道宿主小面板的落点，
+        // 会直接压在小面板第一行上。
         IslandInbox.current()?.let { message ->
             if (IslandPrefs.hostInjected(this)) {
                 IslandTapDiag.recordEvent(
@@ -1546,7 +1546,7 @@ class IslandOverlayService : Service() {
 
     /**
      * 旧岛窗兜底只在非 Flyme 机型保留。
-     * Flyme 上 UI 注入/API 都能接住，旧 IslandView 一旦画出来又会被宿主心跳 ACK 撤掉，
+     * Flyme 上 UI 注入/API 都能接住，本地旧窗一旦画出来又会被宿主心跳 ACK 撤掉，
      * 表现就是「实心胶囊一闪而过」；所以这里直接禁掉，不再让它上屏。
      */
     private fun legacyFallbackAllowed(): Boolean = !RomCompat.isFlyme
@@ -1554,7 +1554,7 @@ class IslandOverlayService : Service() {
     private fun showMessage(message: IslandMessage, preview: Boolean) {
         if (!legacyFallbackAllowed()) {
             IslandTapDiag.recordEvent(
-                this, "SKIP", "独立大胶囊", "IslandView(旧)",
+                this, "SKIP", "独立大胶囊", "本地旧窗",
                 "Flyme 禁用旧岛窗兜底 pkg=${message.pkg}"
             )
             return
@@ -1732,7 +1732,7 @@ class IslandOverlayService : Service() {
                             val below = p.bottomPx()?.plus((8 * resources.displayMetrics.density).toInt()) ?: -1
                             if (!legacyFallbackAllowed()) {
                                 IslandTapDiag.recordEvent(
-                                    this, "SKIP", "独立大胶囊", "IslandView(旧)",
+                                    this, "SKIP", "独立大胶囊", "本地旧窗",
                                     "Flyme 禁用旧岛窗兜底（面板下方）pkg=$pkg"
                                 )
                                 return@postAfterLayout
@@ -2078,7 +2078,7 @@ class IslandOverlayService : Service() {
     ) {
         if (!legacyFallbackAllowed()) {
             IslandTapDiag.recordEvent(
-                this, "SKIP", "本地兜底胶囊", "IslandView(旧)",
+                this, "SKIP", "本地兜底胶囊", "本地旧窗",
                 "Flyme 禁用旧岛窗兜底 pkg=$pkg preview=$preview"
             )
             return

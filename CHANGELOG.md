@@ -1,3 +1,12 @@
+## dev-337（测337，未发布）— 大胶囊底板统一，宿主单条不再写死黑板
+
+- 新增 `GlassStyle.capsulePlate()`：宿主 `IslandView`、App 本地旧窗共用同一块底板，不再让渲染器各自写死 `#0A0A0C`。
+- `IslandView` 去掉 `GradientDrawable` 实心黑板：底盘改由 `GlassStyle` 提供，有磨砂开关与快照时走 `GlassPillDrawable`，没有快照时只留薄着色 + 高光，不再是一块 100% 不透明黑。
+- `IslandView` 标题/副标题颜色接 `GlassStyle.textColor()` / `subTextColor()`，浅色底自动换深字。
+- 日志不再把宿主那扇窗叫 `IslandView(旧)`：改为 `宿主岛窗`；App 旧兜底改为 `本地旧窗`，避免把主路径误认成兜底。
+- 花朵底板不再写死黑色（进入花态时本来就置空）。
+- 行为与承载顺序不变：单条消息仍走宿主 2038 窗口，4 条大胶囊仍走 App API，小面板仍走宿主 UI 注入。
+
 ## dev-336（测336，未发布）— 回执带上“宿主到底用哪条画法”
 
 - `IslandSystemUiHost` 新增 `lastDrawPath` / `lastDrawWindowType`：成功画出来时记 `host_window`（宿主 `IslandView(systemWindow=true)`，20xx 系统窗口）或 `statusbar_injection`（`StatusBarIsland`，9999 注入层）；失败记 `none`，游戏抑制记 `suppressed`。

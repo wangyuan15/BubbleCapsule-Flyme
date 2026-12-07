@@ -8,6 +8,7 @@ import android.content.Context
 import android.content.Intent
 import android.graphics.Color
 import android.graphics.PixelFormat
+import android.graphics.drawable.Drawable
 import android.graphics.drawable.GradientDrawable
 import android.os.Build
 import android.os.Handler
@@ -47,6 +48,10 @@ class IslandView(
     private val wm = context.getSystemService(Context.WINDOW_SERVICE) as WindowManager
     private val handler = Handler(Looper.getMainLooper())
 
+    /** 日志里别再一律叫“IslandView(旧)”：宿主这扇窗不是兜底 */
+    private val windowLabel: String
+        get() = if (systemWindow) "宿主岛窗" else "本地旧窗"
+
     private var islandView: FrameLayout? = null
     private var appIconView: ImageView? = null
     private var titleView: TextView? = null
@@ -54,7 +59,10 @@ class IslandView(
     private var textContainerView: LinearLayout? = null
     private var iconLayoutParams: FrameLayout.LayoutParams? = null
     private var textLayoutParams: FrameLayout.LayoutParams? = null
-    private var islandBackground: GradientDrawable? = null
+    /** 统一材质底板：宿主岛窗与 App 旧兜底都走 GlassStyle.capsulePlate() */
+    private var islandPlate: Drawable? = null
+    /** 关掉磨砂时 capsulePlate 返回 GradientDrawable，圆角要跟着窗口高度更新 */
+    private var islandPlateGradient: GradientDrawable? = null
     private var wmParams: WindowManager.LayoutParams? = null
 
     private var flowerView: FlowerView? = null
@@ -191,11 +199,9 @@ class IslandView(
     private fun mediaHome(): Boolean =
         if (systemWindow) IslandSystemUiHost.mediaDockAlive() else DockBus.mediaDocked
 
-    /** 胶囊态显示带描边的黑底；花朵态关掉，只留小圆底板 */
+    /** 胶囊态显示统一玻璃底板；花朵态关掉，只留小圆底板 */
     private fun setIslandPlate(visible: Boolean) {
-        val bg = islandBackground ?: return
-        bg.setColor(if (visible) Color.parseColor("#0A0A0C") else Color.TRANSPARENT)
-        bg.setStroke(if (visible) dp(1) else 0, if (visible) Color.parseColor("#26FFFFFF") else Color.TRANSPARENT)
+        islandView?.background = if (visible) islandPlate else null
     }
 
     /** 状态栏高度（px）：本地 2038 窗口压不过状态栏，只能让出这块区域 */
@@ -339,7 +345,7 @@ class IslandView(
         }
 
         IslandTapDiag.recordEvent(
-            context, "SHOW", "独立大胶囊", "IslandView(旧)",
+            context, "SHOW", "独立大胶囊", windowLabel,
             "pkg=$pkg title=${title.take(16)} preview=$preview y=${params.y}"
         )
         if (!preview) {
@@ -436,7 +442,7 @@ class IslandView(
     fun hide(animateCollapse: Boolean = true) {
         if (islandView != null || flowerMode) {
             IslandTapDiag.recordEvent(
-                context, "HIDE", "独立大胶囊", "IslandView(旧)",
+                context, "HIDE", "独立大胶囊", windowLabel,
                 "flower=$flowerMode badge=$badgeCount animate=$animateCollapse"
             )
         }
@@ -511,7 +517,7 @@ class IslandView(
             DockBus.islandOwnsFlower = false
             if (islandView != null) dismissQuietly()
             IslandTapDiag.recordEvent(
-                context, "FLOWER", "花", "IslandView(旧)",
+                context, "FLOWER", "花", windowLabel,
                 "岛窗让位：胶囊盒回落到 App 花窗 badge=$badge 花窗在屏=${DockBus.hasOwnWindow()}"
             )
             return false
@@ -537,7 +543,7 @@ class IslandView(
     fun dismissQuietly() {
         if (islandView != null) {
             IslandTapDiag.recordEvent(
-                context, "HIDE", "独立大胶囊", "IslandView(旧)",
+                context, "HIDE", "独立大胶囊", windowLabel,
                 "原因=dismissQuietly 让位给大面板 flower=$flowerMode"
             )
         }
@@ -928,9 +934,8 @@ class IslandView(
         return true
     }
 
-    /** 底板样式：胶囊态是 #0A0A0C，贴挖孔时改纯黑（和摄像头孔的玻璃连通） */
+    /** 花朵态底板：完全透明，应用图标直接浮在壁纸/状态栏上 */
     private fun styleFlowerPlate(inCutout: Boolean) {
-        // 完全透明：盘面不要任何底色，应用图标直接浮在壁纸/状态栏上
         flowerPlate?.background = null
     }
 
@@ -963,7 +968,7 @@ class IslandView(
     private fun handleWindowTap() {
         IslandTapDiag.record(context, "窗口点击 flower=$flowerMode docked=$docked badge=$badgeCount")
         IslandTapDiag.recordEvent(
-            context, "CLICK", "独立大胶囊", "IslandView(旧)",
+            context, "CLICK", "独立大胶囊", windowLabel,
             "flower=$flowerMode docked=$docked badge=$badgeCount"
         )
         if (flowerMode || docked) {
@@ -1049,7 +1054,7 @@ class IslandView(
         val view = islandView
         params.width = width
         params.height = height
-        islandBackground?.cornerRadius = height / 2f
+        islandPlateGradient?.cornerRadius = height / 2f
 
         if (view != null) {
             view.setPadding(padH, padV, padH, padV)
@@ -1117,7 +1122,8 @@ class IslandView(
         docked = false
         flowerMode = false
         DockBus.islandOwnsFlower = false
-        islandBackground = null
+        islandPlate = null
+        islandPlateGradient = null
         wmParams = null
         chosenWindowType = 0
         isExpanded = false
@@ -1127,13 +1133,12 @@ class IslandView(
 
     private fun createIslandView(): Boolean {
         val container = FrameLayout(context).apply {
-            background = GradientDrawable().apply {
-                setColor(Color.parseColor("#0A0A0C"))
-                cornerRadius = 0f
-                setStroke(dp(1), Color.parseColor("#26FFFFFF"))
-            }
             elevation = dp(12).toFloat()
         }
+        // 统一底板：不再让宿主岛窗自己写死 #0A0A0C
+        val plateBg = GlassStyle.capsulePlate(container)
+        container.background = plateBg
+        islandPlateGradient = plateBg as? GradientDrawable
 
         val textContainer = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
@@ -1141,7 +1146,7 @@ class IslandView(
         }
 
         val tvTitle = TextView(context).apply {
-            setTextColor(Color.WHITE)
+            setTextColor(GlassStyle.textColor(context))
             textSize = 14f
             paint.isFakeBoldText = true
             maxLines = 1
@@ -1149,7 +1154,7 @@ class IslandView(
         }
 
         val tvContent = TextView(context).apply {
-            setTextColor(Color.parseColor("#CCFFFFFF"))
+            setTextColor(GlassStyle.subTextColor(context))
             textSize = 12f
             maxLines = 1
             ellipsize = TextUtils.TruncateAt.END
@@ -1181,7 +1186,7 @@ class IslandView(
         // 底板仍按 dockDp 画，视觉大小不变、可点区域变大
         val plate = View(context).apply {
             background = GradientDrawable().apply {
-                setColor(Color.parseColor("#0A0A0C"))
+                setColor(Color.TRANSPARENT)
                 cornerRadius = Float.MAX_VALUE
             }
             layoutParams = FrameLayout.LayoutParams(dp(DOCK_DP), dp(DOCK_DP), Gravity.CENTER)
@@ -1261,7 +1266,7 @@ class IslandView(
         textContainerView = textContainer
         iconLayoutParams = ivIcon.layoutParams as FrameLayout.LayoutParams
         textLayoutParams = textParams
-        islandBackground = container.background as? GradientDrawable
+        islandPlate = plateBg
         wmParams = params
         isExpanded = false
         return true

@@ -2,6 +2,7 @@ package com.example.dynamicislandxposed
 
 import android.content.Context
 import android.graphics.Color
+import android.graphics.drawable.Drawable
 import android.graphics.drawable.GradientDrawable
 import android.os.Build
 import android.view.View
@@ -384,6 +385,39 @@ object GlassStyle {
             }
             outline.setRoundRect(bounds, radiusPx.coerceAtMost(minOf(r.width(), r.height()) / 2f))
         }
+    }
+
+    /**
+     * 统一大胶囊底板：宿主 IslandView、App 旧兜底、状态栏注入都从这里取材质。
+     *
+     * 不再让任何一个渲染器自己写死 #0A0A0C。没有快照时走半透明着色 + 高光，
+     * 有快照时自动切成磨砂；关掉磨砂则退回纯色圆角 + 描边。
+     */
+    fun capsulePlate(host: View): Drawable {
+        val ctx = host.context
+        val density = ctx.resources.displayMetrics.density
+        val radius = 1000f * density
+        val strokeWidth = density.toInt()
+        if (!enabled(ctx)) {
+            return GradientDrawable().apply {
+                setColor(solidTint(ctx))
+                cornerRadius = radius
+                setStroke(strokeWidth, Color.parseColor(STROKE))
+            }
+        }
+        return GlassPillDrawable(
+            host = host,
+            // 没有快照时不要先铺一块实心底：只留一层薄着色，才是玻璃而不是黑板
+            fallbackColor = Color.TRANSPARENT,
+            tintColor = snapshotTint(ctx),
+            liveTintColor = liveTint(ctx),
+            tintProvider = { live -> if (live) liveTint(ctx) else snapshotTint(ctx) },
+            strokeColor = Color.parseColor(STROKE),
+            strokeWidth = strokeWidth,
+            blurBacked = false,
+            fixedRadiusPx = radius,
+            trackSnapshot = true
+        )
     }
 
     fun windowPill(
