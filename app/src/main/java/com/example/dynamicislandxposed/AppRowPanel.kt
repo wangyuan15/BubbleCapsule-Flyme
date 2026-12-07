@@ -723,24 +723,13 @@ class AppRowPanel(private val context: Context) {
             startEnter(leadMs, order, offScreen)
         }
 
-        /** 等大胶囊真起跑，再把这一行接在第 N*90 之后（16ms 轮询，700ms 兜底） */
+        /** 等大胶囊真起跑，再把这一行接在第 N*90 之后（队列回调，700ms 兜底，不再 16ms 轮询） */
         private fun waitForBigThenEnter(order: Int, offScreen: Boolean) {
             val token = ++bigWaitToken
-            val deadline = SystemClock.uptimeMillis() + 700L
-            val poll = object : Runnable {
-                override fun run() {
-                    if (token != bigWaitToken || !added) return
-                    val started = DockBus.bigCapsuleEntering
-                    val timedOut = SystemClock.uptimeMillis() >= deadline
-                    if (started || timedOut || !DockBus.bigCapsuleEnterQueued) {
-                        val lead = if (started) DockBus.bigEnterLeadMs() else 0L
-                        startEnter(lead, order, offScreen)
-                        return
-                    }
-                    container.postDelayed(this, 16L)
-                }
+            EntryQueue.whenStarted(700L) { lead ->
+                if (token != bigWaitToken || !added) return@whenStarted
+                startEnter(lead, order, offScreen)
             }
-            container.postDelayed(poll, 16L)
         }
 
         private fun startEnter(

@@ -133,12 +133,7 @@ object DockBus {
      * 正好接在最后一颗后面 90ms，整条流水自上而下不断档。
      * 还没起跑（收批里）时返回 0，由调用方按「等起跑」处理。
      */
-    fun bigEnterLeadMs(): Long {
-        if (!bigCapsuleEntering || bigEnterStartedAt <= 0L) return 0L
-        val n = bigEnterRowCount.coerceAtLeast(1)
-        val target = bigEnterStartedAt + n * CapsuleEntry.ENTRY_STEP_MS
-        return (target - SystemClock.uptimeMillis()).coerceAtLeast(0L)
-    }
+    fun bigEnterLeadMs(): Long = EntryQueue.panelLeadMs()
 
     /** 小胶囊列表上方是否有大胶囊：决定它是否要为大胶囊让出那 70ms 的节奏 */
     val bigCapsuleAbove: Boolean

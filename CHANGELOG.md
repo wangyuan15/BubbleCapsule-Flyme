@@ -1,3 +1,11 @@
+## dev-320（测320，未发布）— 第三步开工：入场队列 EntryQueue
+
+- 新增 `EntryQueue`：全 App 只此一本「第几颗、什么时候起跑」的账。`beginBatch()`（收批开始）→ `start(N)`（主窗真起跑，记时刻 + 颗数）→ `stop()`；对外只有 `rowDelayMs(index)=index*90`、`panelLeadMs()=N*90-已过去`、`whenStarted(timeout, cb)`。
+- 大胶囊起跑那一刻（`MediaIslandView` 里 `bigCapsuleEntering=true` 同一拍）调 `EntryQueue.start(N)`，`N` 仍是「已建好的拆窗数 / 可见行数」取大。
+- `AppRowPanel.waitForBigThenEnter` 从「16ms 轮询 + 700ms 兜底」改成 `EntryQueue.whenStarted(700)` 一次性回调，不再每帧唤醒；等待逻辑与数值（第 N*90）不变。
+- `DockBus.bigEnterLeadMs()` 改为直接问队列，三处不再各算一份「还差多少毫秒」。
+- 队列起跑会打一条 `ENTRY 队列｜大胶囊起跑 rows=N 面板接=N*90ms 等待=K`，一眼能看出这一波几颗、谁在等。
+
 ## dev-319（测319，未发布）— 通话上滑只收行，不挂断
 
 - 口径更新（12-07）：通话胶囊上滑 = 只收起通话行，**不挂断**，也不带走音乐/消息/下载。

@@ -2050,6 +2050,7 @@ class MediaIslandView(private val context: Context) {
         if (!(messageShowing && keepMessage)) closing = true
         DockBus.holdPanelYield = false
         DockBus.bigCapsuleEntering = false
+        EntryQueue.stop()
         DockBus.deferEnter = false
         clearPendingEnter()
         dropPendingSplitEnters()
@@ -4133,6 +4134,7 @@ class MediaIslandView(private val context: Context) {
             // 准备阶段打的话，收批的 32ms 和随后陆续到达的行全在它后面，
             // 日志看着像「边飞边长高」，其实那时候窗口还在屏外没动。
             DockBus.bigCapsuleEnterQueued = false
+            EntryQueue.dequeued()
             IslandTapDiag.recordEvent(
                 context, "ENTRY", "大胶囊", "MediaIslandView",
                 "整窗入场 fromX=$fromX → $targetX 方向=左入 " +
@@ -4157,6 +4159,8 @@ class MediaIslandView(private val context: Context) {
                     splitSlots.count { it.win != null },
                     visibleRowList().size
                 )
+                // 第三步：这一刻由队列记账，小面板/新增行都从这里取「还差多少毫秒」
+                EntryQueue.start(DockBus.bigEnterRowCount)
                 // 主窗这一刻才算真起跑：把收批期间攒下的拆窗入场统一放行，
                 // 四扇窗从这里同一个基准算 0/80/160/240，才是「依次左入」。
                 flushPendingSplitEnters()
@@ -4178,6 +4182,7 @@ class MediaIslandView(private val context: Context) {
                             syncSplitWindowX()
                             syncSplitWindowAlpha()
                             DockBus.bigCapsuleEntering = false
+                            EntryQueue.stop()
                             // 大胶囊先落位，随后才让下方小胶囊新增行
                             DockBus.holdPanelYield = false
                             // 入场期间小面板的让位被冻结过：这里补一次布局通知，
@@ -4216,6 +4221,7 @@ class MediaIslandView(private val context: Context) {
     private fun scheduleEnterStart(start: () -> Unit) {
         // 排队期间告诉小面板「大胶囊还没落位」，新增行等它落地再动
         DockBus.bigCapsuleEnterQueued = true
+        EntryQueue.beginBatch()
         enterStartDebounce?.let { handler.removeCallbacks(it) }
         val r = Runnable {
             enterStartDebounce = null
@@ -4332,6 +4338,7 @@ class MediaIslandView(private val context: Context) {
             // 窗口已经被撤掉了：不能起跑，把冻结的让位一并松开
             DockBus.holdPanelYield = false
             DockBus.bigCapsuleEntering = false
+            EntryQueue.stop()
             dropPendingSplitEnters()
         }
     }
