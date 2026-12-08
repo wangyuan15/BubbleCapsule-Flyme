@@ -67,6 +67,7 @@ object IslandSystemUiHost {
 
     /** 宿主大胶囊的实际底边；窗口态优先，没有窗口时回落到状态栏注入胶囊。 */
     fun capsuleBottomPx(): Int {
+        HostBigCapsule.frame()?.bottom?.let { if (it > 0) return it }
         val v = island
         if (v != null && v.visibleForCarrier()) {
             val bottom = v.carrierFrame()?.bottom ?: 0
@@ -77,6 +78,7 @@ object IslandSystemUiHost {
 
     /** 宿主大胶囊的实际宽度；窗口态优先，没有窗口时回落到状态栏注入胶囊。 */
     fun capsuleWidthPx(): Int {
+        HostBigCapsule.frame()?.width?.let { if (it > 0) return it }
         val v = island
         if (v != null && v.visibleForCarrier()) {
             val width = v.carrierFrame()?.width ?: 0
@@ -101,6 +103,13 @@ object IslandSystemUiHost {
         )
         // 到点不是“啪一下摘窗”：走和手动收起同一条淡出/入花动画，
         // 单条宿主大胶囊才不会在 5 秒时像闪一下消失。
+        if (HostBigCapsule.isShowing()) {
+            val c = context
+            // notifyApp=false：这次到点是 App 的计时器推过来的（remoteCollapse），
+            // App 自己已经收过一遍了。再回一条 CLOSE 过去，它会把统一收起又跑一遍——
+            // 17:13:29.094 App CLOSE BIG 之后，29.262 又收到 HOST CLOSE ALL，就是这条回声。
+            if (c != null) runCatching { hideHostBig(c, reason, keepFlower = true, notifyApp = false) }
+        }
         island?.let { runCatching { it.hide(animateCollapse = true) } }
         if (StatusBarIsland.isReady) runCatching { StatusBarIsland.hide() }
     }
@@ -178,6 +187,7 @@ object IslandSystemUiHost {
         heartbeatRunning = true
         // 立刻回一条：App 可能刚打开页面，正是它读 hostInjected 的时刻
         ackNow(ctx)
+        runCatching { HostBigCapsule.prewarm(ctx) }
         heartbeatHandler.postDelayed(heartbeatRunnable, 2 * 60 * 1000L)
     }
 
@@ -377,6 +387,8 @@ object IslandSystemUiHost {
     /** App 下发的角标（宿主进程不能拿自己的队列算，那份不会跟着 App 的删除变） */
     @Volatile
     var lastBadge = 0
+    /** 本轮大胶囊展示已经做过一次「收旧小承载」，收过就不再重复 */
+    private var bigTakeoverDone = false
 
     /** App 下发的收纳应用包名：宿主进程画图标环绕要用 */
     @Volatile
@@ -501,6 +513,7 @@ object IslandSystemUiHost {
         island?.updateDock(snapshot)
         // 亮度/磨砂等外观配置变更：在屏的大面板按新值重刷一遍背景
         BigCapsulePanelHost.peek()?.refreshMaterials()
+        HostBigCapsule.refreshMaterials()
         // 之前因为没有位置信息而没画的花，配置到手后补上
         if (first) {
             val ctx = context
@@ -513,6 +526,96 @@ object IslandSystemUiHost {
             }
         }
     }
+
+    /**
+     * 宿主大胶囊 POC：单窗四行。和 IslandView/StatusBarIsland 互斥，
+     * 先安静收掉旧单条和注入层，再交给 HostBigCapsule 画。
+     */
+    internal fun showHostBig(ctx: Context, snapshot: HostBigSnapshot): Boolean {
+        // 旧单条/注入花必须先让位：否则同一帧会出现「四行大胶囊 + 一朵花/一条单行」。
+        // 只在「从没有到有」这一拍做：P1 每 1 秒都会推一次歌词/进度快照，
+        // 每次都去 hideAll/forceHide 会把宿主自己的小面板反复掐掉。
+        // 空快照是「收窗」：花要先放开，再交给 hider 处理
+        if (!snapshot.visible || snapshot.rows.isEmpty()) {
+            runCatching { StatusBarIsland.setHostBigCovered(false) }
+        } else {
+            // 用户口径：大胶囊在屏时花不用让位，胶囊压在花上面就行。
+            // 只把花的视图盖掉，角标/计时/花的窗口都不动，收窗时原样露出来。
+            runCatching { StatusBarIsland.setHostBigCovered(true) }
+        }
+        // 「接管」只在一次展示里做一次。以前这里判的是 !isShowing()，可大胶囊入场要 200 多 ms，
+        // 这期间每一帧快照都满足条件，于是刚按队列开出来的宿主小面板（y=956，正好在大胶囊
+        // 底下 934 之后）会被连拍三刀 forceHide——15:53:16.841 在屏 → 16.855 收起，只活 14ms。
+        // 大胶囊和小面板上下叠着本来就能共存，这一刀只该砍「上一轮漏下的旧单条」。
+        if (!bigTakeoverDone) {
+            bigTakeoverDone = true
+            val oldSuppress = suppressCloseNotify
+            suppressCloseNotify = true
+            runCatching { island?.dismissQuietly() }
+            // 只收小胶囊本体，花留着：hideAll() 会把花和角标一起清掉（25.437 那次闪花）
+            runCatching { StatusBarIsland.hide() }
+            suppressCloseNotify = oldSuppress
+            // 这里以前还有一句 HostInboxPanel.forceHide("宿主大胶囊接管")：
+            // 它收的是「小胶囊面板」，不是上一轮的旧单条。19:11:31.905 小面板刚画出，
+            // 31.968 就被这一刀收掉，正是「4 大 4 小接续」里小胶囊整组不见了的原因。
+            // 大胶囊和小面板本来就上下共存，这一刀只该砍旧单条/旧花，已经由上面两行完成。
+        }
+        lastBadge = snapshot.badge
+        // 宿主进程自己那份 DockBus 只能靠快照续命：不续，收窗那一刻它会用过期值把花判成「没音乐」
+        DockBus.mediaDocked = snapshot.mediaDocked
+        DockBus.musicLive = snapshot.mediaLive
+        val ok = runCatching { HostBigCapsule.show(ctx, snapshot) }.getOrDefault(false)
+        if (ok) {
+            lastDrawPath = "host_big"
+            lastDrawWindowType = 2038
+        } else {
+            IslandBridge.hostBigAck(ctx, snapshot.revision, false, 0, null, "none", "show_failed")
+        }
+        return ok
+    }
+
+    /**
+     * 收起宿主大胶囊；keepFlower=true 时按 App 当前角标/音乐状态开一朵花。
+     *
+     * notifyApp=false 用于「App 自己发空快照让我收」：此时 App 本来就知道收过了，
+     * 再回一条 CLOSE 会让它把统一收起又跑一遍，日志里就是一串没有意义的来回。
+     */
+    fun hideHostBig(
+        ctx: Context,
+        reason: String,
+        keepFlower: Boolean = true,
+        notifyApp: Boolean = true,
+        /** 手势收起：整扇窗原地淡出，不做右出 */
+        fade: Boolean = false,
+        /** App 空快照会带上它此刻真实的花状态；不传就用宿主自己那份 */
+        badge: Int? = null,
+        docked: Boolean? = null,
+        live: Boolean? = null
+    ) {
+        bigTakeoverDone = false
+        HostBigCapsule.hide(ctx, reason, fade)
+        runCatching { StatusBarIsland.setHostBigCovered(false) }
+        if (keepFlower) {
+            runCatching {
+                showFlowerOnly(
+                    ctx,
+                    badge ?: lastBadge,
+                    docked ?: DockBus.mediaDocked,
+                    live ?: DockBus.musicLive
+                )
+            }
+        }
+        if (notifyApp) {
+            // 回告的是 CLOSE ALL = "宿主这边全收了"。App 收到 from=HOST 的 CLOSE 按不回声规则
+            // 不会再叫宿主收小面板，所以这里必须先把宿主自己的小面板收掉。
+            // 19:57:46 宿主大胶囊「停留到点」回告后，44.8 开的联系人层一直留在屏上
+            // （46.912 仍报 layer=2 在屏，直到 56.6 下一个测试才被顶掉）。
+            runCatching { HostInboxPanel.hide("宿主大胶囊收起[$reason]") }
+            notifyBigClosed(ctx, reason)
+        }
+    }
+
+    fun isHostBigShowing(): Boolean = HostBigCapsule.isShowing()
 
     fun show(
         ctx: Context,
@@ -678,12 +781,16 @@ object IslandSystemUiHost {
         // 宿主自己的 IslandInbox 只有「这次经宿主显示的那条」，拿它判 0 会把 App 里
         // 16 条消息的花当成空花 hideAll 掉 —— 表现就是「点一次花之后花再也没回来」。
         val badgeNow = maxOf(lastBadge, IslandInbox.size)
-        context?.let { sendFlowerState(it, badgeNow > 0 || mediaDockAlive()) }
+        // 「还在播」也算要留花：面板展开时 mediaDocked 是 false，以前只判 docked，
+        // 一收胶囊就把花整朵 hideAll 掉，屏上空 1 秒后才被 App 看门狗补回来
+        //（10:04:18.086 花收起 → 19.119 RESTOR 重新落位）。
+        val keepFlower = badgeNow > 0 || mediaDockAlive() || DockBus.musicLive
+        context?.let { sendFlowerState(it, keepFlower) }
         // 一次只留一朵花。窗口态花朵在窗口里（island.hide() 会把窗口缩成花），
         // 再顺手让注入状态栏也画一朵，就是屏幕上上下两朵花的来源。
         if (injectedFlowerAllowed()) {
             StatusBarIsland.setBadge(badgeNow)
-            if (badgeNow == 0 && !mediaDockAlive()) StatusBarIsland.hideAll() else StatusBarIsland.hide()
+            if (!keepFlower) StatusBarIsland.hideAll() else StatusBarIsland.hide()
         }
         island?.hide()
         if (!injectedFlowerAllowed()) StatusBarIsland.hideAll()
@@ -691,6 +798,7 @@ object IslandSystemUiHost {
 
     fun destroy() {
         stopInjectionHeartbeat()
+        context?.let { runCatching { HostBigCapsule.hide(it, "宿主销毁") } }
         StatusBarIsland.destroy()
         panel?.destroy()
         panel = null

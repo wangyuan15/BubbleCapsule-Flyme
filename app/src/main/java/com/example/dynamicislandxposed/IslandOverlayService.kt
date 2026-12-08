@@ -69,6 +69,20 @@ class IslandOverlayService : Service() {
     private var ackReceiver: BroadcastReceiver? = null
 
     companion object {
+        /** 当前活着的服务实例：Provider 直连进来的事件往它身上投 */
+        @Volatile private var self: IslandOverlayService? = null
+
+        /**
+         * Provider 直连投递。宿主点一下 → binder 直接进来，绕开被系统延后的广播队列；
+         * 服务没起来就返回 false，宿主那边退回广播。
+         */
+        fun dispatchPanelEvent(
+            event: String, key: String, layer: Int, pkg: String, user: Int, sentAt: Long, via: String
+        ): Boolean {
+            val svc = self ?: return false
+            svc.handler.post { svc.handlePanelEvent(event, key, layer, pkg, user, sentAt, via) }
+            return true
+        }
         const val ACTION_SHOW_ISLAND = "com.example.dynamicislandxposed.SHOW_ISLAND_FALLBACK"
         const val ACTION_HIDE_ISLAND = "com.example.dynamicislandxposed.HIDE_ISLAND_FALLBACK"
         /** 只收位置页预览；真实消息和收纳面板保持不动 */
@@ -107,6 +121,7 @@ class IslandOverlayService : Service() {
     }
 
     override fun onCreate() {
+        self = this
         CrashLog.install(this)
         CapsuleOverlapProbe.install(this)
         super.onCreate()
@@ -232,7 +247,7 @@ class IslandOverlayService : Service() {
         island.onFlowerSwipe = {
             IslandTapDiag.record(this, "花上滑删：清空收纳")
             IslandInbox.wipe(this)
-            FlowerCarrier.hide(this, "花上滑清空收纳")
+            FlowerCarrier.refresh(this, "花上滑清空收纳")
         }
 
         island.onDismissed = {
@@ -572,6 +587,13 @@ class IslandOverlayService : Service() {
 
     /** 宿主面板的几何：宿主读不到 App 的 prefs，位置和宽度只能 App 算好带过去 */
     private fun hostPanelY(): Int {
+        // 注入模式下大胶囊由宿主画：它的真实底边只有宿主的行窗知道，
+        // App 这边量到的 liveBigBottomPx 是 App 自己那扇隐身窗的旧高度（收行后会长时间偏大）。
+        // 直接信宿主，小面板才不会停在被拖下去的位置（23:03 日志 y=956 而记录底只有 582）。
+        if (HostBigMirror.liveDrawPath() == "host_big") {
+            val hostBottom = CarrierState.hostBigBottom()
+            if (hostBottom > 0) return hostBottom + dp(8)
+        }
         // 统一承载后单条也画在 App 大面板里：小面板先贴 App 大面板实际底边。
         // 但不能只信 carrier：行收起/补位动画期间 carrier 已经先报目标底边（406），
         // 窗口实测底边还在旧位置（582），小面板会先跳上去再被下面行补位顶回来。
@@ -1001,12 +1023,33 @@ class IslandOverlayService : Service() {
 
     /** 宿主面板事件：真正改数据的还是 App */
     private fun onHostPanelEvent(intent: Intent) {
-        val event = intent.getStringExtra(IslandBridge.EXTRA_PANEL_EVENT).orEmpty()
-        val key = intent.getStringExtra(IslandBridge.EXTRA_PANEL_KEY).orEmpty()
-        val layer = intent.getIntExtra(IslandBridge.EXTRA_PANEL_LAYER, 1)
-        val pkg = intent.getStringExtra(IslandBridge.EXTRA_PANEL_PKG).orEmpty()
-        val user = intent.getIntExtra(IslandBridge.EXTRA_PANEL_USER, 0)
-        IslandTapDiag.recordEvent(this, "CLICK", "宿主面板", "HostInboxPanel", "event=$event key=${key.take(24)} 层=$layer")
+        handlePanelEvent(
+            intent.getStringExtra(IslandBridge.EXTRA_PANEL_EVENT).orEmpty(),
+            intent.getStringExtra(IslandBridge.EXTRA_PANEL_KEY).orEmpty(),
+            intent.getIntExtra(IslandBridge.EXTRA_PANEL_LAYER, 1),
+            intent.getStringExtra(IslandBridge.EXTRA_PANEL_PKG).orEmpty(),
+            intent.getIntExtra(IslandBridge.EXTRA_PANEL_USER, 0),
+            intent.getLongExtra(IslandBridge.EXTRA_PANEL_EVENT_SENT_AT, 0L),
+            "广播" + intent.getStringExtra(IslandBridge.EXTRA_PANEL_DIRECT_ERR)
+                ?.let { "（直连失败:$it）" }.orEmpty()
+        )
+    }
+
+    /** 宿主面板事件统一入口：广播和 Provider 直连共用这一份，行为不分叉 */
+    fun handlePanelEvent(
+        event: String,
+        key: String,
+        layer: Int,
+        pkg: String,
+        user: Int,
+        sentAt: Long,
+        via: String
+    ) {
+        val lag = if (sentAt > 0L) android.os.SystemClock.uptimeMillis() - sentAt else -1L
+        IslandTapDiag.recordEvent(
+            this, "CLICK", "宿主面板", "HostInboxPanel",
+            "event=$event 宿主发出→收到=${lag}ms via=$via key=${key.take(20)} 层=$layer"
+        )
         when (event) {
             "tap_app" -> {
                 val f = key.split("\u0001")
@@ -1404,43 +1447,17 @@ class IslandOverlayService : Service() {
     }
 
     /**
-     * 花的唯一权威。一条通路、一个负责人：
-     * 宿主注入成功且真的有活窗 → 只由宿主画；否则只由 App 窗口画。
-     * 两边都不画（有消息看不见花）和两边都画（双花）都必须被这里挡掉。
+     * 花的刷新请求入口。谁在屏、开还是收、角标几条，全部交给 [FlowerCarrier.refresh] 决定，
+     * 这里只负责把「点花」和「点唱片」的回调挂上（回调依赖本服务的方法，不能下放）。
      */
     private fun syncHostFlower() {
-        val count = IslandInbox.size
-        val hostOwns = IslandPrefs.hostInjected(this)   // 已含「回执 10 分钟内 + host_windows > 0」
-        // 有消息、或有音乐在播（展开/收起都算）→ 花要在
-        val want = count > 0 || DockBus.mediaDocked || DockBus.musicLive
-        if (!want) {
-            DockBus.mediaDocked = false
-            DockBus.mediaTap = null
+        if (IslandInbox.size > 0 || DockBus.mediaDocked || DockBus.musicLive) {
+            DockBus.messageTap = { openPanelFromFlower() }
+            if (DockBus.mediaDocked || DockBus.musicLive) {
+                DockBus.mediaTap = { openPanelFromFlower() }
+            }
         }
-        IslandTapDiag.record(
-            this,
-            "画花通路=${if (hostOwns) "宿主" else "App"} 角标=$count 收花=${DockBus.mediaDocked} 在播=${DockBus.musicLive}"
-        )
-        if (!want) {
-            // 没有消息、也没有音乐：不用再按宿主/App 分支各收一遍，统一入口收本地两套 + 通知宿主。
-            FlowerCarrier.hide(this, "无消息且无音乐")
-            return
-        }
-        if (hostOwns) {
-            // 宿主独家：App 一丝窗口都不留；FlowerCarrier 只负责把这次展示交给宿主。
-            FlowerCarrier.show(this, count, DockBus.mediaDocked || DockBus.musicLive)
-            return
-        }
-        // 点花的回调必须在这里挂上：开了「注入失败回落到 App 花窗」之后，
-        // 岛窗 showFlower 会直接让位返回 false，花由 DockBus 自己那扇窗画，
-        // 而那扇窗的点击只认 DockBus.messageTap —— 以前只有广播那两条支路顺手设过，
-        // 这条主路没设，于是「回落到 App 花窗」时点胶囊盘毫无反应。
-        DockBus.messageTap = { openPanelFromFlower() }
-        if (DockBus.mediaDocked || DockBus.musicLive) {
-            DockBus.mediaTap = { openPanelFromFlower() }
-        }
-        // App 独家：宿主那条路不通，FlowerCarrier 会先明确收掉宿主那份，再优先岛窗、回落 DockBus。
-        FlowerCarrier.show(this, count, DockBus.mediaDocked || DockBus.musicLive)
+        FlowerCarrier.refresh(this, "队列/播放态")
     }
 
     /**
@@ -1536,8 +1553,12 @@ class IslandOverlayService : Service() {
                 "统一大面板优先，单条也走 API pkg=${message.pkg}"
             )
             if (showBigMessage(message, onApiShown)) {
-                // 宿主旧单条如果还挂着，收掉，避免屏上同时两枚
-                if (CapsuleRouter.hostAvailable(this)) {
+                // 宿主旧单条如果还挂着，收掉，避免屏上同时两枚。
+                // 注入模式下不能发：这条 CLOSE target=BIG 会连"正在给 App 镜像用的宿主大胶囊"
+                // 一起收掉。17:20:49.676 一发送，49.700 刚在屏的宿主大胶囊 49.704 就被收起，
+                // 49.767 才重新在屏——4ms 的闪断；50.76 那次同样。
+                // 单条注入由宿主大胶囊负责，旧单条根本不存在，这条命令纯属误伤。
+                if (CapsuleRouter.hostAvailable(this) && !IslandPrefs.load(this).hostBigInject) {
                     IslandTapDiag.recordEvent(
                         this, "ROUTE", "大胶囊", "CapsuleRouter",
                         "统一大面板已起，撤宿主单条 pkg=${message.pkg}"
@@ -1964,12 +1985,8 @@ class IslandOverlayService : Service() {
             ACTION_HIDE_ISLAND -> {
                 panel?.hide()
                 island.hide()
-                if (IslandInbox.size == 0 && !DockBus.mediaDocked && !DockBus.musicLive) {
-                    FlowerCarrier.hide(this, "隐藏岛且无花可落")
-                } else {
-                    DockBus.messageTap = { openPanelFromFlower() }
-                    FlowerCarrier.show(this, IslandInbox.size, DockBus.mediaDocked || DockBus.musicLive)
-                }
+                DockBus.messageTap = { openPanelFromFlower() }
+                FlowerCarrier.refresh(this, "隐藏岛")
             }
             IslandBridge.ACTION_OPEN_PANEL -> toggleControlPanel()
             IslandBridge.ACTION_SHOW_FLOWER -> {
@@ -1985,7 +2002,7 @@ class IslandOverlayService : Service() {
                 }
                 val snapshot = IslandPrefs.load(this)
                 DockBus.messageTap = { openPanelFromFlower() }
-                FlowerCarrier.show(this, IslandInbox.size, DockBus.mediaDocked || DockBus.musicLive)
+                FlowerCarrier.refresh(this, "测试开花")
             }
         }
         return START_NOT_STICKY
@@ -2028,6 +2045,10 @@ class IslandOverlayService : Service() {
 
     /** 测试通话的自动挂断：常驻行=通话会把整组回缩全挡住，测别的胶囊时就成了死结 */
     private var testCallHangup: Runnable? = null
+    /** 宿主大胶囊 POC：测试快照的单调 revision */
+    private var hostBigRevision = 0L
+    /** 上一次回传的逐行模糊状态：只在变化时单独记一行，免得 ACK 太长被截断 */
+    private var lastHostBigBlur = ""
 
     private fun scheduleTestCallHangup(ms: Long = 12_000L) {
         testCallHangup?.let { handler.removeCallbacks(it) }
@@ -2058,12 +2079,8 @@ class IslandOverlayService : Service() {
                 // 统一入口：大承载先收，onBigPanelClosed 会接住小承载；再显式补一次小承载，
                 // 保证宿主大胶囊/本地旧窗路径也走同一套，不再逐个 dismiss。
                 closeBigCarriers("测试清空")
-                closeSmallCarriers("测试清空")
-                if (IslandInbox.size == 0 && !DockBus.mediaDocked && !DockBus.musicLive) {
-                    FlowerCarrier.hide(this, "测试清空")
-                } else {
-                    FlowerCarrier.show(this, IslandInbox.size, DockBus.mediaDocked || DockBus.musicLive)
-                }
+                closeSmallCarriers("测试清空", force = true)
+                FlowerCarrier.refresh(this, "测试清空")
                 IslandTapDiag.recordEvent(
                     this, "TEST", "测试台", "CapsuleTest",
                     "清空：队列=${IslandInbox.size} 大面板/宿主面板/行面板已收"
@@ -2104,6 +2121,23 @@ class IslandOverlayService : Service() {
                     onSpeaker = null
                 )
                 scheduleTestCallHangup()
+            }
+            "host_big_1" -> showHostBigPoc(1)
+            "host_big_2" -> showHostBigPoc(2)
+            "host_big_4" -> showHostBigPoc(4)
+            "host_big_off" -> {
+                hostBigRevision += 1
+                IslandBridge.hostBigSnapshot(
+                    this,
+                    HostBigSnapshot(
+                        revision = hostBigRevision,
+                        visible = false,
+                        yPx = -1,
+                        widthPx = -1,
+                        rows = emptyList()
+                    )
+                )
+                IslandTapDiag.recordEvent(this, "TEST", "宿主大胶囊", "CapsuleTest", "发送收起")
             }
             "app_rows" -> {
                 CapsuleTest.seedApps(this, apps = 4, perApp = 4)
@@ -2171,6 +2205,85 @@ class IslandOverlayService : Service() {
                 )
             }
         }
+    }
+
+    /**
+     * 宿主大胶囊 POC：只发合成快照，不接真实通知/音乐/通话/下载路由。
+     * 目的是先验证 SystemUI 单窗四行、逐行模糊、行材质和事件回传。
+     */
+    private fun showHostBigPoc(rowCount: Int) {
+        val snap = IslandPrefs.load(this)
+        val density = resources.displayMetrics.density
+        val yPx = (IslandLayout.capsuleYDp(this, snap.yDp) * density).toInt() + LiveReserve.px(this)
+        val widthPx = (resources.displayMetrics.widthPixels * (snap.widthPercent.coerceIn(60, 100) / 100f))
+            .toInt().coerceAtMost(dp(320))
+        val pool = CapsuleTest.appPool(this)
+        val pkg = pool.randomOrNull()?.first ?: packageName
+        val message = HostBigRowState(
+            key = "message",
+            type = "message",
+            pkg = pkg,
+            title = "星雪天空",
+            subtitle = "宿主大胶囊 POC · ${CapsuleTest.digits5()}",
+            trailing = "×3",
+            count = 3
+        )
+        val music = HostBigRowState(
+            key = "music",
+            type = "music",
+            pkg = pkg,
+            title = "第2102章 雪上加霜",
+            subtitle = "宿主单窗音乐行",
+            playing = true,
+            canPrev = true,
+            canNext = true,
+            progress = 42
+        )
+        val call = HostBigRowState(
+            key = "call",
+            type = "call",
+            pkg = pkg,
+            title = "测试联系人",
+            status = "来电",
+            canAnswer = true,
+            canEnd = true,
+            answered = false
+        )
+        val download = HostBigRowState(
+            key = "download",
+            type = "download",
+            pkg = pkg,
+            title = "宿主大胶囊 POC",
+            subtitle = "正在下载 42%",
+            progress = 42
+        )
+        val rows = when (rowCount) {
+            4 -> listOf(call, music, download, message)
+            2 -> listOf(music, message)
+            else -> listOf(message)
+        }
+        hostBigRevision += 1
+        // POC 期间不让 App 那套大面板抢屏；宿主大胶囊会在 SystemUI 里自己画。
+        runCatching { BigCapsulePanelHost.peek()?.dismissAll() }
+        runCatching { HostInboxPanel.hide("宿主大胶囊 POC") }
+        IslandBridge.hostBigSnapshot(
+            this,
+            HostBigSnapshot(
+                revision = hostBigRevision,
+                visible = true,
+                yPx = yPx,
+                widthPx = widthPx,
+                rows = rows,
+                badge = 3,
+                mediaDocked = true,
+                mediaLive = true,
+                deadlineUptimeMs = android.os.SystemClock.uptimeMillis() + 5000L
+            )
+        )
+        IslandTapDiag.recordEvent(
+            this, "TEST", "宿主大胶囊", "CapsuleTest",
+            "POC rows=${rows.size} rev=$hostBigRevision y=$yPx w=$widthPx"
+        )
     }
 
     private fun testBigMessage() {
@@ -2413,12 +2526,58 @@ class IslandOverlayService : Service() {
                     onHostPanelEvent(intent)
                     return
                 }
+                if (action == IslandBridge.ACTION_HOST_BIG_ACK) {
+                    val rev = intent.getLongExtra(IslandBridge.EXTRA_HOST_BIG_REVISION, 0L)
+                    val shown = intent.getBooleanExtra(IslandBridge.EXTRA_HOST_BIG_SHOWN, false)
+                    val path = intent.getStringExtra(IslandBridge.EXTRA_HOST_BIG_DRAW_PATH).orEmpty()
+                    val reason = intent.getStringExtra(IslandBridge.EXTRA_HOST_BIG_REASON).orEmpty()
+                    val f = CarrierFrame(
+                        intent.getIntExtra(IslandBridge.EXTRA_HOST_BIG_X, 0),
+                        intent.getIntExtra(IslandBridge.EXTRA_HOST_BIG_RECT_Y, 0),
+                        intent.getIntExtra(IslandBridge.EXTRA_HOST_BIG_W, 0),
+                        intent.getIntExtra(IslandBridge.EXTRA_HOST_BIG_H, 0)
+                    )
+                    val blur = intent.getStringExtra(IslandBridge.EXTRA_HOST_BIG_BLUR).orEmpty()
+                    HostBigMirror.noteAck(rev, shown, reason, path)
+                    IslandTapDiag.recordEvent(
+                        this@IslandOverlayService, "BIGINJ", "宿主大胶囊", "HostBigCapsule",
+                        "ACK rev=$rev +${HostBigMirror.sinceLastSendMs()}ms shown=$shown rows=${intent.getIntExtra(IslandBridge.EXTRA_HOST_BIG_ROW_COUNT, 0)} " +
+                            "path=${path.ifBlank { "none" }} frame=${f.short()} reason=$reason " +
+                            "距发快照=${HostBigMirror.sinceLastSendMs()}ms blur=$blur"
+                    )
+                    // 模糊状态单独一行：ACK 那行本来就被截断，塞在尾巴上等于没写
+                    if (blur.isNotBlank() && blur != lastHostBigBlur) {
+                        lastHostBigBlur = blur
+                        IslandTapDiag.recordEvent(
+                            this@IslandOverlayService, "BLUR", "宿主大胶囊", "HostBigCapsule", blur
+                        )
+                    }
+                    return
+                }
+                if (action == IslandBridge.ACTION_HOST_BIG_EVENT) {
+                    val rev = intent.getLongExtra(IslandBridge.EXTRA_HOST_BIG_REVISION, 0L)
+                    val row = intent.getStringExtra(IslandBridge.EXTRA_HOST_BIG_ROW).orEmpty()
+                    val event = intent.getStringExtra(IslandBridge.EXTRA_HOST_BIG_EVENT).orEmpty()
+                    // P1：宿主上的点击/按键回到 App 的动作表里跑，业务仍在 App
+                    val handled = HostBigMirror.dispatch(row, event)
+                    IslandTapDiag.recordEvent(
+                        this@IslandOverlayService, "BIGINJ", "宿主大胶囊", "HostBigCapsule",
+                        "EVENT rev=$rev row=$row event=$event 已执行=$handled"
+                    )
+                    return
+                }
                 if (action == IslandBridge.ACTION_PANEL_ACK) {
                     val svc = this@IslandOverlayService
                     val shown = intent.getBooleanExtra(IslandBridge.EXTRA_PANEL_SHOWN, false)
+                    val q = intent.getLongExtra(IslandBridge.EXTRA_PANEL_QUEUE_MS, -1L)
+                    val b = intent.getLongExtra(IslandBridge.EXTRA_PANEL_BUILD_MS, -1L)
+                    val backAt = intent.getLongExtra(IslandBridge.EXTRA_PANEL_SENT_AT, 0L)
+                    val back = if (backAt > 0L) android.os.SystemClock.uptimeMillis() - backAt else -1L
+                    // 宿主实测的「指令→首帧上屏」：单独一条回执带回来，只记日志不动状态
                     IslandTapDiag.recordEvent(
                         svc, "GLASS", "宿主小面板", "HostInboxPanel",
-                        if (shown) "已画出（SystemUI 进程）" else "没画出来，退回本地面板"
+                        (if (shown) "已画出" else "没画出来") +
+                            " 排队=${q}ms 建=${b}ms 回传=${back}ms"
                     )
                     if (!shown) {
                         svc.hostPanelActive = false
@@ -2490,24 +2649,12 @@ class IslandOverlayService : Service() {
                         // 重新推给它。宿主进程被重启、上一次 -1 把 lastBadge 清掉、
                         // 或者收花广播丢了，都能靠这条把「16 条消息却没花 / 在播却没唱片」补回来。
                         if (type == 9999) {
-                            if (want) {
-                                FlowerCarrier.show(
-                                    this@IslandOverlayService,
-                                    IslandInbox.size,
-                                    DockBus.mediaDocked || DockBus.musicLive
-                                )
-                            } else {
-                                FlowerCarrier.hide(this@IslandOverlayService, "宿主心跳无花")
-                            }
+                            FlowerCarrier.refresh(this@IslandOverlayService, "宿主心跳自愈")
                         }
                     } else if (hostWindows == 0) {
                         IslandTapDiag.record(this@IslandOverlayService, "宿主无活窗且非注入，App 补花")
                         if (want) {
-                            FlowerCarrier.show(
-                                this@IslandOverlayService,
-                                IslandInbox.size,
-                                DockBus.mediaDocked || DockBus.musicLive
-                            )
+                            FlowerCarrier.refresh(this@IslandOverlayService, "宿主无活窗，App 补花")
                         }
                     }
                     Log.d("DynamicIsland", "host ${if (action == IslandBridge.ACTION_PONG) "pong" else "ack"} type=$type")
@@ -2597,6 +2744,8 @@ class IslandOverlayService : Service() {
             addAction(IslandBridge.ACTION_HOST_BLUR_PROBE)
             addAction(IslandBridge.ACTION_PANEL_EVENT)
             addAction(IslandBridge.ACTION_PANEL_ACK)
+            addAction(IslandBridge.ACTION_HOST_BIG_ACK)
+            addAction(IslandBridge.ACTION_HOST_BIG_EVENT)
             addAction(IslandBridge.ACTION_OPEN_PANEL)
             addAction(IslandBridge.ACTION_OPEN_INBOX)
             addAction(IslandBridge.ACTION_MINI_JUMP_ACK)
@@ -2744,7 +2893,12 @@ class IslandOverlayService : Service() {
      * notifyHost=false 用于处理宿主发来的 CLOSE：宿主已经收过自己那一份，不能再回发一条
      * CLOSE SMALL，否则每次收起都会多一轮 command/ACK 回声。
      */
-    private fun closeSmallCarriers(reason: String, notifyHost: Boolean = true) {
+    private fun closeSmallCarriers(
+        reason: String,
+        notifyHost: Boolean = true,
+        // 测试清空/服务销毁：撤回胶囊的 5 秒保护期也要一起作废，否则“清空”了它还挂在屏上
+        force: Boolean = false
+    ) {
         // 幂等：小面板在整组 5s 已经收过一次后，大面板再收起时不能又打一条 HIDE、
         // 再发一遍 panelHide。当前没有任何小承载就只清计时，不再制造假收起日志。
         val live = hostPanelActive ||
@@ -2767,8 +2921,8 @@ class IslandOverlayService : Service() {
             this, "HIDE", "小胶囊面板", "CapsuleLifecycle",
             "统一收起 reason=$reason"
         )
-        runCatching { panel?.hide(reason) }
-        runCatching { rowPanel?.hide(reason) }
+        runCatching { if (force) panel?.forceHide(reason) else panel?.hide(reason) }
+        runCatching { if (force) rowPanel?.forceHide(reason) else rowPanel?.hide(reason) }
         val swept = RowWindowRegistry.dismissRoles(setOf("SMALL_ROW", "INJECT_PANEL"))
         if (swept > 0) {
             IslandTapDiag.recordEvent(

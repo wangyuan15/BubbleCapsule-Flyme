@@ -21,6 +21,8 @@ import android.widget.LinearLayout
 import android.widget.TextView
 import kotlin.math.abs
 
+enum class InboxPanelPurpose { SMALL, BIG }
+
 /**
  * 点花朵后弹出的收纳面板。
  *
@@ -30,11 +32,18 @@ import kotlin.math.abs
  * 窗口做成「屏幕宽、内容居中」：这样每枚胶囊左右划时能像播放胶囊一样整条滑出屏幕再消失，
  * 而不会被窗口边界裁掉。面板已经显示时用 [present] 原地换内容，不重建窗口。
  */
-class InboxPanelView(private val context: Context, private val systemWindow: Boolean = false) {
+class InboxPanelView(
+    private val context: Context,
+    private val systemWindow: Boolean = false,
+    private val purpose: InboxPanelPurpose = InboxPanelPurpose.SMALL
+) {
+
+    private val bigMode = purpose == InboxPanelPurpose.BIG
 
     private companion object {
         const val KIND_APP = 0
         const val KIND_CONTACT = 1
+        const val KIND_BIG = 2
         const val APP_BG = "#F2121A27"
         // 只装一个联系人的应用行（点一下直达聊天）：底色在 APP_BG 基础上压暗 10%
         const val APP_BG_DARK = "#F2101723"
@@ -43,8 +52,8 @@ class InboxPanelView(private val context: Context, private val systemWindow: Boo
         const val CONTACT_BG = "#F2221622"
         const val CONTACT_STROKE = "#40FF9FB0"
         const val CONTACT_STRIP = "#FFFF7A8C"
-        const val CAPSULE_H = 58
-        const val GAP = 6
+        const val CAPSULE_H = CapsuleSwipe.ROW_H_DP
+        const val GAP = CapsuleSwipe.ROW_GAP_DP
         /** 撤回胶囊固定在列表第 6 个槽位（大概屏幕正中），清了几条都不挪 */
         const val UNDO_SLOT = 6
         // 和播放胶囊同一套上划口径：跟手拖动、回弹、只有净上滑过 110dp×0.4 才消失
@@ -139,6 +148,12 @@ class InboxPanelView(private val context: Context, private val systemWindow: Boo
     private var undoGuardUntil = 0L
     /** 手指正按在某条胶囊上：这时新消息刷新会换掉整列，DOWN/UP 被拆成 CANCEL，点击就丢了 */
     private var touchActive = false
+    /**
+     * 宿主大胶囊正被手拖（SystemUI 里画的那扇窗自己接手势）。
+     * 和 [touchActive] 分开：touchActive 会让 applyGroupDrag 直接返回（那是给小面板行内拖动用的），
+     * 宿主这边恰恰要的就是整组联动，只能用独立标记挡住 App 快照推来的几何。
+     */
+    private var hostGestureActive = false
     /** 上划淡出离场：淡出后直接摘窗，不再补一列右出动画 */
     private var fadeOnlyOut = false
     private var pendingColumn: LinearLayout? = null
@@ -212,7 +227,20 @@ class InboxPanelView(private val context: Context, private val systemWindow: Boo
             }
             return
         }
-        val rows = rowViews()
+        // 淡出中的行（手势淡出 / 右出收尾 / 整块淡出）不能继续挂磨砂区域：
+        // 区域是 SurfaceControl 上的矩形，没有 alpha 跟着 View 走，文字淡到 0 它还是一整块，
+        // 屏上就是「磨砂层遗留」。这类行换成 App 自绘同款的快照底，随行一起淡；
+        // 淡回 1（回弹、行复用）时再把真模糊底换回来。
+        val rootAlpha = r.alpha
+        val colAlpha = column?.alpha ?: 1f
+        val rows = ArrayList<View>()
+        rowViews().forEach { row ->
+            val a = row.alpha * colAlpha * rootAlpha
+            if (a < 0.985f || row.getTag(TAG_EXIT) == true) rowFadePlate(row, on = true) else {
+                rowFadePlate(row, on = false)
+                rows.add(row)
+            }
+        }
         if (rows.isEmpty()) {
             if (force || rowRegionSig.isNotEmpty()) {
                 rowRegionSig = ""
@@ -231,6 +259,81 @@ class InboxPanelView(private val context: Context, private val systemWindow: Boo
             )
         }
     }
+
+    /** 淡出中换上的快照底；原底色存在 tag 里，淡回 1 时原样换回 */
+    private fun rowFadePlate(row: View, on: Boolean) {
+        val TAG_ORIGIN = 0x7f0f0001
+        val TAG_FADE = 0x7f0f0002
+        if (on) {
+            if (row.getTag(TAG_FADE) == true) return
+            row.setTag(TAG_FADE, true)
+            row.setTag(TAG_ORIGIN, row.background)
+            if (!rowRegionsEnabled()) return
+            val radius = if (row.height > 0) row.height / 2f else dp(CAPSULE_H / 2).toFloat()
+            row.background = GlassStyle.windowPill(row, radius, blurBacked = false, trackSnapshot = true)
+            row.invalidate()
+        } else {
+            if (row.getTag(TAG_FADE) != true) return
+            row.setTag(TAG_FADE, null)
+            @Suppress("UNCHECKED_CAST")
+            val origin = row.getTag(TAG_ORIGIN) as? android.graphics.drawable.Drawable
+            row.setTag(TAG_ORIGIN, null)
+            if (origin != null) row.background = origin
+            row.invalidate()
+        }
+        // 退场中的行从第 0 帧起就用快照底：真模糊的磨砂块是 SurfaceControl 上的矩形，
+        // 要靠每帧一笔事务才追得上行；行已经飞出去了、磨砂块还钉在原地半秒，
+        // 看着就是「点完半天不退」。快照底是行自己画的，和文字同一帧动。
+    }
+
+    /** 点宿主行即退：不等 App 回话，先把这一列送出去（行留在列里，窗高不变） */
+    private var tapExitStarted = false
+
+    fun beginRowTapExit() {
+        if (!isShowing() || tapExitStarted) return
+        val c = column ?: return
+        val rows = (0 until c.childCount).map { c.getChildAt(it) }
+        if (rows.isEmpty()) return
+        tapExitStarted = true
+        markExiting(rows)
+        val toX = context.resources.displayMetrics.widthPixels.toFloat()
+        val anim = cascade(
+            rows = rows,
+            baseDelay = 0L,
+            rowMs = CapsuleSwipe.PANEL_EXIT_MS,
+            onRow = { row, f ->
+                row.translationX = toX * f
+                row.alpha = CapsuleAnimator.exitAlpha(f)
+            },
+            onEnd = {}
+        )
+        contentAnimator = anim
+        anim.start()
+        IslandTapDiag.recordEvent(
+            context, "ENTRY", "宿主小面板", "InboxPanelView",
+            "点行即退 行=${rows.size} 行程=${CapsuleSwipe.PANEL_EXIT_MS}ms"
+        )
+    }
+
+    /** 退场行标记：带它的行一律走快照底，不进真模糊区域（换层右出、整面板右出共用） */
+    private val TAG_EXIT = 0x7f0f0003
+
+    private fun markExiting(rows: List<View>) {
+        for (r in rows) {
+            r.setTag(TAG_EXIT, true)
+            rowFadePlate(r, on = true)
+        }
+        root?.invalidate()
+    }
+
+    /**
+     * 宿主回执前强制重贴一次行区域。
+     *
+     * 08:14:02.403 的 ACK 写着 rows=2、行区域=已下发 1 区：区域是 pre-draw 里算的，
+     * 补位那一帧行还没落到新位置，回执先拿到的就是上一帧的区域。回执里这两个数必须同源，
+     * 否则「行区域」这条诊断永远比真实行数少一格。
+     */
+    fun syncRowRegionsNow() = syncRowRegions(force = true)
 
     /** 绘制前对一次：入场/退场/横滑/补位/碎纸全都走这同一帧，不再为每种动画单独补区域。 */
     private val rowRegionPreDraw = ViewTreeObserver.OnPreDrawListener {
@@ -378,6 +481,15 @@ class InboxPanelView(private val context: Context, private val systemWindow: Boo
         handler.postDelayed(action, delayMs)
     }
 
+    /** 可撤销的延时（到点兜底要能被下一条快照撤掉，lambda 包装没法 remove） */
+    fun postDelayed(runnable: Runnable, delayMs: Long) {
+        handler.postDelayed(runnable, delayMs)
+    }
+
+    fun removeCallbacks(runnable: Runnable) {
+        handler.removeCallbacks(runnable)
+    }
+
     private var regionWatcher: (() -> Unit)? = null
     private var regionWatcherColumn: LinearLayout? = null
 
@@ -449,6 +561,59 @@ class InboxPanelView(private val context: Context, private val systemWindow: Boo
         )
     }
 
+    /**
+     * 宿主大胶囊按下：暂停整组计时。
+     * 宿主窗口才是手指真正按到的那扇窗，App 窗在注入模式下是 NOT_TOUCHABLE，
+     * 所以 DOWN/UP 只能由这里代发；协议和 App 小胶囊同一条（CAPSULE_EVENT_DOWN / UP）。
+     */
+    fun pauseGroupByTouch() {
+        if (hostGestureActive) return
+        hostGestureActive = true
+        if (!usesSharedTimer() || root == null) return
+        if (pausedByTouch) return
+        CapsuleCountdown.touchDown()
+        pausedByTouch = true
+        IslandBridge.capsuleTimer(
+            context,
+            IslandBridge.CAPSULE_EVENT_DOWN,
+            IslandPrefs.load(context).messageDwellMs,
+            true
+        )
+    }
+
+    fun isPausedByTouch(): Boolean = pausedByTouch
+
+    /** 宿主大胶囊松手：解除暂停、从零重数（和 App 侧 capsuleTouchUp 同一条口径） */
+    fun resumeGroupByTouch() {
+        if (!hostGestureActive) return
+        hostGestureActive = false
+        releasePausedTouchIfNeeded()
+    }
+
+    /** 宿主大胶囊的整窗内容层：横滑跟手直接挪它（连背景板一起走，只挪行会留下半块板） */
+    fun gestureRoot(): View? = root
+
+    /**
+     * 上滑手势划走的行：退场必须是「上浮 28dp + 淡出」，不能走补位那条右出。
+     * 带时间戳是为了防呆：App 若没回快照，标记不会留到下一次无关的删行上。
+     */
+    private val gestureExitRows = java.util.WeakHashMap<View, Long>()
+    /** false=上浮淡出，true=原地淡出（横滑） */
+    private val gestureExitInPlace = java.util.WeakHashMap<View, Boolean>()
+
+    /** [fadeUp] true：上滑（上浮 28dp + 淡出）；false：横滑（原地淡出，不做右出位移） */
+    fun markGestureExit(row: View, fadeUp: Boolean) {
+        gestureExitRows[row] = android.os.SystemClock.uptimeMillis()
+        gestureExitInPlace[row] = !fadeUp
+    }
+
+    private fun consumeGestureExit(row: View): Boolean? {
+        val at = gestureExitRows.remove(row) ?: return null
+        val inPlace = gestureExitInPlace.remove(row) ?: false
+        if (android.os.SystemClock.uptimeMillis() - at > 1200L) return null
+        return inPlace
+    }
+
     /** 宿主模式下的几何覆盖：宿主读不到 App 的 SharedPreferences，y/宽度由 App 算好带过来 */
     private var hostY = -1
     private var hostWidth = -1
@@ -462,6 +627,13 @@ class InboxPanelView(private val context: Context, private val systemWindow: Boo
 
     /** 宿主里只挪窗（大胶囊拆窗后让位），行和区域都跟着窗走，不用重建 */
     fun applyHostGeometry(animated: Boolean = true) {
+        // 手指正拖着宿主大胶囊：App 每 24ms 一帧快照都把 y 推回来，手感会变成「拖不动」
+        if (hostGestureActive) return
+        // 退场中的面板只做淡出/行退，不改窗位：边退边挪会撞进还在收高的大胶囊里
+        if (isHiding()) return
+        // 正跟着大胶囊下划整组跟手 / 窗还撑着拖动余量：App 推来的落点先不认，
+        // 否则每帧都被拽回原位，松手收窗时又会跳一下
+        if (groupDragActive || dragWinOpen) return
         val p = params ?: return
         val y = panelY()
         if (p.y == y) return
@@ -527,6 +699,7 @@ class InboxPanelView(private val context: Context, private val systemWindow: Boo
 
     /** 面板窗口底边的屏幕坐标：新消息胶囊要排在它下面，不能盖住 */
     fun bottomPx(): Int? {
+        if (bigMode) return carrierFrame()?.bottom
         val p = params ?: return null
         val h = maxOf(root?.height ?: 0, root?.measuredHeight ?: 0)
         return p.y + h
@@ -536,6 +709,17 @@ class InboxPanelView(private val context: Context, private val systemWindow: Boo
     fun carrierFrame(): CarrierFrame? {
         val p = params ?: return null
         if (root == null || !isShowing()) return null
+        if (bigMode) {
+            val c = column ?: return null
+            if (c.width <= 0 || c.height <= 0) return null
+            // 根窗是满屏宽的，carrier 必须报内层列的矩形，否则小面板会按整屏宽去贴。
+            return CarrierFrame(
+                x = p.x + c.left,
+                y = p.y + c.top,
+                width = c.width,
+                height = c.height
+            )
+        }
         val h = maxOf(root?.height ?: 0, root?.measuredHeight ?: 0)
         return CarrierFrame(0, p.y, p.width, h)
     }
@@ -572,7 +756,7 @@ class InboxPanelView(private val context: Context, private val systemWindow: Boo
         if (clearPending) return
         // touchActive：手指正按在某一行上，避让链（音乐岛/实况高度变化）也不许挪面板，
         // 否则按住这 480ms 里面板自己被推下移一截，松手进碎纸就像「先下沉再碎」。
-        if (touchActive) return
+        if (touchActive || hostGestureActive) return
         if (!animated || !CapsuleAnimator.ENABLED || hiding || p.y == target) {
             panelAnimator?.cancel()
             panelAnimator = null
@@ -629,6 +813,215 @@ class InboxPanelView(private val context: Context, private val systemWindow: Boo
         present(col, switched)
         refreshSharedTimer()
     }
+
+    /**
+     * 宿主大胶囊：一扇窗里装 1~4 行。行 View 由 HostBigRowFactory 建好，
+     * 面板只负责竖排、窗几何和逐行模糊；业务仍然由 App 决定。
+     *
+     * POC 阶段先整列换；行更新（通话计时、下载进度）会复用 HostBigCapsule
+     * 里的同一批 View，不重新创建行。
+     */
+    /** 宿主接画面时，App 的入场已经跑到第几毫秒：首帧就从这里续跑 */
+    private var hostEnterStartElapsed = 0L
+
+    fun showHostRows(rows: List<View>, startElapsedMs: Long = 0L) {
+        if (!bigMode) return
+        hostEnterStartElapsed = startElapsedMs.coerceAtLeast(0L)
+        if (rows.isEmpty()) {
+            hide("宿主大胶囊空快照")
+            return
+        }
+        layerLabel = "宿主大胶囊"
+        val col = column()
+        rows.forEachIndexed { index, row ->
+            // 行 View 会在 1/2/4 行之间复用；换列时它可能还挂在旧列上，
+            // 不先摘父直接 addView 会抛 "already has a parent"。
+            (row.parent as? android.view.ViewGroup)?.removeView(row)
+            row.tag = KIND_BIG
+            row.layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                dp(CAPSULE_H)
+            ).apply {
+                bottomMargin = if (index == rows.lastIndex) 0 else dp(GAP)
+            }
+            col.addView(row)
+        }
+        columnLayer = "宿主大胶囊"
+        present(col)
+        // present() 在已经显示时会走交叉淡变；大胶囊的行是同一批 View，
+        // 换列后要让新列接上自己的行，不能沿用旧列的行引用。
+        column = col
+        refreshSharedTimer()
+    }
+
+    /**
+     * 宿主大胶囊行集合变化：统一走「补位」，不再整列交叉淡变。
+     *
+     * - 新增的行：从左侧 16dp 滑入（0/90/180…）；
+     * - 保留的行：先把 translationY 设成旧位置，再 190ms 滑到新位置；
+     * - 删掉的行：60ms 间隔依次右出，出完再让剩下的行补位；
+     * - 动画期间窗高取新旧最大值，避免下移中的行被窗口下沿裁掉。
+     */
+    fun reflowHostRows(
+        ordered: List<View>,
+        entering: Set<View>,
+        removed: List<View>,
+        onSettled: () -> Unit = {}
+    ) {
+        if (!bigMode) return
+        if (ordered.isEmpty()) {
+            hide("宿主大胶囊空快照")
+            return
+        }
+        val col = column
+        if (col == null || root == null) {
+            showHostRows(ordered)
+            onSettled()
+            return
+        }
+        val oldTops = HashMap<View, Int>(col.childCount)
+        for (i in 0 until col.childCount) {
+            val v = col.getChildAt(i)
+            oldTops[v] = v.top
+        }
+        val oldHeight = col.height
+        val step = dp(CAPSULE_H + GAP)
+
+        fun install() {
+            col.removeAllViews()
+            ordered.forEachIndexed { i, row ->
+                (row.parent as? ViewGroup)?.removeView(row)
+                row.tag = KIND_BIG
+                row.layoutParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    dp(CAPSULE_H)
+                ).apply {
+                    bottomMargin = if (i == ordered.lastIndex) 0 else dp(GAP)
+                }
+                col.addView(row)
+            }
+            layerLabel = "宿主大胶囊"
+        }
+
+        fun settleLater() {
+            col.minimumHeight = 0
+            root?.requestLayout()
+            if (!col.isAttachedToWindow) {
+                onSettled()
+                return
+            }
+            col.viewTreeObserver.addOnPreDrawListener(object : ViewTreeObserver.OnPreDrawListener {
+                override fun onPreDraw(): Boolean {
+                    runCatching { col.viewTreeObserver.removeOnPreDrawListener(this) }
+                    syncRowRegions(force = true)
+                    onSettled()
+                    return true
+                }
+            })
+        }
+
+        if (!CapsuleAnimator.ENABLED) {
+            install()
+            trimLastMargin(col)
+            root?.requestLayout()
+            syncRowRegions(force = true)
+            onSettled()
+            return
+        }
+
+        val grow = {
+            install()
+            // 旧窗更高时先撑住，别让滑到一半的行被窗口下沿切掉
+            col.minimumHeight = maxOf(oldHeight, oldTops.size * step)
+            ordered.forEachIndexed { i, row ->
+                if (row !in entering) {
+                    val delta = (oldTops[row] ?: (i * step)) - i * step
+                    row.translationY = 0f
+                    if (delta != 0) {
+                        row.translationY = delta.toFloat()
+                        row.animate().translationY(0f)
+                            .setDuration(CapsuleSwipe.Y_SHIFT_MS)
+                            .setInterpolator(android.view.animation.DecelerateInterpolator(1.5f))
+                            .start()
+                    }
+                }
+            }
+            runRowEnter(entering.toList(), lead = 0L)
+            root?.requestLayout()
+            syncRowRegions(force = true)
+            // 只有新增行时要等左入跑完；纯收缩 190ms 的补位滑完就可以收值
+            val wait = if (entering.isEmpty()) CapsuleSwipe.Y_SHIFT_MS + 24L
+            else CapsuleSwipe.ENTER_MS + 24L
+            handler.postDelayed({ settleLater() }, wait)
+        }
+
+        if (removed.isEmpty()) {
+            grow()
+            return
+        }
+        groupAnimator?.cancel()
+        groupAnimator = null
+        val toX = context.resources.displayMetrics.widthPixels.toFloat()
+        // 两种退场分开：手势上滑划走的行走「上浮淡出」（和 App 手势同一条 fadeUpRow），
+        // 超时/清空这种非手势删行才继续右出。以前一律右出，上滑就是「明明往上划，行却往右飞」。
+        // 先摘标记再分流：标记是一次性的，摘晚了会被下一次无关删行吃掉
+        val fadeRows = removed.mapNotNull { row -> consumeGestureExit(row)?.let { row to it } }
+        val cascadeRows = removed.filter { r -> fadeRows.none { it.first === r } }
+        if (cascadeRows.isNotEmpty()) {
+            groupAnimator = cascade(
+                rows = cascadeRows,
+                baseDelay = 0L,
+                rowMs = CapsuleSwipe.EXIT_MS,
+                staggerMs = CapsuleSwipe.EXIT_STEP_MS,
+                onRow = { row, f ->
+                    row.translationX = toX * f
+                    row.alpha = CapsuleAnimator.exitAlpha(f)
+                },
+                onEnd = {}
+            )
+            groupAnimator?.start()
+        }
+        fadeRows.forEach { (row, inPlace) ->
+            if (inPlace) {
+                // 横滑：原地淡出，位置不动
+                row.animate().alpha(0f).setDuration(160L).start()
+            } else {
+                CapsuleAnimator.fadeUpRow(row, dp(28).toFloat()).start()
+            }
+        }
+        // 补位要等两种退场都跑完：右出按颗数错峰，淡出固定 230ms
+        val waitMs = when {
+            cascadeRows.isNotEmpty() ->
+                CapsuleSwipe.EXIT_MS + 16L + (cascadeRows.size - 1).coerceAtLeast(0) * CapsuleSwipe.EXIT_STEP_MS
+            fadeRows.isNotEmpty() -> CapsuleSwipe.COLLAPSE_MS + 16L
+            else -> 16L
+        }
+        handler.postDelayed({ grow() }, waitMs)
+    }
+
+    /** 缩完行数后新的末行不再需要 6dp 缝 */
+    private fun trimLastMargin(col: LinearLayout) {
+        if (col.childCount == 0) return
+        val last = col.getChildAt(col.childCount - 1)
+        (last.layoutParams as? LinearLayout.LayoutParams)?.let {
+            it.bottomMargin = 0
+            last.layoutParams = it
+        }
+    }
+
+    /** 行内容原地刷新：不换列、不动窗，只让当前行重新量一次背景/文字。 */
+    fun refreshHostRows() {
+        if (!bigMode) return
+        rowViews().forEach { row ->
+            row.background = GlassStyle.capsulePlate(row)
+            GlassStyle.applyTextContrast(row)
+        }
+        root?.requestLayout()
+        syncRowRegions(force = true)
+    }
+
+    /** 宿主大胶囊的行是否已经挂上（给 HostBigCapsule 判首帧）。 */
+    fun hasHostRows(): Boolean = bigMode && rowViews().isNotEmpty()
 
     /** 应用层原地刷新：按 key 复用旧行，只有新出现的应用才新建（并在尾部播一次新增动画） */
     private fun updateAppRowsInPlace(
@@ -984,6 +1377,12 @@ class InboxPanelView(private val context: Context, private val systemWindow: Boo
     fun realBlurState(): String = "真模糊=$panelRealBlur（$blurWhy）｜${GlassStyle.hostGlassDiag(context)}"
 
     private fun applyPillBackground(view: android.view.View, kind: Int, darker: Boolean = false) {
+        // 宿主大胶囊的行是独立 View（通话/音乐/下载/消息各一套），
+        // 材质由 HostBigRowFactory 自己挂，不能用小面板的层级色条规则覆盖。
+        if (kind == KIND_BIG) {
+            GlassStyle.applyTextContrast(view)
+            return
+        }
         // 撤回胶囊以前单开一套「实心救命按钮」：固定 0xF2 不透明度、不叠模糊不叠快照，
         // 结果和小胶囊是两个颜色（浅底上撤回发白、正文白字糊成一片）。
         // 现在它和普通行走**完全同一条材质链路**：能糊就糊、能取样就取样、只能纯色就纯色，
@@ -1238,6 +1637,7 @@ class InboxPanelView(private val context: Context, private val systemWindow: Boo
             newColumn.alpha = 1f
             contentAnimator = null
             resetAutoHide()
+            tapExitStarted = false
             return
         }
 
@@ -1252,10 +1652,12 @@ class InboxPanelView(private val context: Context, private val systemWindow: Boo
             val toX = context.resources.displayMetrics.widthPixels.toFloat()
             val fromX = -(capsuleWidth() + dp(CapsuleSwipe.ENTER_FROM_GAP_DP)).toFloat()
             for (nr in newRows) { nr.alpha = 0f; nr.translationX = fromX }
+            // 旧列从第 0 帧起走快照底，不再每帧给移动中的行下发磨砂区域
+            markExiting(oldRows)
             val outAnim = cascade(
                 rows = oldRows,
                 baseDelay = 0L,
-                rowMs = CapsuleSwipe.EXIT_MS,
+                rowMs = CapsuleSwipe.PANEL_EXIT_MS,
                 onRow = { row, f ->
                     row.translationX = toX * f
                     // 退场曲线统一到 CapsuleAnimator.exitAlpha（前 30% 不淡、再二次缓出）：
@@ -1264,11 +1666,13 @@ class InboxPanelView(private val context: Context, private val systemWindow: Boo
                 },
                 onEnd = { runCatching { r.removeView(c) } }
             )
+            // 新列不再等旧列飞出半拍（115ms）才起跑，错峰也从 90ms 收到 45ms：
+            // 4 行换层从 705ms 缩到 455ms。旧列照旧右出，新旧在同一位置叠化。
             val inAnim = cascade(
                 rows = newRows,
-                baseDelay = CapsuleSwipe.EXIT_MS / 2,
-                rowMs = CapsuleSwipe.ENTER_MS,
-                staggerMs = CapsuleSwipe.CASCADE_STAGGER_MS,
+                baseDelay = 0L,
+                rowMs = CapsuleSwipe.PANEL_ENTER_MS,
+                staggerMs = CapsuleSwipe.PANEL_STAGGER_MS,
                 onRow = { row, f ->
                     row.translationX = fromX * (1f - f)
                     row.alpha = CapsuleAnimator.enterAlpha(f)
@@ -1416,21 +1820,24 @@ class InboxPanelView(private val context: Context, private val systemWindow: Boo
         if (!ok) return
         // 两种建窗方式都要登记：Dialog 失败回退 wm.addView 时也不能漏账
         RowWindowRegistry.register(
-            this, "注入面板", "面板",
-            role = "INJECT_PANEL",
-            kind = if (systemWindow) "HOST_PANEL" else "APP_PANEL"
+            this,
+            if (bigMode) "宿主大胶囊" else "注入面板",
+            if (bigMode) "big_panel" else "面板",
+            role = if (bigMode) "BIG_PANEL" else "INJECT_PANEL",
+            kind = if (bigMode) "HOST_WINDOW" else if (systemWindow) "HOST_PANEL" else "APP_PANEL"
         ) {
             hide(animate = false, reason = "登记表清退")
         }
         liveWindows.add(container to p)
         root = container
         IslandTapDiag.recordEvent(
-            context, "GLASS", "小面板", "InboxPanel",
-            "承载=${if (dialog != null) "Dialog" else "WM悬浮窗"} 真模糊=${panelRealBlur} 跨窗=$crossBlur"
+            context, "GLASS", if (bigMode) "宿主大胶囊" else "小面板", "InboxPanel",
+            "承载=${if (dialog != null) "Dialog" else "WM悬浮窗"} 真模糊=${panelRealBlur} 跨窗=$crossBlur" +
+                if (bigMode) " 行=${newColumn.childCount}" else ""
         )
         LiveReserve.observe(reserveHook)
         ConfigWatch.observe(context, reserveHook)
-        DockBus.smallPanelShowing = true
+        if (!bigMode) DockBus.smallPanelShowing = true
         // 行是异步量出来的：布局一落定就按真实行位重挂轮廓（签名没变时是空转）
         container.viewTreeObserver.addOnGlobalLayoutListener { applyPanelOutline() }
         container.post { applyPanelOutline(force = true) }
@@ -1561,8 +1968,12 @@ class InboxPanelView(private val context: Context, private val systemWindow: Boo
     /** 面板开始收起（行要右出）前回调：只在逐行区域未接管时由宿主兜底清理 */
     var onExitStart: (() -> Unit)? = null
 
-    fun hide(animate: Boolean, reason: String = if (animate) "手动" else "换层") {
+    fun hide(animate: Boolean, reason: String = if (animate) "手动" else "换层", fadeOut: Boolean = false) {
         if (hiding) return
+        // 拖动中被收起：先把撑大的窗缩回去，别留一扇半屏高的透明窗挡触摸
+        handler.removeCallbacks(dragSettle)
+        HostBigCapsule.setDragging(false)
+        endDragWindow()
         // 碎纸进行中：整组到点也不许收，否则窗户被摘掉、碎片跟着一起没了
         if (shredding) {
             IslandTapDiag.recordEvent(context, "SKIP", "小胶囊面板", "InboxPanel", "碎纸中挡住收起 原因=$reason")
@@ -1602,6 +2013,11 @@ class InboxPanelView(private val context: Context, private val systemWindow: Boo
         hiding = true
         // 正常路径由 pre-draw 把区域跟着行一起带出去；这里只给未接管区域的老路径兜底。
         runCatching { onExitStart?.invoke() }
+        // 手势收起：整扇窗原地淡出（用户口径 12-07：手势一律淡出，不接右出）
+        if (fadeOut) {
+            fadeOutPanel()
+            return
+        }
         if (!animate || root == null || fadeOnlyOut) {
             hideNow()
             return
@@ -1663,13 +2079,46 @@ class InboxPanelView(private val context: Context, private val systemWindow: Boo
         }
     }
 
+    private var panelFadeAnimator: android.animation.ValueAnimator? = null
+
+    /** 手势收起：整扇窗原地淡出 + 上浮 28dp，跑完再摘窗，不做右出位移 */
+    private fun fadeOutPanel() {
+        val r = root
+        if (r == null || !CapsuleAnimator.ENABLED) {
+            hideNow()
+            return
+        }
+        val from = if (r.alpha > 0.02f) r.alpha else 1f
+        panelFadeAnimator?.cancel()
+        panelFadeAnimator = android.animation.ValueAnimator.ofFloat(0f, 1f).apply {
+            duration = CapsuleSwipe.COLLAPSE_MS
+            addUpdateListener { a ->
+                val f = a.animatedValue as Float
+                r.alpha = (from * (1f - f)).coerceIn(0f, 1f)
+                r.translationY = -dp(28) * f
+            }
+            addListener(object : android.animation.AnimatorListenerAdapter() {
+                override fun onAnimationEnd(animation: android.animation.Animator) {
+                    panelFadeAnimator = null
+                    r.alpha = 0f
+                    hideNow()
+                }
+            })
+            start()
+        }
+    }
+
     private fun cancelHideAnimation() {
+        // 先清 hiding 再 cancel：ValueAnimator.cancel 也会回调 onAnimationEnd，
+        // 而 fadeOutPanel 的 onEnd 会去 hideNow()；顺序反了就会把窗直接摘掉
+        hiding = false
         undoFadeAnimator?.cancel()
         undoFadeAnimator = null
+        panelFadeAnimator?.cancel()
+        panelFadeAnimator = null
+        root?.translationY = 0f
         val anim = hideAnimator
         hideAnimator = null
-        // 先清 hiding 再 cancel：ValueAnimator.cancel 也会回调 onAnimationEnd
-        hiding = false
         fadeOnlyOut = false
         groupAnimator?.cancel()
         groupAnimator = null
@@ -1793,40 +2242,69 @@ class InboxPanelView(private val context: Context, private val systemWindow: Boo
             for (r in rows) { r.alpha = 1f; r.translationX = 0f }
             return
         }
-        groupAnimator?.cancel()
-        groupAnimator = null
-        if (!CapsuleAnimator.ENABLED) {
-            for (r in rows) {
-                r.alpha = 1f
-                r.translationX = 0f
-            }
-            return
-        }
         // 起跑点统一问 EntryQueue：大胶囊这一波 N 颗，面板第一条接在第 N*90 之后；
         // 没有大胶囊时退回固定 90ms。以前读一次性的 panelEntryDelayMs，谁先写谁生效。
         val hostLead = hostEntryLeadMs
         hostEntryLeadMs = 0L
-        val lead = hostLead.takeIf { it > 0L }
+        // 大胶囊四行是同一个窗口里的第一层，不应该再等小面板的 90ms 级联；
+        // 首行 0ms 起跑，后面按 90ms 递进。
+        // 没有大胶囊要排队（点花直接展面板）就不再空等一拍：以前固定等 45~90ms，
+        // 屏上什么都没有，看着像「点完没反应」。真有大胶囊入场时 hostLead/EntryQueue 会给正数。
+        val lead = if (bigMode) 0L else hostLead.takeIf { it > 0L }
             ?: EntryQueue.panelLeadMs().takeIf { it > 0L }
-            ?: CapsuleSwipe.CASCADE_LEAD_MS
+            ?: CapsuleSwipe.PANEL_LEAD_MS
+        val startElapsed = if (bigMode) hostEnterStartElapsed.also { hostEnterStartElapsed = 0L } else 0L
         android.util.Log.d(
             "DynamicIsland",
             "链路 HOSTENTRY 面板级联 lead=${lead}ms 宿主带=${hostLead}ms 行=${rows.size}"
         )
         IslandTapDiag.recordEvent(
-            context, "ENTRY", "宿主小面板", "InboxPanelView",
+            context, "ENTRY", if (bigMode) "宿主大胶囊" else "宿主小面板", "InboxPanelView",
             "逐行左入 lead=${lead}ms 行=${rows.size} 间隔=${CapsuleSwipe.CASCADE_STAGGER_MS}ms " +
                 "方向=左入"
         )
+        runRowEnter(rows, lead, startElapsed)
+    }
+
+    /** 逐行左入：入场 alpha 走 CapsuleAnimator.enterAlpha（0.18 起步，不从 0 黑一下）。 */
+    private fun runRowEnter(rows: List<View>, lead: Long, startElapsedMs: Long = 0L) {
+        if (rows.isEmpty()) return
+        // 上一波还没跑完：先把在屏行拍回终态，避免 addView 后停在半透明
+        groupAnimator?.cancel()
+        groupAnimator = null
+        column?.let { c ->
+            for (i in 0 until c.childCount) {
+                val r = c.getChildAt(i)
+                r.alpha = 1f
+                r.translationX = 0f
+            }
+        }
+        if (!CapsuleAnimator.ENABLED) {
+            for (r in rows) { r.alpha = 1f; r.translationX = 0f }
+            return
+        }
         // 起跑点 = 左侧 16dp，和大胶囊 rowEnter / CapsuleRowWindow.enterIn /
-        // API 行窗 enterIn 完全同一口径（以前这里是 -(宽+16dp) 的整幅飞入，
-        // 点花后小面板像从屏外甩进来，和大胶囊的轻微左入不是一个观感）
+        // API 行窗 enterIn 完全同一口径
         val fromX = -(capsuleWidth() + dp(CapsuleSwipe.ENTER_FROM_GAP_DP)).toFloat()
+        for (r in rows) {
+            r.alpha = 0f
+            r.translationX = fromX
+        }
+        // 总时长：最后一颗起跑 + 一颗的行程。交接时如果 App 已经跑完了，就直接落到终态，别再补一遍
+        val rowMs = if (bigMode) CapsuleSwipe.ENTER_MS else CapsuleSwipe.PANEL_ENTER_MS
+        val stagger = if (bigMode) CapsuleSwipe.CASCADE_STAGGER_MS else CapsuleSwipe.PANEL_STAGGER_MS
+        val total = lead + (rows.size - 1).coerceAtLeast(0) * stagger + rowMs
+        if (startElapsedMs >= total) {
+            for (r in rows) { r.alpha = 1f; r.translationX = 0f }
+            groupAnimator = null
+            root?.invalidate()
+            return
+        }
         groupAnimator = cascade(
             rows = rows,
             baseDelay = lead,
-            rowMs = CapsuleSwipe.ENTER_MS,
-            staggerMs = CapsuleSwipe.CASCADE_STAGGER_MS,
+            rowMs = rowMs,
+            staggerMs = stagger,
             onRow = { row, f ->
                 row.translationX = fromX * (1f - f)
                 row.alpha = CapsuleAnimator.enterAlpha(f)
@@ -1837,18 +2315,19 @@ class InboxPanelView(private val context: Context, private val systemWindow: Boo
                     r.translationX = 0f
                 }
                 groupAnimator = null
+                root?.invalidate()
             }
         )
-        for (r in rows) {
-            r.alpha = 0f
-            r.translationX = fromX
-        }
         groupAnimator?.start()
+        if (startElapsedMs > 0L) {
+            // 从 App 已经演到的那一帧接着跑：两边曲线、时长、间隔都是同一套，这一帧画面对得上
+            groupAnimator?.currentPlayTime = startElapsedMs.coerceIn(0L, total)
+        }
     }
 
     /**
-     * 面板收起：所有小胶囊从上到下依次右出，全部出完再摘窗。
-     * 上面还有大胶囊时晚 70ms 起跑，于是整组看起来是大胶囊领头的自上而下波。
+     * 面板收起：所有胶囊从上到下依次右出，全部出完再摘窗。
+     * 宿主大胶囊四行按 0/60/120/180ms；小面板仍然「上面有大胶囊时晚 70ms」。
      */
     private fun animateRowsOutToRight() {
         val c = column
@@ -1867,13 +2346,19 @@ class InboxPanelView(private val context: Context, private val systemWindow: Boo
             hideNow()
             return
         }
-        val base = if (DockBus.bigCapsuleAbove) CapsuleSwipe.CASCADE_STAGGER_MS else 0L
+        // 宿主大胶囊四行：0 / 60 / 120 / 180ms 依次右出，不跟小面板的 70ms 领跑；
+        // 小面板仍然保持原来「上面有大胶囊时晚 70ms」的口径。
+        val base = if (bigMode) 0L
+        else if (DockBus.bigCapsuleAbove) CapsuleSwipe.CASCADE_STAGGER_MS else 0L
         // 一步挪到屏幕右边界之外，中途被窗口裁掉才像「飞出屏幕」
         val toX = context.resources.displayMetrics.widthPixels.toFloat()
+        // 整面板右出同理：退场行从第 0 帧起走快照底（见 markExiting）
+        if (systemWindow) markExiting(rows)
         groupAnimator = cascade(
             rows = rows,
             baseDelay = base,
             rowMs = CapsuleSwipe.EXIT_MS,
+            staggerMs = if (bigMode) 60L else CapsuleSwipe.CASCADE_STAGGER_MS,
             onRow = { row, f ->
                 row.translationX = toX * f
                 row.alpha = CapsuleAnimator.exitAlpha(f)
@@ -1883,10 +2368,6 @@ class InboxPanelView(private val context: Context, private val systemWindow: Boo
         groupAnimator?.start()
     }
 
-    /**
-     * 一条时间轴驱动整列：每行错开 stagger，行内各自跑一条曲线。
-     * 用一个 ValueAnimator 而不是 N 个，收起时可以整体 cancel，不会留下孤儿动画。
-     */
     private fun cascade(
         rows: List<View>,
         baseDelay: Long,
@@ -2210,6 +2691,126 @@ class InboxPanelView(private val context: Context, private val systemWindow: Boo
         traceY("整组联动", p.y, groupDragStartY + offsetPx)
         p.y = groupDragStartY + offsetPx
         runCatching { relayout() }
+    }
+
+    /**
+     * 宿主大胶囊竖向拖动（按行，不按整组）：
+     * - 上划：只有手指按住的这一行跟手，其余行视觉上留在原地；
+     * - 下划：这一行和它下面的行跟手（0.7 阻尼），上面的行留在原地，松手回弹。
+     * 窗口在按下时已向上/向下撑开一段余量并保持不动（见 [beginDragWindow]），
+     * 所以只平移该跟手的行，不会出现「行伸出窗外被裁掉」，也不会带动其他行。
+     */
+    fun applyRowDrag(row: View, dyPx: Int) {
+        if (touchActive || hiding || shredding) return
+        val c = column ?: return
+        var idx = -1
+        for (i in 0 until c.childCount) if (c.getChildAt(i) === row) { idx = i; break }
+        if (idx < 0) return
+        // 拖动期间窗口在跟手：告诉宿主小面板「此刻的大胶囊底边不可信」，别按落点贴边
+        HostBigCapsule.setDragging(true)
+        handler.removeCallbacks(dragEnd)
+        handler.removeCallbacks(dragSettle)
+        // 按下时没撑上（例如窗口还没量出高度）：这一帧补一次，后面就不再动窗
+        beginDragWindow()
+        val up = dyPx < 0
+        val limit = if (up) dragWinTop else dragWinBottom
+        val dy = dyPx.coerceIn(-limit, limit).toFloat()
+        for (i in 0 until c.childCount) {
+            val v = c.getChildAt(i)
+            val follow = CapsuleSwipe.rowFollows(idx, i, dyPx)
+            v.translationY = if (follow) dy else 0f
+        }
+        if (up) {
+            // 上划：行随手指越走越淡，松手过门槛接着淡到 0；没过则弹回 1
+            val dismiss = CapsuleSwipe.upDismissPx(context.resources.displayMetrics.density)
+            row.alpha = (1f + dy / dismiss).coerceIn(0.15f, 1f)
+        } else {
+            // 下划：大胶囊和它下面的小胶囊一起下移（1.03.70 口径，用户 12-08 再次确认）。
+            DockBus.panelGroupDrag?.invoke(dy.toInt())
+        }
+        noteRowsMotion()
+    }
+
+    /**
+     * 竖向拖动的前后余量：窗顶先上移 [dragWinTop]（内容用 translationY 补回来，屏幕上看不出），
+     * 窗底再加长 [dragWinBottom]，这样行上下平移时不会被窗口边界裁掉（用户 12-08 口径）。
+     *
+     * 只在按下时做一次、松手回弹结束后撤销；拖动过程中窗格一点不动，
+     * 避免「扩窗 + 平移行」在同一帧里各走一半造成的跳动。
+     */
+    private var dragWinOpen = false
+    private var dragWinTop = 0
+    private var dragWinBottom = 0
+    private var dragWinBaseY = 0
+    private var dragWinBaseH = 0
+
+    fun beginDragWindow() {
+        if (dragWinOpen || hiding || shredding) return
+        val r = root ?: return
+        val p = params ?: return
+        val dm = context.resources.displayMetrics
+        val contentH = maxOf(r.height, r.measuredHeight).coerceAtLeast(1)
+        val top = minOf(dp(150), p.y).coerceAtLeast(0)
+        val bottom = minOf(dm.heightPixels / 2, dm.heightPixels - p.y - contentH).coerceAtLeast(0)
+        if (top <= 0 && bottom <= 0) return
+        dragWinOpen = true
+        dragWinTop = top
+        dragWinBottom = bottom
+        dragWinBaseY = p.y
+        dragWinBaseH = contentH
+        p.y = p.y - top
+        p.height = contentH + top + bottom
+        // 窗顶抬高 top、内容原地不动：位移补在根视图上，不碰子视图布局，也就不会重排
+        r.translationY = top.toFloat()
+        runCatching { relayout() }
+        runCatching {
+            IslandBridge.hostBigEvent(context, 0, "win", "on top=$top 底=$bottom h=$contentH y=${p.y}")
+        }
+    }
+
+    fun endDragWindow() {
+        if (!dragWinOpen) return
+        dragWinOpen = false
+        val r = root
+        val p = params
+        if (r != null) r.translationY = 0f
+        if (p != null) {
+            p.y = dragWinBaseY
+            p.height = WindowManager.LayoutParams.WRAP_CONTENT
+            runCatching { relayout() }
+        }
+        runCatching {
+            IslandBridge.hostBigEvent(context, 0, "win", "off y=${p?.y ?: 0}")
+        }
+    }
+
+    /** 手指停住不动也解除「拖动中」（窗保持撑开，等松手再收，收早了会跳） */
+    private val dragEnd = Runnable { HostBigCapsule.setDragging(false) }
+
+    /** 松手回弹结束后才收窗 */
+    private val dragSettle = Runnable {
+        HostBigCapsule.setDragging(false)
+        endDragWindow()
+    }
+
+    /** 竖向拖动松手：窗口和被反向平移的行一起回原位 */
+    fun releaseRowDrag(row: View) {
+        handler.removeCallbacks(dragEnd)
+        handler.removeCallbacks(dragSettle)
+        // 回弹走完再收窗、再让小面板按真实底边贴：早收会裁到还在回弹的行
+        handler.postDelayed(dragSettle, CapsuleSwipe.H_SPRING_MS + 60L)
+        val c = column
+        if (c != null) {
+            for (i in 0 until c.childCount) {
+                val v = c.getChildAt(i)
+                if (v === row) continue
+                if (v.translationY != 0f) {
+                    v.animate().translationY(0f).setDuration(CapsuleSwipe.H_SPRING_MS).start()
+                }
+            }
+        }
+        releaseGroupDrag()
+        DockBus.panelGroupRelease?.invoke()
     }
 
     /**

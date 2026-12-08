@@ -72,6 +72,8 @@ class MediaIslandView(private val context: Context) {
         const val SPLIT_ALL = true
         /** 同一批行到达的收批窗口：见 scheduleEnterStart() */
         private const val ENTER_BATCH_MS = 32L
+        /** 超过这个时长还来接管就是"重播"：入场 320ms 再留一点余量 */
+        private const val LATE_TAKEOVER_MS = 420L
         /** 逐行模糊区的半径上限：行只有 58dp 高，半径再大就只剩一团平均色 */
         private const val ROW_REGION_RADIUS_MAX_DP = 10f
         private const val DOCK_DP = 26
@@ -583,7 +585,8 @@ class MediaIslandView(private val context: Context) {
     private fun mainRow(): View? {
         // 全拆窗：主窗不再带货，四行各占一扇窗，槽位顺序就是面板顺序（通话→音乐→下载→消息）。
         // 这样「音乐让位给通话 / 通话挂断后音乐顶上」都不用再搬行、重复建窗。
-        if (SPLIT_ALL) return null
+        // 宿主接管时不拆：宿主只有一扇窗，App 这边再拆出几扇独立窗就会在屏上多画一份。
+        if (SPLIT_ALL && !mirrorMode) return null
         fun pick(row: View?, showing: Boolean): View? =
             row?.takeIf { showing && !isLeaving(it) }
         return pick(callRow, callShowing)
@@ -693,6 +696,9 @@ class MediaIslandView(private val context: Context) {
             }
             return
         }
+        // 建窗这一帧就可能已经处于宿主接管态（镜像期间新来一行）：
+        // 入场 follow() 每帧都会写 alpha，必须先把强制隐身挂上，否则它会亮着飞进来。
+        if (mirrorMode) win.setForcedHidden(true)
         // 拆窗是从主窗参数克隆出来的，alpha / x 都跟着主窗克隆。
         // 主窗整窗入场时 p.alpha 还在 0 附近、p.x 已被写成屏外 fromX：
         // 克隆出来就是一扇「永久透明、且朝屏外滑」的窗 —— 看不见内容，
@@ -779,7 +785,7 @@ class MediaIslandView(private val context: Context) {
             // 收主窗回栈时该行还在，必须回可见；只有该行自己被收才置 GONE。
             // 全拆窗模式下主窗永远是 0 高锚点：行回栈只为复用，一律 GONE，
             // 否则主窗会突然长出一条 58dp 的可见旧行（收完音乐后那一枚空壳）。
-            row.visibility = if (SPLIT_ALL) View.GONE
+            row.visibility = if (SPLIT_ALL && !mirrorMode) View.GONE
             else if (slot.isShowing()) View.VISIBLE else View.GONE
             IslandTapDiag.recordEvent(
                 context, "STACK", slot.label, "MediaIslandView",
@@ -820,7 +826,7 @@ class MediaIslandView(private val context: Context) {
                 residencyRules().count { it.showing }
             )
         )
-        if (SINGLE_WINDOW) {
+        if (SINGLE_WINDOW || mirrorMode) {
             // 单窗：行一律回主窗，只维护 stack 里的顺序、间距和可见性。
             // 拆窗那条路（attachSlot / splitYFor / syncSplitWindowX）整条不再进入。
             splitOrder = buildSplitOrder(mainRow())
@@ -948,6 +954,8 @@ class MediaIslandView(private val context: Context) {
 
     /** 把当前可见行各自糊成一枚胶囊；关掉开关就什么都不做（走整窗模糊那条路） */
     private fun pumpRowRegions() {
+        // 宿主接管时这扇窗整块透明，再去取 SurfaceControl 只会刷「逐行区域失败」
+        if (mirrorMode) return
         val d = dialog ?: return
         if (!GlassStyle.rowRegions(context) || regionFailed) return
         // 收起/退场途中高度已经归 0：这时候量不出行，不能算「逐行区域失败」，
@@ -1117,6 +1125,37 @@ class MediaIslandView(private val context: Context) {
     private var navOpenAction: (() -> Unit)? = null
     private var callShowing = false
     private var downloadShowing = false
+
+    // ---- P1 宿主镜像：真实行的文案/动作留在 App 侧，供 HostBigMirror 组快照 ----
+    private var callPkg: String = ""
+    private var callCallerText: String = ""
+    private var callStatusText: String = "通话"
+    private var callAnswered = false
+    private var callCanAnswer = false
+    private var callCanEnd = false
+    private var callAnswerAction: (() -> Unit)? = null
+    private var callStartedUptime = 0L
+    private var lastMsg: IslandMessage? = null
+    private var lastMsgCount = 0
+    @Volatile private var mirrorMode = false
+    /** 这一局已经交给宿主（快照在发），但还没拿到首帧回执——此时 App 仍可见 */
+    @Volatile private var mirrorArmed = false
+    private var mirrorArmedAt = 0L
+    /** 这一局整窗入场真正起跑的时刻：交给宿主时要把这段已跑的时间带过去 */
+    private var enterStartedAt = 0L
+    /** 这一局建窗的时刻：没有入场动画时用它算「观众已经看了多久」 */
+    private var sessionStartedAt = 0L
+    /**
+     * 这次收起是手势划走的时刻。
+     * 用户口径 12-07：手势一律「淡出」，不接右出。App 自绘时手势本身已经把窗淡到 0；
+     * 注入模式下窗是宿主的，所以这个时刻要随快照带过去，让宿主走原地淡出而不是右出。
+     */
+    private var gestureCloseAt = 0L
+    private var mirrorArtCache: android.graphics.Bitmap? = null
+    private var mirrorArtKey = 0
+    private var downloadSuppressLogPct = -100
+    private var downloadSuppressLogAt = 0L
+    private var mirrorGateLogAt = 0L
     private var callKey: String? = null
     private var downloadKey: String? = null
     private var callStartedAt = 0L
@@ -1281,6 +1320,18 @@ class MediaIslandView(private val context: Context) {
     // 就又把它设回 VISIBLE（18:49:07.469 收了，18:49:08.896 又 GLASS/ENTRY 长回来）。
     // 只有换会话、换歌、用户点开（force）或暂停→播放才解除。
     private var musicRowTimedOut = false
+    /** 整组到点把音乐行收掉的时刻：到点后的一小段窗口里不许任何刷新把它重建回来 */
+    private var musicTimedOutAt = 0L
+    /**
+     * 到点收行后的重建冷却。
+     *
+     * 08:14:02 的日志：01.809 整组到点收掉音乐行，02.254 高度又回到 122dp（2 行），
+     * 封面来源=session —— 250ms 后同一首歌又长回来了。根因是收行时把 controller 摘了，
+     * lastPlayingSeen 落回 false，下一条播放器刷新就把「还在播」判成「暂停→播放」，
+     * 于是 justStartedPlaying 把 musicRowTimedOut 清掉，直接重建。
+     * 这点时间窗里不可能是用户真的点了播放，一律按状态抖动处理：只认超过 1.5 秒的跃迁。
+     */
+    private val musicReviveHoldMs = 1500L
 
     /** 用户从迷你图标手动展开：展开后短时间内不自动回缩（8 秒后回归自动回缩） */
     private var userExpanded = false
@@ -1406,6 +1457,8 @@ class MediaIslandView(private val context: Context) {
         snapshot: IslandPrefs.Snapshot,
         force: Boolean = false
     ): Boolean {
+        HostBigMirror.arrive()
+        HostBigMirror.arrive()
         lastSnapshot = snapshot
         lastNotification = notification
         // 轮询/歌词刷新会反复走 show：只有第一次把窗口建出来时才启动回缩倒计时，
@@ -1513,12 +1566,14 @@ class MediaIslandView(private val context: Context) {
         if (musicRowTimedOut && !force) {
             // 连换章/换歌词（trackKey 变）也不能把行重建：只有真正的新会话、
             // 用户点开、或暂停→播放才算新的一次播放。
-            if (justStartedPlaying) {
+            // 但「到点后 1.5 秒内的暂停→播放」不算：那是收行时摘 controller 造成的状态抖动。
+            val age = SystemClock.uptimeMillis() - musicTimedOutAt
+            if (justStartedPlaying && age >= musicReviveHoldMs) {
                 musicRowTimedOut = false
             } else {
                 IslandTapDiag.recordEvent(
                     context, "SKIP", "音乐行", "MediaIslandView",
-                    "整组已超时收行，忽略刷新重建 pkg=$pkg"
+                    "整组已超时收行，忽略刷新重建 pkg=$pkg 距到点=${age}ms 抖动=${justStartedPlaying}"
                 )
                 return root != null
             }
@@ -1593,6 +1648,8 @@ class MediaIslandView(private val context: Context) {
             )
             scheduleAutoCollapse()
         }
+        // 歌词/进度每 1.2s 走一次 show()，这里必须补一 tick，宿主的行才会跟着换字
+        mirrorTick()
         return true
     }
 
@@ -1677,13 +1734,15 @@ class MediaIslandView(private val context: Context) {
 
         // 与 show() 同口径：整组超时收掉音乐行后，同一首歌的会话状态刷新不能把行长回来。
         if (musicRowTimedOut && !force) {
-            // 同 show()：换章/换歌词不算新播放，只有新会话、点开或暂停→播放才解除。
-            if (justStartedPlaying) {
+            // 同 show()：换章/换歌词不算新播放，只有新会话、点开或暂停→播放才解除；
+            // 到点后 1.5 秒内的「暂停→播放」按状态抖动处理，不解除。
+            val age = SystemClock.uptimeMillis() - musicTimedOutAt
+            if (justStartedPlaying && age >= musicReviveHoldMs) {
                 musicRowTimedOut = false
             } else {
                 IslandTapDiag.recordEvent(
                     context, "SKIP", "音乐行", "MediaIslandView",
-                    "整组已超时收行，忽略会话刷新重建 pkg=$pkg"
+                    "整组已超时收行，忽略会话刷新重建 pkg=$pkg 距到点=${age}ms 抖动=${justStartedPlaying}"
                 )
                 return root != null
             }
@@ -1725,6 +1784,7 @@ class MediaIslandView(private val context: Context) {
         renderFromSession(controller, pkg)
         if (wasShowing && !musicWasShowing) animateMusicRowIn()
         if (!wasShowing || force) scheduleAutoCollapse()
+        mirrorTick()
         return true
     }
 
@@ -1988,6 +2048,7 @@ class MediaIslandView(private val context: Context) {
         } else {
             // 自动收行（含整组 5s 到点）之后，同一首歌的刷新不许再把行重建。
             musicRowTimedOut = true
+            musicTimedOutAt = SystemClock.uptimeMillis()
         }
         // 音乐可能已经拆到自己的窗里（通话占着第一行时）：这时主窗的几何/透明度
         // 从来没被它带动过，收它只需要摘窗，别再拿主窗 params 做一遍上浮还原。
@@ -2007,7 +2068,7 @@ class MediaIslandView(private val context: Context) {
         if (musicIsLastRow) {
             IslandTapDiag.recordEvent(
                 context, "HIDE", "音乐行", "MediaIslandView",
-                "原因=$reason 唯一行→整窗带内容右出"
+                "原因=$reason 唯一行→整窗右出（非手势）"
             )
             hide(keepMessage = false)
             return
@@ -2119,13 +2180,28 @@ class MediaIslandView(private val context: Context) {
             context, "HIDE", "大胶囊面板", "MediaIslandView",
             "原因=hide keepMessage=$keepMessage 消息=$messageShowing 音乐=${musicRowVisible()}"
         )
+        // 手势划走后的这一次收起：整窗原地淡出，不做 230ms 右出（用户口径 12-07）
+        val gestureExit = gestureCloseAt > 0L &&
+            SystemClock.uptimeMillis() - gestureCloseAt <= 700L
+        if (gestureExit) {
+            gestureCloseAt = 0L
+            IslandTapDiag.recordEvent(
+                context, "HIDE", "大胶囊", "MediaIslandView",
+                "手势收起→原地淡出（不右出）"
+            )
+        }
         // 音乐停了但消息还在：保留大胶囊面板，只撤音乐行
         if (messageShowing && keepMessage) {
             hideMusicOnly()
             return
         }
         // keepMessage 且还有消息时只是收音乐行，不算整块关闭；其余都是整块关闭
-        if (!(messageShowing && keepMessage)) closing = true
+        if (!(messageShowing && keepMessage)) {
+            closing = true
+            // 明确收窗：宿主那扇窗立刻开始右出，不要等镜像那 220ms 空窗观察期
+            //（07:23:05.891 点开播放器后宿主还多停了近 200ms，花和大胶囊同屏了一下）
+            if (mirrorMode) HostBigMirror.hideNow(context, fade = gestureExit)
+        }
         DockBus.holdPanelYield = false
         DockBus.bigCapsuleEntering = false
         EntryQueue.stop()
@@ -2170,7 +2246,7 @@ class MediaIslandView(private val context: Context) {
         // 结果窗留在屏上变成一枚不再更新的空壳胶囊（就是「收完留一个空位」）。
         // 全拆窗模式下不在这里硬摘：主窗是 0 高锚点，没有壳可飞，四颗胶囊要靠自己的
         // 右出动画依次飞走（见下面的 groupExitSlots），这里只把清单摘出来。
-        val groupExitSlots = if (SPLIT_ALL) {
+        val groupExitSlots = if (SPLIT_ALL && !mirrorMode) {
             splitSlots.filter { it.win != null }
         } else {
             splitSlots.forEach { slot ->
@@ -2223,6 +2299,9 @@ class MediaIslandView(private val context: Context) {
         fun teardown() {
             RowWindowRegistry.unregister(this)
             publishCarrierHidden()
+            // 宿主那扇窗也要同步收：这里不 poke 的话，App 窗已经摘了、宿主还停在屏上
+            if (mirrorMode) HostBigMirror.poke(context)
+            mirrorMode = false
             val view = root ?: return
             detachWindow(view)
             root = null
@@ -2353,7 +2432,10 @@ class MediaIslandView(private val context: Context) {
             safeTeardown()
             return
         }
-        if (CapsuleAnimator.ENABLED && exitParams != null && !preAnimated && !invisible) {
+        if (gestureExit && mirrorMode) {
+            // 宿主那扇窗自己会淡出；App 这扇已经是 0 alpha 的隐身窗，没必要再飞 230ms
+            safeTeardown()
+        } else if (CapsuleAnimator.ENABLED && exitParams != null && !preAnimated && !invisible) {
             exiting = true
             windowExitAnimator?.cancel()
             val fromX = exitParams.x
@@ -2443,6 +2525,9 @@ class MediaIslandView(private val context: Context) {
     /** 大胶囊面板是否真的在屏幕上（收花/收进根窗口不算） */
     fun hasWindow(): Boolean = root != null && !docked && !exiting
 
+    /** 当前这扇窗是不是「交给宿主画」的隐身态（只量位/计时，不显示） */
+    fun isMirroring(): Boolean = mirrorMode
+
     /** 大面板实际矩形（px，左上角屏幕坐标）：跨进程 carrier state 用。 */
     fun carrierFrame(): CarrierFrame? {
         val p = params ?: return null
@@ -2457,7 +2542,366 @@ class MediaIslandView(private val context: Context) {
         return CarrierFrame(left, p.y, p.width, overallHeight)
     }
 
+    // ---------------------------------------------------------------- P1 宿主镜像
+
+    /**
+     * 注入开启时 App 这扇主窗「在，但看不见、也不吃触摸」：
+     * 它继续负责量位（DockBus 让位高度）、计时、状态机；画面由 SystemUI 宿主画。
+     * 关掉开关（或宿主不在画）就原样还原成 App 自绘。
+     */
+    private fun mirrorTick() {
+        val on = runCatching { HostBigMirror.active(context) }.getOrDefault(false)
+        // 最硬的一条：注入开着、这一局已交给宿主（armed 或已隐身）、宿主没判失败
+        // → App 无条件隐身到底。不看 on（active() 的回执/记账抖动）、不看回执新鲜度。
+        // 19:31/19:40/19:49 三份日志都是"宿主画着、没新回执、App 自己亮了报在屏"。
+        // 注入模式下写手由 App 决定：一旦交给宿主，只有关开关或宿主真失败才收回。
+        // 不再看"宿主 1.6 秒内有没有回执"——回执只在快照变化时才有，静止画面没有新回执，
+        // 19:31/19:40/19:49 三份日志都是"宿主画着、没新回执、App 自己亮了"。
+        val prefOn = runCatching { IslandPrefs.load(context).hostBigInject }.getOrDefault(false)
+        val hostLive = (mirrorArmed || mirrorMode) && prefOn && !HostBigMirror.isFailed()
+        if (hostLive && !mirrorMode) {
+            if (!mirrorArmed) {
+                mirrorArmed = true
+                mirrorArmedAt = SystemClock.uptimeMillis()
+                HostBigMirror.bind(
+                    context,
+                    { mirrorModel() },
+                    { hasWindow() && !closing }
+                ) { row, event -> onHostBigEvent(row, event) }
+            }
+            setMirrorHidden(true)
+            IslandTapDiag.recordEvent(
+                context, "BIGINJ", "宿主大胶囊", "MediaIslandView",
+                "写手=宿主→App 隐身到底（开关开着、宿主未失败）"
+            )
+            return
+        }
+        if (on != mirrorArmed) {
+            // 一局一个写手：只要这一局还有行、宿主 1.6 秒内刚回执过 shown=true，
+            // 就不允许在展示中途把画面抢回 App。否则屏上会先冒出整块 App 面板，
+            // 或者 App 已拆好 3 个行窗又被叫回去交给宿主（15:59:31.23→31.254）。
+            // 用户主动关掉开关（hostBigInject=false）时不受此限，要立刻还原。
+            if (!on && prefOn && panelRows().isNotEmpty()) {
+                IslandTapDiag.recordEvent(
+                    context, "BIGINJ", "宿主大胶囊", "MediaIslandView",
+                    "保持宿主画｜开关开着 行=${panelRows().size} 原因=回执抖动"
+                )
+                return
+            }
+            mirrorArmed = on
+            if (on) {
+                mirrorArmedAt = SystemClock.uptimeMillis()
+                HostBigMirror.bind(
+                    context,
+                    { mirrorModel() },
+                    // 窗口还在就算"面板开着"：行全在退场中的那一拍 panelRows() 为空，
+                    // 但窗口 230ms 后才真撤，这期间不能给宿主发空快照
+                    { hasWindow() && !closing }
+                ) { row, event -> onHostBigEvent(row, event) }
+            } else if (mirrorMode && runCatching { IslandPrefs.load(context).hostBigInject }.getOrDefault(true)
+                && !HostBigMirror.isFailed()
+            ) {
+                // 这不是"收回自绘"，是回执/记账抖动：开关还开着、宿主也没判失败、App 正隐着身。
+                // 19:40:33.704 那次就是 on 瞬时变 false → 反向锁拒绝 → App 面板亮起报在屏，
+                // 但宿主这局从头到尾都在画。注入模式下写手由 App 决定，不由"谁刚才在画"决定。
+                // 宿主这一拍还在屏上画（1.6s 内有 shown=true）：这次"收回"只是回执抖动
+                // 或开关状态翻转，画面仍然是宿主的，App 绝不能亮。
+                // 19:11:31 四行入场后，App 面板中途亮起来，屏上就是 4 条 API 大胶囊
+                // 叠着 4 条宿主大胶囊——同一个位置两套像素。
+                IslandTapDiag.recordEvent(
+                    context, "BIGINJ", "宿主大胶囊", "MediaIslandView",
+                    "暂不收回｜宿主仍在屏画着（回执抖动，不是真失败）"
+                )
+            } else {
+                // 收回：窗口必须当场可见，别留一扇隐身空窗
+                setMirrorHidden(false)
+                // 背景是窗级玻璃（磨砂+描边），关掉时要按当前配置重新铺回来
+                runCatching { refreshMaterials() }
+                publishCarrierState()
+            }
+            IslandTapDiag.recordEvent(
+                context, "BIGINJ", "宿主大胶囊", "MediaIslandView",
+                if (on) "交给宿主画：先保持 App 可见，等首帧回执再隐身（行=${panelRows().size}）"
+                else "收回自绘：App 主窗恢复可见"
+            )
+        }
+        // 兜底：这一局已经隐身，但宿主确实不在屏了（超过 1.6s 没回执），才还回自绘。
+        // 否则上面那个"暂不收回"会让 App 永远黑着。
+        if (!on && mirrorMode && HostBigMirror.isFailed()) {
+            setMirrorHidden(false)
+            runCatching { refreshMaterials() }
+            publishCarrierState()
+        }
+        if (!on && IslandPrefs.load(context).hostBigInject) {
+            logMirrorGate()
+        }
+        if (on) {
+            // 关键：不再「一决定交给宿主就把自己隐身」。
+            // 16:11 那次宿主一条回执都没回，App 却已经隐身了 1.2 秒——屏上先是一片空白，
+            // 看门狗到点才弹回 App 自绘，用户看到的就是「越改越坏」。
+            // 现在改成「宿主首帧回执到了才隐身」：
+            //   · 宿主没接（链路断/窗口建不出来）→ App 一直可见，什么都不用回退，没有空白期；
+            //   · 宿主接了 → 两边画的是同一份行、同一坐标、同一圆角，换手这一帧几乎看不出来。
+            // 已经隐身过就别因为"自己发的收起回执"再亮起来：
+            // 18:08:30.788 那条 ACK shown=false 是本局摘行时宿主收窗回的，
+            // 下一拍 confirmedSince 变 false，App 面板立刻在 (100,247) 亮了三帧。
+            // 真失败（宿主画不出来）走 fail() → refreshHostMirror()，不会卡在这。
+            // 一旦宿主接过这一局，隐身就"钉住"：只认两条解除——用户关开关（on=false 走上面分支）、
+            // 宿主真画不出来（fail()）。行级收窗/超时/回执抖动都不许把 App 面板点亮：
+            // 18:48:55.469 那三帧"APP_API 在屏 @(100,247)"就是收行瞬间 rows 为空、
+            // 旧条件把它当成"宿主没接"，App 亮起来 → 宿主让位收窗 → 镜像又拉起，来回换手。
+            val confirmed = mirrorMode || HostBigMirror.confirmedSince(mirrorArmedAt)
+            if (confirmed != mirrorMode) setMirrorHidden(confirmed)
+            HostBigMirror.poke(context)
+        }
+        // 建窗比隐身晚到（mirrorMode 已经是 true）时，这一拍把新窗也压下去
+        if (mirrorMode && stack != null && stack?.alpha != 0f) {
+            stack?.alpha = 0f
+            applyMirrorWindow(true)
+        }
+    }
+
+    /** 真正的隐身/还原：透明度、触摸、窗级模糊只在这里动，避免各处各改一半 */
+    private fun setMirrorHidden(hidden: Boolean) {
+        if (mirrorMode == hidden) return
+        mirrorMode = hidden
+        // 这扇窗是用 Dialog 建的：透明度和触摸标记必须落在 dialog.window 上，
+        // 改 params 再 updateViewLayout 对 Dialog 不生效。
+        stack?.alpha = if (hidden) 0f else 1f
+        applyMirrorWindow(hidden)
+        if (hidden) publishCarrierHidden() else publishCarrierState()
+        // 拆窗也要跟着：宿主接管后它们不能再露脸、不能再吃触摸；
+        // 收回自绘时原样还回去（可能已经被收起，setAlpha/setTouchable 都是空转安全）
+        splitSlots.forEach { slot -> slot.win?.setForcedHidden(hidden) }
+    }
+
+    /** 新建的拆窗也要服从当前隐身态（镜像期间新增行时用） */
+    private fun applyMirrorToSplitWindows() {
+        if (!mirrorMode) return
+        splitSlots.forEach { slot -> slot.win?.setForcedHidden(true) }
+    }
+
+    /**
+     * 开关开着但没生效：把三道门分开写清楚，别让用户只看到「还是老样子」。
+     * 30 秒最多一条，避免状态机高频调用刷屏。
+     */
+    private fun logMirrorGate() {
+        val now = android.os.SystemClock.uptimeMillis()
+        if (now - mirrorGateLogAt < 30_000L) return
+        mirrorGateLogAt = now
+        val host = runCatching { IslandPrefs.hostInjected(context) }.getOrDefault(false)
+        IslandTapDiag.recordEvent(
+            context, "BIGINJ", "宿主大胶囊", "MediaIslandView",
+            "注入未生效｜开关=开 宿主接管=$host 回执失败=${HostBigMirror.isFailed()}"
+        )
+    }
+
+    /** 宿主接管时把 App 这扇窗变成「看不见、点不到」，但仍在原位上量尺寸 */
+    private fun applyMirrorWindow(on: Boolean) {
+        val notTouch = android.view.WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
+        val w = runCatching { dialog?.window }.getOrNull()
+        if (w != null) {
+            if (on) {
+                // 窗背景就是那层磨砂胶囊：留着一张空磨砂盘会在屏上多出一枚壳
+                runCatching { w.setBackgroundDrawable(android.graphics.drawable.ColorDrawable(android.graphics.Color.TRANSPARENT)) }
+                // 光把背景清透明不够：模糊半径还挂在窗上，系统照样按整扇窗的矩形糊一遍，
+                // 胶囊背后就多出一块和窗一样大的方板（圆角全被吃掉）。
+                runCatching {
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) w.setBackgroundBlurRadius(0)
+                }
+                w.addFlags(notTouch)
+            } else {
+                w.clearFlags(notTouch)
+                // 收回自绘：按当前配置把窗级真模糊装回去（背景由 refreshMaterials 重铺）
+                runCatching { restoreWindowBlur(w) }
+            }
+        } else {
+            params?.let { p ->
+                p.flags = if (on) p.flags or notTouch else p.flags and notTouch.inv()
+                root?.let { r -> runCatching { wm.updateViewLayout(r, p) } }
+            }
+        }
+    }
+
+    /** 收回自绘时把窗级模糊按当前配置装回去：磨砂关 / 跨窗关都按 0 处理 */
+    private fun restoreWindowBlur(w: android.view.Window) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) return
+        val glassOn = GlassStyle.enabled(context)
+        val cross = runCatching { wm.isCrossWindowBlurEnabled() }.getOrDefault(false)
+        val px = (GlassStyle.radiusDp(context) * context.resources.displayMetrics.density).toInt()
+        w.setBackgroundBlurRadius(if (glassOn && cross) px else 0)
+    }
+
+    /** 把当前真实行拼成一份宿主快照；宿主那扇窗只认行数，不认 App 的拆窗 */
+    private fun mirrorModel(): HostBigMirror.Model? {
+        // 正在收窗：这一帧绝不能当成「还在屏」发出去。
+        // 12:54:32.575 宿主刚按空快照收起，32.619 又收到一帧 visible=true rows=2 的快照，
+        // 屏上就是「收起→44ms 后又冒出来」，然后才真正收掉。
+        // 收窗期间 syncWindowHeight / afterExtraRowChanged 还会被叫很多次，
+        // 每一次都会走 mirrorTick，所以这条守卫必须放在模型入口。
+        if (closing || exiting) return null
+        val p = params
+        val f = if (p != null) runCatching { carrierFrame() }.getOrNull() else null
+        // 窗还没建出来也先发：位置按 IslandLayout 直算（和测试台 showHostBigPoc 同一公式），
+        // 宿主不用等 App 那扇窗量完尺寸才出场；App 窗建好后下一拍会按实测值校正。
+        val y = f?.y ?: p?.y
+            ?: (dp(IslandLayout.capsuleYDp(context, lastSnapshot.yDp)) + LiveReserve.px(context))
+        val w = (f?.width ?: 0).takeIf { it > 0 } ?: p?.width?.takeIf { it > 0 }
+            ?: targetWidth(lastSnapshot).coerceAtLeast(1)
+        val rows = ArrayList<HostBigRowState>(4)
+        // 顺序和 App 完全一致：通话 → 音乐 → 下载 → 消息
+        callRow?.takeIf { callShowing && it.visibility == View.VISIBLE }?.let {
+            rows.add(
+                HostBigRowState(
+                    key = "call", type = "call", pkg = callPkg,
+                    title = callCallerText.ifBlank { callPkg },
+                    subtitle = callBaseSub,
+                    status = callStatusText.ifBlank { "通话" },
+                    answered = callAnswered,
+                    speakerOn = callSpeakerOn,
+                    startedAtUptime = if (callAnswered) callStartedUptime else 0L,
+                    canAnswer = callCanAnswer,
+                    canEnd = callCanEnd,
+                    // 计时文字在这一处算（唯一出处）：宿主只显示，不自己数秒
+                    timerText = if (callAnswered) callTimerText(callBaseSub) else ""
+                )
+            )
+        }
+        musicBlock?.takeIf { it.visibility == View.VISIBLE }?.let {
+            val actions = runCatching { controller?.playbackState?.actions ?: 0L }.getOrDefault(0L)
+            rows.add(
+                HostBigRowState(
+                    key = "music", type = "music", pkg = currentPkg,
+                    title = titleScroll?.currentText()?.toString().orEmpty(),
+                    subtitle = subScroll?.currentText()?.toString().orEmpty(),
+                    playing = runCatching { sessionStatePlaying() }.getOrDefault(false),
+                    canPrev = actions and android.media.session.PlaybackState.ACTION_SKIP_TO_PREVIOUS != 0L,
+                    canNext = actions and android.media.session.PlaybackState.ACTION_SKIP_TO_NEXT != 0L,
+                    art = mirrorArt()
+                )
+            )
+        }
+        downloadRow?.takeIf { downloadShowing && it.visibility == View.VISIBLE }?.let {
+            val c = downloadContent
+            rows.add(
+                HostBigRowState(
+                    key = "download", type = "download",
+                    pkg = c?.pkg.orEmpty(),
+                    title = c?.line1.orEmpty(),
+                    subtitle = c?.line2.orEmpty(),
+                    progress = c?.pct ?: -1
+                )
+            )
+        }
+        messageRow?.takeIf { messageShowing && it.visibility == View.VISIBLE }?.let {
+            val m = lastMsg
+            rows.add(
+                HostBigRowState(
+                    key = "message", type = "message",
+                    pkg = m?.pkg.orEmpty(),
+                    title = m?.title.orEmpty(),
+                    subtitle = m?.text.orEmpty(),
+                    count = lastMsgCount
+                )
+            )
+        }
+        if (rows.isEmpty()) return null
+        return HostBigMirror.Model(
+            yPx = y,
+            widthPx = w,
+            rows = rows,
+            badge = IslandInbox.size,
+            mediaDocked = DockBus.mediaDocked,
+            mediaLive = DockBus.musicLive,
+            enterAt = if (mirrorArmedAt > 0L) enterStartedAt else 0L
+        )
+    }
+
+    /** 封面缩到 96px 再发：广播里带原图（300×300 ARGB 约 360KB）会撞 Binder 事务上限 */
+    private fun mirrorArt(): android.graphics.Bitmap? {
+        val b = NowArt.bitmap ?: return null
+        val h = System.identityHashCode(b)
+        mirrorArtCache?.let { if (mirrorArtKey == h) return it }
+        val max = maxOf(b.width, b.height)
+        val out = if (max <= 96) b else runCatching {
+            val k = 96f / max
+            android.graphics.Bitmap.createScaledBitmap(
+                b,
+                (b.width * k).toInt().coerceAtLeast(1),
+                (b.height * k).toInt().coerceAtLeast(1),
+                true
+            )
+        }.getOrDefault(b)
+        mirrorArtCache = out
+        mirrorArtKey = h
+        return out
+    }
+
+    /** 设置里刚改注入开关：立刻换承载，不用等下一次弹出 */
+    fun refreshHostMirror() = mirrorTick()
+
+    /** 宿主上的点击/按键全部回到这里，跑的还是 App 原来那套动作 */
+    fun onHostBigEvent(row: String, event: String): Boolean {
+        // 手势划走 → 本轮收起按「淡出」口径：整块不再右出
+        if (event.startsWith("swipe_")) gestureCloseAt = SystemClock.uptimeMillis()
+        IslandTapDiag.recordEvent(
+            context, "BIGINJ", "宿主大胶囊", "MediaIslandView", "EVENT row=$row event=$event"
+        )
+        // 宿主窗口才是注入模式下手指真正按到的那扇窗（App 窗 NOT_TOUCHABLE），
+        // 所以上滑 / 左右滑也走这条通道回来，落点和 App 自己的 BigCapsuleGesture 分支一一对应：
+        // 上滑 = 收掉按住的那一行（通话是「收起整块、不挂断」，下载内容留存）；
+        // 左右滑 = 只收当前这一行（音乐顺带暂停，消息只删这一条）。
+        return when (row) {
+            "call" -> when (event) {
+                "answer" -> { callAnswerAction?.invoke(); true }
+                "end" -> { callEndAction?.invoke(); true }
+                "open" -> { callOpenAction?.invoke(); true }
+                "speaker" -> { if (callSpeakerAction != null) callSpeakerAction?.invoke() else toggleCallSpeaker(); true }
+                // 12-07 口径：上滑和左右划同一条路——只收这一行，通话继续，别的行和小胶囊都不动。
+                // 以前这里是 hide(keepMessage=false)（整块收），还会被 hide() 里的
+                // 「通话常驻」守卫原样挡回去：动画淡了、快照一转行又回来，看着像划不动。
+                "swipe_up" -> { hideCall("宿主上滑收起"); true }
+                "swipe_left", "swipe_right" -> { hideCall("宿主横滑收起"); true }
+                else -> false
+            }
+            "music" -> when (event) {
+                "prev" -> doTransport(MediaIconButton.PREV)
+                "next" -> doTransport(MediaIconButton.NEXT)
+                "toggle" -> doTransport(MediaIconButton.PLAY)
+                "open" -> { launchApp(); true }
+                "swipe_up" -> {
+                    // 手势上滑一律走「收这一行」：唯一行时 hideMusicOnly 内部直接 hide()，
+                    // 不再走 collapse() 那条 230ms 的行淡出 + 再淡窗的两段式
+                    //（09:19:05.696 上滑，05.935 才 hide，中间 239ms 屏上什么都没动）。
+                    hideMusicOnly("宿主上滑", manual = true)
+                    true
+                }
+                "swipe_left", "swipe_right" -> {
+                    markPausedAway("宿主横滑")
+                    hideMusicOnly("宿主横滑", manual = true)
+                    true
+                }
+                else -> false
+            }
+            "download" -> when (event) {
+                "open" -> { downloadOpenAction?.invoke(); true }
+                "swipe_up" -> { hideDownload("宿主上滑收起", keep = true); true }
+                "swipe_left", "swipe_right" -> { hideDownload("宿主横滑收起", keep = true); true }
+                else -> false
+            }
+            "message" -> when (event) {
+                "tap" -> { messageTap?.invoke(); true }
+                "swipe_up" -> { hideMessage("宿主上滑"); true }
+                "swipe_left", "swipe_right" -> { hideMessage("宿主横滑"); true }
+                else -> false
+            }
+            else -> false
+        }
+    }
+
     fun publishCarrierState() {
+        // 宿主接管时 App 不再自报在屏：两套承载同时报，小面板会让两次位
+        if (mirrorMode) return
         val f = carrierFrame()
         // 建窗第一拍高度可能还是 0：不能发「在屏 247 底」这种零高矩形，
         // 宿主小面板会把它当真实底边，直接贴到胶囊顶上。
@@ -2556,6 +3000,7 @@ class MediaIslandView(private val context: Context) {
      * 同一时间只保留一个消息槽，后续消息直接覆盖。
      */
     fun showMessage(message: IslandMessage, count: Int, onTap: () -> Unit, durationMs: Long): Boolean {
+        HostBigMirror.arrive()
         if (root == null || messageRow == null || params == null) return false
         // 调整页那条示例被真消息顶掉了：标记清掉，退出调整页时别把真消息一起收走
         if (!adjustInjecting) adjustSample = false
@@ -2570,6 +3015,8 @@ class MediaIslandView(private val context: Context) {
             fillMusicContentIfPossible()
         }
         messageTap = onTap
+        lastMsg = message
+        lastMsgCount = count
         messageShowing = true
         tapOnMessage = false
         closing = false
@@ -2630,6 +3077,7 @@ class MediaIslandView(private val context: Context) {
                 "消息入场后重新挂回同一 deadline，到点按上→下先收音乐"
             )
         }
+        mirrorTick()
         return true
     }
 
@@ -2781,6 +3229,7 @@ class MediaIslandView(private val context: Context) {
     /** shrink = true：行离场后窗口变矮，用和补位同一条曲线一起收，别让行被底边裁掉 */
     private fun afterExtraRowChanged(shrink: Boolean = false) {
         syncWindowHeight(animated = shrink)
+        mirrorTick()
         syncBottomRecordByRows()
         relayoutSplitWindows()
         DockBus.onMediaLayoutChanged?.invoke()
@@ -2795,7 +3244,7 @@ class MediaIslandView(private val context: Context) {
      * 599 槽空着、775 直接给了消息行。
      */
     private fun relayoutSplitWindows() {
-        if (SINGLE_WINDOW) return
+        if (SINGLE_WINDOW || mirrorMode) return
         // 窗高还在收（230/190ms 曲线）时不要重排：这段时间每一帧 reconcile 都会再叫一次，
         // 每次拿到的 yNow() 都是上一个 moveTo 的中间值，于是日志里就是
         // 775→599 / 669→599 / 617→599 / 608→599 连续四次「微调」——
@@ -2886,6 +3335,7 @@ class MediaIslandView(private val context: Context) {
         onCancel: (() -> Unit)? = null,
         onEntered: (() -> Unit)? = null
     ): Boolean {
+        HostBigMirror.arrive()
         lastSnapshot = snapshot
         val prev = downloadContent
         downloadContent = DownloadContent(key, pkg, line1, line2, pct, onOpen, onCancel)
@@ -2896,10 +3346,16 @@ class MediaIslandView(private val context: Context) {
             // 用户已经把它收起来了（上滑收起，或跟着面板一起收起）：
             // 这里只更新留存内容，绝不再自己弹回来——每 500ms 的进度刷新走的就是这里。
             // 只有「重新展开」（ensureWindow → restoreDownloadIfPending）、换新任务、真正结束才会再显示。
-            IslandTapDiag.recordEvent(
-                context, "HIDE", "下载行", "MediaIslandView",
-                "已收起，进度只更新留存（pct=$pct），等展开再挂回"
-            )
+            // 日志节流：进度每 1.5s 一条，条条都写会把整屏有用日志冲掉（06:54 那段就是）
+            val now = android.os.SystemClock.uptimeMillis()
+            if (pct - downloadSuppressLogPct >= 3 || now - downloadSuppressLogAt >= 15_000L) {
+                downloadSuppressLogPct = pct
+                downloadSuppressLogAt = now
+                IslandTapDiag.recordEvent(
+                    context, "HIDE", "下载行", "MediaIslandView",
+                    "已收起，进度只更新留存（pct=$pct），等展开再挂回"
+                )
+            }
             return true
         }
         val fresh = !downloadShowing
@@ -2966,6 +3422,8 @@ class MediaIslandView(private val context: Context) {
     fun updateDownload(key: String, line1: String?, line2: String?, pct: Int) {
         if (!downloadShowing || key != downloadKey) return
         (downloadRow as? DownloadCapsuleRow)?.update(line1, line2, pct)
+        // 同一份进度也要推给宿主：签名一样会自动丢掉，真变了才发一帧
+        if (mirrorMode) HostBigMirror.poke(context)
     }
 
     /** 面板重新展开时，把「收起时留存」的下载行挂回去（不重新发通知、不等下一次 tick） */
@@ -3105,6 +3563,7 @@ class MediaIslandView(private val context: Context) {
         snapshot: IslandPrefs.Snapshot = IslandPrefs.load(context),
         onEntered: (() -> Unit)? = null
     ): Boolean {
+        HostBigMirror.arrive()
         lastSnapshot = snapshot
         val fresh = !callShowing
         if (fresh) callSpeakerOn = false
@@ -3121,6 +3580,7 @@ class MediaIslandView(private val context: Context) {
         // 第一次进来就接通（例如从花展开时已经在通话）：计时从此刻起，别用 0 当起点算出天文数字
         if (answered && callStartedAt == 0L) {
             callStartedAt = android.os.SystemClock.elapsedRealtime()
+            callStartedUptime = android.os.SystemClock.uptimeMillis()
         }
         callBaseSub = if (answered && status.matches(Regex("[0-9:：\\s]+"))) "通话中" else status
         callOpenAction = onOpen
@@ -3139,6 +3599,13 @@ class MediaIslandView(private val context: Context) {
             speakerOn = callSpeakerOn,
             onToggleSpeaker = { toggleCallSpeaker() }
         )
+        callPkg = pkg
+        callCallerText = caller
+        callStatusText = status
+        callAnswered = answered
+        callCanAnswer = canAnswer
+        callCanEnd = canEnd
+        callAnswerAction = onAnswer
         if (answered) startCallTick() else stopCallTick()
         // 通话行只挡「整块自动收起」，不能把音乐行自己的停留计时一起摘掉。
         // 19:10 日志里 15.691 通话 SHOW 把 15.682 刚排好的音乐 action 清掉，
@@ -3184,6 +3651,7 @@ class MediaIslandView(private val context: Context) {
             runCatching { action() }
             callSpeakerOn = target
             (callRow as? CallCapsuleRow)?.setSpeakerOn(target)
+            if (mirrorMode) HostBigMirror.poke(context)
             IslandTapDiag.recordEvent(
                 context, "CLICK", "通话行", "MediaIslandView",
                 "免提 → ${if (target) "开" else "关"}｜方式=通知自带动作"
@@ -3197,6 +3665,7 @@ class MediaIslandView(private val context: Context) {
         val detail = CallAudioRoute.apply(context, target)
         callSpeakerOn = target
         (callRow as? CallCapsuleRow)?.setSpeakerOn(target)
+        if (mirrorMode) HostBigMirror.poke(context)
         IslandTapDiag.recordEvent(
             context, "CLICK", "通话行", "MediaIslandView",
             "免提 → ${if (target) "开" else "关"}｜系统侧已请求｜本进程=$detail"
@@ -3379,6 +3848,13 @@ class MediaIslandView(private val context: Context) {
     private fun startRowExit(row: View, delayMs: Long, then: () -> Unit) {
         val slot = splitSlots.firstOrNull { it.row === row }
         val win = slot?.win
+        if (slot != null && win != null && mirrorMode) {
+            // 宿主接管期画面是宿主的：App 这里的拆窗是隐身的，
+            // 让它跑 230ms 右出没有任何意义，反而会把窗点亮（18:01:32.315 alpha=1 → 屏上多滑一下）
+            detachSlot(slot, returnToStack = true)
+            finishExit(row, then)
+            return
+        }
         if (slot != null && win != null) {
             // 这一行已经被自己的手势淡到 0（横滑/上滑的原地淡出）：窗已经看不见了，
             // 再跑 230ms 右出是纯空转，屏上表现为「没了之后还顿一下才补位」。
@@ -3449,6 +3925,8 @@ class MediaIslandView(private val context: Context) {
             override fun run() {
                 if (!callShowing) return
                 (callRow as? CallCapsuleRow)?.setTimer(callTimerText(callBaseSub))
+                // 注入模式屏上是宿主画的那一行：每秒把新文字推一帧，秒数和 App 同步
+                if (mirrorMode) HostBigMirror.poke(context)
                 handler.postDelayed(this, 1000L)
             }
         }
@@ -3761,6 +4239,7 @@ class MediaIslandView(private val context: Context) {
         val p = params ?: return
         if (p.height == target) {
             publishCarrierState()
+            mirrorTick()
             return
         }
         // 变高也要平滑：以前只有「变矮」走曲线，加一行就是一次瞬跳，
@@ -3804,6 +4283,7 @@ class MediaIslandView(private val context: Context) {
                     p.height = target
                     root?.let { runCatching { relayout(it, p) } }
                     publishCarrierState()
+                    mirrorTick()
                     // 曲线期间攒下的重排在这里补一次：只补一次，且落在终点值上
                     if (relayoutPendingWhileAnimating) {
                         relayoutPendingWhileAnimating = false
@@ -3815,6 +4295,7 @@ class MediaIslandView(private val context: Context) {
         heightAnimator = anim
         heightAnimating = true
         anim.start()
+        mirrorTick()
     }
 
     /** 收成花之后窗口已经从屏幕撤掉（root 为空），但「收着」也算在显示，否则轮询会把它又弹回来 */
@@ -3843,11 +4324,7 @@ class MediaIslandView(private val context: Context) {
             hide(keepMessage = false)
         }
         DockBus.mediaTap = null
-        if (IslandInbox.size > 0) {
-            FlowerCarrier.show(context, IslandInbox.size, DockBus.mediaDocked || DockBus.musicLive)
-        } else {
-            FlowerCarrier.hide(context, "dismissFor 通知被撤且无消息")
-        }
+        FlowerCarrier.refresh(context, "dismissFor 通知被撤")
         IslandTapDiag.recordEvent(
             context, "HIDE", "大胶囊面板", "MediaIslandView",
             "dismissFor($pkg) 只收窗，保留 collapsed 与 lastTokenId"
@@ -3944,7 +4421,8 @@ class MediaIslandView(private val context: Context) {
         refreshRowMaterials()
         val r = dp(HEIGHT_DP) / 2f
         root?.let { host ->
-            runCatching {
+            // 宿主接管时这层窗背景必须保持透明：不然配置一刷新，屏上就多出一枚空磨砂盘
+            if (!mirrorMode) runCatching {
                 dialog?.window?.setBackgroundDrawable(windowBackgroundDrawable(host, r))
             }
         }
@@ -4002,6 +4480,15 @@ class MediaIslandView(private val context: Context) {
                 }
             }
             return true
+        }
+
+        // 新一局：这扇窗是从零建起来的（还没有任何行），把上一局「宿主失败」的记账清掉，
+        // 这一局重新试宿主。不清的话一次失败会让注入永久失效——16:11 整段没有一条 ACK，
+        // App 就一路用拆窗老路画到底。
+        if (panelRows().isEmpty()) {
+            HostBigMirror.resetFailure()
+            sessionStartedAt = SystemClock.uptimeMillis()
+            enterStartedAt = 0L
         }
 
         // 外层只是透明父容器：音乐胶囊和消息胶囊各自成粒，不能再用一块黑底把它们包成一个。
@@ -4265,7 +4752,7 @@ class MediaIslandView(private val context: Context) {
         // 音乐重新展开：宿主接管时把真实角标/播放态推回宿主；本地承载不在这里重开，
         // 避免和下面 attachWindow 的垫底花抢同一层。
         if (IslandPrefs.hostInjected(context)) {
-            FlowerCarrier.show(context, IslandInbox.size, DockBus.mediaDocked || DockBus.musicLive)
+            FlowerCarrier.refresh(context, "音乐重新展开")
         }
         DockBus.onMediaLayoutChanged?.invoke()
 
@@ -4300,6 +4787,7 @@ class MediaIslandView(private val context: Context) {
         messageRow = msgRow
         row = inner
         params = p
+        mirrorTick()
         publishCarrierState()
         background = musicBlock.background as? GradientDrawable
         progressBar = seek
@@ -4367,6 +4855,7 @@ class MediaIslandView(private val context: Context) {
             // 准备阶段打的话，收批的 32ms 和随后陆续到达的行全在它后面，
             // 日志看着像「边飞边长高」，其实那时候窗口还在屏外没动。
             DockBus.bigCapsuleEnterQueued = false
+            enterStartedAt = SystemClock.uptimeMillis()
             EntryQueue.dequeued()
             IslandTapDiag.recordEvent(
                 context, "ENTRY", "大胶囊", "MediaIslandView",
@@ -4825,14 +5314,14 @@ class MediaIslandView(private val context: Context) {
             DockBus.musicLive = stillPlaying
             if (!stillPlaying) DockBus.mediaTap = null
             if (stillPlaying || IslandInbox.size > 0) {
-                // 统一落花入口：宿主/岛窗/DockBus 的选择不再在这里重写一遍。
-                FlowerCarrier.show(context, IslandInbox.size, stillPlaying)
+                // 统一落花入口：开不开、谁在屏，全部由 FlowerCarrier 按三个事实算。
+                FlowerCarrier.refresh(context, "音乐收起")
                 if (!hosted && !DockBus.isShowing()) {
                     // 一次没画出来就再来一次：第一次常败在陈旧岛窗承载或建窗抢锁，
                     // 直接放弃就变成「音乐收了、唱片盘没有」。
                     // FlowerCarrier / DockBus 会按登记事实自己清陈旧承载。
                     IslandNotificationListener.record("收花第一次没出来，重试一次")
-                    FlowerCarrier.show(context, IslandInbox.size, stillPlaying)
+                    FlowerCarrier.refresh(context, "音乐收起重试")
                     if (!DockBus.isShowing()) {
                         IslandNotificationListener.record("收花失败：本地窗口没开出来（无唱片盘）")
                     } else {
@@ -4841,7 +5330,7 @@ class MediaIslandView(private val context: Context) {
                 }
             } else {
                 // 没消息、也没在播：收起就是纯收起，不留任何花
-                FlowerCarrier.hide(context, "音乐收起且队列为空")
+                FlowerCarrier.refresh(context, "音乐收起且队列为空")
                 IslandNotificationListener.record("收起不留花：未播放且队列为空")
             }
             Unit
@@ -5930,11 +6419,7 @@ class MediaIslandView(private val context: Context) {
                     hide()
                     DockBus.musicLive = false
                     NowArt.clear()
-                    if (IslandInbox.size > 0) {
-                        FlowerCarrier.show(context, IslandInbox.size, false)
-                    } else {
-                        FlowerCarrier.hide(context, "暂停收起且无消息")
-                    }
+                    FlowerCarrier.refresh(context, "暂停收起")
                     onDismissed?.invoke()
                 } else {
                     markDismissed()

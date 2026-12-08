@@ -184,6 +184,12 @@ object IslandPrefs {
     /** 撤回胶囊开关：清空/划掉后弹 3 秒「点这里撤回」，关掉则删除即最终（默认开） */
     const val KEY_UNDO_CAPSULE = "undo_capsule"
 
+    /**
+     * 大胶囊 UI 注入：真行（通话/音乐/下载/消息）交给 SystemUI 宿主在状态栏一层画，
+     * App 只留一扇不可见、不吃触摸的「量位窗」维护状态与几何。默认关，要先在测试台验收。
+     */
+    const val KEY_HOST_BIG_INJECT = "host_big_inject"
+
     const val DEFAULT_PACKAGE = "com.tencent.mm"
 
     const val DEFAULT_Y_DP = 8
@@ -219,7 +225,8 @@ object IslandPrefs {
         val flowerInCutout: Boolean = false,
         val animationsEnabled: Boolean = true,
         val clearNotifOnDismiss: Boolean = false,
-        val undoCapsule: Boolean = true
+        val undoCapsule: Boolean = true,
+        val hostBigInject: Boolean = false
     )
 
     /**
@@ -301,7 +308,8 @@ object IslandPrefs {
             flowerInCutout = sp.getBoolean(KEY_FLOWER_CUTOUT, false),
             animationsEnabled = sp.getBoolean(KEY_ANIMATIONS_ENABLED, true),
             clearNotifOnDismiss = sp.getBoolean(KEY_CLEAR_NOTIF, false),
-            undoCapsule = sp.getBoolean(KEY_UNDO_CAPSULE, true)
+            undoCapsule = sp.getBoolean(KEY_UNDO_CAPSULE, true),
+            hostBigInject = sp.getBoolean(KEY_HOST_BIG_INJECT, false)
         )
     }
 

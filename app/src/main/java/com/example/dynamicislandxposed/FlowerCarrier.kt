@@ -104,6 +104,33 @@ internal object FlowerCarrier {
         )
     }
 
+    /**
+     * 花的唯一决策入口。所有调用方只说「该刷新了」，不再自己算角标和播放态。
+     *
+     * 三个事实：队列条数、播放器是否收在花里、是否在播。
+     * 以前 25 处调用各自把这三件事算一遍再调 show/hide，同一秒两处算出不同结果，
+     * 屏上就是「花冒一下又被收」。这里算完只分两条路：要么收，要么按现有承载展示。
+     */
+    fun refresh(context: Context, reason: String) {
+        // 位置页正在拖真花（adjustMode）：这时刷新会把手上那朵收掉，直接不参与。
+        if (DockBus.isAdjusting()) return
+        val ctx = context.applicationContext ?: context
+        val count = IslandInbox.size
+        val want = count > 0 || DockBus.mediaDocked || DockBus.musicLive
+        IslandTapDiag.record(
+            ctx,
+            "画花刷新 reason=$reason 角标=$count 收花=${DockBus.mediaDocked} 在播=${DockBus.musicLive}"
+        )
+        if (!want) {
+            // 口径：没有消息、也没有音乐，花才收。这是唯一允许收花的条件。
+            DockBus.mediaDocked = false
+            DockBus.mediaTap = null
+            hide(ctx, boundIsland, "无消息且无音乐·$reason")
+            return
+        }
+        show(ctx, boundIsland, count, DockBus.mediaDocked || DockBus.musicLive)
+    }
+
     /** 统一展示入口：宿主接管时只通知宿主；否则优先岛窗，岛窗让位再回落 DockBus。 */
     fun show(context: Context, badge: Int, keepForMedia: Boolean): Boolean =
         show(context, boundIsland, badge, keepForMedia)

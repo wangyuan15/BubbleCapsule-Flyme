@@ -54,6 +54,15 @@ internal object CapsuleSwipe {
      */
     // 逐行错峰的间隔统一由 [CapsuleEntry] 管，这里只做转发，别再各写一份
     const val CASCADE_STAGGER_MS = CapsuleEntry.ROW_STAGGER_MS
+    /**
+     * 小面板自己的入场三个数（展开、换层共用；API 自绘和宿主是同一段代码，改这里两条一起变）。
+     * 原来 90ms 领跑 + 320ms 行程 + 90ms 错峰，4 行要 590ms 才到位，点完花像是「等了一下」。
+     */
+    const val PANEL_LEAD_MS = 0L
+    const val PANEL_ENTER_MS = 210L
+    const val PANEL_STAGGER_MS = 35L
+    /** 换层时旧列右出的行程：整面板收起仍走 EXIT_MS 230，这里只给「换层」用 */
+    const val PANEL_EXIT_MS = 170L
     /** 小胶囊列表比它上面的大胶囊晚这么多久开始，保证「先大后小」 */
     const val CASCADE_LEAD_MS = 90L
 
@@ -84,6 +93,18 @@ internal object CapsuleSwipe {
 
     /** 下划阻尼：只回弹不划走，大胶囊主窗 / 消息独立窗 / 小面板同一套 0.7 */
     const val DOWN_DAMP = 0.7f
+
+    /** 大胶囊行高 / 行距 / 拖动时窗顶留的上浮余量（dp）：App 自绘与宿主注入共用这一处 */
+    const val ROW_H_DP = 58
+    const val ROW_GAP_DP = 6
+    const val ROW_RISE_DP = 28
+
+    /**
+     * 竖向拖动时哪些行跟手（唯一口径，App 自绘和宿主注入都读这里）：
+     * 上划只有被按住的那一行；下划是被按住的那一行及其下方的行。
+     */
+    fun rowFollows(touchedIndex: Int, index: Int, dy: Int): Boolean =
+        if (dy < 0) index == touchedIndex else index >= touchedIndex
 
     /** 上滑收起门槛（px）：VERTICAL_FADE_DP × UP_DISMISS_RATIO */
     fun upDismissPx(density: Float): Int =

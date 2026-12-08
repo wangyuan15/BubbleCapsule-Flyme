@@ -471,6 +471,19 @@ internal object CapsuleCountdown {
 
     private fun fire() {
         runnable = null
+        // 手指还按着（本进程或宿主进程）就不许到点收：21:40 日志里宿主拖动到一半
+        // 整组照样到点，大胶囊和小面板在手指底下被收走，看起来像「拖动带出一堆行」。
+        // 松手后 touchUp/remoteTouchUp 会从零重排，这里直接作废本次到点。
+        val nowTouch = SystemClock.uptimeMillis()
+        if (paused && pausedAt > 0L && nowTouch - pausedAt > STALE_PAUSE_MS) {
+            // 对端进程按住后没了（崩溃 / 被杀），没人再来松手：按已松手处理，照常到点
+            paused = false
+            pausedAt = 0L
+        }
+        if (paused) {
+            nextFireAt = 0L
+            return
+        }
         val now = SystemClock.uptimeMillis()
         val hasWork = messageAction != null || musicAction != null || panelAction != null || downloadAction != null
         // 最小驻留：内容刚刷新过（新消息换字、新行入场）就至少让它完整露面 MIN_DWELL_MS 再收。

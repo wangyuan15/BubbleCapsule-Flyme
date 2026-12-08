@@ -1337,6 +1337,23 @@ class MainActivity : AppCompatActivity() {
                 syncPackagesToSystemServer(savedSet)
             }
         }
+        val bigInjectSwitch = Switch(this@MainActivity).apply {
+            isChecked = sp.getBoolean(IslandPrefs.KEY_HOST_BIG_INJECT, false)
+            setOnCheckedChangeListener { _, checked ->
+                sp.edit().putBoolean(IslandPrefs.KEY_HOST_BIG_INJECT, checked).apply()
+                // 立即生效：正在屏上的大胶囊要当场换承载，不用等下一次弹出
+                HostBigMirror.resetFailure()
+                if (checked && !IslandPrefs.hostInjected(this@MainActivity)) {
+                    android.widget.Toast.makeText(
+                        this@MainActivity,
+                        "宿主还没接管状态栏，这条先不生效：请先打开上面的「接管状态栏」",
+                        android.widget.Toast.LENGTH_SHORT
+                    ).show()
+                }
+                BigCapsulePanelHost.peek()?.refreshHostMirror()
+                HostBigMirror.poke(this@MainActivity)
+            }
+        }
         addView(sectionTitle("系统注入"))
         addView(card {
             addView(
@@ -1345,6 +1362,15 @@ class MainActivity : AppCompatActivity() {
                     if (RomCompat.isHarmonyOS) "鸿蒙设备不支持，已自动关闭"
                     else if (hostSwitch.isChecked) "已接管，气泡画在 SystemUI 注入层" else "未接管，画在应用浮动窗",
                     hostSwitch, null
+                )
+            )
+            addView(divider())
+            addView(
+                settingRow(
+                    "🪟", "大胶囊交给状态栏画",
+                    if (bigInjectSwitch.isChecked) "真行（通话/音乐/下载/消息）由 SystemUI 单窗四行渲染"
+                    else "App 自绘；打开后宿主单窗接管，App 只留不可见的量位窗",
+                    bigInjectSwitch, null
                 )
             )
         })

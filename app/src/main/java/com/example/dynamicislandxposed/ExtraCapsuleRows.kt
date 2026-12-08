@@ -33,6 +33,28 @@ private fun Context.dpExtra(v: Number): Int =
     (v.toFloat() * resources.displayMetrics.density).toInt()
 
 /**
+ * 本模块自己的 drawable 必须按模块包的资源表取。
+ *
+ * 行现在也会在 SystemUI 进程里创建（宿主一行一窗），那里的 Context 是系统界面的，
+ * `R.drawable.ic_call_answer` 这串 ID 拿去 SystemUI 的资源表里查，命中的是别人的资源，
+ * 于是接听/挂断圈里一片空白（23:44 截图）。统一走模块包的 Resources，两边取到的是同一张图。
+ */
+internal object RowRes {
+    private var res: android.content.res.Resources? = null
+
+    fun drawable(context: Context, id: Int): android.graphics.drawable.Drawable? {
+        val r = res ?: runCatching {
+            context.createPackageContext(
+                IslandBridge.MODULE_PACKAGE,
+                Context.CONTEXT_IGNORE_SECURITY
+            ).resources
+        }.getOrNull() ?: context.resources
+        res = r
+        return runCatching { r.getDrawable(id, null) }.getOrNull()
+    }
+}
+
+/**
  * 通话行：左侧图标 + 姓名/号码 + 状态（来电 / 通话中 · 计时），右侧 1~2 个圆钮。
  *
  * 按钮直接发原通知里的 Action PendingIntent，所以不需要任何通话权限；
@@ -210,7 +232,7 @@ internal class CallCapsuleRow(context: Context) : FrameLayout(context) {
     ): ImageView {
         val size = context.dpExtra(40)
         return ImageView(context).apply {
-            setImageResource(iconRes)
+            RowRes.drawable(context, iconRes)?.let { setImageDrawable(it) }
             imageTintList = android.content.res.ColorStateList.valueOf(Color.parseColor(tintHex))
             scaleType = ImageView.ScaleType.CENTER_INSIDE
             val pad = context.dpExtra(8)

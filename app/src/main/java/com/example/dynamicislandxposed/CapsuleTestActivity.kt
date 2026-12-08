@@ -29,6 +29,8 @@ class CapsuleTestActivity : AppCompatActivity() {
     private val logTick = object : Runnable {
         override fun run() {
             refreshLog()
+            // 画法这一行要跟着当前帧走：光靠点击刷新会停在上一轮的结论上
+            runCatching { refreshInfo() }
             handler.postDelayed(this, 700L)
         }
     }
@@ -174,6 +176,22 @@ class CapsuleTestActivity : AppCompatActivity() {
                 "4大→4小接续" to "burst_seq"
             ), primary = "burst_seq"
         ), rowParams(extraTop = dp(10)))
+        // 宿主大胶囊 POC：验证 SystemUI 单窗四行，不影响默认路由。
+        root.addView(buttonRow(
+            listOf(
+                "宿主1行" to "host_big_1",
+                "宿主2行" to "host_big_2",
+                "宿主4行" to "host_big_4",
+                "收宿主大" to "host_big_off"
+            )
+        ), rowParams(extraTop = dp(10)))
+        // P1 注入开关：不用跑设置页，在这一页就能切并看到三道门的状态
+        root.addView(buttonRow(
+            listOf(
+                "注入开（真行走宿主）" to "inject_on",
+                "注入关（回 App 自绘）" to "inject_off"
+            ), primary = "inject_on"
+        ), rowParams(extraTop = dp(10)))
         root.addView(buttonRow(
             listOf(
                 "发一条实况" to "live",
@@ -218,6 +236,18 @@ class CapsuleTestActivity : AppCompatActivity() {
     }
 
     private fun fire(kind: String, label: String) {
+        // P1 开关不走服务：就地写偏好、当场换承载，反馈最快
+        if (kind == "inject_on" || kind == "inject_off") {
+            val on = kind == "inject_on"
+            getSharedPreferences(IslandPrefs.PREFS_NAME, MODE_PRIVATE)
+                .edit().putBoolean(IslandPrefs.KEY_HOST_BIG_INJECT, on).apply()
+            HostBigMirror.resetFailure()
+            BigCapsulePanelHost.peek()?.refreshHostMirror()
+            HostBigMirror.poke(this)
+            toast(if (on) "已打开：真行交给宿主（需已接管状态栏）" else "已关闭：回到 App 自绘")
+            handler.postDelayed({ refreshInfo() }, 300L)
+            return
+        }
         startService(Intent(this, IslandOverlayService::class.java).apply {
             action = IslandOverlayService.ACTION_TEST_CAPSULE
             putExtra(IslandOverlayService.EXTRA_TEST_KIND, kind)
@@ -229,8 +259,14 @@ class CapsuleTestActivity : AppCompatActivity() {
     private fun refreshInfo() {
         val host = IslandPrefs.systemUiHost(this) && IslandPrefs.hostInjected(this)
         val carrier = if (host) "统一大面板（单条也走同一块），失败回落宿主/旧岛窗" else "公开 API（App 自绘）"
+        val injectOn = getSharedPreferences(IslandPrefs.PREFS_NAME, MODE_PRIVATE)
+            .getBoolean(IslandPrefs.KEY_HOST_BIG_INJECT, false)
         info.text = "承载：$carrier\n队列：${IslandInbox.size} 条（含测试）" +
-            "\n旧岛窗：最终兜底（固定）"
+            "\n旧岛窗：最终兜底（固定）" +
+            "\nP1 注入：${if (injectOn) "开" else "关"}" +
+            "｜宿主接管=${if (IslandPrefs.hostInjected(this)) "是" else "否"}" +
+            "｜回执=${if (HostBigMirror.isFailed()) "失败(已退回自绘)" else "正常"}" +
+            "\n当前画法：${HostBigMirror.drawPathText(BigCapsulePanelHost.peek()?.isMirroring() == true)}"
     }
 
     private fun rounded(color: Int, radiusDp: Float): GradientDrawable =

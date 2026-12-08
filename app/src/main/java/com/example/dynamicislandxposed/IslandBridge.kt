@@ -5,6 +5,7 @@ import kotlin.math.roundToInt
 import android.content.Context
 import android.content.Intent
 import android.graphics.Bitmap
+import android.os.Bundle
 
 /**
  * App 进程 ↔ SystemUI 进程之间的协议。
@@ -124,11 +125,47 @@ object IslandBridge {
     const val EXTRA_PANEL_EVENT = "extra_panel_event"
     const val EXTRA_PANEL_KEY = "extra_panel_key"
     const val EXTRA_PANEL_SHOWN = "extra_panel_shown"
+    /** 小面板链路打点：指令发出时刻 / 宿主排队 / 建面板耗时（uptimeMillis 两边同一时钟） */
+    const val EXTRA_PANEL_SENT_AT = "extra_panel_sent_at"
+    const val EXTRA_PANEL_QUEUE_MS = "extra_panel_queue_ms"
+    const val EXTRA_PANEL_BUILD_MS = "extra_panel_build_ms"
+    /** 宿主发出面板事件的时刻：量「宿主点一下 → App 收到」这一段（换层慢就慢在这条） */
+    const val EXTRA_PANEL_EVENT_SENT_AT = "extra_panel_event_sent_at"
+    /** 直连失败的原因（兜底广播时带回来给人看） */
+    const val EXTRA_PANEL_DIRECT_ERR = "extra_panel_direct_err"
     /** 宿主面板几何：宿主读不到 App 的 prefs，位置/宽度必须由 App 算好带过来 */
     const val EXTRA_PANEL_Y = "extra_panel_y"
     const val EXTRA_PANEL_W = "extra_panel_w"
     /** 小面板第一条该比"现在"晚多少毫秒：宿主进程读不到 App 的 EntryQueue，只能随门板一起带过去 */
     const val EXTRA_PANEL_LEAD = "extra_panel_lead"
+
+    /** 宿主大胶囊：App 推完整快照，宿主画单窗四行；点击/按钮/手势回事件 */
+    const val ACTION_HOST_BIG_SNAPSHOT = "com.example.dynamicislandxposed.HOST_BIG_SNAPSHOT"
+    const val ACTION_HOST_BIG_ACK = "com.example.dynamicislandxposed.HOST_BIG_ACK"
+    const val ACTION_HOST_BIG_EVENT = "com.example.dynamicislandxposed.HOST_BIG_EVENT"
+    const val EXTRA_HOST_BIG_REVISION = "extra_host_big_revision"
+    const val EXTRA_HOST_BIG_VISIBLE = "extra_host_big_visible"
+    const val EXTRA_HOST_BIG_Y = "extra_host_big_y"
+    const val EXTRA_HOST_BIG_WIDTH = "extra_host_big_width"
+    const val EXTRA_HOST_BIG_ROWS = "extra_host_big_rows"
+    const val EXTRA_HOST_BIG_BADGE = "extra_host_big_badge"
+    const val EXTRA_HOST_BIG_MEDIA_DOCKED = "extra_host_big_media_docked"
+    const val EXTRA_HOST_BIG_MEDIA_LIVE = "extra_host_big_media_live"
+    const val EXTRA_HOST_BIG_DEADLINE = "extra_host_big_deadline"
+    /** 这次收起是手势触发的：宿主按「原地淡出」退场，不做右出 */
+    const val EXTRA_HOST_BIG_EXIT_FADE = "extra_host_big_exit_fade"
+    const val EXTRA_HOST_BIG_ENTER_AT = "extra_host_big_enter_at"
+    const val EXTRA_HOST_BIG_SHOWN = "extra_host_big_shown"
+    const val EXTRA_HOST_BIG_ROW_COUNT = "extra_host_big_row_count"
+    const val EXTRA_HOST_BIG_X = "extra_host_big_x"
+    const val EXTRA_HOST_BIG_RECT_Y = "extra_host_big_rect_y"
+    const val EXTRA_HOST_BIG_W = "extra_host_big_w"
+    const val EXTRA_HOST_BIG_H = "extra_host_big_h"
+    const val EXTRA_HOST_BIG_DRAW_PATH = "extra_host_big_draw_path"
+    const val EXTRA_HOST_BIG_REASON = "extra_host_big_reason"
+    const val EXTRA_HOST_BIG_ROW = "extra_host_big_row"
+    const val EXTRA_HOST_BIG_EVENT = "extra_host_big_event"
+    const val EXTRA_HOST_BIG_BLUR = "extra_host_big_blur"
 
     /** 磨砂配置随 CONFIG 一起下发（宿主进程读不到 App 的 SharedPreferences） */
     const val EXTRA_GLASS_ON = "extra_glass_on"
@@ -582,6 +619,7 @@ object IslandBridge {
                 putExtra(EXTRA_PANEL_Y, yPx)
                 putExtra(EXTRA_PANEL_W, widthPx)
                 putExtra(EXTRA_PANEL_LEAD, leadMs)
+                putExtra(EXTRA_PANEL_SENT_AT, android.os.SystemClock.uptimeMillis())
             }
         )
     }
@@ -607,6 +645,13 @@ object IslandBridge {
     }
 
     /** 宿主 → App：面板上的点击/滑动/清空/收起 */
+    /** Provider 直连线程：binder 调用不能压 SystemUI 主线程 */
+    private val panelDirectExec: java.util.concurrent.ExecutorService by lazy {
+        java.util.concurrent.Executors.newSingleThreadExecutor { r ->
+            Thread(r, "capsule-panel-direct").apply { isDaemon = true }
+        }
+    }
+
     fun panelEvent(
         context: Context,
         event: String,
@@ -615,23 +660,75 @@ object IslandBridge {
         pkg: String,
         user: Int
     ) {
-        broadcast(
-            context,
-            Intent(ACTION_PANEL_EVENT).apply {
-                putExtra(EXTRA_PANEL_EVENT, event)
-                putExtra(EXTRA_PANEL_KEY, key)
-                putExtra(EXTRA_PANEL_LAYER, layer)
-                putExtra(EXTRA_PANEL_PKG, pkg)
-                putExtra(EXTRA_PANEL_USER, user)
+        val sentAt = android.os.SystemClock.uptimeMillis()
+        val extras = Bundle().apply {
+            putString(EXTRA_PANEL_EVENT, event)
+            putString(EXTRA_PANEL_KEY, key)
+            putInt(EXTRA_PANEL_LAYER, layer)
+            putString(EXTRA_PANEL_PKG, pkg)
+            putInt(EXTRA_PANEL_USER, user)
+            putLong(EXTRA_PANEL_EVENT_SENT_AT, sentAt)
+        }
+        // 先走 Provider 直连（binder，立刻执行）；直连不通再退广播。
+        // 广播到后台 App 会被系统排队 ~500ms，换层/开聊天全卡在那半秒上。
+        runCatching {
+            panelDirectExec.execute {
+                var why = ""
+                val ok = runCatching {
+                    context.contentResolver.call(
+                        android.net.Uri.parse("content://${MODULE_PACKAGE}.capsuletimer"),
+                        "panel_event", null, extras
+                    )?.getBoolean("ok", false) ?: false
+                }.getOrElse { t ->
+                    why = "${t.javaClass.simpleName}:${t.message?.take(48).orEmpty()}"
+                    false
+                }
+                if (!ok) {
+                    // 兜底广播：把直连失败的原因一起带过去，让 App 的日志能看出卡在哪一段
+                    val sent = android.os.SystemClock.uptimeMillis()
+                    broadcast(
+                        context,
+                        Intent(ACTION_PANEL_EVENT).apply {
+                            putExtras(extras)
+                            putExtra(EXTRA_PANEL_EVENT_SENT_AT, sent)
+                            if (why.isEmpty()) why = "provider 返回 ok=false"
+                            putExtra(EXTRA_PANEL_DIRECT_ERR, why)
+                        }
+                    )
+                }
             }
-        )
+        }.onFailure { t ->
+            runCatching {
+                broadcast(
+                    context,
+                    Intent(ACTION_PANEL_EVENT).apply {
+                        putExtras(extras)
+                        putExtra(
+                            EXTRA_PANEL_DIRECT_ERR,
+                            "exec:${t.javaClass.simpleName}:${t.message?.take(40).orEmpty()}"
+                        )
+                    }
+                )
+            }
+        }
     }
 
     /** 宿主 → App：面板到底画出来没有（没画出来 App 就退回自己的悬浮窗） */
-    fun panelAck(context: Context, shown: Boolean) {
+    fun panelAck(
+        context: Context,
+        shown: Boolean,
+        queueMs: Long = -1L,
+        buildMs: Long = -1L,
+        sentAt: Long = 0L
+    ) {
         broadcast(
             context,
-            Intent(ACTION_PANEL_ACK).apply { putExtra(EXTRA_PANEL_SHOWN, shown) }
+            Intent(ACTION_PANEL_ACK).apply {
+                putExtra(EXTRA_PANEL_SHOWN, shown)
+                putExtra(EXTRA_PANEL_QUEUE_MS, queueMs)
+                putExtra(EXTRA_PANEL_BUILD_MS, buildMs)
+                putExtra(EXTRA_PANEL_SENT_AT, sentAt)
+            }
         )
     }
 
@@ -755,6 +852,94 @@ object IslandBridge {
      * 显式发到本应用（SystemUI 里注册的接收器属于同一 uid 的包），
      * 并允许在后台送达。
      */
+    // ------------------------------------------------------------- 宿主大胶囊
+
+    internal fun hostBigSnapshot(context: Context, snapshot: HostBigSnapshot) {
+        val rows = ArrayList<Bundle>(snapshot.rows.size)
+        snapshot.rows.forEach { rows.add(it.toBundle()) }
+        broadcast(
+            context,
+            Intent(ACTION_HOST_BIG_SNAPSHOT).apply {
+                putExtra(EXTRA_HOST_BIG_REVISION, snapshot.revision)
+                putExtra(EXTRA_HOST_BIG_VISIBLE, snapshot.visible)
+                putExtra(EXTRA_HOST_BIG_Y, snapshot.yPx)
+                putExtra(EXTRA_HOST_BIG_WIDTH, snapshot.widthPx)
+                putParcelableArrayListExtra(EXTRA_HOST_BIG_ROWS, rows)
+                putExtra(EXTRA_HOST_BIG_BADGE, snapshot.badge)
+                putExtra(EXTRA_HOST_BIG_MEDIA_DOCKED, snapshot.mediaDocked)
+                putExtra(EXTRA_HOST_BIG_MEDIA_LIVE, snapshot.mediaLive)
+                putExtra(EXTRA_HOST_BIG_DEADLINE, snapshot.deadlineUptimeMs)
+                putExtra(EXTRA_HOST_BIG_EXIT_FADE, snapshot.exitFade)
+                putExtra(EXTRA_HOST_BIG_ENTER_AT, snapshot.enterAtUptimeMs)
+            }
+        )
+    }
+
+    internal fun readHostBigSnapshot(intent: Intent): HostBigSnapshot? {
+        val revision = intent.getLongExtra(EXTRA_HOST_BIG_REVISION, -1L)
+        if (revision < 0L) return null
+        @Suppress("DEPRECATION")
+        val raw: ArrayList<Bundle>? = intent.getParcelableArrayListExtra(EXTRA_HOST_BIG_ROWS)
+        val rows = raw.orEmpty().mapNotNull { b ->
+            runCatching { HostBigRowState.fromBundle(b) }.getOrNull()
+        }
+        return HostBigSnapshot(
+            revision = revision,
+            visible = intent.getBooleanExtra(EXTRA_HOST_BIG_VISIBLE, false),
+            yPx = intent.getIntExtra(EXTRA_HOST_BIG_Y, -1),
+            widthPx = intent.getIntExtra(EXTRA_HOST_BIG_WIDTH, -1),
+            rows = rows,
+            badge = intent.getIntExtra(EXTRA_HOST_BIG_BADGE, 0),
+            mediaDocked = intent.getBooleanExtra(EXTRA_HOST_BIG_MEDIA_DOCKED, false),
+            mediaLive = intent.getBooleanExtra(EXTRA_HOST_BIG_MEDIA_LIVE, false),
+            deadlineUptimeMs = intent.getLongExtra(EXTRA_HOST_BIG_DEADLINE, 0L),
+            exitFade = intent.getBooleanExtra(EXTRA_HOST_BIG_EXIT_FADE, false),
+            enterAtUptimeMs = intent.getLongExtra(EXTRA_HOST_BIG_ENTER_AT, 0L)
+        )
+    }
+
+    /** SystemUI → App：宿主大胶囊这一版快照是否已经画出来，以及实际矩形。 */
+    fun hostBigAck(
+        context: Context,
+        revision: Long,
+        shown: Boolean,
+        rowCount: Int = 0,
+        frame: CarrierFrame? = null,
+        drawPath: String = "none",
+        reason: String = "",
+        blur: String = ""
+    ) {
+        broadcast(
+            context,
+            Intent(ACTION_HOST_BIG_ACK).apply {
+                putExtra(EXTRA_HOST_BIG_REVISION, revision)
+                putExtra(EXTRA_HOST_BIG_SHOWN, shown)
+                putExtra(EXTRA_HOST_BIG_ROW_COUNT, rowCount)
+                putExtra(EXTRA_HOST_BIG_DRAW_PATH, drawPath)
+                putExtra(EXTRA_HOST_BIG_REASON, reason)
+                putExtra(EXTRA_HOST_BIG_BLUR, blur)
+                if (frame != null) {
+                    putExtra(EXTRA_HOST_BIG_X, frame.x)
+                    putExtra(EXTRA_HOST_BIG_RECT_Y, frame.y)
+                    putExtra(EXTRA_HOST_BIG_W, frame.width)
+                    putExtra(EXTRA_HOST_BIG_H, frame.height)
+                }
+            }
+        )
+    }
+
+    /** SystemUI → App：行点击/按钮/手势。宿主不直接执行业务，App 拿到 key 再处理。 */
+    fun hostBigEvent(context: Context, revision: Long, row: String, event: String) {
+        broadcast(
+            context,
+            Intent(ACTION_HOST_BIG_EVENT).apply {
+                putExtra(EXTRA_HOST_BIG_REVISION, revision)
+                putExtra(EXTRA_HOST_BIG_ROW, row)
+                putExtra(EXTRA_HOST_BIG_EVENT, event)
+            }
+        )
+    }
+
     private fun broadcast(context: Context, intent: Intent) {
         intent.addFlags(0x01000000) // FLAG_RECEIVER_INCLUDE_BACKGROUND（@hide 常量）
         runCatching { context.sendBroadcast(intent) }

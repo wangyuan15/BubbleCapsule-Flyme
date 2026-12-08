@@ -1,0 +1,565 @@
+# 大胶囊 UI 注入规格
+
+状态：P0/P1 已按本规格落地（POC 本地包，未发版）；2026-12-08 按实测结论修订 §7、§8、§10
+
+基线：1.04.10 / vc375 / `a1cda15`
+
+参考：1.03.70 / vc338 的 `HostMusicIsland`、`HostBigMessage`、`HostExtraRows`、`HostMusicBridge`、`HostExtraBridge`
+
+## 0. 结论先行
+
+大胶囊 UI 注入按「**宿主单窗四行 + 逐行圆角模糊**」做，不按四扇宿主窗做。
+
+- 复用当前 `InboxPanelView`，新增 `BIG` 模式，不另造一套窗口引擎；旧 `HostMusicIsland` 的逻辑只做移植参考，不整包拷贝。
+- 宿主只负责「画、糊、手势、回事件」，App 继续做数据、队列、计时、跳转和业务决策。
+- 大胶囊仍然只有一块：宿主注入大胶囊和 App API 大胶囊互斥，任何时刻只能有一个 `BIG_PANEL` 在屏。
+- 首版只做四行：通话、音乐、下载、消息；导航行不进本版。
+- 默认开关关闭，先测试台 POC，再灰度到 Flyme 12。
+
+三条硬约束：
+
+1. **宿主大胶囊不是第二个路由器。** 路由仍由 `CapsuleRouter` 决定，生命周期仍走 `CapsuleCommandBus`，计时仍归 `CapsuleCountdown`，花仍归 `FlowerCarrier`。
+2. **App 是权威。** 宿主不直接启动 PendingIntent，不直接删队列，不自己数 5 秒，不自己决定「音乐是否还在播」。
+3. **单窗四行。** 一个 `InboxPanelView` 窗口里放 1～4 行，逐行用 `RowBlurRegions` 下发圆角模糊区，不拆成四个窗口。
+
+## 1. 目标与非目标
+
+### 1.1 目标
+
+- 在 SystemUI 进程里显示与 App API 大胶囊同规格的四行胶囊：58dp 行高、6dp 缝、29dp 圆角、同一套 `GlassStyle` 材质。
+- 一扇窗里完成四行的入场、退场、补位、整体高度变化和逐行磨砂，不再依赖四扇 App 窗口。
+- 复用统一管理：真实矩形进 `CarrierState`，小面板按宿主大胶囊底边跟随，到点统一收起，宿主来源的关闭不回声。
+- 支持通话常驻、音乐播放/暂停/上下首、下载进度、消息点击与计数。
+- 宿主窗口建不出来、进程重启、ACK 超时、磨砂不可用时都有明确回落，不出现双大胶囊或空白玻璃板。
+
+### 1.2 非目标
+
+- 不做导航行。导航仍走现有 Flyme 实况 / 状态栏注入链路。
+- 不做「大胶囊整组上下拖动」。首版只做行内点击、按钮和行级手势；整组拖动后续单独做。
+- 不重写 `MediaIslandView` 的全部业务。首版允许在它现有的更新点接镜像，第二阶段再抽纯状态模型。
+- 不改变小面板布局，只让小面板把宿主大胶囊的真实底边当作跟随目标。
+- 不把旧 `HostMusicIsland` 的 `HOST_MUSIC_*` / `HOST_EXTRA_*` / `BIG_MSG_*` 协议原样搬回来；新协议统一为 `HOST_BIG_*`。
+
+## 2. 现状与旧实现结论
+
+### 2.1 当前链路
+
+```text
+App 进程
+  IslandNotificationListener / 通话 / 下载
+        │
+        ▼
+  MediaIslandView（App API 大胶囊，四行拆窗）
+        │  CarrierState / HostInboxPanel
+        ▼
+SystemUI 进程
+  DynamicIslandHook
+        ├── IslandSystemUiHost（宿主单条大胶囊 / 花）
+        ├── HostInboxPanel（宿主小面板）
+        └── StatusBarIsland（状态栏注入单行 / 花）
+```
+
+当前没有「宿主四行大胶囊」这层。`IslandView` 只负责单条宿主大胶囊和花，`InboxPanelView` 只负责小面板。
+
+### 2.2 旧实现哪些能用
+
+| 旧实现 | 结论 |
+|---|---|
+| `HostMusicIsland` 的单窗四行结构 | 可用作结构参考：一个宿主窗里放通话、音乐、下载、消息四行 |
+| `HostBigMessage` 的单条消息行 | 可参考字段和点击行为，不直接拷贝 |
+| `HostExtraRows` 的通话/下载行 | 可参考，当前已有 `CallCapsuleRow` / `DownloadCapsuleRow`，优先复用当前类 |
+| `HostMusicBridge` / `HostExtraBridge` | 不建议照搬；旧协议是分散命令，和当前统一 revision/ACK 不一致 |
+| 旧 `InboxPanelView.showCustomRows / panelColumn / applyRowBackground / animateRowOutRight` | 当前已删除，需要以 `BIG` 模式重新加回，不能直接调用 |
+
+结论：**旧代码是 POC 参考，不是可替换实现。** 当前 `InboxPanelView` 已有窗口、逐行模糊、材质、承载登记和共享计时，直接在这些能力上增加 `BIG` 模式，比另建一套窗口更稳。
+
+## 3. 总体架构
+
+```text
+App 进程
+  MediaIslandView / IslandNotificationListener / 通话 / 下载
+        │
+        ▼
+  BigCapsuleMirror（首版）
+        │  HOST_BIG_SNAPSHOT（revision + rows）
+        ▼
+SystemUI 进程
+  DynamicIslandHook
+        │
+        ▼
+  IslandSystemUiHost
+        ├── HostBigCapsule（新，控制器）
+        │     └── InboxPanelView(purpose = BIG)
+        │           ├── HostBigCallRow
+        │           ├── HostBigMusicRow
+        │           ├── HostBigDownloadRow
+        │           └── HostBigMessageRow
+        ├── IslandView（旧单条宿主胶囊，与 HostBigCapsule 互斥）
+        ├── HostInboxPanel（小面板，跟随 HostBigCapsule 底边）
+        └── StatusBarIsland（花 / 单行兜底）
+```
+
+### 3.1 进程职责
+
+| 层 | 职责 | 不做什么 |
+|---|---|---|
+| `BigCapsuleMirror`（App） | 把四行状态合成快照，递增 revision，节流后发广播 | 不建宿主窗、不做宿主动画 |
+| `HostBigCapsule`（SystemUI） | 收快照、建/更/收 `InboxPanelView(BIG)`，回 ACK 和事件 | 不删队列、不启动 PendingIntent、不自己决定业务 |
+| `InboxPanelView(BIG)` | 单窗、行布局、逐行模糊、材质、行入场/退场 | 不管路由、不管花、不管计时 |
+| `IslandSystemUiHost` | 宿主侧唯一编排者：大胶囊 / 小面板 / 花 / 命令 | 不做 App 队列业务 |
+| `CapsuleRouter`（App） | 决定当前用宿主大胶囊、App API 还是旧岛窗 | 不直接画宿主窗 |
+| `CapsuleCountdown` | 整组停留时间、到点收起 | 不做布局 |
+| `CapsuleCommandBus` | `CLOSE` / `ACK` 生命周期 | 不传输行内容 |
+| `FlowerCarrier` | 花的登记 / 展示 / 收起 | 不做大胶囊布局 |
+
+### 3.2 承载优先级
+
+同一时刻只允许一个 `BIG_PANEL`：
+
+1. `HOST_BIG`：宿主注入大胶囊（新）
+2. `APP_API`：App `MediaIslandView` 大胶囊（现有）
+3. `APP_LEGACY`：旧岛窗（现有兜底）
+4. `HOST_LEGACY`：宿主单条 `IslandView` / `StatusBarIsland`（现有兜底）
+
+`CapsuleRouter` 用「能力 + ACK + 开关」判断，不靠 `DockBus` 估算。
+
+## 4. 数据模型
+
+### 4.1 快照
+
+```kotlin
+data class HostBigSnapshot(
+    val revision: Long,
+    val visible: Boolean,
+    val yPx: Int,
+    val widthPx: Int,
+    val rows: List<HostBigRowState>, // 顺序即渲染顺序
+    val badge: Int,
+    val mediaDocked: Boolean,
+    val mediaLive: Boolean,
+    val deadlineUptimeMs: Long
+)
+```
+
+说明：
+
+- `revision` 每次状态变化递增；宿主只接受不小于当前 revision 的快照。
+- `rows` 顺序固定为 `call → music → download → message`，只放可见行。
+- `yPx` / `widthPx` 由 App 算好，宿主按原值落位；宿主回报实际 `CarrierFrame`。
+- `deadlineUptimeMs` 是兜底：App 进程被杀后，宿主仍能在到点时收掉；正常计时仍以 `CapsuleCountdown` 为准。
+- `badge` / `mediaDocked` / `mediaLive` 只用于收起后开花，不参与大胶囊布局。
+
+### 4.2 行状态
+
+公共字段：
+
+| 字段 | 说明 |
+|---|---|
+| `key` | `call` / `music` / `download` / `message`，同一时刻唯一 |
+| `type` | 行类型，决定 View 工厂 |
+| `pkg` | 来源包名，用于图标兜底和诊断 |
+| `icon` | 可选 `Bitmap`，32dp 左右；为空时宿主按包名取 |
+| `title` / `subtitle` | 主 / 副文本 |
+| `seq` | 行内自增序号，用于过滤旧更新 |
+
+通话行：
+
+| 字段 | 说明 |
+|---|---|
+| `status` | 来电 / 通话中 / 已接通 |
+| `answered` | 是否已接通 |
+| `startedAtUptime` | 通话计时起点 |
+| `speakerOn` | 免提状态 |
+| `canAnswer` / `canEnd` | 按钮可用性 |
+
+音乐行：
+
+| 字段 | 说明 |
+|---|---|
+| `artist` | 歌手 / 副标题 |
+| `albumArt` | 可选，最长边不超过 160px |
+| `playing` | 播放 / 暂停 |
+| `positionMs` / `durationMs` | 进度；未知传 -1 |
+| `canPrev` / `canNext` | 按钮可用性 |
+
+下载行：
+
+| 字段 | 说明 |
+|---|---|
+| `line1` / `line2` | 文件名 / 状态文本 |
+| `progress` | 0..100；未知传 -1 |
+| `openable` | 是否允许点击打开 |
+
+消息行：
+
+| 字段 | 说明 |
+|---|---|
+| `title` / `text` | 联系人 / 最新消息 |
+| `count` | 未读数 |
+| `user` | 工作资料用户 id，0 为主用户 |
+
+**不把 PendingIntent 放进 IPC。** 宿主点击消息只回 `row=message, event=tap`，App 用自己的队列找到 PendingIntent 再跳转；这样宿主不持有跳转能力，也不会因为序列化失败丢点击。
+
+### 4.3 协议
+
+新增三个 action，全部由 `IslandBridge` 收口：
+
+| action | 方向 | 用途 |
+|---|---|---|
+| `ACTION_HOST_BIG_SNAPSHOT` | App → SystemUI | 完整快照；空 rows / visible=false 表示收起 |
+| `ACTION_HOST_BIG_ACK` | SystemUI → App | 确认收到 revision、是否在屏、实际矩形、绘制路径 |
+| `ACTION_HOST_BIG_EVENT` | SystemUI → App | 行点击 / 按钮 / 手势事件 |
+
+快照 extras：
+
+```text
+EXTRA_HOST_BIG_REVISION      long
+EXTRA_HOST_BIG_VISIBLE       boolean
+EXTRA_HOST_BIG_Y             int
+EXTRA_HOST_BIG_WIDTH         int
+EXTRA_HOST_BIG_ROWS          ArrayList<Bundle>
+EXTRA_HOST_BIG_BADGE         int
+EXTRA_HOST_BIG_MEDIA_DOCKED  boolean
+EXTRA_HOST_BIG_MEDIA_LIVE    boolean
+EXTRA_HOST_BIG_DEADLINE      long
+```
+
+ACK extras：
+
+```text
+EXTRA_HOST_BIG_REVISION      long
+EXTRA_HOST_BIG_SHOWN         boolean
+EXTRA_HOST_BIG_ROW_COUNT     int
+EXTRA_HOST_BIG_X/Y/W/H       int
+EXTRA_HOST_BIG_DRAW_PATH     "host_big" | "none"
+EXTRA_HOST_BIG_REASON        string
+```
+
+事件 extras：
+
+```text
+EXTRA_HOST_BIG_REVISION      long
+EXTRA_HOST_BIG_ROW           string
+EXTRA_HOST_BIG_EVENT         string
+```
+
+事件集合：
+
+- `tap`：行点击
+- `open`：打开来源应用 / 播放器 / 通话界面
+- `answer` / `end` / `speaker`：通话按钮
+- `toggle` / `prev` / `next`：音乐按钮
+- `swipe_left` / `swipe_right` / `swipe_up`：行级手势
+
+### 4.4 revision / ACK / 超时
+
+- App 每次状态变化 `revision++`；同一帧内多次变化合并成最后一份快照，节流 16ms。
+- 宿主保存 `lastRevision`；旧 revision 直接丢弃，回 ACK `shown=false, reason=stale`。
+- App 发出快照后等 `HOST_BIG_ACK_TIMEOUT_MS = 350`；超时未收到「shown=true」就回落 App API。
+- ACK 回报实际 `CarrierFrame`；App 用它更新 `CarrierState` 的宿主侧事实，不拿估算值当准。
+- 宿主进程重启后，`DynamicIslandHook` 先发 `ACK shown=false, reason=restarted`；App 若还有当前大胶囊状态，补发最新快照。
+
+## 5. 宿主面板规格
+
+### 5.1 窗口
+
+| 项 | 规格 |
+|---|---|
+| 承载 | `InboxPanelView(context, systemWindow = true, purpose = BIG)` |
+| 窗口类型 | 首版 `2038`，与当前宿主小面板 / 旧宿主大胶囊一致；2041 在 Flyme 上被拒，不作为首版主路径 |
+| 宽度 | 根 View 全屏宽，内部 `column` 使用 `widthPx` 居中；这样行动画可以飞出屏外不被裁 |
+| 高度 | `rows * 58dp + (rows - 1) * 6dp`，最大 250dp |
+| y | App 传入 `yPx`；无值时用 `lastSnapshot` 的位置配置 |
+| flags | `NOT_FOCUSABLE / LAYOUT_IN_SCREEN / LAYOUT_NO_LIMITS / NOT_TOUCH_MODAL` |
+| 背景 | 透明；每行自己画 `GlassStyle.capsulePlate(row)`，不在整窗铺一块板 |
+| token | `Binder()`；`setTrustedOverlay` 沿用宿主面板路径 |
+| 返回键 | 不 focusable，不接管返回 |
+
+如果 2038 在目标 ROM 被状态栏裁切，另开 `HOST_BIG_WINDOW_TYPE` 实验项按 `2041 → 2017 → 2040` 顺序试探；这是独立开关，不改变首版主路径。
+
+### 5.2 布局
+
+```text
+全屏宽根 View（透明）
+└── column（widthPx，居中，clipChildren=false）
+    ├── call row     58dp，底边圆角 29dp
+    ├── 6dp gap
+    ├── music row    58dp
+    ├── 6dp gap
+    ├── download row 58dp
+    ├── 6dp gap
+    └── message row  58dp
+```
+
+- 行高、缝、内边距、圆角全部读 `RowMetrics`，不在 `InboxPanelView` 里重新写一套数字。
+- `column` 的 `layoutParams.height` 随行数变化；变化用 190ms（`CapsuleSwipe.Y_SHIFT_MS`）过渡，结束再回报一次 carrier。
+- 每一行 `clipToOutline = true`，背景由 `GlassStyle` 提供；行 View 不能把圆角裁成方形。
+- 窗口根 View 全屏宽，`CarrierFrame` 取 `column` 的真实矩形，不取根 View。
+
+### 5.3 行 View
+
+| 行 | 实现 | 说明 |
+|---|---|---|
+| 通话 | 复用 `CallCapsuleRow` | 接听 / 挂断 / 免提按钮；`answered` 后显示计时 |
+| 音乐 | 新建 `HostBigMusicRow` | 32dp 封面 + `MediaIconButton` 上一首/播放/下一首 + `RowContent` 标题/副标题 |
+| 下载 | 复用 `DownloadCapsuleRow` | 文件名、进度、百分比；点击回 `open` |
+| 消息 | `RowContent(Preset.CAPSULE)` + 来源图标 | 联系人 / 最新消息 / 未读数；点击回 `tap` |
+
+统一要求：
+
+- 文本颜色走 `GlassStyle.textColor` / `subTextColor`，浅底深字、深底白字；不要写死 `Color.WHITE`。
+- 音乐按钮用 `MediaIconButton`，它的 `onDraw` 已按 `GlassStyle.light(context)` 自动取墨色。
+- 每行 `contentDescription` 必须完整，至少包含行类型 + 主文本 + 动作。
+- 行 View 只接受 `bind(state)` / `update(state)`，不直接持有 `PendingIntent`、不直接发通知。
+
+### 5.4 材质与逐行模糊
+
+- 关磨砂：每行 `GradientDrawable` 深色圆角 + 描边，和 App API 口径一致。
+- 开磨砂：`GlassStyle.capsulePlate(row)` 作为行背景；实时模糊由 `RowBlurRegions` 负责。
+- 一扇窗四行，必须下发四个圆角区域；不能只给整窗一个矩形，否则四行之间会连成一块板。
+- 半径用 `RowBlurRegions.PANEL_RADIUS_SCALE = 0.62`、上限 `10dp`；不要用全局 32dp 半径铺 58dp 行。
+- 下发时机：
+  1. 行布局完成；
+  2. 行入场/退场/补位动画期间每 120ms 补刷；
+  3. 行数或高度变化后；
+  4. 窗口隐藏前不清区域，让磨砂跟着行飞出；窗口销毁时 SurfaceControl 一起销毁。
+- `RowBlurRegions.applyOn` 失败时只记诊断，不抛异常；材质自动退回 `GlassStyle` 快照/纯色。
+
+建议把 `HostInboxPanel.pushRowRegions` 抽成 `HostRowRegionPump`，小面板和大面板共用同一套「清空/补刷/布局监听」逻辑，避免两份 3 秒补刷代码。
+
+### 5.5 动画
+
+**统一管理（2026-12-08 用户口径）**：注入路径不另写一套手势/动画/几何数学，全部复用 API 路径的同一批模块——
+`BigCapsuleGesture`（方向锁定与门槛判定）、`CapsuleSwipe`（时长、阻尼、上滑淡出参照、行高/行距/上浮余量、`rowFollows` 跟手规则）、
+`CapsuleAnimator`（入场/退场/上浮淡出曲线）、`CapsuleCountdown`（整组计时，宿主代发 DOWN/UP）、
+`DockBus.panelGroupDrag / panelGroupRelease`（小面板整组跟手与回弹，由 `InboxPanelView.present` 登记，两条路径同一通道）。
+宿主侧只保留「一行一扇窗」的位置与磨砂，不再维护第二套阈值或第二套跟手入口。
+
+
+| 动作 | 口径 |
+|---|---|
+| 行入场 | 320ms，左入，行起点 `-(panelWidth + 16dp)`；延迟 0 / 90 / 180 / 270ms |
+| 行退场 | 230ms，右出到屏右缘；延迟 0 / 60 / 120 / 180ms |
+| 高度变化 | 190ms，行补位和窗口高度一起走 |
+| 动画关闭 | `CapsuleSwipe.animationsEnabled=false` 时全部立即到位 |
+| 入场 alpha | `CapsuleAnimator.enterAlpha`（0.18 起步），不要从 0 开始 |
+
+窗口本身不整体做 bulletIn：根 View 全屏宽，行在窗口内左入，视觉上等价于 App API 的逐行窗口左入，但只有一扇窗。整组收起时，所有行右出完再摘窗；不要先摘窗导致磨砂提前消失。
+
+### 5.6 手势
+
+首版必须支持：
+
+- 消息行点击 → `tap`；长按可选。
+- 音乐按钮 → `prev` / `toggle` / `next`；封面/标题点击 → `open`。
+- 通话按钮 → `answer` / `end` / `speaker`。
+- 下载行点击 → `open`。
+- 消息行横滑 → `swipe_left/right`，App 删除一条并回推新快照；宿主收到新快照后再补位。
+
+第二阶段再加：
+
+- 音乐行横滑暂停 / 收起；
+- 通话行上滑只收行、不挂断；
+- 下载行上滑收行；
+- 整组上下拖动（需要移动窗口 y 并同步 carrier，单独设计）。
+
+宿主收到手势只发事件，不在本地改队列、不直接删除行。这样 App 的业务状态和宿主画面不会分叉。
+
+### 5.7 生命周期与花
+
+```text
+HostBigCapsule.show(snapshot)
+  ├── 隐藏 IslandView / StatusBarIsland 单条
+  ├── InboxPanelView(BIG).showCustomRows(...)
+  ├── 发布 CarrierState BIG_PANEL/HOST_WINDOW
+  └── ACK shown=true + frame
+
+HostBigCapsule.hide(keepFlower=true)
+  ├── 行右出
+  ├── 摘窗
+  ├── 发布 CarrierState visible=false
+  ├── IslandSystemUiHost.showFlowerOnly(badge, mediaDocked, mediaLive)
+  └── 通知 App hostBigClosed（受 suppressCloseNotify 控制）
+```
+
+- 宿主大胶囊显示时，`IslandView` 和 `StatusBarIsland` 的单条胶囊必须隐藏；花也先隐藏，避免「大胶囊 + 花」同屏。
+- 收起后只开一朵花，入口统一走 `IslandSystemUiHost.showFlowerOnly`，不直接操作 `StatusBarIsland`。
+- `CapsuleCountdown.closeVisible` 加入 `HostBigCapsule.hide(keepFlower=true)`；到点和手动收起走同一条动画。
+- `CapsuleCommandBus.CLOSE BIG` 同时命中宿主大胶囊和 App API 大胶囊；宿主执行后回 ACK，不能回声。
+- App API 接管时调用 `HostBigCapsule.hide(keepFlower=false, suppressCloseNotify=true)`，避免把 App 刚建好的大胶囊又收掉。
+
+## 6. 统一管理接入点
+
+| 文件 | 改动 | 验收 |
+|---|---|---|
+| `InboxPanelView.kt` | 增加 `PanelPurpose.BIG`、`showCustomRows`、`updateCustomRows`、`hideCustomRows`、`rowViews`、`carrierFrame`；BIG 模式注册 `BIG_PANEL/HOST_WINDOW` | 小面板现有测试全过，宿主大胶囊单窗四行 |
+| `HostBigCapsule.kt`（新） | 宿主控制器：obtain / show / update / hide / isShowing / frame | 宿主只做渲染与事件 |
+| `HostBigRowFactory.kt`（新） | 四行 View 工厂、`bind/update`、按钮回调 | 四行视觉与 App API 对齐 |
+| `HostRowRegionPump.kt`（新，可选） | 从 `HostInboxPanel` 抽出的逐行区域补刷器 | 小面板/大面板共用，不重复 3 秒补刷 |
+| `BigCapsuleMirror.kt`（新） | App 侧把行状态合成快照、节流、发广播、收 ACK/事件 | revision 单调，超时回落 |
+| `IslandBridge.kt` | 增加三个 `HOST_BIG_*` action + extras + 发送/解析方法 | 协议只有一套，不复用旧 `HOST_MUSIC_*` |
+| `DynamicIslandHook.kt` | 注册 `HOST_BIG_SNAPSHOT`，转发到 `IslandSystemUiHost`；注册 carrier 后通知小面板 | 宿主重启/断连有 ACK |
+| `IslandSystemUiHost.kt` | 增加 `showHostBig / hideHostBig / hostBigFrame`；`closeVisibleHostCarriers` 收大胶囊；`capsuleBottomPx/Width` 优先读 `HostBigCapsule` | 到点/CLOSE ALL/花只有一个出口 |
+| `CapsuleRouter.kt` | 增加 `hostBigActive()`、`bigCarrier()`；宿主大胶囊在屏时优先 | 不出现双大胶囊 |
+| `IslandOverlayService.kt` | 发快照前先问 `CapsuleRouter`；ACK 超时回落 App API；关闭路径加 `CLOSE BIG` | 回落 350ms 内完成，无闪断 |
+| `CapsuleCountdown.kt` | 宿主 `closeVisible` 收 `HostBigCapsule`；`remoteCollapse` 覆盖宿主大胶囊 | 5 秒整组收，通话常驻例外 |
+| `CapsuleCommandBus.kt` | `TARGET_BIG` 增加 `HOST_BIG` 承载；ACK 带 route | 不回声、不双收 |
+| `HostInboxPanel.kt` | `resolveY` / `followHostCapsule` 读 `HostBigCapsule` 真实底边 | 小面板贴在大胶囊下 8dp |
+| `CarrierState.kt` | 不改结构；宿主大胶囊发布 `BIG_PANEL/HOST_WINDOW` | 小面板/诊断能读到真实矩形 |
+| `CapsuleTestActivity.kt` | 增加「注入 1 行 / 2 行 / 4 行」「宿主断连」「关闭注入」按钮 | POC 可重复验收 |
+
+## 7. 路由与回落
+
+### 7.1 选择顺序
+
+```text
+if (!bigInjectionEnabled || !hostInjectionReady) -> App API
+else -> HOST_BIG（1～4 行都走宿主，单行不再单独分流）
+写手在一局内不变：注入开着且宿主未判失败，这一局由宿主画到收窗为止；
+回执只用来证明「画出来了」，不用来切换写手。
+if (宿主建窗失败 / show 返回失败) -> App API
+if (App API 建窗失败) -> APP_LEGACY / 宿主单条
+```
+
+### 7.2 场景表
+
+| 场景 | 行为 |
+|---|---|
+| 只有一条消息 | 走宿主大胶囊单行（与 2～4 行同一条路，App 不自绘） |
+| 消息 + 音乐 | 宿主大胶囊两行；App API 不建窗；小面板在大胶囊下 8dp |
+| 四行满载 | 宿主单窗四行；通话行常驻；其余行共享 5 秒 deadline |
+| 宿主 ACK 晚到 / 静止无新回执 | 不切换写手，宿主继续画；只有建窗失败或关开关才回 App API |
+| 宿主进程重启 | 宿主发 `ACK shown=false, reason=restarted`；App 补发当前快照或回落 |
+| 宿主窗口 add 失败 | `ACK shown=false`；App API 接管，无空白窗 |
+| 逐行模糊失败 | 保留 `GlassStyle` 快照/纯色；诊断记 `RowBlurRegions.lastResult` |
+| `CLOSE BIG` 来自宿主 | 宿主收起，回 ACK；App 不再发一次关闭 |
+| `CLOSE BIG` 来自 App | 宿主收起并回 ACK；App API 同步关闭 |
+| 通话未挂断 | 通话行不进自动收起；其他行到点收，通话行保留 |
+| 配置变更 | 新 y / width / 磨砂 / 停留时间立即应用到在屏宿主大胶囊 |
+| 用户关掉注入开关 | 当前宿主大胶囊淡出，App API 接管；不闪双胶囊 |
+
+## 8. 开关、灰度与测试
+
+### 8.1 开关
+
+| key | 默认 | 用途 |
+|---|---|---|
+| `big_capsule_injection` | false | 宿主大胶囊总开关 |
+| `big_capsule_injection_debug` | true | 测试台按钮和详细日志；正式版可关 |
+| `host_big_window_type` | 2038 | 2038 失败时的窗口类型实验项 |
+
+开关先放测试台/诊断页，不直接放一级设置；POC 通过后再进「通知与胶囊」。
+
+### 8.2 测试台按钮
+
+- 注入 1 行消息
+- 注入 2 行：音乐 + 消息
+- 注入 4 行：通话 + 音乐 + 下载 + 消息
+- 宿主断连 / 重启模拟
+- 关闭注入，回 App API
+- 清空测试数据
+
+每个按钮都要打 `BIGINJ` 日志：`revision / rows / ack / frame / drawPath / fallback`。
+
+### 8.3 验收矩阵
+
+| # | 场景 | 通过标准 |
+|---|---|---|
+| 1 | 单行消息（注入关闭） | 现有 App API / 宿主单条不回归 |
+| 2 | 单行消息（注入开启） | 只有一块大胶囊；小面板跟随；无空白玻璃板 |
+| 3 | 音乐 + 消息 | 顺序、行高、缝、圆角与 App API 一致 |
+| 4 | 四行满载 | 58dp × 4 + 6dp × 3；通话常驻；5 秒收其他行 |
+| 5 | 逐行模糊 | 四行各自圆角，不是整块板；关磨砂走纯色 |
+| 6 | 浅色壁纸 | 白字不压白底；深字/描影正确 |
+| 7 | 行点击/按钮 | 消息跳转、音乐控制、通话接听/挂断、下载打开各一次 |
+| 8 | 行横滑 | App 删行后宿主补位；无残影 |
+| 9 | 宿主到点 | 与 App 计时同拍；只开一朵花 |
+| 10 | 宿主重启 | App 350ms 内回落，无双大胶囊 |
+| 11 | CLOSE ALL 双向 | 只收一次，ACK 不回声 |
+| 12 | 小面板跟随 | 大胶囊加行/收行后 1 帧内贴到新底边 + 8dp |
+
+## 9. 分阶段落地
+
+### P0：宿主单窗 POC（不改默认行为）
+
+- `InboxPanelView` 增加 `BIG` 模式，能用测试数据画 1/2/4 行。
+- `HostBigCapsule` 建窗、逐行模糊、入场/退场。
+- 测试台按钮走合成快照，App API 在 POC 期间隐藏。
+- 验收：四行同窗、模糊、动画、点击事件、无崩溃。
+
+### P1：消息 + 音乐真实数据
+
+- `BigCapsuleMirror` 接 `MediaIslandView` 的消息 / 音乐更新点。
+- `CapsuleRouter` 增加 `HOST_BIG`，只对 2 行以上生效。
+- ACK 超时回落 App API。
+- 验收：真实通知/音乐两行，小面板跟随，双大胶囊为零。
+
+### P2：通话 + 下载 + 生命周期
+
+- 接 `CallCapsuleRow` / `DownloadCapsuleRow`。
+- 接 `CapsuleCountdown`、`CapsuleCommandBus`、`FlowerCarrier`。
+- 验收：四行满载、通话常驻、5 秒收、CLOSE ALL 双向、花唯一。
+
+### P3：灰度与默认
+
+- Flyme 12 默认打开 `big_capsule_injection`；其他 ROM 先观察。
+- 旧 `IslandView` 单条保留为兜底，不删除。
+
+## 10. 风险与待拍板
+
+1. **窗口类型**：首版 2038 是已验证路径，但可能被状态栏裁切；如果 POC 实测裁切，再开 2041 实验项。不要在首版同时跑两套窗口。
+2. **单行是否注入**：已定（2026-12-08）——宿主接管中一律由宿主画，单行也走宿主大胶囊，不建单独开关。
+7. **版本号**：已定（2026-12-08）——POC 包沿用 1.04.10 / vc375，正式发版时再升。
+3. **状态模型**：P1 先在 `MediaIslandView` 的更新点接镜像，避免大拆；P2 再把四行状态抽成 `BigCapsuleState` 纯模型。若一开始就抽模型，工期会明显变长。
+4. **导航行**：明确不进本版；后续单独评估 Flyme 实况与宿主注入的坐标/图标命中。
+5. **逐行模糊性能**：四行一窗每 120ms 补刷一次区域，必须用 `rowsMoving()` 门禁；静止时不能持续刷 `setBlurRegions`。
+6. **跨进程包大小**：封面图不超过 160px，单次快照控制在 200KB 内；超过时丢封面只发占位色，不能丢整行。
+
+## 11. 性能定案（2026-12-09）
+
+### 11.1 宿主 → App 必须走 Provider 直连
+
+宿主面板上的每一次点按（`tap_app` / `tap_contact` / `del_app` / `clear`）都要绕 App 一圈：App 是权威，换层和开聊天都得它决定。原来这条回路走广播，实测**宿主发出 → App 收到稳定 489–516ms**，原因是 App 是后台进程，系统把广播排队了。表现出来就是「点了应用行，半秒后才开始退场」，跟动画、渲染都无关：
+
+- 宿主换层时间轴实测 `起跑=0ms 首帧=1~3ms 600ms内帧数 59~73` —— 宿主只要拿到指令就立刻跑
+- `panelShow 排队=2~5ms` —— App → 宿主这一跳一直是快的
+- 只有宿主 → App 这一跳是 500ms，而且数值几乎不抖，是固定延后不是卡顿
+
+**定案**：`IslandBridge.panelEvent` 不再发广播，改为 `ContentResolver.call` 直投 App 的 `CapsuleClockProvider`（`panel_event`），binder 进来后 `main.post` 到同一条 `handlePanelEvent`，和广播走完全相同的业务代码；直连失败才退广播，并把失败原因塞进回执日志。实测 `宿主发出→收到=1ms`，点按到换层约 10ms。
+
+**放行规则**：Provider 只能被系统进程和自己调用。注意 **Flyme 上 SystemUI 的 uid 不是 1000**（实测 10083），所以白名单不能只认 `1000`，要按包名认 `com.android.systemui` / `android`，否则会被静默挡在门外、退回 500ms 的广播。
+
+### 11.2 小面板入场时长
+
+进场动画（`InboxPanelView` 的逐行左入）API 自绘和宿主共用同一段代码，参数统一在 `CapsuleSwipe`：
+
+- `PANEL_LEAD_MS = 0`：没有大胶囊要排队时不再空等一拍
+- `PANEL_ENTER_MS = 210`、`PANEL_STAGGER_MS = 35`：5 行≈350ms（原 90+320+90 错峰是 590ms）
+- `PANEL_EXIT_MS = 170`：只给「换层」旧列右出用，整面板收起仍是 `EXIT_MS = 230`
+
+### 11.3 退场行从第 0 帧起走快照底
+
+真模糊的磨砂块是 SurfaceControl 上的矩形，要靠每帧一笔事务才追得上正在飞出的行；行飞出去、磨砂块还钉在原地，看着就是「半天不退」。所以只要行进入退场（换层右出、整面板右出），第一帧就切到快照底（`rowFadePlate` + `TAG_EXIT`），并且不进 `setBlurRegions`，新行落定后再换回真模糊。
+
+### 11.4 点行即退只作兜底
+
+`beginRowTapExit()`：点宿主行时不等 App 回话，先把这一列送出去（行留在列里，窗高不变）。直连通了之后 App 1ms 就回，正常路径上退场本来就会立刻起跑，这一手只在 App 没响应时保证「点下去有反馈」，不允许把它当成常态路径。
+
+### 11.5 上滑口径（统一管理）
+
+上滑任意一颗大胶囊行 = **只收这一行**，其他行和小面板都不动；只有它是最后一行时才整块收起。
+
+| 行 | 宿主注入路径 | API 自绘路径 |
+|---|---|---|
+| 消息 | `hideMessage("宿主上滑")` | `hideMessage(...)` |
+| 音乐 | `hideMusicOnly("宿主上滑", manual=true)` | 同 |
+| 下载 | `hideDownload("上滑收起", keep=true)` | 同 |
+| 通话 | `hideCall("宿主上滑收起")`（只收行、不挂断） | `leaveSplitRow → hideCall("上滑收起")`（12-07 口径） |
+
+通话行曾是唯一的例外：宿主路径还停在 `hide(keepMessage=false)`（整块收），而且会被 `hide()` 里的「通话常驻」守卫原样挡回去 —— 结果既没收行也没收整块，只有本地淡出动画，快照一转行又回来，看着像「划不动」。2026-12-09 已改成和左右划同一条路。
+
+### 11.6 打点保留
+
+清掉了两条临时探针（`首帧可见`、`宿主换层 600ms 帧数`）；`点行即退` 那条记录留在宿主侧（本来就进不了 App 的日志流，无副作用）。
+
+常驻打点只留 `CLICK 宿主面板 event=… 宿主发出→收到=Nms via=直连` 这一行：以后哪台机器上直连被打回广播，这条会立刻现形。

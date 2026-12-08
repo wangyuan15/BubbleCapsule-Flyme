@@ -116,7 +116,15 @@ class IslandView(
 
     private fun publishCarrierHidden() = publishCarrierFrame(null, false)
 
+    /** 上一次真正发出去的承载态：同态不重发。 */
+    private var lastCarrierPub: Pair<Boolean, CarrierFrame>? = null
+
     private fun publishCarrierFrame(frame: CarrierFrame?, visible: Boolean) {
+        val f = frame ?: CarrierFrame(0, 0, 0, 0)
+        // 「宿主大胶囊[island] 收起」以前每次 hide()/cleanupView() 都重发一条，注入模式下
+        // 这扇窗本来就不在屏，结果每帧刷一条 visible=false，把日志淹掉。承载态没变就不发。
+        if (lastCarrierPub == visible to f) return
+        lastCarrierPub = visible to f
         CarrierState.publish(
             context,
             process = if (systemWindow) "HOST" else "APP",
@@ -124,7 +132,7 @@ class IslandView(
             kind = if (systemWindow) "HOST_WINDOW" else "APP_LEGACY",
             owner = if (systemWindow) "宿主大胶囊" else "本地旧窗",
             tag = "island",
-            frame = frame ?: CarrierFrame(0, 0, 0, 0),
+            frame = f,
             visible = visible
         )
     }

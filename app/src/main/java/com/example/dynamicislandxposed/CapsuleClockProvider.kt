@@ -23,6 +23,40 @@ class CapsuleClockProvider : ContentProvider() {
 
     override fun call(method: String, arg: String?, extras: Bundle?): Bundle? {
         when (method) {
+            // 宿主面板上的点按：广播到 App 会被系统延后 ~500ms（后台进程的广播排队），
+            // 换层/开聊天全卡在这半秒上。这里走 binder 直投，进来就执行。
+            METHOD_PANEL_EVENT -> {
+                val uid = android.os.Binder.getCallingUid()
+                val mine = android.os.Process.myUid()
+                val ctx = context ?: return Bundle.EMPTY
+                // 系统进程/自己放行。Flyme 上 SystemUI 的 uid 不一定是 1000，
+                // 所以不能只认 1000：按包名认 com.android.systemui 更稳。
+                val pkgs = runCatching { ctx.packageManager.getPackagesForUid(uid) }
+                    .getOrNull().orEmpty()
+                val allowed = uid == mine || uid == 0 || uid == 1000 ||
+                    pkgs.any { it == "com.android.systemui" || it == "android" }
+                if (!allowed) {
+                    IslandTapDiag.recordEvent(
+                        ctx, "CMD", "直连", "CapsuleClockProvider",
+                        "拒绝 uid=$uid pkgs=${pkgs.joinToString(",")}"
+                    )
+                    return Bundle.EMPTY
+                }
+                val event = extras?.getString(IslandBridge.EXTRA_PANEL_EVENT).orEmpty()
+                val key = extras?.getString(IslandBridge.EXTRA_PANEL_KEY).orEmpty()
+                val layer = extras?.getInt(IslandBridge.EXTRA_PANEL_LAYER, 1) ?: 1
+                val pkg = extras?.getString(IslandBridge.EXTRA_PANEL_PKG).orEmpty()
+                val user = extras?.getInt(IslandBridge.EXTRA_PANEL_USER, 0) ?: 0
+                val sentAt = extras?.getLong(IslandBridge.EXTRA_PANEL_EVENT_SENT_AT, 0L) ?: 0L
+                val ok = IslandOverlayService.dispatchPanelEvent(
+                    event, key, layer, pkg, user, sentAt, "直连"
+                )
+                IslandTapDiag.recordEvent(
+                    ctx, "CMD", "直连", "CapsuleClockProvider",
+                    "到达 uid=$uid event=$event 投递=$ok 服务=${if (ok) "在" else "不在"}"
+                )
+                return Bundle().apply { putBoolean("ok", ok) }
+            }
             METHOD_EVENT -> {
                 val event = extras?.getInt(EXTRA_EVENT, 0) ?: 0
                 val duration = extras?.getLong(EXTRA_DURATION, 3000L) ?: 3000L
@@ -63,6 +97,7 @@ class CapsuleClockProvider : ContentProvider() {
         val AUTHORITY: String = BuildConfig.APPLICATION_ID + ".capsuletimer"
         const val PATH = "event"
         const val METHOD_EVENT = "event"
+        const val METHOD_PANEL_EVENT = "panel_event"
         const val EXTRA_EVENT = "event"
         const val EXTRA_DURATION = "duration"
         const val EXTRA_DEADLINE = "deadline"

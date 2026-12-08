@@ -94,7 +94,12 @@ internal object HostInboxPanel {
             }
             p.showApps(
                 groups = list,
-                onPick = { group -> emit(context, "tap_app", "${group.pkg}\u0001${group.user}") },
+                onPick = { group ->
+                    // 不等 App 回话：点下去这一列立刻退。App 收到后要么开聊天、要么换层，
+                    // 但「点完没反应」这半秒（宿主→App 的广播被系统延后）不能留给用户看。
+                    runCatching { p.beginRowTapExit() }
+                    emit(context, "tap_app", "${group.pkg}\u0001${group.user}")
+                },
                 onSwipeDelete = { group ->
                     emit(context, "del_app", "${group.pkg}\u0001${group.user}")
                     // 本地先摘再重排：等 App 回推会慢一拍，中间的空白位用户看得到
@@ -132,7 +137,7 @@ internal object HostInboxPanel {
             p.postAfterLayout { pushRowRegions(context, p) }
         }
         p.postAfterLayout { publishCarrier(p, true) }
-        IslandBridge.panelAck(context, true)
+        // 回执不在里面发：由宿主接收处统一发，顺带带上「排队 / 建面板」两段耗时
     }
 
     /**
@@ -230,7 +235,13 @@ internal object HostInboxPanel {
     fun followHostCapsule() {
         val ctx = appCtx ?: return
         val p = panel ?: return
+        // 已经在退场的小面板不再接受几何更新：
+        // 18:40:37.293 小面板带着 3 行开始退（delay=180ms），同一时间大胶囊从 3 行收到 1 行。
+        // 旧代码把新底边（406+8）塞给它，它一边淡出一边往上钻，
+        // 正好穿过还在 934 底边的大胶囊——用户看到的就是「大小胶囊叠在一起」。
+        if (p.isHiding()) return
         val hostBottom = hostCapsuleBottom()
+        if (hostBottom < 0) return
         val bottom = if (hostBottom > 0) hostBottom else CarrierState.appBigBottom()
         if (bottom <= 0) return
         val hostWidth = IslandSystemUiHost.capsuleWidthPx()
@@ -239,15 +250,39 @@ internal object HostInboxPanel {
             hostBottom > 0 -> CarrierState.hostBigWidth()
             else -> CarrierState.appBigWidth()
         }
-        p.setHostGeometry(bottom + dp(ctx, 8), width)
+        val y = bottom + dp(ctx, 8)
+        p.setHostGeometry(y, width)
         p.applyHostGeometry()
         publishCarrier(p, true)
+        // 诊断：小面板每次贴底都回传 App，拖大胶囊时看它有没有被带着走
+        runCatching {
+            IslandBridge.hostBigEvent(
+                ctx, 0, "panel",
+                "follow y=$y src=${if (hostBottom > 0) "宿主大胶囊" else "App"} dragging=${HostBigCapsule.isDragging()}"
+            )
+        }
     }
 
     private fun hostCapsuleBottom(): Int {
+        // 大胶囊正被竖向拖动（窗口跟手中）：它的底边此刻是手指位置，不是落位点。
+        // 拿它贴边，小面板会跟着手指一起走、松手又留在错位上（21:07 截图）。
+        // 拖动中：不认宿主行窗的瞬时位置，改用宿主最后一次落定的底边，
+        // 这样松手时小面板有正确的回位目标，不会停在手指带到的位置
+        if (HostBigCapsule.isDragging()) {
+            val settled = CarrierState.hostBigBottom()
+            return if (settled > 0) settled else -1
+        }
         val live = runCatching { IslandSystemUiHost.capsuleBottomPx() }.getOrDefault(0)
+        if (live > 0) return live
+        // 大胶囊 400ms 内才收过：这多半是换手里的空拍（18:40:37.36 收起、37.417 又在屏），
+        // 此刻它的记录已经清成 0x0，回落到旧记录会把小面板一路拽到状态栏底下，
+        // 正好压进还在屏上的大胶囊里——「大小胶囊叠在一起」。
+        // 这种一拍就让小面板原地不动，等真收干净（>400ms）再顶上。
+        val sinceHide = android.os.SystemClock.uptimeMillis() -
+            runCatching { HostBigCapsule.lastHiddenAt() }.getOrDefault(0L)
+        if (sinceHide in 1..400) return -1
         // 宿主窗口没建起来时大胶囊可能在状态栏注入层；不要只认 window 态返回 0。
-        return if (live > 0) live else CarrierState.hostBigBottom()
+        return CarrierState.hostBigBottom()
     }
 
     private fun dp(context: Context, value: Int): Int =
@@ -267,6 +302,12 @@ internal object HostInboxPanel {
     fun hide(reason: String = "宿主收起") {
         panel?.let { publishCarrier(it, false) }
         runCatching { panel?.hide(reason) }
+    }
+
+    /** 大胶囊接管时要立即让位，不能留小面板在下面演 200ms 的右出。 */
+    fun forceHide(reason: String = "宿主强制收起") {
+        panel?.let { publishCarrier(it, false) }
+        runCatching { panel?.forceHide(reason) }
     }
 
     private fun emit(context: Context, event: String, key: String) {

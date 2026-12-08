@@ -713,16 +713,7 @@ class IslandNotificationListener : NotificationListenerService() {
                 if (playing == null) NowArt.clear()
                 if (wasLive != DockBus.musicLive) {
                     // 播放/暂停切换：统一走花门面，宿主/岛窗/DockBus 的选择不再在这里重写。
-                    val keep = DockBus.mediaDocked || DockBus.musicLive
-                    if (DockBus.musicLive || IslandInbox.size > 0) {
-                        FlowerCarrier.show(
-                            this@IslandNotificationListener,
-                            IslandInbox.size,
-                            keep
-                        )
-                    } else {
-                        FlowerCarrier.hide(this@IslandNotificationListener, "轮询：播放结束且无消息")
-                    }
+                    FlowerCarrier.refresh(this@IslandNotificationListener, "轮询：播放态变化")
                 }
                 if (playing == null && IslandInbox.size == 0) {
                     // 兜底：会话回调漏了、App 被重启过，都可能把「收在花里」留成永真

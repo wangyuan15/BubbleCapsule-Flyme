@@ -582,9 +582,41 @@ object StatusBarIsland {
         anim.start()
     }
 
+    /**
+     * 大胶囊在屏时，花不收起、不重开：只是被胶囊「压住」——
+     * 角标、计时、花的窗口一概不动，胶囊一收原样露出来。
+     * 以前这里走 hideAll/重新 showFlower，花就会在「收起 → 再冒出」之间抖一下。
+     */
+    private var hostBigCovered = false
+
+    fun setHostBigCovered(covered: Boolean) {
+        if (hostBigCovered == covered) return
+        hostBigCovered = covered
+        if (covered) {
+            flower?.stopSpin()
+            flowerHit?.visibility = View.GONE
+            outBox?.visibility = View.GONE
+            touchPad?.visibility = View.GONE
+            cutoutPad?.visibility = View.GONE
+        } else {
+            showFlowerIfNeeded()
+        }
+        IslandTapDiag.recordEvent(
+            flowerHit?.context ?: return, "FLOWER", "花", "StatusBarIsland",
+            if (covered) "大胶囊压住花（只藏视图，不动角标）" else "大胶囊收走，花原样露出"
+        )
+    }
+
     /** badge 有值就把花朵摆出来，位置跟着「位置调整」里的花朵偏移走，允许负值挪到状态栏上面 */
     private fun showFlowerIfNeeded() {
         val box = flowerHit ?: return
+        if (hostBigCovered) {
+            box.visibility = View.GONE
+            outBox?.visibility = View.GONE
+            touchPad?.visibility = View.GONE
+            cutoutPad?.visibility = View.GONE
+            return
+        }
         if (gameHidden || GameGuard.isSuppressed()) {
             box.visibility = View.GONE
             flower?.stopSpin()

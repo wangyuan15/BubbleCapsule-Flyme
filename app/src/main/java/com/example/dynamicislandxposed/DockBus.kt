@@ -277,12 +277,9 @@ object DockBus {
         mediaTap = null
         val ctx = context.applicationContext ?: context
         // 只撤音乐那一份：有消息就换成纯消息花，没消息就收花。
-        // 宿主/岛窗/DockBus 的选择交给 FlowerCarrier，不再在这里重写三套分支。
-        if (badge > 0) {
-            FlowerCarrier.show(ctx, badge, false)
-        } else {
-            FlowerCarrier.hide(ctx, "媒体停且无消息")
-        }
+        // 开还是收交给 FlowerCarrier 的同一个判据，不再在这里重写分支。
+        DockBus.musicLive = false
+        FlowerCarrier.refresh(ctx, "媒体停")
         Log.d(TAG, "media dock cleared (nothing playing)")
     }
 

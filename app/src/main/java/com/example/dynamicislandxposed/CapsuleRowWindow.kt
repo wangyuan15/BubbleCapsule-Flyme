@@ -57,6 +57,8 @@ open class RowWindowCore(private val context: Context) {
     private var baseY = 0
     /** 窗初始透明度（回弹要回到这个值，不能只回 1） */
     private var baseAlpha = 1f
+    /** 宿主接管期：这扇窗一律不可见、不吃触摸，任何入场/跟手动画都别把它点亮 */
+    private var forcedHidden = false
     /** 这扇窗正被手指按着 */
     private var touching = false
     /** 这扇窗按住期间是否已经接管整组计时（API 大胶囊拆出的行窗也必须暂停 CapsuleCountdown） */
@@ -353,7 +355,7 @@ open class RowWindowCore(private val context: Context) {
     fun heightNow(): Int = dialog?.window?.attributes?.height ?: 0
 
     /** 当前窗口透明度；没窗返回 1（当作不透明，别让调用方误判成「已经淡没了」） */
-    fun alphaNow(): Float = dialog?.window?.attributes?.alpha ?: 1f
+    fun alphaNow(): Float = if (forcedHidden) 0f else (dialog?.window?.attributes?.alpha ?: 1f)
 
     fun offsetY(y: Int) {
         val w = dialog?.window ?: return
@@ -594,7 +596,9 @@ open class RowWindowCore(private val context: Context) {
         a.x = (baseX + tx).toInt()
         a.y = (baseY + ty).toInt()
         // 乘上窗的基准透明度（横屏视频 30%）：直接写 a 会让暗窗在动画第一帧跳亮
-        a.alpha = (baseAlpha * alpha).coerceIn(0f, 1f)
+        // 宿主接管期直接写 0：入场动画每帧 follow() 都会重写 alpha，
+        // 只靠 setAlpha(0) 会被下一帧还原成 1——18:01 那次拆窗右出起点 alpha=1 就是这么来的
+        a.alpha = if (forcedHidden) 0f else (baseAlpha * alpha).coerceIn(0f, 1f)
         host?.alpha = 1f
         runCatching { w.attributes = a }
         row?.invalidate()
@@ -605,6 +609,37 @@ open class RowWindowCore(private val context: Context) {
         val p = w.attributes ?: return
         if (p.alpha == a) return
         p.alpha = a
+        runCatching { w.attributes = p }
+    }
+
+    /**
+     * 宿主接管时这扇独立窗既不该露脸，也不该吃触摸。
+     * alpha=0 的窗照样能收到 DOWN，17:20:50.466 那次横滑就是 App 的拆窗接走的——
+     * 宿主手势根本没拿到，两边各有一套手势，迟早打架。
+     */
+    /**
+     * 宿主接管 / 交还：一扇窗级的"彻底隐身"开关。
+     * 比 setAlpha(0) 强的地方是它能在入场 follow() 每帧里继续压住 alpha，
+     * 新建窗、补位动画、行入场都不会把它点亮。
+     */
+    fun setForcedHidden(on: Boolean) {
+        if (forcedHidden == on) return
+        forcedHidden = on
+        val w = dialog?.window ?: return
+        val p = w.attributes ?: return
+        p.alpha = if (on) 0f else baseAlpha
+        val flag = android.view.WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
+        p.flags = if (on) p.flags or flag else p.flags and flag.inv()
+        runCatching { w.attributes = p }
+    }
+
+    fun setTouchable(on: Boolean) {
+        val w = dialog?.window ?: return
+        val p = w.attributes ?: return
+        val flag = android.view.WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
+        val want = if (on) p.flags and flag.inv() else p.flags or flag
+        if (want == p.flags) return
+        p.flags = want
         runCatching { w.attributes = p }
     }
 

@@ -102,7 +102,8 @@ object RowBlurRegions {
         root: View?,
         rows: List<View>,
         radiusScale: Float = 1f,
-        maxRadiusDp: Float = Float.MAX_VALUE
+        maxRadiusDp: Float = Float.MAX_VALUE,
+        regionAlpha: Float = 1f
     ): String {
         if (root == null) return done("无根视图")
         if (rows.isEmpty()) return done("无行")
@@ -113,6 +114,11 @@ object RowBlurRegions {
 
         val origin = IntArray(2)
         root.getLocationInWindow(origin)
+        // 横滑/上滑拖动时手势层给根 View 打了 translationX/Y：getLocationInWindow 会把它算进
+        // 根和行的坐标里，两者一减位移就被抵消，磨砂区域钉在原地、文字却跟着手指走了
+        //（20:27「磨砂层没跟着文字一起收走」）。区域是窗口坐标，要把根自己的位移扣掉。
+        origin[0] -= root.translationX.toInt()
+        origin[1] -= root.translationY.toInt()
         val loc = IntArray(2)
         val density = root.context.resources.displayMetrics.density
         val dp = (GlassStyle.radiusDp(root.context) * radiusScale).coerceAtMost(maxRadiusDp)
@@ -128,7 +134,7 @@ object RowBlurRegions {
             val h = row.height.toFloat()
             val corner = minOf(w, h) / 2f
             regions += floatArrayOf(
-                radiusPx.toFloat(), 1f,
+                radiusPx.toFloat(), regionAlpha.coerceIn(0f, 1f),
                 left, top, left + w, top + h,
                 corner, corner, corner, corner
             )

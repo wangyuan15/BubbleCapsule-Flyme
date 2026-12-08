@@ -852,6 +852,31 @@ class DynamicIslandHook {
                                 log("host show skipped: no context")
                             }
                         }
+                        IslandBridge.ACTION_HOST_BIG_SNAPSHOT -> {
+                            val c = ctx ?: appContext ?: currentApp() ?: return
+                            val snapshot = IslandBridge.readHostBigSnapshot(intent) ?: return
+                            handler.post {
+                                runCatching {
+                                    if (!snapshot.visible || snapshot.rows.isEmpty()) {
+                                        // App 主动发的空快照：只收，不回告，避免 App 再跑一遍统一收起
+                                        IslandSystemUiHost.hideHostBig(
+                                            c, "App 空快照", keepFlower = true, notifyApp = false,
+                                            fade = snapshot.exitFade,
+                                            badge = snapshot.badge,
+                                            docked = snapshot.mediaDocked,
+                                            live = snapshot.mediaLive
+                                        )
+                                    } else {
+                                        IslandSystemUiHost.showHostBig(c, snapshot)
+                                    }
+                                }.onFailure {
+                                    log("host big show failed: ${it.message}")
+                                    IslandBridge.hostBigAck(
+                                        c, snapshot.revision, false, 0, null, "none", it.message.orEmpty()
+                                    )
+                                }
+                            }
+                        }
                         IslandBridge.ACTION_HOST_FLOWER -> {
                             val c = ctx ?: appContext ?: currentApp() ?: return
                             val badge = intent.getIntExtra(IslandBridge.EXTRA_BADGE, 0)
@@ -879,9 +904,34 @@ class DynamicIslandHook {
                             log("carrier ${snapshot.summary()}")
                             // App 大面板动了，宿主小面板要按它的真实底边跟过去；
                             // 单条消息现在也画在 App 大面板里，不能再等宿主自己的 onMediaLayout。
-                            if (snapshot.process == "APP" && snapshot.role == "BIG_PANEL") {
+                            if ((snapshot.process == "APP" || snapshot.process == "HOST") &&
+                                snapshot.role == "BIG_PANEL"
+                            ) {
+                                val c = ctx ?: appContext ?: currentApp()
                                 handler.post {
-                                    runCatching { IslandSystemUiHost.syncHostPanelGeometry() }
+                                    runCatching {
+                                        // POC 期不跟真实大胶囊抢位置：App 的胶囊一在屏，
+                                        // 宿主这块合成快照立刻让位，否则同一 y 上会叠两块。
+                                        // 但镜像模式下 App 主窗是"在但隐身"的权威窗：它报在屏不是真的画在屏上。
+                                        // 18:40:37.359 / 18:48:55.469 App 一报在屏，宿主就被这条规则收掉，
+                                        // 42ms 后镜像又把它拉起来——"收起→在屏→收起→在屏"来回换手就是这条。
+                                        // 注入开着时宿主大胶囊由 App 的快照指挥，这条让位规则必须让路。
+                                        // 宿主的判断不能靠读 App 的 SharedPreferences：SystemUI 进程里
+                                        // IslandPrefs 很可能读到默认值（hostBigInject=false），门等于没关。
+                                        // 宿主自己知道得更准：HostBigCapsule 在屏 = 它是被镜像快照拉起来的。
+                                        // 18:54:09.451 rev=3 shown=true，09.456 App 报在屏，
+                                        // 09.462 宿主就被这条收掉——App 那扇窗当时已经隐身，报的是假在屏。
+                                        val mirroring = c != null && IslandSystemUiHost.isHostBigShowing()
+                                        if (c != null && !mirroring && snapshot.process == "APP" && snapshot.visible &&
+                                            IslandSystemUiHost.isHostBigShowing()
+                                        ) {
+                                            IslandSystemUiHost.hideHostBig(
+                                                c, "真实大胶囊接管",
+                                                keepFlower = false, notifyApp = false
+                                            )
+                                        }
+                                        IslandSystemUiHost.syncHostPanelGeometry()
+                                    }
                                 }
                             }
                         }
@@ -894,12 +944,24 @@ class DynamicIslandHook {
                             val y = intent.getIntExtra(IslandBridge.EXTRA_PANEL_Y, -1)
                             val w = intent.getIntExtra(IslandBridge.EXTRA_PANEL_W, -1)
                             val lead = intent.getLongExtra(IslandBridge.EXTRA_PANEL_LEAD, 0L)
+                            val sentAt = intent.getLongExtra(IslandBridge.EXTRA_PANEL_SENT_AT, 0L)
+                            val gotAt = android.os.SystemClock.uptimeMillis()
                             handler.post {
+                                val t0 = android.os.SystemClock.uptimeMillis()
                                 runCatching { HostInboxPanel.show(c, layer, pkg, user, rows, y, w, lead) }
                                     .onFailure {
                                         log("host panel show failed: ${it.message}")
                                         IslandBridge.panelAck(c, false)
                                     }
+                                // 链路打点：排队 = 指令发出 → 宿主真正开始建；建 = show() 本身耗时
+                                runCatching {
+                                    IslandBridge.panelAck(
+                                        c, true,
+                                        queueMs = t0 - sentAt,
+                                        buildMs = android.os.SystemClock.uptimeMillis() - t0,
+                                        sentAt = gotAt
+                                    )
+                                }
                             }
                         }
                         IslandBridge.ACTION_PANEL_HIDE -> {
@@ -1002,6 +1064,7 @@ class DynamicIslandHook {
                 addAction(IslandBridge.ACTION_PING)
                 addAction(IslandBridge.ACTION_MINI_JUMP)
                 addAction(IslandBridge.ACTION_HOST_FLOWER)
+                addAction(IslandBridge.ACTION_HOST_BIG_SNAPSHOT)
                 addAction(IslandBridge.ACTION_CARRIER_STATE)
                 addAction(IslandBridge.ACTION_PANEL_SHOW)
                 addAction(IslandBridge.ACTION_PANEL_HIDE)
