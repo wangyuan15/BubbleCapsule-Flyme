@@ -645,6 +645,13 @@ object IslandBridge {
     }
 
     /** 宿主 → App：面板上的点击/滑动/清空/收起 */
+    /** 直连看门狗：App 冻住时 binder 可能不回，250ms 没答就补广播 */
+    private val panelWatchdog: java.util.concurrent.ScheduledExecutorService by lazy {
+        java.util.concurrent.Executors.newSingleThreadScheduledExecutor { r ->
+            Thread(r, "capsule-panel-watchdog").apply { isDaemon = true }
+        }
+    }
+
     /** Provider 直连线程：binder 调用不能压 SystemUI 主线程 */
     private val panelDirectExec: java.util.concurrent.ExecutorService by lazy {
         java.util.concurrent.Executors.newSingleThreadExecutor { r ->
@@ -671,6 +678,25 @@ object IslandBridge {
         }
         // 先走 Provider 直连（binder，立刻执行）；直连不通再退广播。
         // 广播到后台 App 会被系统排队 ~500ms，换层/开聊天全卡在那半秒上。
+        // 直连没有超时：App 万一被冻住，binder 会一直不回 —— 所以另起一个看门狗，
+        // 250ms 没答就补一条广播（同一次点击带同一个 sentAt，App 侧按它去重）。
+        val settled = java.util.concurrent.atomic.AtomicBoolean(false)
+        val fallback = Runnable {
+            if (!settled.compareAndSet(false, true)) return@Runnable
+            val sent = android.os.SystemClock.uptimeMillis()
+            runCatching {
+                broadcast(
+                    context,
+                    Intent(ACTION_PANEL_EVENT).apply {
+                        putExtras(extras)
+                        putExtra(EXTRA_PANEL_DIRECT_ERR, "直连 250ms 未应答（sentAt=${sent - sentAt}ms 后补发）")
+                    }
+                )
+            }
+        }
+        val watchdog = runCatching {
+            panelWatchdog.schedule(fallback, 250L, java.util.concurrent.TimeUnit.MILLISECONDS)
+        }.getOrNull()
         runCatching {
             panelDirectExec.execute {
                 var why = ""
@@ -683,7 +709,9 @@ object IslandBridge {
                     why = "${t.javaClass.simpleName}:${t.message?.take(48).orEmpty()}"
                     false
                 }
-                if (!ok) {
+                if (ok) settled.set(true)
+                watchdog?.cancel(false)
+                if (!ok && settled.compareAndSet(false, true)) {
                     // 兜底广播：把直连失败的原因一起带过去，让 App 的日志能看出卡在哪一段
                     val sent = android.os.SystemClock.uptimeMillis()
                     broadcast(
@@ -698,6 +726,8 @@ object IslandBridge {
                 }
             }
         }.onFailure { t ->
+            watchdog?.cancel(false)
+            fallback.run()
             runCatching {
                 broadcast(
                     context,

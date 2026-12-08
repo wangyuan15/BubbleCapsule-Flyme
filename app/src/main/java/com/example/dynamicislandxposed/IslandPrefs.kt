@@ -226,7 +226,8 @@ object IslandPrefs {
         val animationsEnabled: Boolean = true,
         val clearNotifOnDismiss: Boolean = false,
         val undoCapsule: Boolean = true,
-        val hostBigInject: Boolean = false
+        /** 默认值见 [defaultHostInject]：Flyme 上默认把大胶囊交给宿主画 */
+        val hostBigInject: Boolean = defaultHostInject()
     )
 
     /**
@@ -237,6 +238,16 @@ object IslandPrefs {
      * 音乐固定自绘，实况通道只给高德导航用。
      * 保留这个函数只为兼容旧调用点，永远返回 false（以前开着会让状态栏多一条空白实况卡）。
      */
+    /**
+     * 宿主注入的默认开关：Flyme 12 已验证（P1 收尾，2026-12-09），默认交给宿主画；
+     * 其他 ROM 先不默认开，等灰度。宿主没起来时由 HostBigMirror 的失败标记回落 API。
+     */
+    fun defaultHostInject(): Boolean = runCatching {
+        android.os.Build.MANUFACTURER.equals("Meizu", true) ||
+            android.os.Build.BRAND.equals("meizu", true) ||
+            android.os.Build.DISPLAY.contains("Flyme", true)
+    }.getOrDefault(false)
+
     fun liveMedia(context: Context): Boolean = false
 
     fun liveAvoidDp(context: Context): Int =
@@ -309,7 +320,7 @@ object IslandPrefs {
             animationsEnabled = sp.getBoolean(KEY_ANIMATIONS_ENABLED, true),
             clearNotifOnDismiss = sp.getBoolean(KEY_CLEAR_NOTIF, false),
             undoCapsule = sp.getBoolean(KEY_UNDO_CAPSULE, true),
-            hostBigInject = sp.getBoolean(KEY_HOST_BIG_INJECT, false)
+            hostBigInject = sp.getBoolean(KEY_HOST_BIG_INJECT, defaultHostInject())
         )
     }
 

@@ -122,6 +122,14 @@ class IslandOverlayService : Service() {
 
     override fun onCreate() {
         self = this
+        runCatching {
+            val on = IslandPrefs.load(this).hostBigInject
+            IslandTapDiag.recordEvent(
+                this, "SELF", "注入自检", "IslandOverlayService",
+                "开关=${if (on) "开" else "关"} 宿主=${if (hostPanelAvailable()) "可用" else "未就绪"} " +
+                    "画法=${if (on) "宿主" else "API自绘"} 回落=API"
+            )
+        }
         CrashLog.install(this)
         CapsuleOverlapProbe.install(this)
         super.onCreate()
@@ -1036,6 +1044,10 @@ class IslandOverlayService : Service() {
     }
 
     /** 宿主面板事件统一入口：广播和 Provider 直连共用这一份，行为不分叉 */
+    // 同一次点按可能被「直连 + 超时补发的广播」送到两遍：按 sentAt 去重
+    private var lastPanelEventSentAt = 0L
+    private var lastPanelEventAt = 0L
+
     fun handlePanelEvent(
         event: String,
         key: String,
@@ -1045,6 +1057,16 @@ class IslandOverlayService : Service() {
         sentAt: Long,
         via: String
     ) {
+        val nowMs = android.os.SystemClock.uptimeMillis()
+        if (sentAt > 0L && sentAt == lastPanelEventSentAt && nowMs - lastPanelEventAt < 2500L) {
+            IslandTapDiag.recordEvent(
+                this, "CLICK", "宿主面板", "HostInboxPanel",
+                "去重：同一次点按重复到达 event=$event via=$via"
+            )
+            return
+        }
+        lastPanelEventSentAt = sentAt
+        lastPanelEventAt = nowMs
         val lag = if (sentAt > 0L) android.os.SystemClock.uptimeMillis() - sentAt else -1L
         IslandTapDiag.recordEvent(
             this, "CLICK", "宿主面板", "HostInboxPanel",
