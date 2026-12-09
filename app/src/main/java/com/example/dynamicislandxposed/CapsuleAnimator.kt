@@ -291,6 +291,8 @@ internal object CapsuleAnimator {
         fromX: Float,
         sync: RowWindowSync? = null,
         delayMs: Long = 0L,
+        /** 从这一进度接着跑（0~1）：宿主接 App 的入场时用，避免从屏外再飞一遍 */
+        startFraction: Float = 0f,
         onEnd: () -> Unit = {}
     ): ValueAnimator {
         if (!ENABLED) {
@@ -299,9 +301,16 @@ internal object CapsuleAnimator {
             sync?.apply(0f, 0f, 1f)
             return instant(onEnd = onEnd)
         }
-        return ValueAnimator.ofFloat(0f, 1f).apply {
+        val from = startFraction.coerceIn(0f, 1f)
+        if (from >= 1f) {
+            view.translationX = 0f
+            view.alpha = 1f
+            sync?.apply(0f, 0f, 1f)
+            return instant(onEnd = onEnd)
+        }
+        return ValueAnimator.ofFloat(from, 1f).apply {
             startDelay = delayMs
-            duration = CapsuleSwipe.ENTER_MS
+            duration = (CapsuleSwipe.ENTER_MS * (1f - from)).toLong().coerceAtLeast(1L)
             interpolator = DecelerateInterpolator(1.55f)
             addUpdateListener { a ->
                 val f = (a.animatedValue as Float).coerceIn(0f, 1f)
@@ -756,7 +765,7 @@ internal object CapsuleAnimator {
         val fromX = -(w.toFloat() + gapPx)
         view.translationX = fromX
         view.alpha = 0f
-        return rowInX(view, fromX, sync, delayMs, onEnd)
+        return rowInX(view, fromX, sync, delayMs, onEnd = onEnd)
     }
 
     /**

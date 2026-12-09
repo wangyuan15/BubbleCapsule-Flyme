@@ -1602,7 +1602,7 @@ class IslandOverlayService : Service() {
         if (CapsuleRouter.preferUnifiedBigPanelForMessage()) {
             IslandTapDiag.recordEvent(
                 this, "ROUTE", "大胶囊", "CapsuleRouter",
-                "统一大面板优先，单条也走 API pkg=${message.pkg}"
+                "统一大面板优先，单条也进同一块面板（画手按注入开关定）pkg=${message.pkg}"
             )
             if (showBigMessage(message, onApiShown)) {
                 // 宿主旧单条如果还挂着，收掉，避免屏上同时两枚。

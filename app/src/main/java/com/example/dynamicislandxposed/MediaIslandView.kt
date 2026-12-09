@@ -1141,6 +1141,8 @@ class MediaIslandView(private val context: Context) {
     /** 这一局已经交给宿主（快照在发），但还没拿到首帧回执——此时 App 仍可见 */
     @Volatile private var mirrorArmed = false
     private var mirrorArmedAt = 0L
+    /** 这扇主窗出生的时刻：宿主首帧回执必须晚于它，才算「这一局认领了」 */
+    private var windowBornAt = 0L
     /** 这一局整窗入场真正起跑的时刻：交给宿主时要把这段已跑的时间带过去 */
     private var enterStartedAt = 0L
     /** 这一局建窗的时刻：没有入场动画时用它算「观众已经看了多久」 */
@@ -2584,6 +2586,18 @@ class MediaIslandView(private val context: Context) {
                     { hasWindow() && !closing }
                 ) { row, event -> onHostBigEvent(row, event) }
             }
+            // 宿主还没认领这一局（首帧回执没回、或回执早于本窗出生）就先别隐身：
+            // 13:13:47 App 47.601 就灭了、宿主 48.094 才画出来，中间 ~490ms 屏上是空的，
+            // 再冒出来那一枚就特别像「跳」。回执到了（或 1.2s 看门狗判失败）再走下面隐身。
+            val since = maxOf(mirrorArmedAt, windowBornAt)
+            if (!HostBigMirror.confirmedSince(since)) {
+                HostBigMirror.poke(context)
+                IslandTapDiag.recordEvent(
+                    context, "BIGINJ", "宿主大胶囊", "MediaIslandView",
+                    "等宿主首帧回执 先由 App 亮着 since=$since 行=${panelRows().size}"
+                )
+                return
+            }
             setMirrorHidden(true)
             // 隐身就要顺手把这一拍模型推给宿主。以前这里只隐身不 poke：
             // 第二局以后（mirrorArmed 还是上一局留下的 true、mirrorMode 已随收窗复位）
@@ -2764,10 +2778,23 @@ class MediaIslandView(private val context: Context) {
         val f = if (p != null) runCatching { carrierFrame() }.getOrNull() else null
         // 窗还没建出来也先发：位置按 IslandLayout 直算（和测试台 showHostBigPoc 同一公式），
         // 宿主不用等 App 那扇窗量完尺寸才出场；App 窗建好后下一拍会按实测值校正。
-        val y = f?.y ?: p?.y
-            ?: (dp(IslandLayout.capsuleYDp(context, lastSnapshot.yDp)) + LiveReserve.px(context))
+        //
+        // 落位一定读**盘上当前的配置**，不能读 lastSnapshot：建窗那一拍 show() 还没跑，
+        // lastSnapshot 还是上一局的值。13:13:47 就是这条——位置从 90dp 改到 62dp 之后
+        // 第一帧快照按旧的 247px 发出去，5ms 后第二帧才按 170px 校正，
+        // 屏上就是一出现先落在旧位、再跳回新位（用户说的「胶囊开始位置会跳」）。
+        val snapNow = runCatching { IslandPrefs.load(context) }.getOrNull() ?: lastSnapshot
+        val ySource: String
+        val y = when {
+            f != null -> { ySource = "实测窗"; f.y }
+            p != null -> { ySource = "窗参数"; p.y }
+            else -> {
+                ySource = "配置直算"
+                dp(IslandLayout.capsuleYDp(context, snapNow.yDp)) + LiveReserve.px(context)
+            }
+        }
         val w = (f?.width ?: 0).takeIf { it > 0 } ?: p?.width?.takeIf { it > 0 }
-            ?: targetWidth(lastSnapshot).coerceAtLeast(1)
+            ?: targetWidth(snapNow).coerceAtLeast(1)
         val rows = ArrayList<HostBigRowState>(4)
         // 顺序和 App 完全一致：通话 → 音乐 → 下载 → 消息
         callRow?.takeIf { callShowing && it.visibility == View.VISIBLE }?.let {
@@ -2834,7 +2861,8 @@ class MediaIslandView(private val context: Context) {
             mediaDocked = DockBus.mediaDocked,
             mediaLive = DockBus.musicLive,
             enterAt = if (mirrorArmedAt > 0L) enterStartedAt else 0L,
-            adjust = adjustSample
+            adjust = adjustSample,
+            ySource = ySource
         )
     }
 
@@ -4492,12 +4520,15 @@ class MediaIslandView(private val context: Context) {
         // 横屏视频例外：照弹，但整窗降到 30% 透明度，别挡画面
         val dim = sceneDim()
         if (GameGuard.isSuppressed() && !dim) return false
+        // 建窗这一拍就把「本局口径」定下来：mirrorModel 的首帧快照可能比 show() 先跑，
+        // 那时 lastSnapshot 还是上一局的值（位置 90dp→62dp 就是 247px→170px 的一跳）
+        lastSnapshot = snapshot
         if (root != null) {
             params?.let { p ->
                 if (!docked) {
                     p.x = layoutX(snapshot.xDp)
                     p.y = restY(snapshot.yDp)
-                    p.width = windowWidth(lastSnapshot)
+                    p.width = windowWidth(snapshot)
                     applyStackWidth(snapshot)
                     p.alpha = if (dim) VIDEO_ALPHA else 1f
                     runCatching { relayout(root, p) }
@@ -4758,6 +4789,7 @@ class MediaIslandView(private val context: Context) {
             if (!ok) return false
         }
         // 材质分支如实记录：系统真模糊 / 行级快照兜底，别再写死一句旧文案
+        windowBornAt = SystemClock.uptimeMillis()
         if (GlassStyle.enabled(context)) {
             IslandTapDiag.recordEvent(
                 context, "GLASS", "胶囊磨砂", "MediaIslandView",
@@ -4880,6 +4912,9 @@ class MediaIslandView(private val context: Context) {
             // 日志看着像「边飞边长高」，其实那时候窗口还在屏外没动。
             DockBus.bigCapsuleEnterQueued = false
             enterStartedAt = SystemClock.uptimeMillis()
+            // 起跑这一刻把 enterAt 补发给宿主：宿主首帧只有拿到这个时刻，
+            // 才能从「已经飞了多久」续上，而不是又从屏外飞一遍（13:13 那次的第二跳）。
+            mirrorTick()
             EntryQueue.dequeued()
             IslandTapDiag.recordEvent(
                 context, "ENTRY", "大胶囊", "MediaIslandView",

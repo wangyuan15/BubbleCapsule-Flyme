@@ -191,6 +191,14 @@ internal object HostBigCapsule {
             views += v
         }
         val firstShow = lastOrder.isEmpty() || windows.values.none { it.isAttached() }
+        if (firstShow) {
+            // 首帧落位打一条：这一版之后要能一眼看出宿主第一帧落在哪、和后面几帧差多少
+            IslandTapDiag.recordEvent(
+                ctx, "BIGINJ", "宿主大胶囊", "HostBigCapsule",
+                "首帧落位 y=$topY w=$capsuleWidth 行=${order.size} rev=${snapshot.revision} " +
+                    "adjust=${snapshot.adjust} enterAt=${snapshot.enterAtUptimeMs}"
+            )
+        }
         val orderedWin = ArrayList<HostRowWindow>(order.size)
         order.forEachIndexed { i, key ->
             val w = windows[key] ?: HostRowWindow(appCtx)

@@ -30,7 +30,9 @@ internal object HostBigMirror {
         /** App 整窗入场真正起跑的时刻（uptime）：宿主接过画面时按这个时刻续跑，而不是从 0 重播 */
         val enterAt: Long = 0L,
         /** 位置/尺寸调整页的示例：每拖一格都要立刻到位，不走 220ms 补位动画 */
-        val adjust: Boolean = false
+        val adjust: Boolean = false,
+        /** 这一拍的落位从哪来：实测窗 / 窗参数 / 配置直算——建窗那一拍是直算，最容易出跳 */
+        val ySource: String = ""
     )
 
     private val handler = Handler(Looper.getMainLooper())
@@ -82,6 +84,11 @@ internal object HostBigMirror {
             // 有一次成功就立刻恢复：宿主能画，之前的失败只是抖动
             failCount = 0
             failed = false
+            // 首帧回执到了要立刻叫醒 App：现在改成「回执到了才隐身」，
+            // 不回这一下 App 会一直亮着（画面一样，但手势落在 App 那扇窗上，不是宿主）。
+            if (path == "host_big") {
+                runCatching { BigCapsulePanelHost.peek()?.refreshHostMirror() }
+            }
             return
         }
         if (reason == "hidden") return
@@ -286,7 +293,7 @@ internal object HostBigMirror {
             runCatching {
                 IslandTapDiag.recordEvent(
                     ctx, "BIGINJ", "行几何参考", "HostBigMirror",
-                    "yPx=${model.yPx} 宽=${model.widthPx} 行高=" +
+                    "yPx=${model.yPx} 宽=${model.widthPx} 源=${model.ySource} 行高=" +
                         "${(CapsuleSwipe.ROW_H_DP * d).toInt()}px(${CapsuleSwipe.ROW_H_DP}dp) " +
                         "槽距=${(RowMetrics.SLOT_DP * d).toInt()}px(${RowMetrics.SLOT_DP}dp) 密度=$d"
                 )
@@ -311,6 +318,9 @@ internal object HostBigMirror {
             append(model.yPx).append('/').append(model.widthPx).append('/').append(model.badge)
             append('/').append(model.mediaDocked).append('/').append(model.mediaLive)
             append('/').append(if (model.adjust) "adj" else "")
+            // 入场起跑时刻要进签名：行没变也要把「已经飞了多久」这一拍补发给宿主，
+            // 否则宿主首帧拿到的永远是 enterAt=0，只能从屏外重飞一遍。
+            append('/').append(model.enterAt)
             model.rows.forEach { r ->
                 append('|').append(r.key).append(',').append(r.type).append(',')
                 append(r.pkg).append(',').append(r.title).append(',').append(r.subtitle).append(',')

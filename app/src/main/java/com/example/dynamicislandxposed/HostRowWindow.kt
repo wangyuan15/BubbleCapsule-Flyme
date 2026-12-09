@@ -229,7 +229,17 @@ internal class HostRowWindow(private val context: Context) {
         val v = row ?: return
         root.alpha = 1f
         val fromX = -(rowWidth() + dp(16)).toFloat()
-        CapsuleAnimator.rowInX(v, fromX, delayMs = delayMs.coerceAtLeast(0L)) { onEnd?.invoke() }.start()
+        // delayMs 为负 = App 那边已经跑过的时长：从那个进度接着跑，别从屏外重飞。
+        // 13:13 那一局宿主首帧 +448ms 才落地，App 的入场早跑完了，这里要是从 0 再飞一遍，
+        // 屏上就是「已经到位 → 又缩回左边 → 再滑进来」的跳。
+        if (delayMs < 0L) {
+            val frac = ((-delayMs).toFloat() / CapsuleSwipe.ENTER_MS.toFloat()).coerceIn(0f, 1f)
+            CapsuleAnimator.rowInX(v, fromX, delayMs = 0L, startFraction = frac) {
+                onEnd?.invoke()
+            }.start()
+            return
+        }
+        CapsuleAnimator.rowInX(v, fromX, delayMs = delayMs) { onEnd?.invoke() }.start()
     }
 
     /** 退场：整行右出屏外并淡出，结束后摘窗 */

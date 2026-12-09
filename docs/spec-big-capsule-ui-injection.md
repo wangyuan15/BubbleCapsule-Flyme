@@ -728,3 +728,37 @@ if (App API 建窗失败) -> APP_LEGACY / 宿主单条
 判定、阈值、曲线、跟手规则依旧全部取自 `BigCapsuleGesture` / `CapsuleSwipe`，
 不新增第二套口径。
 
+
+## 16 入场落位为什么「跳」（13:13:47 那一局的复盘）
+
+日志里的三处关键数字：
+
+- `47.582 GEOM 小面板 y=352`：这一拍还没宿主的底边，面板按**盘上配置**直算
+  （`capsuleYDp 62 + 58 + 8 = 128dp = 352px`），说明这一局的落位口径是 62dp（顶边 170px）。
+- `47.596 BIGINJ 首帧快照 rev=119`：建窗流程还没跑完（`根窗=null、params=null`），
+  `mirrorModel()` 只能走「配置直算」兜底。旧代码这里读的是 `lastSnapshot.yDp`——
+  **上一局的值**（90dp，247px）。5ms 后的 rev=120 才按实测窗校正到 170px。
+- `47.647 ENTRY 整窗入场 fromX=-1080`：App 这一局真的起跑了；`47.601` 却已经
+  「写手=宿主→App 隐身到底」，比宿主首帧回执（48.094，+448ms）早了 490ms。
+
+三件事叠在一起，屏上就是：**空 490ms → 在旧位 247px 冒出来 → 220ms 补位动画滑到 170px
+→ 同时宿主首帧又把入场从屏外重飞一遍**。用户看到的「开始位置会跳」是这三段里的后两段。
+
+根因（全部是「没等对方口径就自己先动」）：
+
+1. **落位读了上一局的 `lastSnapshot`**。`mirrorModel()` 的兜底分支在窗还没建好时执行，
+   而 `lastSnapshot` 要到 `show()` 才更新，所以第一帧永远带的是上一局的位置。
+   修法：兜底改读 `IslandPrefs.load(context)`（盘上当前配置）；`ensureWindow()` 入口就
+   `lastSnapshot = snapshot`，后面所有 `windowWidth(lastSnapshot)` 一并换成新口径。
+2. **App 在没拿到回执时就隐身**。早退分支只看 `mirrorArmed`，不看「这一局宿主认领了没有」。
+   修法：`windowBornAt` + `confirmedSince(max(mirrorArmedAt, windowBornAt))`，
+   回执没到就保持 App 亮着（并继续 poke），回执到了由 `noteAck(shown=true)` 反过来叫醒
+   `refreshHostMirror()` 再隐身。1.2s 无回执的看门狗还在，宿主真死了照样回落。
+3. **宿主首帧把入场从 0 重播**。`HostRowWindow.enter()` 把负 delay 一律 `coerceAtLeast(0)`，
+   `enterAt` 只当延迟用、不当进度用。修法：`rowInX(startFraction)`，按
+   `-delayMs / ENTER_MS` 从 App 已经飞到的进度续跑；≥100% 直接落位。
+   同时 `flushModel` 的签名加上 `enterAt`，入场起跑那一刻 `mirrorTick()` 补发一拍，
+   保证宿主首帧拿到的 `enterAt` 不是 0。
+
+口径不变：App 是权威（位置/计时/行序），宿主只照着同一份快照画；
+「写手交接」的判据从「开关开着」收紧成「这一局宿主回过 shown=true」。
