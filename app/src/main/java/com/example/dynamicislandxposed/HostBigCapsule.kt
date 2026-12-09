@@ -274,8 +274,11 @@ internal object HostBigCapsule {
 
     private fun ackFirstFrame(ctx: Context, rev: Long) {
         if (rev != lastRevision || ackedRevision == rev) return
-        ackedRevision = rev
+        // 先判「窗挂上了没有」再记账：以前先写 ackedRevision 再 return，
+        // 50ms 兜底那一次碰上窗还没 attach，这一版就永远不会再回执 ——
+        // App 那边就当成「1.2s 无回执」，还连累小面板读不到新底边（14:10 那一局）。
         if (windows.values.none { it.isAttached() }) return
+        ackedRevision = rev
         runCatching { publish(ctx, true) }
         runCatching {
             IslandBridge.hostBigAck(ctx, rev, true, windows.size, frame(), "host_big", "shown", blur = "首帧")

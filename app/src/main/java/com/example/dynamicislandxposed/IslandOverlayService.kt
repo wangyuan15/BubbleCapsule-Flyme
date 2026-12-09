@@ -600,9 +600,18 @@ class IslandOverlayService : Service() {
         // 注入模式下大胶囊由宿主画：它的真实底边只有宿主的行窗知道，
         // App 这边量到的 liveBigBottomPx 是 App 自己那扇隐身窗的旧高度（收行后会长时间偏大）。
         // 直接信宿主，小面板才不会停在被拖下去的位置（23:03 日志 y=956 而记录底只有 582）。
-        if (HostBigMirror.liveDrawPath() == "host_big") {
-            val hostBottom = CarrierState.hostBigBottom()
-            if (hostBottom > 0) return hostBottom + dp(8)
+        val hostBottomNow = CarrierState.hostBigBottom()
+        // 宿主这版回执旧了（划走一行 / 补位时新快照还没回）：它上报的底边还停在上一个高度，
+        // 小面板就会留在旧位置，和大胶囊之间空出一整行（14:10:15 y=527 而大胶囊实际底是 329）。
+        // 这时用 App 自己按行数记的底边兜底——App 是权威，行数变了它立刻知道。
+        val recordedBottom = DockBus.bigPanelBottomPx
+        if (HostBigMirror.liveDrawPath() == "host_big" && hostBottomNow > 0) {
+            if (HostBigMirror.lastAckAgoMs() > 500L &&
+                recordedBottom > 0 && recordedBottom < hostBottomNow
+            ) {
+                return recordedBottom + dp(8)
+            }
+            return hostBottomNow + dp(8)
         }
         // 统一承载后单条也画在 App 大面板里：小面板先贴 App 大面板实际底边。
         // 但不能只信 carrier：行收起/补位动画期间 carrier 已经先报目标底边（406），

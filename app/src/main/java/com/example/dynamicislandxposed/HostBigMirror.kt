@@ -102,6 +102,10 @@ internal object HostBigMirror {
 
     fun isFailed(): Boolean = failed
 
+    /** 最近一次回执距今多少毫秒；从没回过返回 Long.MAX_VALUE */
+    fun lastAckAgoMs(): Long =
+        if (lastAckAt <= 0L) Long.MAX_VALUE else SystemClock.uptimeMillis() - lastAckAt
+
     /**
      * 这一局（[since] 之后）宿主有没有真的画出来过。
      * App 只在它返回 true 时才把自己隐身——没有回执就保持可见，
@@ -351,7 +355,7 @@ internal object HostBigMirror {
 
     /**
      * 回执看门狗（用户定，2026-12-09）：回执只用来判断故障。
-     * 1.2 秒没回执算失败一次，连续两次才回落 App 自绘（约 2.4 秒）。
+     * 600ms 没回执算失败一次，连续两次（共 1.2 秒）才回落 App 自绘。
      * 同一时刻只挂一个计时：几版快照连着发时不能各挂各的，否则两个失败会在几十毫秒内叠满，
      * 实际不到 1.3 秒就回落，和「失败两次」对不上。
      */
@@ -360,7 +364,7 @@ internal object HostBigMirror {
     /** 最近一次发出的快照是不是「在屏」：收起之后不再计时，正常收窗不能被判成故障 */
     private var lastSnapVisible = false
 
-    private fun startAckWatch(delayMs: Long = 1200L) {
+    private fun startAckWatch(delayMs: Long = 600L) {
         if (ackWatchRunning) return
         ackWatchRunning = true
         ackWatchBaseRev = lastAckRev
@@ -370,23 +374,24 @@ internal object HostBigMirror {
     private fun checkAckWatch() {
         ackWatchRunning = false
         if (!lastSnapVisible) return
-        // 计时期间又发了新一版：从那一版起重新给足 1.2 秒
-        val remain = 1200L - (SystemClock.uptimeMillis() - lastSendAt)
+        // 计时期间又发了新一版：从那一版起重新给足 600ms
+        val remain = 600L - (SystemClock.uptimeMillis() - lastSendAt)
         if (remain > 0L) {
             startAckWatch(remain)
             return
         }
         if (lastAckRev > ackWatchBaseRev) return
         failCount += 1
+        // 用户定：600ms 判一次，连续两次（1.2 秒）才回落 App 自绘
         if (failCount >= 2) {
-            fail("连续 $failCount 次 1.2s 无回执 已发=$revision 最近回执=${lastAckRev}")
+            fail("连续 $failCount 次 600ms 无回执（共 1.2s）已发=$revision 最近回执=${lastAckRev}")
             return
         }
         val ctx = appContext
         if (ctx != null) runCatching {
             IslandTapDiag.recordEvent(
                 ctx, "BIGINJ", "宿主大胶囊", "HostBigMirror",
-                "1.2s 无回执 第 $failCount 次（再有一次回落 App 自绘）已发=$revision 最近回执=${lastAckRev}"
+                "600ms 无回执 第 $failCount 次（再有一次、共 1.2s 回落 App 自绘）已发=$revision 最近回执=${lastAckRev}"
             )
         }
         startAckWatch()
