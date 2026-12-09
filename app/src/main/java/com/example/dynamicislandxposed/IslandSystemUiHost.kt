@@ -663,6 +663,18 @@ object IslandSystemUiHost {
             return true
         }
         Log.d(TAG, "host window show failed, fallback to statusbar injection")
+        // 统一管理（用户定 2026-12-09）：大胶囊归 App 快照驱动宿主窗口画，旧状态栏注入这条不许再补一朵。
+        // 状态栏那条只有 ~34dp 高，62dp 的胶囊下半截被裁掉、位置还贴在状态栏上，
+        // 于是屏上同时出现「很高的一颗」（注入）和正常位置的一颗（窗口）——16:57 那局的重复就是它。
+        if (!preview && snapshot.hostBigInject) {
+            lastDrawPath = "skip_legacy_inject"
+            lastDrawWindowType = 0
+            IslandTapDiag.recordEvent(
+                ctx, "BIGINJ", "状态栏注入", "IslandSystemUiHost",
+                "注入开着，旧注入路径不再画大胶囊（交给 App 快照→HOST_WINDOW）"
+            )
+            return false
+        }
 
         if (StatusBarIsland.isReady) {
             bindStatusBarIsland(ctx)
@@ -704,6 +716,10 @@ object IslandSystemUiHost {
             )
         ) return
         Log.d(TAG, "host window showMessage failed, fallback to statusbar injection")
+        if (!preview && runCatching { IslandPrefs.load(ctx).hostBigInject }.getOrDefault(false)) {
+            // 同上：老路径不许再画一颗，否则和 App 快照驱动的宿主窗口重复。
+            return
+        }
         if (StatusBarIsland.isReady) {
             StatusBarIsland.setBadge(IslandInbox.size)
             if (StatusBarIsland.show(

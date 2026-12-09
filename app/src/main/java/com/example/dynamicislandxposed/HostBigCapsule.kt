@@ -222,6 +222,9 @@ internal object HostBigCapsule {
                 else CapsuleSwipe.EXIT_STEP_MS * (removed.size - 1) + CapsuleSwipe.EXIT_MS
             w.place(topY + i * step(), animate = retained && !snapshot.adjust, delayMs = backfillDelay)
         }
+        // 旧状态栏注入那颗如果先一步冒出来（窗口还没建好时的兜底），这里收掉，
+        // 只留窗口这一颗；花（胶囊盒）不动。
+        if (firstShow) runCatching { StatusBarIsland.hide() }
         scheduleDeadline(appCtx, snapshot)
         val enterCount = if (firstShow) order.size else order.count { it !in lastOrder }
         if (firstShow) {

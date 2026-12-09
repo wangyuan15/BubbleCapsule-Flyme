@@ -869,3 +869,10 @@ POC87 为了消「空一下再出现」，把隐身改成了「等宿主首帧�
 - 读：App 的入场闸门、`holdPanel`、宿主只读，不反查对方进程；`hostPanelActive` 只是 host 槽的视图。
 
 入场时刻仍由 App 算好放进快照 `enterAt`，宿主只按 `panelShow` 几何 + `enterAt` 执行。
+
+### 18.5 旧状态栏注入不再补画大胶囊（用户定，2026-12-09，POC97）
+
+注入开着时，大胶囊只由「App 快照 → HOST_WINDOW」这一条路画。
+旧 `IslandSystemUiHost.show()/showMessage()` 的 statusbar_injection 兜底在 `hostBigInject=true` 时直接返回，
+不再画第二颗；`HostBigCapsule` 首帧成功时顺手收掉可能先冒出来的注入那颗（花保留）。
+原因：状态栏那条只有 ~34dp 高，62dp 胶囊被裁、位置贴状态栏，屏上就是「一颗很高 + 一颗正常」。
