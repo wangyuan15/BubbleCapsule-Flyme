@@ -2238,7 +2238,8 @@ class IslandOverlayService : Service() {
                 )
                 scheduleTestCallHangup()
             }
-            "host_big_1" -> showHostBigPoc(1)
+            // 单行同样走 App 真实链路：直塞快照 App 没有这局模型，行内按钮/计时/收起全测不到
+            "host_big_1" -> testBigMessage()
             // 二行必须走 App 的真实链路：以前 here 直塞 hostBigSnapshot，App 没有这局的模型，
             // 划走一行只有事件回来、没人改行序，宿主永远等不到「剩几行、在哪」的新快照 ——
             // 看起来就是「上方收走、下方不补位」（17:34 那局）。
@@ -2254,7 +2255,39 @@ class IslandOverlayService : Service() {
                 )
                 testBigMessage()
             }
-            "host_big_4" -> showHostBigPoc(4)
+            // 四行也走 App 真实链路（和 host_big_2 同一个理由）：直塞快照 App 没有这局模型，
+            // 划走一行只回来事件、没人改行序，四行满载的补位/计时永远测不到。
+            // 顺序按 App 的行序建：通话 → 音乐 → 下载 → 消息。
+            "host_big_4" -> {
+                val (pkg, name) = CapsuleTest.appPool(this).random()
+                val ctrl = CapsuleTest.startMusic(this)
+                if (ctrl != null) {
+                    big?.showBest(ctrl, null, ctrl.packageName ?: packageName, snap, force = true)
+                }
+                big?.showDownload(
+                    key = "test-dl-${System.currentTimeMillis()}",
+                    pkg = pkg,
+                    line1 = "$name 正在下载",
+                    line2 = "${CapsuleTest.TAG}${CapsuleTest.digits5()}",
+                    pct = (5..95).random(),
+                    onOpen = null
+                )
+                big?.showCall(
+                    key = "test-call-${System.currentTimeMillis()}",
+                    pkg = pkg,
+                    caller = "$name · ${CapsuleTest.randomContact()}",
+                    status = "来电",
+                    canAnswer = true,
+                    canEnd = true,
+                    answered = false,
+                    onAnswer = null,
+                    onEnd = { runCatching { big?.hideCall("测试挂断") } },
+                    onOpen = null,
+                    onSpeaker = null
+                )
+                // 不自动挂断：四行要能停在屏上让你慢慢划，测完点「清空」收
+                testBigMessage()
+            }
             "host_big_off" -> {
                 hostBigRevision += 1
                 IslandBridge.hostBigSnapshot(
@@ -2337,85 +2370,7 @@ class IslandOverlayService : Service() {
         }
     }
 
-    /**
-     * 宿主大胶囊 POC：只发合成快照，不接真实通知/音乐/通话/下载路由。
-     * 目的是先验证 SystemUI 单窗四行、逐行模糊、行材质和事件回传。
-     */
-    private fun showHostBigPoc(rowCount: Int) {
-        val snap = IslandPrefs.load(this)
-        val density = resources.displayMetrics.density
-        val yPx = (IslandLayout.capsuleYDp(this, snap.yDp) * density).toInt() + LiveReserve.px(this)
-        val widthPx = (resources.displayMetrics.widthPixels * (snap.widthPercent.coerceIn(60, 100) / 100f))
-            .toInt().coerceAtMost(dp(320))
-        val pool = CapsuleTest.appPool(this)
-        val pkg = pool.randomOrNull()?.first ?: packageName
-        val message = HostBigRowState(
-            key = "message",
-            type = "message",
-            pkg = pkg,
-            title = "星雪天空",
-            subtitle = "宿主大胶囊 POC · ${CapsuleTest.digits5()}",
-            trailing = "×3",
-            count = 3
-        )
-        val music = HostBigRowState(
-            key = "music",
-            type = "music",
-            pkg = pkg,
-            title = "第2102章 雪上加霜",
-            subtitle = "宿主单窗音乐行",
-            playing = true,
-            canPrev = true,
-            canNext = true,
-            progress = 42
-        )
-        val call = HostBigRowState(
-            key = "call",
-            type = "call",
-            pkg = pkg,
-            title = "测试联系人",
-            status = "来电",
-            canAnswer = true,
-            canEnd = true,
-            answered = false
-        )
-        val download = HostBigRowState(
-            key = "download",
-            type = "download",
-            pkg = pkg,
-            title = "宿主大胶囊 POC",
-            subtitle = "正在下载 42%",
-            progress = 42
-        )
-        val rows = when (rowCount) {
-            4 -> listOf(call, music, download, message)
-            2 -> listOf(music, message)
-            else -> listOf(message)
-        }
-        hostBigRevision += 1
-        // POC 期间不让 App 那套大面板抢屏；宿主大胶囊会在 SystemUI 里自己画。
-        runCatching { BigCapsulePanelHost.peek()?.dismissAll() }
-        runCatching { HostInboxPanel.hide("宿主大胶囊 POC") }
-        IslandBridge.hostBigSnapshot(
-            this,
-            HostBigSnapshot(
-                revision = hostBigRevision,
-                visible = true,
-                yPx = yPx,
-                widthPx = widthPx,
-                rows = rows,
-                badge = 3,
-                mediaDocked = true,
-                mediaLive = true,
-                deadlineUptimeMs = android.os.SystemClock.uptimeMillis() + 5000L
-            )
-        )
-        IslandTapDiag.recordEvent(
-            this, "TEST", "宿主大胶囊", "CapsuleTest",
-            "POC rows=${rows.size} rev=$hostBigRevision y=$yPx w=$widthPx"
-        )
-    }
-
+    /** 测试台发一条真消息：走 App 统一链路（宿主优先，API 失败再回落） */
     private fun testBigMessage() {
         val msg = CapsuleTest.newBigMessage(this)
         shown = msg
