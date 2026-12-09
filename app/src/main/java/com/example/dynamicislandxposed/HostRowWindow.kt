@@ -420,4 +420,18 @@ internal class HostRowWindow(private val context: Context) {
     }
 
     fun dp(v: Int): Int = (v * context.resources.displayMetrics.density).toInt()
+
+    /**
+     * 诊断：这扇行窗的真实几何（窗口 vs 行）。
+     *
+     * 出现「注入的胶囊和设置不一样高」时先看这一行：
+     * 窗高 = 行高 + 上浮余量（拖动要留空间），行的可见高度仍是 58dp。
+     */
+    fun geo(): String {
+        val v = row
+        val rise = dp(RISE_DP)
+        return "$key 窗y=${params.y} 窗高=${params.height}(实=${root.height})" +
+            " 行顶=${rowTop()} 行高=${rowHeight()}(实=${v?.height ?: -1})" +
+            " 上浮=${rise}px(${RISE_DP}dp) 行宽=${v?.width ?: -1} 列高=${column.height}"
+    }
 }

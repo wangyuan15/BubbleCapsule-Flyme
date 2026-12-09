@@ -34,6 +34,9 @@ internal object HostBigMirror {
     private val handler = Handler(Looper.getMainLooper())
     private var revision = 0L
     private var lastSig = ""
+    /** 上一拍打过的几何（yPx/宽），用于「行几何参考」去重 */
+    private var lastGeoY = -1
+    private var lastGeoW = -1
     private var posted = false
     private var hidePending: Runnable? = null
     private var appContext: Context? = null
@@ -272,6 +275,21 @@ internal object HostBigMirror {
 
     private fun flushModel(ctx: Context, model: Model) {
         lastModel = model
+        // 行几何参考：App 这一侧认的行高/落位，和宿主「宿主行几何」那条对着看。
+        // 只在 y 或宽变化时打，避免每帧刷屏。
+        if (model.yPx != lastGeoY || model.widthPx != lastGeoW) {
+            lastGeoY = model.yPx
+            lastGeoW = model.widthPx
+            val d = ctx.resources.displayMetrics.density
+            runCatching {
+                IslandTapDiag.recordEvent(
+                    ctx, "BIGINJ", "行几何参考", "HostBigMirror",
+                    "yPx=${model.yPx} 宽=${model.widthPx} 行高=" +
+                        "${(CapsuleSwipe.ROW_H_DP * d).toInt()}px(${CapsuleSwipe.ROW_H_DP}dp) " +
+                        "槽距=${(RowMetrics.SLOT_DP * d).toInt()}px(${RowMetrics.SLOT_DP}dp) 密度=$d"
+                )
+            }
+        }
         val snap = HostBigSnapshot(
             revision = ++revision,
             visible = true,

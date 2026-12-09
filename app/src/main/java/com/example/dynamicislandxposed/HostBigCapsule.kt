@@ -277,6 +277,15 @@ internal object HostBigCapsule {
         if (lastRevision != snapshot.revision) return
         if (windows.values.none { it.isAttached() }) return
         windows.values.forEach { it.syncRegions(force = true) }
+        // 行几何探针：对照「设置里的行高（58dp）」和宿主真实窗口/行尺寸。
+        // 一局里每次落定都打一行，方便和 App 侧「行几何参考」对时间戳。
+        runCatching {
+            IslandTapDiag.recordEvent(
+                ctx, "BIGINJ", "宿主行几何", "HostBigCapsule",
+                "n=${windows.size} 密度=${density()} " +
+                    "｜" + windows.values.joinToString(" ｜ ") { it.geo() }
+            )
+        }
         // 每次快照落定都查一次「暂停还挂着但手指早走了」：漏 UP 的整组计时在这里救回来
         windows.values.forEach { runCatching { it.resumeIfStaleTouch() } }
         publish(ctx, true)
