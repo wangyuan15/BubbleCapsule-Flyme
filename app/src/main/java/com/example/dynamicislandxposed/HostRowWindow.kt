@@ -130,7 +130,12 @@ internal class HostRowWindow(private val context: Context) {
     }
 
     /** 松手 / 补位结束后的落位；拖动中调它只改落点，不动当前窗位 */
-    fun place(y: Int, animate: Boolean = false, durationMs: Long = CapsuleSwipe.Y_SHIFT_MS) {
+    fun place(
+        y: Int,
+        animate: Boolean = false,
+        durationMs: Long = CapsuleSwipe.Y_SHIFT_MS,
+        delayMs: Long = 0L
+    ) {
         // 传进来的是「行的顶边」；窗顶要比它高出一段上浮余量（行在窗里带 RISE 上边距）。
         // 落位一律用 baseY：和拖动的起点、松手回弹的终点必须是同一个值，
         // 否则静止时行比 API 自绘低 28dp，一按下/一回弹就往上跳这一截（23:21 截图）。
@@ -146,6 +151,7 @@ internal class HostRowWindow(private val context: Context) {
         val from = params.y
         yAnimator = android.animation.ValueAnimator.ofFloat(0f, 1f).apply {
             duration = durationMs
+            startDelay = delayMs.coerceAtLeast(0L)
             addUpdateListener { a ->
                 params.y = (from + (baseY - from) * (a.animatedValue as Float)).toInt()
                 relayout()
@@ -229,6 +235,10 @@ internal class HostRowWindow(private val context: Context) {
         val v = row ?: return
         root.alpha = 1f
         val fromX = -(rowWidth() + dp(16)).toFloat()
+        // 有延迟时先把行摆到屏外、全透明：rowInX 在 startDelay 里不会写 view，
+        // 不这么做那一百多毫秒里行已经站在落点上（alpha=1），看着就是「先出现在终点、再缩回左边飞一遍」。
+        v.translationX = fromX
+        v.alpha = 0f
         CapsuleAnimator.rowInX(v, fromX, delayMs = delayMs.coerceAtLeast(0L)) { onEnd?.invoke() }.start()
     }
 

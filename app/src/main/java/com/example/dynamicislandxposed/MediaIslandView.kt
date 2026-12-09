@@ -2770,6 +2770,11 @@ class MediaIslandView(private val context: Context) {
         if (!adjustSample && (DockBus.deferEnter || DockBus.holdPanelYield)) return null
         val p = params
         val f = if (p != null) runCatching { carrierFrame() }.getOrNull() else null
+        // 窗口刚 addView、还没落位时 params.y / carrier 帧都是 0：
+        // 4 行这种建窗慢的一拍，快照会把 0 当成落位发出去，宿主就把整块大胶囊摆到屏幕顶上
+        //（2 行以内建得快，通常赶不上这一拍，所以只在行多时偶发）。
+        val fOk = f?.takeIf { it.y > 0 && it.width > 0 }
+        val pOk = p?.takeIf { it.y > 0 }
         // 窗还没建出来也先发：位置按 IslandLayout 直算（和测试台 showHostBigPoc 同一公式），
         // 宿主不用等 App 那扇窗量完尺寸才出场；App 窗建好后下一拍会按实测值校正。
         //
@@ -2780,14 +2785,14 @@ class MediaIslandView(private val context: Context) {
         val snapNow = runCatching { IslandPrefs.load(context) }.getOrNull() ?: lastSnapshot
         val ySource: String
         val y = when {
-            f != null -> { ySource = "实测窗"; f.y }
-            p != null -> { ySource = "窗参数"; p.y }
+            fOk != null -> { ySource = "实测窗"; fOk.y }
+            pOk != null -> { ySource = "窗参数"; pOk.y }
             else -> {
                 ySource = "配置直算"
                 dp(IslandLayout.capsuleYDp(context, snapNow.yDp)) + LiveReserve.px(context)
             }
         }
-        val w = (f?.width ?: 0).takeIf { it > 0 } ?: p?.width?.takeIf { it > 0 }
+        val w = (fOk?.width ?: 0).takeIf { it > 0 } ?: pOk?.width?.takeIf { it > 0 }
             ?: targetWidth(snapNow).coerceAtLeast(1)
         val rows = ArrayList<HostBigRowState>(4)
         // 顺序和 App 完全一致：通话 → 音乐 → 下载 → 消息
@@ -2854,12 +2859,19 @@ class MediaIslandView(private val context: Context) {
             badge = IslandInbox.size,
             mediaDocked = DockBus.mediaDocked,
             mediaLive = DockBus.musicLive,
-            // 入场时刻：正常是 App 整窗起跑那一刻；但新窗口这一拍「让位锁」还挂着
-            //（小面板正往下让），就往后推一拍 Y_SHIFT_MS，让宿主等面板让开再飞进来 ——
-            // 用户口径：先下移让位，再大胶囊入场，不能同时动、撞在一起。
+            // 入场时刻：正常是 App 整窗起跑那一刻；新窗口这一拍「让位锁」还挂着时，
+            // 只推 ENTER_LEAD_MS（80ms）：面板先动一截，大胶囊随即起跑，两段动画几乎同时收尾。
+            // 以前推满 Y_SHIFT_MS(190ms)，面板早早停到 351、大胶囊还要再飞 320ms，
+            // 上半屏空了近半秒，看着就是「让位脱节、距离拉得很远」（14:28 截图）。
             enterAt = when {
                 mirrorArmedAt <= 0L -> 0L
-                DockBus.deferEnter -> SystemClock.uptimeMillis() + CapsuleSwipe.Y_SHIFT_MS
+                // 让位锁那条路（真实通知）：面板让完由 startDeferredEnter 放行，不再加推迟
+                DockBus.deferEnter -> SystemClock.uptimeMillis()
+                // 没挂锁但小面板在屏（测试台直发、14:29 那局「直接起跑」）：
+                // 按面板让出纵向带的时间量推迟，下移和左入不撞
+                DockBus.smallPanelShowing && !adjustSample &&
+                    SystemClock.uptimeMillis() - yieldSettledAt > 400L ->
+                    SystemClock.uptimeMillis() + CapsuleSwipe.yieldClearMs(bigHeightPx())
                 else -> enterStartedAt
             },
             adjust = adjustSample,
@@ -5116,6 +5128,7 @@ class MediaIslandView(private val context: Context) {
         val s = pendingEnterStart
         val v = pendingEnterView
         clearPendingEnter()
+        yieldSettledAt = SystemClock.uptimeMillis()
         // 让位结束：两把锁到这里才算放行，并立刻把这一拍快照补发给宿主
         DockBus.deferEnter = false
         DockBus.holdPanelYield = false
@@ -5130,6 +5143,15 @@ class MediaIslandView(private val context: Context) {
             dropPendingSplitEnters()
         }
         mirrorTick()
+    }
+
+    /** 让位锁放行的时刻：这条路面板已经让完，紧接着的快照不再加推迟（否则白等 100 多毫秒） */
+    private var yieldSettledAt = 0L
+
+    /** 大胶囊整块高度（px）：行数 × 58dp + 行间距，给让位闸门算时间量 */
+    private fun bigHeightPx(): Int {
+        val n = panelRows().size.coerceAtLeast(1)
+        return dp(n * CapsuleSwipe.ROW_H_DP + (n - 1) * CapsuleSwipe.ROW_GAP_DP)
     }
 
     private fun clearPendingEnter() {

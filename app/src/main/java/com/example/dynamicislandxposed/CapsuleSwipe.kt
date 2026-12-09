@@ -46,6 +46,20 @@ internal object CapsuleSwipe {
     const val JELLY_MS = 230L
     /** 小胶囊给大胶囊让位 */
     const val Y_SHIFT_MS = 190L
+    /** 让位与大胶囊入场的衔接提前量：面板先动这么久，大胶囊随即起跑，空档压到一两帧 */
+    const val ENTER_LEAD_MS = 80L
+    /**
+     * 下移→左入的闸门（用户定，2026-12-09）：先算小面板让位多久才让出大胶囊那条纵向带，
+     * 大胶囊到那个时刻才起跑；面板没显示就不推。面板让位是 Y_SHIFT_MS 的减速曲线，
+     * 要走的距离 = 大胶囊整块高，总位移 = 大胶囊高 + 8dp 间距。
+     */
+    fun yieldClearMs(bigHeightPx: Int): Long {
+        val gap = 8 * 2.75
+        if (bigHeightPx <= 0) return 0L
+        val remain = (gap / (bigHeightPx + gap)).coerceIn(0.01, 1.0)
+        val t = 1.0 - Math.pow(remain, 1.0 / 2.5)
+        return (Y_SHIFT_MS * t).toLong().coerceAtLeast(ENTER_LEAD_MS)
+    }
 
     /**
      * 整组胶囊的逐一入场/退场节奏：从上到下每颗错开 90ms。

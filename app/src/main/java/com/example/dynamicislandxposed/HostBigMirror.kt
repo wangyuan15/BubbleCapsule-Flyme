@@ -339,6 +339,7 @@ internal object HostBigMirror {
         }
         lastSig = sig
         lastSendAt = SystemClock.uptimeMillis()
+        lastSentRevision = snap.revision
         lastRowCount = model.rows.size
         runCatching { IslandBridge.hostBigSnapshot(ctx, snap) }.onFailure {
             IslandTapDiag.recordEvent(
@@ -361,6 +362,8 @@ internal object HostBigMirror {
      */
     private var ackWatchRunning = false
     private var ackWatchBaseRev = 0L
+    /** 最近一次真正发出去的 revision：revision 在去重时也会自增，不能拿它当判据 */
+    private var lastSentRevision = 0L
     /** 最近一次发出的快照是不是「在屏」：收起之后不再计时，正常收窗不能被判成故障 */
     private var lastSnapVisible = false
 
@@ -380,7 +383,9 @@ internal object HostBigMirror {
             startAckWatch(remain)
             return
         }
-        if (lastAckRev > ackWatchBaseRev) return
+        // 判据用「真正发出去的那一版」：lastAckRev 覆盖它才算有回执。
+        // 以前比的是 ackWatchBaseRev，赶上回执先到、计时后挂，同一版会被判成两次无回执。
+        if (lastAckRev >= lastSentRevision) return
         failCount += 1
         // 用户定：600ms 判一次，连续两次（1.2 秒）才回落 App 自绘
         if (failCount >= 2) {
