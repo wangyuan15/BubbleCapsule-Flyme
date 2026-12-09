@@ -1141,8 +1141,6 @@ class MediaIslandView(private val context: Context) {
     /** 这一局已经交给宿主（快照在发），但还没拿到首帧回执——此时 App 仍可见 */
     @Volatile private var mirrorArmed = false
     private var mirrorArmedAt = 0L
-    /** 这扇主窗出生的时刻：宿主首帧回执必须晚于它，才算「这一局认领了」 */
-    private var windowBornAt = 0L
     /** 这一局整窗入场真正起跑的时刻：交给宿主时要把这段已跑的时间带过去 */
     private var enterStartedAt = 0L
     /** 这一局建窗的时刻：没有入场动画时用它算「观众已经看了多久」 */
@@ -2586,18 +2584,10 @@ class MediaIslandView(private val context: Context) {
                     { hasWindow() && !closing }
                 ) { row, event -> onHostBigEvent(row, event) }
             }
-            // 宿主还没认领这一局（首帧回执没回、或回执早于本窗出生）就先别隐身：
-            // 13:13:47 App 47.601 就灭了、宿主 48.094 才画出来，中间 ~490ms 屏上是空的，
-            // 再冒出来那一枚就特别像「跳」。回执到了（或 1.2s 看门狗判失败）再走下面隐身。
-            val since = maxOf(mirrorArmedAt, windowBornAt)
-            if (!HostBigMirror.confirmedSince(since)) {
-                HostBigMirror.poke(context)
-                IslandTapDiag.recordEvent(
-                    context, "BIGINJ", "宿主大胶囊", "MediaIslandView",
-                    "等宿主首帧回执 先由 App 亮着 since=$since 行=${panelRows().size}"
-                )
-                return
-            }
+            // 统一管理（用户定）：注入通过就由宿主画，没通过才走 API；写手在通知到达时就定，
+            // 中途不换人，回执只用来判断故障。所以这里不看回执，直接隐身、把这一拍推给宿主。
+            // （POC87 曾改成「等首帧回执到了再隐身」，等于让回执切换写手，
+            //   结果 App 和宿主各画了一份——已撤回。）
             setMirrorHidden(true)
             // 隐身就要顺手把这一拍模型推给宿主。以前这里只隐身不 poke：
             // 第二局以后（mirrorArmed 还是上一局留下的 true、mirrorMode 已随收窗复位）
@@ -4789,7 +4779,6 @@ class MediaIslandView(private val context: Context) {
             if (!ok) return false
         }
         // 材质分支如实记录：系统真模糊 / 行级快照兜底，别再写死一句旧文案
-        windowBornAt = SystemClock.uptimeMillis()
         if (GlassStyle.enabled(context)) {
             IslandTapDiag.recordEvent(
                 context, "GLASS", "胶囊磨砂", "MediaIslandView",
@@ -4912,9 +4901,6 @@ class MediaIslandView(private val context: Context) {
             // 日志看着像「边飞边长高」，其实那时候窗口还在屏外没动。
             DockBus.bigCapsuleEnterQueued = false
             enterStartedAt = SystemClock.uptimeMillis()
-            // 起跑这一刻把 enterAt 补发给宿主：宿主首帧只有拿到这个时刻，
-            // 才能从「已经飞了多久」续上，而不是又从屏外飞一遍（13:13 那次的第二跳）。
-            mirrorTick()
             EntryQueue.dequeued()
             IslandTapDiag.recordEvent(
                 context, "ENTRY", "大胶囊", "MediaIslandView",

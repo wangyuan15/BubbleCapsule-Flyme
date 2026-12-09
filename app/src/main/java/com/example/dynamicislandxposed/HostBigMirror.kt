@@ -84,11 +84,6 @@ internal object HostBigMirror {
             // 有一次成功就立刻恢复：宿主能画，之前的失败只是抖动
             failCount = 0
             failed = false
-            // 首帧回执到了要立刻叫醒 App：现在改成「回执到了才隐身」，
-            // 不回这一下 App 会一直亮着（画面一样，但手势落在 App 那扇窗上，不是宿主）。
-            if (path == "host_big") {
-                runCatching { BigCapsulePanelHost.peek()?.refreshHostMirror() }
-            }
             return
         }
         if (reason == "hidden") return
@@ -318,9 +313,6 @@ internal object HostBigMirror {
             append(model.yPx).append('/').append(model.widthPx).append('/').append(model.badge)
             append('/').append(model.mediaDocked).append('/').append(model.mediaLive)
             append('/').append(if (model.adjust) "adj" else "")
-            // 入场起跑时刻要进签名：行没变也要把「已经飞了多久」这一拍补发给宿主，
-            // 否则宿主首帧拿到的永远是 enterAt=0，只能从屏外重飞一遍。
-            append('/').append(model.enterAt)
             model.rows.forEach { r ->
                 append('|').append(r.key).append(',').append(r.type).append(',')
                 append(r.pkg).append(',').append(r.title).append(',').append(r.subtitle).append(',')
@@ -353,12 +345,51 @@ internal object HostBigMirror {
         // 1.2 秒内没人回执：这条链是断的（宿主没注入 / 广播被拦），别让屏幕空着。
         // 只对「在屏」快照做这个判定：收起快照（visible=false）宿主按约定不回 ACK，
         // 拿它去判会把每一次正常收起都误判成注入失败，P1 直接永久失效。
-        if (snap.visible) {
-            val rev = snap.revision
-            handler.postDelayed({
-                if (lastAckRev < rev) fail("1.2s 无回执 rev=$rev 最近=${lastAckRev}")
-            }, 1200L)
+        lastSnapVisible = snap.visible
+        if (snap.visible) startAckWatch()
+    }
+
+    /**
+     * 回执看门狗（用户定，2026-12-09）：回执只用来判断故障。
+     * 1.2 秒没回执算失败一次，连续两次才回落 App 自绘（约 2.4 秒）。
+     * 同一时刻只挂一个计时：几版快照连着发时不能各挂各的，否则两个失败会在几十毫秒内叠满，
+     * 实际不到 1.3 秒就回落，和「失败两次」对不上。
+     */
+    private var ackWatchRunning = false
+    private var ackWatchBaseRev = 0L
+    /** 最近一次发出的快照是不是「在屏」：收起之后不再计时，正常收窗不能被判成故障 */
+    private var lastSnapVisible = false
+
+    private fun startAckWatch(delayMs: Long = 1200L) {
+        if (ackWatchRunning) return
+        ackWatchRunning = true
+        ackWatchBaseRev = lastAckRev
+        handler.postDelayed({ checkAckWatch() }, delayMs)
+    }
+
+    private fun checkAckWatch() {
+        ackWatchRunning = false
+        if (!lastSnapVisible) return
+        // 计时期间又发了新一版：从那一版起重新给足 1.2 秒
+        val remain = 1200L - (SystemClock.uptimeMillis() - lastSendAt)
+        if (remain > 0L) {
+            startAckWatch(remain)
+            return
         }
+        if (lastAckRev > ackWatchBaseRev) return
+        failCount += 1
+        if (failCount >= 2) {
+            fail("连续 $failCount 次 1.2s 无回执 已发=$revision 最近回执=${lastAckRev}")
+            return
+        }
+        val ctx = appContext
+        if (ctx != null) runCatching {
+            IslandTapDiag.recordEvent(
+                ctx, "BIGINJ", "宿主大胶囊", "HostBigMirror",
+                "1.2s 无回执 第 $failCount 次（再有一次回落 App 自绘）已发=$revision 最近回执=${lastAckRev}"
+            )
+        }
+        startAckWatch()
     }
 
     private var lastSendAt = 0L
