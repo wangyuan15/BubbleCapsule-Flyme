@@ -627,3 +627,15 @@ if (App API 建窗失败) -> APP_LEGACY / 宿主单条
 
 1. **整组计时里留了陈旧的 `hostPanelOwner` action**：宿主自己把面板收掉（大胶囊到点 `hideHostBig → HostInboxPanel.hide`）时 App 不知道，`panelAction` 还挂着、`isPending()` 为真；下一次点花 `showPanel` 判成「原地刷新」沿用旧 deadline，面板刚展开就被收。现在宿主收面板会回一条 `panel_hide`（`HostInboxPanel.reportSelfHide`），App 收到只清计时归属、不回发 `panelHide`；`handlePanelEvent` 的 `hide` 分支也补了 `CapsuleCountdown.hidePanel(hostPanelOwner)`。
 2. **挂断后的退场竞态**：`hideCall` 走 230ms 退场，退完 `hide()` 的 teardown 调 `onBigPanelClosed`；用户在这 230ms 里点花开的面板会被这一次收起带走。现在用 `DockBus.lastPanelOpenAt`（点花时刻）对比 `hideStartedAt`，退场之后才开的面板跳过联动收。
+
+### 12.6 拖动胶囊不收、松手重置（2026-12-09 定）
+
+口径：**手指按住/拖动大胶囊或小胶囊期间，不许到点收胶囊；松手后整组从零重数一段。**
+
+原来实现是「本进程停表 + 给另一个进程发一条计时事件」，但宿主侧（SystemUI 进程）几个发送点把方向写成了 `toSystemUi = true`——在 SystemUI 里等于**发给自己**，App 那套 `CapsuleCountdown` 根本没收到 DOWN，拖着拖着到点就把胶囊收了，松手也无从重置。
+
+修法：
+
+1. `IslandBridge.capsuleTimer()` 不再信调用方传的方向，按「自己在哪个进程」推对面：包名是模块包 → 发 SystemUI，否则 → 走 `CapsuleClockProvider` 直投 App。日志加 `TIMER 宿主→App 按下暂停（拖动开始）／松手重置 Nms`。宿主行窗、宿主小面板、App 行面板的按下/抬起全部走同一条。
+2. 宿主 `HostBigCapsule` 的「停留到点」在 `HostBigGesture.isTouching()` 时**直接跳过、不重排**（原来只做 60ms 重试推迟，松手立刻把胶囊收走）。
+3. 宿主小面板的到点收起同理：手指按着就跳过，把 panel action 挂回去，松手 `touchUp` 从头重数。
