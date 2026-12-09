@@ -452,6 +452,13 @@ internal object HostBigCapsule {
         val ctx = context ?: return
         val now = android.os.SystemClock.uptimeMillis()
         if (now - lastGroupDragSentAt < 16L) return
+        // 每轮拖动只记一条：验证「面板在 App 画」时到底是本地调的还是走了广播
+        if (lastGroupDragSentAt == 0L) {
+            IslandTapDiag.recordEvent(
+                ctx, "HOST", "小面板", "HostBigCapsule",
+                "本进程无面板回调，下划转广播（首帧 offset=${offsetPx}px）"
+            )
+        }
         lastGroupDragSentAt = now
         IslandBridge.panelGroupDrag(ctx, offsetPx)
     }
