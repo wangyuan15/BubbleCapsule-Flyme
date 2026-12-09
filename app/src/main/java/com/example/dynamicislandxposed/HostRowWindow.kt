@@ -116,6 +116,14 @@ internal class HostRowWindow(private val context: Context) {
         column.layoutParams = (column.layoutParams as FrameLayout.LayoutParams).apply { width = capsuleWidth }
         view.layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(CapsuleSwipe.ROW_H_DP))
         column.addView(view)
+        // 上滑划走的行是复用同一个 View 的：那条 fadeUpRow 会留下 translationY=-28dp、alpha=0，
+        // 新消息挂进来如果不复位，入场只动 x/alpha，纵向偏移会一路带着走 ——
+        // 屏上就是「新大胶囊比正常位置高一截、还往上跑」（17:02 那局，也是之前「这么高」的来源）。
+        view.translationX = 0f
+        view.translationY = 0f
+        view.alpha = 1f
+        view.scaleX = 1f
+        view.scaleY = 1f
         row = view
         this.key = key
         if (!attached) {
