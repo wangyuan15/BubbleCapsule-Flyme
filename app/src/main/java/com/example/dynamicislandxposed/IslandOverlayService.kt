@@ -997,6 +997,20 @@ class IslandOverlayService : Service() {
      * 大面板提前收起时由 onBigPanelClosed 直接收，不等自己的 5s。
      */
     private fun requestHostPanelHide(reason: String) {
+        // 手指正按在小面板上（按住/拖动中）：这一拍不许收。把 action 重新挂回去，
+        // 松手时 touchUp 会从头重数一整段（用户口径 12-09：拖动胶囊时不收胶囊，松手重置）
+        if (HostInboxPanel.isTouching()) {
+            IslandTapDiag.recordEvent(
+                this, "SKIP", "宿主小面板", "CapsuleLifecycle",
+                "手指按住/拖动中，跳到点不收 reason=$reason（松手后重数）"
+            )
+            CapsuleCountdown.showPanel(
+                hostPanelOwner,
+                { requestHostPanelHide("整组到点（触摸后重排）") },
+                IslandPrefs.load(this).messageDwellMs
+            )
+            return
+        }
         // 小面板在整栈最底：大胶囊逐行右出时，不能和大面板同一拍立刻消失。
         // 延迟 = 最后一行的起跑时刻 + 60ms；也就是最后一颗大胶囊刚开始回缩，
         // 再等 60ms 就让第一颗小胶囊起跑，不等它 230ms 退完。

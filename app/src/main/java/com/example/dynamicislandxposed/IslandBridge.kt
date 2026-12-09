@@ -283,7 +283,12 @@ object IslandBridge {
 
     /**
      * 把本进程的胶囊计时事件同步给另一个进程。
-     * @param toSystemUi true：App → SystemUI；false：SystemUI → App
+     *
+     * 目标一律按「对面是谁」算，不再信调用方传的方向：宿主行窗在 SystemUI 进程里
+     * 拖胶囊时原来传的是 toSystemUi=true（发给了 SystemUI 自己），App 那套计时根本没收到
+     * DOWN —— 拖着拖着到点就把胶囊收了，松手也不重置。
+     *
+     * @param toSystemUi 兼容旧调用，实际不用；传什么都不影响目标进程
      */
     fun capsuleTimer(
         context: Context,
@@ -294,7 +299,21 @@ object IslandBridge {
     ) {
         val deadline = if (deadlineMs > 0L) deadlineMs
         else android.os.SystemClock.uptimeMillis() + durationMs
-        if (!toSystemUi) {
+        // 自己在 App（包名是模块包）→ 发给 SystemUI；否则（SystemUI / hook）→ 发给 App
+        val fromApp = context.packageName == MODULE_PACKAGE
+        val toApp = !fromApp
+        IslandTapDiag.recordEvent(
+            context, "TIMER",
+            if (toApp) "宿主→App" else "App→宿主",
+            "CapsuleTimer",
+            when (event) {
+                CAPSULE_EVENT_DOWN -> "按下暂停（拖动开始）"
+                CAPSULE_EVENT_UP -> "松手重置 ${durationMs}ms"
+                CAPSULE_EVENT_COLLAPSE -> "到点收起"
+                else -> "event=$event"
+            }
+        )
+        if (toApp) {
             // SystemUI → App 走 binder Provider：App 在后台时普通广播会被系统压掉，
             // 而 Provider 调用一定能进 App 进程，和音乐岛共用同一个 CapsuleCountdown。
             val extras = android.os.Bundle().apply {
@@ -313,7 +332,7 @@ object IslandBridge {
             if (ok) return
             // Provider 不可用（旧版本/进程被冻结）再退回广播
         }
-        val target = if (toSystemUi) "com.android.systemui" else MODULE_PACKAGE
+        val target = if (toApp) MODULE_PACKAGE else "com.android.systemui"
         val intent = Intent(ACTION_CAPSULE_TIMER).apply {
             addFlags(0x01000000)
             setPackage(target)

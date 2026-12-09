@@ -30,6 +30,9 @@ internal object HostInboxPanel {
 
     fun isShowing(): Boolean = panel?.isShowing() == true
 
+    /** 手指是不是正按在这块小面板上（拖动/按住期间整组不许到点收） */
+    fun isTouching(): Boolean = panel?.isPausedByTouch() == true
+
     private fun obtain(context: Context): InboxPanelView {
         val app = context.applicationContext ?: context
         ctxRef = app

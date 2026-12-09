@@ -429,6 +429,16 @@ internal object HostBigCapsule {
         val delay = (deadline - android.os.SystemClock.uptimeMillis()).coerceAtLeast(0L)
         val rev = snapshot.revision
         val runnable = Runnable {
+            // 手指还按在胶囊上（拖动中）：这一拍不许收。松手后 App 会重置整组并重新下发
+            // 新 deadline，这里不重排，否则松手立刻把胶囊收走（用户口径 12-09：
+            // 拖动胶囊时不收胶囊，松手重置时间）
+            if (HostBigGesture.isTouching()) {
+                IslandTapDiag.recordEvent(
+                    ctx, "SKIP", "宿主大胶囊", "HostBigCapsule",
+                    "手指按住/拖动中，跳到点不收（等松手重置）"
+                )
+                return@Runnable
+            }
             // 到点不能静默摘窗：走和手动收起同一条路，花要回来，App 也要收到回告。
             if (lastRevision == rev && isShowing()) {
                 IslandSystemUiHost.hideHostBig(ctx, "停留到点", keepFlower = true)
