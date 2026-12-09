@@ -76,10 +76,29 @@ object LiveWindows {
             hooked += Hooks.hookAll(c, "addView") { p -> track(p.args?.getOrNull(0)) }
         }
         Hooks.log("live windows: hooks=$hooked")
+        // 模块是在 SystemUI 起来之后才装上的话，状态栏/通知中心那几扇窗早就建好了，
+        // addView 钩子看不到它们 —— 用 WindowManagerGlobal 的窗表补一次种
+        runCatching { seedFromWindowManager(cl) }
+            .onFailure { Hooks.log("live windows seed failed: ${it.message}") }
         if (!started) {
             started = true
             handler.postDelayed({ poll() }, POLL_MS)
         }
+    }
+
+    /** 补种：把已经存在的窗一次性登记进来（拿不到就算了，不影响新窗） */
+    private fun seedFromWindowManager(cl: ClassLoader) {
+        val cls = Hooks.findClass("android.view.WindowManagerGlobal", cl) ?: return
+        val inst = runCatching { cls.getMethod("getInstance").invoke(null) }.getOrNull() ?: return
+        val list = runCatching { Hooks.getObjectField(inst, "mViews") as? List<*> }.getOrNull() ?: return
+        var n = 0
+        for (o in list) {
+            if (o is View) {
+                track(o)
+                n++
+            }
+        }
+        Hooks.log("live windows: seeded $n")
     }
 
     private fun track(v: Any?) {
@@ -177,11 +196,53 @@ object LiveWindows {
             }
         }
 
+        // ---- 3) 每扇登记窗的子树（弹窗也可能是"通知中心"那扇全屏窗里的一层）----
+        var winScanned = 0
+        val own = "com.example.dynamicislandxposed"
+        for (w in views) {
+            if (!w.isShown || w.width <= 0 || w.height <= 0) continue
+            val lp = w.layoutParams as? WindowManager.LayoutParams ?: continue
+            if (lp.type == WindowManager.LayoutParams.TYPE_STATUS_BAR) continue
+            if (w === bar) continue
+            val stack = ArrayList<View>(64)
+            stack.add(w)
+            var visited = 0
+            while (stack.isNotEmpty() && visited < 320 && winScanned < 1600) {
+                val v = stack.removeAt(stack.size - 1)
+                visited++
+                winScanned++
+                if (!v.isShown) continue
+                if (v !== w && v.width > 0 && v.height > 0) {
+                    val full = v.javaClass.name
+                    if (!full.startsWith(own)) {
+                        val nm = full.substringAfterLast('.')
+                        if (looksLive(nm)) {
+                            val loc = IntArray(2)
+                            v.getLocationOnScreen(loc)
+                            val top = loc[1]
+                            val extra = (top + v.height - base).coerceAtLeast(0)
+                            if (dump.length < 900) {
+                                dump.append("窗树:").append(nm).append(" y=").append(top)
+                                    .append(" h=").append(v.height).append(" ｜ ")
+                            }
+                            if (extra > bestExtra) {
+                                bestExtra = extra
+                                bestName = "窗树:$nm"
+                            }
+                        }
+                    }
+                }
+                if (v is ViewGroup) {
+                    for (i in 0 until v.childCount) stack.add(v.getChildAt(i))
+                }
+            }
+        }
+
         // 胶囊本身就比状态栏高一点点（几 dp）不算「展开」：低于 16dp 一律当 0，
         // 否则常态那颗胶囊会让胶囊盒天天挪几像素
         if (bestExtra < (16 * c.resources.displayMetrics.density).toInt()) bestExtra = 0
         if (bestExtra > 0) remember("${timeFormat.format(Date())} $bestName → ${bestExtra}px")
-        dump.append(" ‖ 扫=").append(treeCount)
+        dump.append(" ‖ 扫=").append(treeCount).append("/").append(winScanned)
         if (appear.isNotEmpty()) dump.append(" ‖ 近120秒新出现：").append(appearText())
         if (history.isNotEmpty()) dump.append(" ‖ 近30秒展开：").append(historyText())
         push(c, bestExtra, bestName, dump.toString())
