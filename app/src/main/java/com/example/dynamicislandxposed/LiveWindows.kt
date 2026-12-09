@@ -54,12 +54,18 @@ object LiveWindows {
     private var lastKey = ""
     private var lastPushAt = 0L
 
+    /** 补种成功的窗数（诊断用） */
+    private var seedCount = 0
+
+    /** 上一轮的可见状态：窗口从不可见变可见时记一笔（卡片多半是这种一闪而过的窗） */
+    private val lastShown = WeakHashMap<View, Boolean>()
+
     /** 最近 120 秒「第一次露面」的窗/大子视图：名字认不出来时靠它翻出真名 */
     private val seen = WeakHashMap<View, Boolean>()
     private val appear = ArrayList<String>()
     private val appearAt = ArrayList<Long>()
-    private const val APPEAR_MAX = 8
-    private const val APPEAR_KEEP_MS = 120_000L
+    private const val APPEAR_MAX = 12
+    private const val APPEAR_KEEP_MS = 600_000L
 
     private val history = ArrayList<String>()
     private val historyAt = ArrayList<Long>()
@@ -98,6 +104,7 @@ object LiveWindows {
                 n++
             }
         }
+        seedCount = n
         Hooks.log("live windows: seeded $n")
     }
 
@@ -123,6 +130,33 @@ object LiveWindows {
         // ---- 1) 独立窗 ----
         val views = synchronized(roots) { roots.keys.toList() }
         dump.append("登记=").append(views.size).append(" ｜ ")
+        // 所有窗都先记一笔（含全屏的通知中心窗）：卡片出现时哪怕名字认不出，
+        // 至少能在「近10分钟新出现」里看到它的尺寸和时间
+        val allDump = StringBuilder()
+        for (v in views) {
+            val lp0 = v.layoutParams as? WindowManager.LayoutParams
+            val shown = v.isShown && v.width > 0 && v.height > 0
+            if (shown && lastShown[v] != true) {
+                val l0 = IntArray(2)
+                v.getLocationOnScreen(l0)
+                noteAppear(
+                    v,
+                    "窗:${lp0?.let { nameOf(it, v) } ?: v.javaClass.simpleName} h=${v.height} y=${l0[1]} type=${lp0?.type ?: "-"}",
+                    force = true
+                )
+            }
+            lastShown[v] = shown
+            if (allDump.length < 700) {
+                val l0 = IntArray(2)
+                if (shown) v.getLocationOnScreen(l0)
+                allDump.append(lp0?.let { nameOf(it, v) } ?: v.javaClass.simpleName)
+                    .append("(type=").append(lp0?.type ?: "-")
+                    .append(if (shown) ",显" else ",隐").append(",h=").append(v.height)
+                    .append(",y=").append(if (shown) l0[1] else -1).append(") ｜ ")
+            }
+        }
+        dump.append("种=").append(seedCount).append(" ｜ 全窗：").append(allDump)
+
         for (v in views) {
             if (!v.isShown || v.width <= 0 || v.height <= 0) continue
             val lp = v.layoutParams as? WindowManager.LayoutParams ?: continue
@@ -140,7 +174,6 @@ object LiveWindows {
             if (dump.length < 360) {
                 dump.append(nm).append(" y=").append(top).append(" h=").append(v.height).append(" ｜ ")
             }
-            noteAppear(v, "窗:$nm h=${v.height} y=$top")
             if (!looksLive(nm)) continue
             val extra = (bottom - base).coerceAtLeast(0)
             if (extra > bestExtra) {
@@ -248,11 +281,13 @@ object LiveWindows {
         push(c, bestExtra, bestName, dump.toString())
     }
 
-    private fun noteAppear(v: View, line: String) {
-        if (seen.containsKey(v)) return
+    private fun noteAppear(v: View, line: String, force: Boolean = false) {
+        if (!force && seen.containsKey(v)) return
         seen[v] = true
         val now = SystemClock.uptimeMillis()
-        appear.add("${timeFormat.format(Date())} $line")
+        val entry = "${timeFormat.format(Date())} $line"
+        if (appear.lastOrNull() == entry) return
+        appear.add(entry)
         appearAt.add(now)
         while (appear.size > APPEAR_MAX) {
             appear.removeAt(0)
