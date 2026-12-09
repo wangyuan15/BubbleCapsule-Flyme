@@ -57,6 +57,36 @@ class CapsuleClockProvider : ContentProvider() {
                 )
                 return Bundle().apply { putBoolean("ok", ok) }
             }
+            // 宿主大胶囊回执：宿主 → App 的这一跳原来是广播（后台排队 ~500ms、还会丢），
+            // 改成和点按同一条 binder 通道，回执 1ms 到，600ms 的故障判定才算得准。
+            METHOD_HOST_BIG_ACK -> {
+                val uid = android.os.Binder.getCallingUid()
+                val mine = android.os.Process.myUid()
+                val ctx = context ?: return Bundle.EMPTY
+                val pkgs = runCatching { ctx.packageManager.getPackagesForUid(uid) }
+                    .getOrNull().orEmpty()
+                val allowed = uid == mine || uid == 0 || uid == 1000 ||
+                    pkgs.any { it == "com.android.systemui" || it == "android" }
+                if (!allowed) return Bundle.EMPTY
+                val rev = extras?.getLong(IslandBridge.EXTRA_HOST_BIG_REVISION, 0L) ?: 0L
+                val shown = extras?.getBoolean(IslandBridge.EXTRA_HOST_BIG_SHOWN, false) ?: false
+                val path = extras?.getString(IslandBridge.EXTRA_HOST_BIG_DRAW_PATH).orEmpty()
+                val reason = extras?.getString(IslandBridge.EXTRA_HOST_BIG_REASON).orEmpty()
+                val rows = extras?.getInt(IslandBridge.EXTRA_HOST_BIG_ROW_COUNT, 0) ?: 0
+                val blur = extras?.getString(IslandBridge.EXTRA_HOST_BIG_BLUR).orEmpty()
+                val f = CarrierFrame(
+                    extras?.getInt(IslandBridge.EXTRA_HOST_BIG_X, 0) ?: 0,
+                    extras?.getInt(IslandBridge.EXTRA_HOST_BIG_RECT_Y, 0) ?: 0,
+                    extras?.getInt(IslandBridge.EXTRA_HOST_BIG_W, 0) ?: 0,
+                    extras?.getInt(IslandBridge.EXTRA_HOST_BIG_H, 0) ?: 0
+                )
+                main.post {
+                    IslandOverlayService.dispatchHostBigAck(
+                        ctx, rev, shown, path, reason, f, rows, blur, "直连"
+                    )
+                }
+                return Bundle().apply { putBoolean("ok", true) }
+            }
             METHOD_LIVE_STATE -> {
                 val extra = extras?.getInt(EXTRA_LIVE_EXTRA, 0) ?: 0
                 val source = extras?.getString(EXTRA_LIVE_SOURCE).orEmpty()
@@ -108,6 +138,7 @@ class CapsuleClockProvider : ContentProvider() {
         const val EXTRA_LIVE_SOURCE = "live_source"
         const val EXTRA_LIVE_DUMP = "live_dump"
         const val METHOD_PANEL_EVENT = "panel_event"
+        const val METHOD_HOST_BIG_ACK = "host_big_ack"
         const val EXTRA_EVENT = "event"
         const val EXTRA_DURATION = "duration"
         const val EXTRA_DEADLINE = "deadline"

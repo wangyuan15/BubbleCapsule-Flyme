@@ -537,6 +537,11 @@ if (App API 建窗失败) -> APP_LEGACY / 宿主单条
 
 **定案**：`IslandBridge.panelEvent` 不再发广播，改为 `ContentResolver.call` 直投 App 的 `CapsuleClockProvider`（`panel_event`），binder 进来后 `main.post` 到同一条 `handlePanelEvent`，和广播走完全相同的业务代码；直连失败才退广播，并把失败原因塞进回执日志。实测 `宿主发出→收到=1ms`，点按到换层约 10ms。
 
+**2026-12-09 追加（用户定）**：宿主大胶囊的**回执**同样改直连。原来 `hostBigAck` 走 `sendBroadcast`，
+后台 App 被系统排队实测 489～516ms（13:13 的 `+448ms`），还会整版丢（14:10 `已发=21 最近回执=20`）。
+现在 `IslandBridge.hostBigAck` 先 `ContentResolver.call` → `CapsuleClockProvider`（`host_big_ack`），
+失败才退广播；两条路都落到同一个 `IslandOverlayService.dispatchHostBigAck`，日志用 `via=直连/广播` 区分。
+
 **放行规则**：Provider 只能被系统进程和自己调用。注意 **Flyme 上 SystemUI 的 uid 不是 1000**（实测 10083），所以白名单不能只认 `1000`，要按包名认 `com.android.systemui` / `android`，否则会被静默挡在门外、退回 500ms 的广播。
 
 ### 11.2 小面板入场时长
@@ -808,7 +813,8 @@ POC87 为了消「空一下再出现」，把隐身改成了「等宿主首帧�
 | 谁画 | 通知到达时判定：注入通过 → 宿主画；没通过 → API 画。一局内不换人 |
 | 回执用途 | 只判断宿主是否故障 |
 | 故障判定 | 1.2 秒没回执 = 失败一次；连续两次才回落 API 画（宿主完全没响应时约 2.4 秒，期间屏上无胶囊） |
-| 入场 | 只归宿主，放一次 |
+| 入场 | 只归宿主，放一次；新窗口这一拍「让位锁」还挂着时，宿主推迟 `Y_SHIFT_MS`(190ms) 再飞——先下移让位、再入场，不同时动 |
+
 | App 的窗 | 照旧建，透明、只量位；宿主接管后拆窗不得被入场动画点亮（§17） |
 
 实现对应：`MediaIslandView.mirrorTick()` 早退分支直接 `setMirrorHidden(true)`；
@@ -828,3 +834,11 @@ POC87 为了消「空一下再出现」，把隐身改成了「等宿主首帧�
    宿主没回新帧，`hostPanelY()` 读到的还是上一版底边，小面板就停在旧位置，空出一整行。
    修法：宿主回执龄期超过 500ms 且 App 记的行底比宿主上报的更小时，用 App 的行底兜底。
    口径不变：宿主在画时以宿主帧为准，只有它旧了才由 App 兜。
+
+### 18.2 回执直连与入场顺序（2026-12-09 用户定「甲」）
+
+- 快照 `App → 宿主` 一直是广播，实测 2～5ms，够快，不动。
+- 回执 `宿主 → App` 改直连（`host_big_ack`），广播只作兜底；`600ms×2` 的故障判定从此才算得准。
+- 回执落地统一到 `dispatchHostBigAck`，直连/广播只差日志里的 `via`。
+- 入场顺序：`mirrorModel()` 在 `DockBus.deferEnter` 为真时把 `enterAt` 设为
+  `now + Y_SHIFT_MS`，宿主据此把行入场推迟 190ms，等小面板让位动画跑完再飞进来。

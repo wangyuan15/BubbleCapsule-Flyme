@@ -2764,6 +2764,10 @@ class MediaIslandView(private val context: Context) {
         // 收窗期间 syncWindowHeight / afterExtraRowChanged 还会被叫很多次，
         // 每一次都会走 mirrorTick，所以这条守卫必须放在模型入口。
         if (closing || exiting) return null
+        // 让位锁还挂着：小面板还没让开，这一拍不能发给宿主。
+        // 发了宿主就会立刻建窗入场，和小面板下移同时进行，两枚撞在一起（14:10 那一局）。
+        // 放行由 startDeferredEnter() 补一次 mirrorTick。
+        if (!adjustSample && (DockBus.deferEnter || DockBus.holdPanelYield)) return null
         val p = params
         val f = if (p != null) runCatching { carrierFrame() }.getOrNull() else null
         // 窗还没建出来也先发：位置按 IslandLayout 直算（和测试台 showHostBigPoc 同一公式），
@@ -2850,7 +2854,14 @@ class MediaIslandView(private val context: Context) {
             badge = IslandInbox.size,
             mediaDocked = DockBus.mediaDocked,
             mediaLive = DockBus.musicLive,
-            enterAt = if (mirrorArmedAt > 0L) enterStartedAt else 0L,
+            // 入场时刻：正常是 App 整窗起跑那一刻；但新窗口这一拍「让位锁」还挂着
+            //（小面板正往下让），就往后推一拍 Y_SHIFT_MS，让宿主等面板让开再飞进来 ——
+            // 用户口径：先下移让位，再大胶囊入场，不能同时动、撞在一起。
+            enterAt = when {
+                mirrorArmedAt <= 0L -> 0L
+                DockBus.deferEnter -> SystemClock.uptimeMillis() + CapsuleSwipe.Y_SHIFT_MS
+                else -> enterStartedAt
+            },
             adjust = adjustSample,
             ySource = ySource
         )
@@ -5105,6 +5116,9 @@ class MediaIslandView(private val context: Context) {
         val s = pendingEnterStart
         val v = pendingEnterView
         clearPendingEnter()
+        // 让位结束：两把锁到这里才算放行，并立刻把这一拍快照补发给宿主
+        DockBus.deferEnter = false
+        DockBus.holdPanelYield = false
         syncSplitWindowAlpha()
         if (s != null && v != null && v.parent != null) {
             s.invoke()
@@ -5115,6 +5129,7 @@ class MediaIslandView(private val context: Context) {
             EntryQueue.stop()
             dropPendingSplitEnters()
         }
+        mirrorTick()
     }
 
     private fun clearPendingEnter() {

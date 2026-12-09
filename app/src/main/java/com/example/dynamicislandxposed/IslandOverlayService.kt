@@ -83,6 +83,39 @@ class IslandOverlayService : Service() {
             svc.handler.post { svc.handlePanelEvent(event, key, layer, pkg, user, sentAt, via) }
             return true
         }
+
+        /** 上一次打过的模糊状态：直连/广播两条路共用，别重复刷屏 */
+        @Volatile private var lastHostBigBlurText = ""
+
+        /**
+         * 宿主大胶囊回执的唯一落地口：直连（binder）和广播兜底都走这里。
+         * 以前只有广播一条路，后台 App 被系统排队 ~500ms，甚至整版丢（14:10 rev=21），
+         * 回执就既判不准故障，也让小面板读不到新底边。
+         */
+        fun dispatchHostBigAck(
+            ctx: Context,
+            rev: Long,
+            shown: Boolean,
+            path: String,
+            reason: String,
+            frame: CarrierFrame?,
+            rowCount: Int,
+            blur: String,
+            via: String
+        ): Boolean {
+            HostBigMirror.noteAck(rev, shown, reason, path)
+            IslandTapDiag.recordEvent(
+                ctx, "BIGINJ", "宿主大胶囊", "HostBigCapsule",
+                "ACK rev=$rev +${HostBigMirror.sinceLastSendMs()}ms shown=$shown rows=$rowCount " +
+                    "path=${path.ifBlank { "none" }} frame=${frame?.short() ?: "无"} " +
+                    "reason=$reason via=$via 距发快照=${HostBigMirror.sinceLastSendMs()}ms blur=$blur"
+            )
+            if (blur.isNotBlank() && blur != lastHostBigBlurText) {
+                lastHostBigBlurText = blur
+                IslandTapDiag.recordEvent(ctx, "BLUR", "宿主大胶囊", "HostBigCapsule", blur)
+            }
+            return true
+        }
         const val ACTION_SHOW_ISLAND = "com.example.dynamicislandxposed.SHOW_ISLAND_FALLBACK"
         const val ACTION_HIDE_ISLAND = "com.example.dynamicislandxposed.HIDE_ISLAND_FALLBACK"
         /** 只收位置页预览；真实消息和收纳面板保持不动 */
@@ -1955,7 +1988,15 @@ class IslandOverlayService : Service() {
                                     hostShowing -> p?.reposition(animated = true) {
                                         bigPanel.startDeferredEnter()
                                     }
-                                    else -> bigPanel.startDeferredEnter()
+                                    else -> {
+                                        // 注入+宿主小面板：面板的下移是宿主侧自己跑的 220ms，
+                                        // 这里等它走完再放行大胶囊，顺序才是「先让位、后入场」。
+                                        if (hostPanelActive) {
+                                            handler.postDelayed({ bigPanel.startDeferredEnter() }, 220L)
+                                        } else {
+                                            bigPanel.startDeferredEnter()
+                                        }
+                                    }
                                 }
                             }
                             return START_STICKY
@@ -2599,20 +2640,10 @@ class IslandOverlayService : Service() {
                         intent.getIntExtra(IslandBridge.EXTRA_HOST_BIG_H, 0)
                     )
                     val blur = intent.getStringExtra(IslandBridge.EXTRA_HOST_BIG_BLUR).orEmpty()
-                    HostBigMirror.noteAck(rev, shown, reason, path)
-                    IslandTapDiag.recordEvent(
-                        this@IslandOverlayService, "BIGINJ", "宿主大胶囊", "HostBigCapsule",
-                        "ACK rev=$rev +${HostBigMirror.sinceLastSendMs()}ms shown=$shown rows=${intent.getIntExtra(IslandBridge.EXTRA_HOST_BIG_ROW_COUNT, 0)} " +
-                            "path=${path.ifBlank { "none" }} frame=${f.short()} reason=$reason " +
-                            "距发快照=${HostBigMirror.sinceLastSendMs()}ms blur=$blur"
+                    dispatchHostBigAck(
+                        this@IslandOverlayService, rev, shown, path, reason, f,
+                        intent.getIntExtra(IslandBridge.EXTRA_HOST_BIG_ROW_COUNT, 0), blur, "广播"
                     )
-                    // 模糊状态单独一行：ACK 那行本来就被截断，塞在尾巴上等于没写
-                    if (blur.isNotBlank() && blur != lastHostBigBlur) {
-                        lastHostBigBlur = blur
-                        IslandTapDiag.recordEvent(
-                            this@IslandOverlayService, "BLUR", "宿主大胶囊", "HostBigCapsule", blur
-                        )
-                    }
                     return
                 }
                 if (action == IslandBridge.ACTION_HOST_BIG_EVENT) {

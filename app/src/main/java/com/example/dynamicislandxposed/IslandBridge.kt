@@ -978,23 +978,39 @@ object IslandBridge {
         reason: String = "",
         blur: String = ""
     ) {
-        broadcast(
-            context,
-            Intent(ACTION_HOST_BIG_ACK).apply {
-                putExtra(EXTRA_HOST_BIG_REVISION, revision)
-                putExtra(EXTRA_HOST_BIG_SHOWN, shown)
-                putExtra(EXTRA_HOST_BIG_ROW_COUNT, rowCount)
-                putExtra(EXTRA_HOST_BIG_DRAW_PATH, drawPath)
-                putExtra(EXTRA_HOST_BIG_REASON, reason)
-                putExtra(EXTRA_HOST_BIG_BLUR, blur)
-                if (frame != null) {
-                    putExtra(EXTRA_HOST_BIG_X, frame.x)
-                    putExtra(EXTRA_HOST_BIG_RECT_Y, frame.y)
-                    putExtra(EXTRA_HOST_BIG_W, frame.width)
-                    putExtra(EXTRA_HOST_BIG_H, frame.height)
-                }
+        val extras = Bundle().apply {
+            putLong(EXTRA_HOST_BIG_REVISION, revision)
+            putBoolean(EXTRA_HOST_BIG_SHOWN, shown)
+            putInt(EXTRA_HOST_BIG_ROW_COUNT, rowCount)
+            putString(EXTRA_HOST_BIG_DRAW_PATH, drawPath)
+            putString(EXTRA_HOST_BIG_REASON, reason)
+            putString(EXTRA_HOST_BIG_BLUR, blur)
+            if (frame != null) {
+                putInt(EXTRA_HOST_BIG_X, frame.x)
+                putInt(EXTRA_HOST_BIG_RECT_Y, frame.y)
+                putInt(EXTRA_HOST_BIG_W, frame.width)
+                putInt(EXTRA_HOST_BIG_H, frame.height)
             }
-        )
+        }
+        // 直连优先：宿主 → App 的回执原来是广播，后台 App 会被系统排队 ~500ms，还会整版丢
+        //（13:13 +448ms、14:10 rev=21 没到）。回执一慢，故障判定和小面板底边全跟着错。
+        // 和点按同一条 Provider 通道，失败才退广播。
+        // 放后台线程：SystemUI 主线程不能因为 App 被冻住卡在 binder 上
+        val fallback = Runnable {
+            broadcast(context, Intent(ACTION_HOST_BIG_ACK).apply { putExtras(extras) })
+        }
+        val queued = runCatching {
+            panelDirectExec.execute {
+                val ok = runCatching {
+                    context.contentResolver.call(
+                        android.net.Uri.parse("content://$MODULE_PACKAGE.capsuletimer"),
+                        CapsuleClockProvider.METHOD_HOST_BIG_ACK, null, extras
+                    )?.getBoolean("ok", false) ?: false
+                }.getOrDefault(false)
+                if (!ok) runCatching { fallback.run() }
+            }
+        }.isSuccess
+        if (!queued) fallback.run()
     }
 
     /** SystemUI → App：行点击/按钮/手势。宿主不直接执行业务，App 拿到 key 再处理。 */
