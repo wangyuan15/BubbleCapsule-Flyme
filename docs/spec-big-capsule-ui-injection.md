@@ -639,3 +639,21 @@ if (App API 建窗失败) -> APP_LEGACY / 宿主单条
 1. `IslandBridge.capsuleTimer()` 不再信调用方传的方向，按「自己在哪个进程」推对面：包名是模块包 → 发 SystemUI，否则 → 走 `CapsuleClockProvider` 直投 App。日志加 `TIMER 宿主→App 按下暂停（拖动开始）／松手重置 Nms`。宿主行窗、宿主小面板、App 行面板的按下/抬起全部走同一条。
 2. 宿主 `HostBigCapsule` 的「停留到点」在 `HostBigGesture.isTouching()` 时**直接跳过、不重排**（原来只做 60ms 重试推迟，松手立刻把胶囊收走）。
 3. 宿主小面板的到点收起同理：手指按着就跳过，把 panel action 挂回去，松手 `touchUp` 从头重数。
+
+### 13 实况让位：只在展开时让（2026-12-09 定）
+
+口径：**实况通知只是状态栏里那颗胶囊时不让位；点开成悬浮快捷控制窗口才让位，让位高度按弹窗实际压下来的像素算。**
+
+为什么不能用现成的两个信号：
+
+1. 通知 extras 里没有「展开态」——`notification.live.capsuleStatus` 只有 0/1（画没画在状态栏），展开是 SystemUI 自己 UI 的状态。
+2. `statusBars` inset 也不变——展开是 SystemUI 的一扇**悬浮窗**（魅族文档：点击胶囊可展开悬浮快捷控制窗口），不是状态栏变高。
+
+做法（`LiveWindows`，只跑 SystemUI 进程）：
+
+- 钩 `WindowManagerImpl.addView` / `WindowManagerGlobal.addView`，把每扇窗登记进弱引用表；
+- 700ms 一轮：挑「贴顶（容 120dp）、比状态栏高、名字含 live / capsule / 实况」的窗，`弹窗底边 − 状态栏基线` 就是让位高度，0 = 没展开；
+- 变了才回告 App（`CapsuleClockProvider.METHOD_LIVE_STATE` → `LiveReserve.hostExtraPx`），差值 >4px 才触发重排，避免展开动画期间抖；
+- `LiveReserve.px()`：有宿主实测就只认它（0 就是 0）；宿主没回（模块没进 SystemUI）才退回 insets 实测、再退回「条数 × 设置 dp」。
+
+诊断：`实况高度源` 多两行 `实况弹窗：Npx（哪扇窗）` 与 `实况窗候选：…`（当前所有贴顶窗的类名/位置/高度）。名字认不出来时不会乱让位，照这一行补关键字即可。

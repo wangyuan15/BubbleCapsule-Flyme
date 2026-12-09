@@ -57,6 +57,12 @@ class CapsuleClockProvider : ContentProvider() {
                 )
                 return Bundle().apply { putBoolean("ok", ok) }
             }
+            METHOD_LIVE_STATE -> {
+                val extra = extras?.getInt(EXTRA_LIVE_EXTRA, 0) ?: 0
+                val source = extras?.getString(EXTRA_LIVE_SOURCE).orEmpty()
+                val dump = extras?.getString(EXTRA_LIVE_DUMP).orEmpty()
+                main.post { LiveReserve.onHostLiveState(extra, source, dump) }
+            }
             METHOD_EVENT -> {
                 val event = extras?.getInt(EXTRA_EVENT, 0) ?: 0
                 val duration = extras?.getLong(EXTRA_DURATION, 3000L) ?: 3000L
@@ -97,6 +103,10 @@ class CapsuleClockProvider : ContentProvider() {
         val AUTHORITY: String = BuildConfig.APPLICATION_ID + ".capsuletimer"
         const val PATH = "event"
         const val METHOD_EVENT = "event"
+        const val METHOD_LIVE_STATE = "live_state"
+        const val EXTRA_LIVE_EXTRA = "live_extra"
+        const val EXTRA_LIVE_SOURCE = "live_source"
+        const val EXTRA_LIVE_DUMP = "live_dump"
         const val METHOD_PANEL_EVENT = "panel_event"
         const val EXTRA_EVENT = "event"
         const val EXTRA_DURATION = "duration"

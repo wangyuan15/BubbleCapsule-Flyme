@@ -345,6 +345,26 @@ object IslandBridge {
         runCatching { context.sendBroadcast(intent) }
     }
 
+    /**
+     * SystemUI 量到「实况弹窗压下去多少像素」时回告 App。
+     * @param extraPx 弹窗底边超出状态栏基线的像素；0 = 没展开（只是颗胶囊）
+     */
+    fun liveState(context: Context, extraPx: Int, source: String, dump: String) {
+        val extras = android.os.Bundle().apply {
+            putInt(CapsuleClockProvider.EXTRA_LIVE_EXTRA, extraPx)
+            putString(CapsuleClockProvider.EXTRA_LIVE_SOURCE, source)
+            putString(CapsuleClockProvider.EXTRA_LIVE_DUMP, dump)
+        }
+        runCatching {
+            context.contentResolver.call(
+                CapsuleClockProvider.URI,
+                CapsuleClockProvider.METHOD_LIVE_STATE,
+                null,
+                extras
+            )
+        }
+    }
+
     /** 从 SystemUI 里请 App 弹出控制面板（点状态栏时间时用） */
     fun openPanel(context: Context) {
         val intent = Intent(ACTION_OPEN_PANEL).apply {

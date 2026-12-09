@@ -1,0 +1,134 @@
+package com.example.dynamicislandxposed
+
+import android.content.Context
+import android.os.Handler
+import android.os.Looper
+import android.os.SystemClock
+import android.view.View
+import android.view.WindowManager
+import java.util.WeakHashMap
+
+/**
+ * 「实况通知展开了没有」的探测（只跑在 SystemUI 进程里）。
+ *
+ * 为什么要这么量：
+ * - Flyme 的实况常态是状态栏里的一颗胶囊，**不占额外高度**；
+ * - 点一下才展开成「悬浮快捷控制窗口」，那是 SystemUI 自己的一扇窗；
+ * - 展开态既不在通知 extras 里（`capsuleStatus` 只有 0/1），也不改 `statusBars` inset，
+ *   所以拿通知字段、拿 insets 都判断不出来。
+ *
+ * 做法：钩 `WindowManagerImpl.addView` / `WindowManagerGlobal.addView`，把每扇窗登记下来；
+ * 一轮轮询里挑出「贴着顶、比状态栏高、名字像实况」的那扇，算出它压下去多少像素，
+ * 回告 App（`LiveReserve`）。没有这扇窗 = 只是颗胶囊 = 不让位。
+ *
+ * 名字先按 live / capsule / 实况 认。认不出来也不会乱让位：宁可不动，等诊断里的
+ * `实况窗：…` 列出真名再补一个关键字 —— 这样「不展开不让位」永远成立。
+ */
+object LiveWindows {
+
+    private const val TAG = "DynamicIsland"
+    private const val POLL_MS = 700L
+    private const val PUSH_MIN_MS = 400L
+
+    /** 名字像实况的关键字（大小写不敏感） */
+    private val NAME_KEYS = arrayOf("live", "capsule", "实况")
+
+    private val roots = WeakHashMap<View, Boolean>()
+
+    private val handler = Handler(Looper.getMainLooper())
+
+    @Volatile
+    private var ctx: Context? = null
+
+    @Volatile
+    private var started = false
+
+    private var lastKey = ""
+    private var lastPushAt = 0L
+
+    /** 装钩子 + 起轮询。SystemUI 主进程只调一次 */
+    fun install(cl: ClassLoader, context: Context?) {
+        if (context != null) ctx = context
+        var hooked = 0
+        Hooks.findClass("android.view.WindowManagerImpl", cl)?.let { c ->
+            hooked += Hooks.hookAll(c, "addView") { p -> track(p.args?.getOrNull(0)) }
+        }
+        Hooks.findClass("android.view.WindowManagerGlobal", cl)?.let { c ->
+            hooked += Hooks.hookAll(c, "addView") { p -> track(p.args?.getOrNull(0)) }
+        }
+        Hooks.log("live windows: hooks=$hooked")
+        if (!started) {
+            started = true
+            handler.postDelayed({ poll() }, POLL_MS)
+        }
+    }
+
+    private fun track(v: Any?) {
+        val view = v as? View ?: return
+        synchronized(roots) { roots[view] = true }
+    }
+
+    private fun poll() {
+        runCatching { tick() }.onFailure { Hooks.log("live windows tick failed: ${it.message}") }
+        handler.postDelayed({ poll() }, POLL_MS)
+    }
+
+    private fun tick() {
+        val c = ctx ?: runCatching { Hooks.currentApplication() }.getOrNull()?.also { ctx = it } ?: return
+        val base = LiveReserve.baseStatusBarPx(c)
+        if (base <= 0) return
+        val screenH = c.resources.displayMetrics.heightPixels
+        var bestExtra = 0
+        var bestName = ""
+        val dump = StringBuilder()
+        val views = synchronized(roots) { roots.keys.toList() }
+        for (v in views) {
+            if (!v.isShown || v.width <= 0 || v.height <= 0) continue
+            val lp = v.layoutParams as? WindowManager.LayoutParams ?: continue
+            // 状态栏本体（胶囊就画在里面）不算
+            if (lp.type == WindowManager.LayoutParams.TYPE_STATUS_BAR) continue
+            val loc = IntArray(2)
+            v.getLocationOnScreen(loc)
+            val top = loc[1]
+            val bottom = top + v.height
+            // 贴着顶长出来的窗才算（容 120dp：弹窗有时比状态栏低一点）；
+            // 整屏窗（通知中心 / 键盘 / 截图）不算
+            if (top > base + (120 * c.resources.displayMetrics.density).toInt()) continue
+            if (v.height > screenH * 0.7f) continue
+            val nm = nameOf(lp, v)
+            if (dump.length < 360) {
+                dump.append(nm).append(" y=").append(top).append(" h=").append(v.height).append(" ｜ ")
+            }
+            if (!looksLive(nm)) continue
+            val extra = (bottom - base).coerceAtLeast(0)
+            if (extra > bestExtra) {
+                bestExtra = extra
+                bestName = nm
+            }
+        }
+        push(c, bestExtra, bestName, dump.toString())
+    }
+
+    private fun nameOf(lp: WindowManager.LayoutParams, v: View): String {
+        val title = lp.title?.toString().orEmpty()
+        val cls = v.javaClass.simpleName
+        return if (title.isBlank()) cls else "$title/$cls"
+    }
+
+    private fun looksLive(name: String): Boolean =
+        NAME_KEYS.any { name.contains(it, true) }
+
+    private fun push(c: Context, extra: Int, name: String, dump: String) {
+        val key = "$extra|$name|$dump"
+        val now = SystemClock.uptimeMillis()
+        if (key == lastKey) return
+        if (now - lastPushAt < PUSH_MIN_MS) return
+        lastKey = key
+        lastPushAt = now
+        val src = name.ifBlank { "没有实况弹窗" }
+        IslandBridge.liveState(c, extra, src, dump)
+        if (extra > 0) {
+            Hooks.log("实况展开：${extra}px（$src）")
+        }
+    }
+}

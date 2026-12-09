@@ -61,6 +61,40 @@ object LiveReserve {
     var lastPx: Int = 0
         private set
 
+    /** 宿主要不要按「实况弹窗」量（SystemUI 里的 LiveWindows 回过话就是 true） */
+    @Volatile
+    var hostReported: Boolean = false
+        private set
+
+    /** 宿主量到的弹窗压下来多少 px：0 = 实况没展开（只有状态栏里那颗胶囊） */
+    @Volatile
+    var hostExtraPx: Int = 0
+        private set
+
+    /** 量的是哪扇窗（诊断用） */
+    @Volatile
+    var hostSource: String = "还没回"
+        private set
+
+    /** 宿主看到的候选窗列表（诊断用，一次列清） */
+    @Volatile
+    var hostDump: String = "还没回"
+        private set
+
+    /** 宿主回告：实况弹窗展开/收起了多少像素（毫秒级轮询，变了才通知重排） */
+    fun onHostLiveState(extraPx: Int, source: String, dump: String) {
+        hostReported = true
+        hostSource = source.ifBlank { "未命名窗" }
+        hostDump = dump
+        val next = extraPx.coerceAtLeast(0)
+        if (kotlin.math.abs(next - hostExtraPx) >= 4) {
+            hostExtraPx = next
+            notifyChanged()
+        } else {
+            hostExtraPx = next
+        }
+    }
+
     /** `status_bar_height` 基线缓存：这是「没有实况时」状态栏该有的高度 */
     private var basePx = -1
 
@@ -110,6 +144,18 @@ object LiveReserve {
             lastSource = "无实况"
             return 0
         }
+        // 宿主量过实况窗就只认它：0 = 只有状态栏胶囊、没展开 → 不让位（用户口径 12-09）
+        if (hostReported) {
+            val measured = hostExtraPx.coerceAtLeast(0)
+            lastPx = measured
+            lastSource = if (measured > 0) {
+                "宿主实测：实况弹窗压下来 ${measured}px（${hostSource}）"
+            } else {
+                "实况未展开（${hostSource}），不让位"
+            }
+            return measured
+        }
+        // 宿主没回（模块没进 SystemUI / 旧内核）：退回实测 insets，再不行才按条数 × dp
         val base = baseStatusBarPx(context)
         val ins = insetsPx
         if (base > 0 && ins > base + 2) {
@@ -136,8 +182,9 @@ object LiveReserve {
             java.text.SimpleDateFormat("HH:mm:ss", java.util.Locale.US)
                 .format(java.util.Date(insetsAt))
         } else "未采"
+        val host = if (!hostReported) "还没回" else "${hostExtraPx}px（${hostSource}）"
         return "insets=${if (insetsPx < 0) "未取到" else "${insetsPx}px"} ｜ 基线=${base}px ｜ " +
-            "采样=$at ｜ 采用=${lastPx}px（${lastSource}）"
+            "采样=$at ｜ 采用=${lastPx}px（${lastSource}）\n实况弹窗：$host\n实况窗候选：$hostDump"
     }
 
     /**

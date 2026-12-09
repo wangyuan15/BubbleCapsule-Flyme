@@ -154,6 +154,7 @@ class DynamicIslandHook {
         hookCutout(cl)
         hookStatusBarInject(cl)
         hookClockTap(cl)
+        LiveWindows.install(cl, resolveContext(null))
 
         installHostBootstrap(cl)
     }
