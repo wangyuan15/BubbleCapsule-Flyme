@@ -28,7 +28,9 @@ internal object HostBigMirror {
         val mediaDocked: Boolean = false,
         val mediaLive: Boolean = false,
         /** App 整窗入场真正起跑的时刻（uptime）：宿主接过画面时按这个时刻续跑，而不是从 0 重播 */
-        val enterAt: Long = 0L
+        val enterAt: Long = 0L,
+        /** 位置/尺寸调整页的示例：每拖一格都要立刻到位，不走 220ms 补位动画 */
+        val adjust: Boolean = false
     )
 
     private val handler = Handler(Looper.getMainLooper())
@@ -300,6 +302,7 @@ internal object HostBigMirror {
             mediaDocked = model.mediaDocked,
             mediaLive = model.mediaLive,
             enterAtUptimeMs = model.enterAt,
+            adjust = model.adjust,
             // P1 不给宿主到点兜底：收窗只由 App 的 CapsuleCountdown 决定，
             // 宿主再按自己那套 5 秒收一次会和 App 的整组计时错开，出现「App 以为还在、宿主已经飞走」。
             deadlineUptimeMs = 0L
@@ -307,6 +310,7 @@ internal object HostBigMirror {
         val sig = buildString {
             append(model.yPx).append('/').append(model.widthPx).append('/').append(model.badge)
             append('/').append(model.mediaDocked).append('/').append(model.mediaLive)
+            append('/').append(if (model.adjust) "adj" else "")
             model.rows.forEach { r ->
                 append('|').append(r.key).append(',').append(r.type).append(',')
                 append(r.pkg).append(',').append(r.title).append(',').append(r.subtitle).append(',')

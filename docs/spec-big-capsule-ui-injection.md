@@ -695,3 +695,36 @@ if (App API 建窗失败) -> APP_LEGACY / 宿主单条
 - **补种数** `种=N`：`WindowManagerGlobal.mViews` 补种成功几扇。
 
 判读：卡片出现后在 10 分钟内截诊断，`全窗` 里多出来的那扇（或 `近10分钟新出现` 里的条目）就是它。
+
+## 15. dev-386：注入下的「调整页预览」与「上划跟手」
+
+### 15.1 调整页没有预览
+
+两个原因叠在一起：
+
+1. `MediaIslandView.mirrorTick()` 的早退分支只做 `setMirrorHidden(true)` 就 return，**没有 poke**。
+   第二局以后（`mirrorArmed` 还是上一局的 true、`mirrorMode` 已随收窗复位）正好走进这条分支：
+   App 窗灭了、宿主手里还是空快照，屏上什么都没有。
+2. `reflowForConfig()` 只挪 App 那扇（隐身的）窗，没有把新几何推给宿主；调整页每拖一格
+   宿主那份快照的 y/宽都不变，预览自然不动。
+
+修法：早退分支补 `HostBigMirror.poke(context)`；`reflowForConfig()` 末尾补 `mirrorTick()`；
+快照带 `adjust` 标志，调整页的示例 `place()` 不走 220ms 补位动画，配置改一格就当场到位。
+
+预览仍然用同一扇 `MediaIslandView`（不另做预览窗）：注入开着时由宿主照着同一份快照画，
+写出的是真实胶囊的几何与材质。
+
+### 15.2 上划不跟手 / 过门不淡出 / 没过门不回弹
+
+根因在「手势挂在哪扇窗上」：行 View 跨局复用（`HostBigCapsule.rowViews` 常驻），
+行窗每次收起都 `windows.clear()`、下一局新建。`HostBigGesture.attach()` 原来只记
+「这行挂过没有」（`WeakHashMap<View, Boolean>`），第二次以后直接 return ——
+监听闭包攥着的还是上一局那扇已经 `dismiss()` 的窗。
+表现：按下能停表、`drag_v` 也回传 App（`已执行=true`），但宿主窗一动不动。
+
+修法：判据改成「这行挂的是不是**当前**这扇窗」（`WeakHashMap<View, WeakReference<HostRowWindow>>`），
+行窗换实例就 `bindTree` 重挂一遍，并记一条 `TOUCH 行窗换实例，重挂手势 key=… 旧窗=… 新窗=…`。
+
+判定、阈值、曲线、跟手规则依旧全部取自 `BigCapsuleGesture` / `CapsuleSwipe`，
+不新增第二套口径。
+

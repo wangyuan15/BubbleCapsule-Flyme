@@ -24,7 +24,9 @@ internal data class HostBigSnapshot(
      * App 这一局的整窗入场起跑时刻（SystemClock.uptimeMillis）。
      * 宿主首次接画面时按"已经跑了多少毫秒"续上，避免 App 已经飞了 80ms、交接后又从屏外重飞一遍。
      */
-    val enterAtUptimeMs: Long = 0L
+    val enterAtUptimeMs: Long = 0L,
+    /** 位置/尺寸调整页的示例：配置每变一格就立刻落到新位，不走 220ms 补位动画 */
+    val adjust: Boolean = false
 )
 
 internal data class HostBigRowState(
@@ -204,7 +206,9 @@ internal object HostBigCapsule {
         orderedWin.forEachIndexed { i, w ->
             HostBigGesture.attach(w, views[i], order[i]) { k, e -> emit(k, e) }
             val retained = !firstShow && order[i] in lastOrder
-            w.place(topY + i * step(), animate = retained)
+            // 调整页的示例：滑杆每 140ms 改一次配置，这里必须当场落到位；
+            // 再叠 220ms 补位动画，拖动时看到的永远是上一格的位置。
+            w.place(topY + i * step(), animate = retained && !snapshot.adjust)
         }
         scheduleDeadline(appCtx, snapshot)
         val enterCount = if (firstShow) order.size else order.count { it !in lastOrder }

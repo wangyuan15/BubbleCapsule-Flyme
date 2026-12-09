@@ -19,16 +19,34 @@ import java.util.WeakHashMap
  */
 internal object HostBigGesture {
 
-    /** 已经挂过的行：行是复用的（HostBigRowFactory 缓存 View），重复 set 会覆盖旧监听 */
-    private val attached = WeakHashMap<View, Boolean>()
+    /**
+     * 每一行当前挂在哪一扇行窗上。
+     *
+     * 行 View 是跨局复用的（[HostBigCapsule] 的 rowViews 常驻），而行窗每次收起都会
+     * `windows.clear()`、下一局新建 —— 以前这里只记「这行挂过没有」（WeakHashMap<View, Boolean>），
+     * 第二次以后就直接 return，监听闭包里攥着的还是上一局那扇**已经 dismiss 的窗**：
+     * 按下能停表、drag_v 能回传 App，但宿主窗一动不动 → 上划既不跟手、过门也不淡出、
+     * 没过门也不回弹（12-09 "上划大胶囊没有跟手"）。
+     * 所以判据必须是「这行挂的是不是当前这扇窗」，换窗就重挂一遍。
+     */
+    private val boundPanel = WeakHashMap<View, java.lang.ref.WeakReference<HostRowWindow>>()
 
     /** 此刻是否有手指按在宿主大胶囊的任意一行上（DOWN 置位，UP/CANCEL 清除） */
     @Volatile private var touching = false
     fun isTouching(): Boolean = touching
 
+    /** 行窗换了实例就重挂：同一行、同一扇窗才跳过 */
     fun attach(panel: HostRowWindow, row: View, key: String, emit: (String, String) -> Unit) {
-        if (attached.containsKey(row)) return
-        attached[row] = true
+        val prev = boundPanel[row]?.get()
+        if (prev === panel) return
+        boundPanel[row] = java.lang.ref.WeakReference(panel)
+        if (prev != null) {
+            IslandTapDiag.recordEvent(
+                row.context, "TOUCH", "宿主大胶囊", "HostBigGesture",
+                "行窗换实例，重挂手势 key=$key 旧窗=${System.identityHashCode(prev)} " +
+                    "新窗=${System.identityHashCode(panel)}"
+            )
+        }
 
         val ctx = row.context
         val density = ctx.resources.displayMetrics.density

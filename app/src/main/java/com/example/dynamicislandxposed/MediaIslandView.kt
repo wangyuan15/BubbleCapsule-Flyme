@@ -2585,6 +2585,11 @@ class MediaIslandView(private val context: Context) {
                 ) { row, event -> onHostBigEvent(row, event) }
             }
             setMirrorHidden(true)
+            // 隐身就要顺手把这一拍模型推给宿主。以前这里只隐身不 poke：
+            // 第二局以后（mirrorArmed 还是上一局留下的 true、mirrorMode 已随收窗复位）
+            // 就走进这条早退分支 → App 窗灭了、宿主手里还是空的，
+            // 屏上什么都没有（12-09「注入时胶囊调整没有预览胶囊」就是这条）。
+            HostBigMirror.poke(context)
             IslandTapDiag.recordEvent(
                 context, "BIGINJ", "宿主大胶囊", "MediaIslandView",
                 "写手=宿主→App 隐身到底（开关开着、宿主未失败）"
@@ -2828,7 +2833,8 @@ class MediaIslandView(private val context: Context) {
             badge = IslandInbox.size,
             mediaDocked = DockBus.mediaDocked,
             mediaLive = DockBus.musicLive,
-            enterAt = if (mirrorArmedAt > 0L) enterStartedAt else 0L
+            enterAt = if (mirrorArmedAt > 0L) enterStartedAt else 0L,
+            adjust = adjustSample
         )
     }
 
@@ -6190,6 +6196,10 @@ class MediaIslandView(private val context: Context) {
         if (p.width != targetW) p.width = targetW
         applyStackWidth(snap)
         runCatching { relayout(v, p) }
+        // 注入开着时这扇 App 窗是隐身的，真正在屏上的是宿主那扇：配置一改必须把新几何
+        // 推过去（mirrorModel 的 y/宽读的就是这里的 p 和 lastSnapshot），
+        // 否则调整页里拖滑杆，屏上的胶囊一动不动（12-09「胶囊调整没有预览」）。
+        mirrorTick()
         IslandTapDiag.record(context, "配置重排 y=$target x=$targetX 宽=$targetW")
     }
 
