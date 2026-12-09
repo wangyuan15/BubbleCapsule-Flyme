@@ -233,6 +233,13 @@ class IslandOverlayService : Service() {
             // 宿主面板读不到 App 的 DockBus：大胶囊出现/长高/收起后，必须由 App 把新的落点推过去，
             // 否则面板永远停在第一次 show 时的 y（压住大胶囊 / 大胶囊走了也不上移）。
             syncHostPanelGeometry()
+            // 大胶囊刚收（高/底清零）：宿主承载撤离比 App 晚几拍，这一拍拿到的还是旧底边，
+            // 面板会被钉在原地（17:25:05 划走唯一一行，小面板停在 351 不上移）。
+            // 等承载真的撤了再补两次，App 这边已经知道「没有大胶囊了」。
+            if (DockBus.bigPanelHeightDp <= 0 && DockBus.bigPanelBottomPx <= 0) {
+                handler.postDelayed({ runCatching { syncHostPanelGeometry() } }, 160L)
+                handler.postDelayed({ runCatching { syncHostPanelGeometry() } }, 360L)
+            }
         }
 
         DockBus.onSmallPanelIdle = {
