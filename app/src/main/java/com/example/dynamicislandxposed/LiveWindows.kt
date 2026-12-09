@@ -54,6 +54,13 @@ object LiveWindows {
     private var lastKey = ""
     private var lastPushAt = 0L
 
+    /** 最近 120 秒「第一次露面」的窗/大子视图：名字认不出来时靠它翻出真名 */
+    private val seen = WeakHashMap<View, Boolean>()
+    private val appear = ArrayList<String>()
+    private val appearAt = ArrayList<Long>()
+    private const val APPEAR_MAX = 8
+    private const val APPEAR_KEEP_MS = 120_000L
+
     private val history = ArrayList<String>()
     private val historyAt = ArrayList<Long>()
     private val timeFormat = SimpleDateFormat("HH:mm:ss", Locale.US)
@@ -96,6 +103,7 @@ object LiveWindows {
 
         // ---- 1) 独立窗 ----
         val views = synchronized(roots) { roots.keys.toList() }
+        dump.append("登记=").append(views.size).append(" ｜ ")
         for (v in views) {
             if (!v.isShown || v.width <= 0 || v.height <= 0) continue
             val lp = v.layoutParams as? WindowManager.LayoutParams ?: continue
@@ -113,6 +121,7 @@ object LiveWindows {
             if (dump.length < 360) {
                 dump.append(nm).append(" y=").append(top).append(" h=").append(v.height).append(" ｜ ")
             }
+            noteAppear(v, "窗:$nm h=${v.height} y=$top")
             if (!looksLive(nm)) continue
             val extra = (bottom - base).coerceAtLeast(0)
             if (extra > bestExtra) {
@@ -123,6 +132,7 @@ object LiveWindows {
 
         // ---- 2) 状态栏视图树 ----
         val bar = runCatching { StatusBarIsland.statusBarRoot() }.getOrNull()
+        var treeCount = 0
         if (bar != null) {
             val stack = ArrayList<View>(64)
             stack.add(bar)
@@ -132,6 +142,13 @@ object LiveWindows {
                 visited++
                 if (v !== bar && v.isShown && v.width > 0 && v.height > 0) {
                     val full = v.javaClass.name
+                    if (!full.startsWith("com.example.dynamicislandxposed") &&
+                        v.height > (32 * c.resources.displayMetrics.density).toInt()
+                    ) {
+                        val l2 = IntArray(2)
+                        v.getLocationOnScreen(l2)
+                        noteAppear(v, "树:${full.substringAfterLast('.')} h=${v.height} y=${l2[1]}")
+                    }
                     val nm = if (full.startsWith("com.example.dynamicislandxposed")) {
                         ""
                     } else {
@@ -156,6 +173,7 @@ object LiveWindows {
                 if (v is ViewGroup) {
                     for (i in 0 until v.childCount) stack.add(v.getChildAt(i))
                 }
+                treeCount = visited
             }
         }
 
@@ -163,9 +181,29 @@ object LiveWindows {
         // 否则常态那颗胶囊会让胶囊盒天天挪几像素
         if (bestExtra < (16 * c.resources.displayMetrics.density).toInt()) bestExtra = 0
         if (bestExtra > 0) remember("${timeFormat.format(Date())} $bestName → ${bestExtra}px")
-        if (history.isNotEmpty()) dump.append(" ‖ 近30秒：").append(historyText())
+        dump.append(" ‖ 扫=").append(treeCount)
+        if (appear.isNotEmpty()) dump.append(" ‖ 近120秒新出现：").append(appearText())
+        if (history.isNotEmpty()) dump.append(" ‖ 近30秒展开：").append(historyText())
         push(c, bestExtra, bestName, dump.toString())
     }
+
+    private fun noteAppear(v: View, line: String) {
+        if (seen.containsKey(v)) return
+        seen[v] = true
+        val now = SystemClock.uptimeMillis()
+        appear.add("${timeFormat.format(Date())} $line")
+        appearAt.add(now)
+        while (appear.size > APPEAR_MAX) {
+            appear.removeAt(0)
+            appearAt.removeAt(0)
+        }
+        while (appearAt.isNotEmpty() && now - appearAt.first() > APPEAR_KEEP_MS) {
+            appear.removeAt(0)
+            appearAt.removeAt(0)
+        }
+    }
+
+    private fun appearText(): String = appear.joinToString("；")
 
     private fun remember(line: String) {
         val now = SystemClock.uptimeMillis()
