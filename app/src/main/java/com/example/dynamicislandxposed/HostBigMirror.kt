@@ -156,6 +156,11 @@ internal object HostBigMirror {
         failedAt = SystemClock.uptimeMillis()
         val ctx = appContext ?: return
         IslandTapDiag.recordEvent(ctx, "BIGINJ", "宿主大胶囊", "HostBigMirror", "退回 App 自绘：$reason")
+        // 真失败：这一局改由 App 画，宿主那几扇行窗必须当场收掉。
+        // 以前这里只把 failed 置真、刷一遍 App 面板，一句收窗的话都没给宿主：
+        // 宿主窗原样停在屏上，App 又被 mirrorTick 的「保持宿主画」拦住，
+        // 结果失败之后两边都不画（或两套像素叠在同一排）。poke 在 !active 时发的就是空快照收窗。
+        runCatching { poke(ctx) }
         // 让正在屏上的大胶囊当场换回可见，别留一扇透明的空窗
         runCatching { BigCapsulePanelHost.peek()?.refreshHostMirror() }
     }

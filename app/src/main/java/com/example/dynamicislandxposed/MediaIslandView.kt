@@ -2605,7 +2605,7 @@ class MediaIslandView(private val context: Context) {
             // 就不允许在展示中途把画面抢回 App。否则屏上会先冒出整块 App 面板，
             // 或者 App 已拆好 3 个行窗又被叫回去交给宿主（15:59:31.23→31.254）。
             // 用户主动关掉开关（hostBigInject=false）时不受此限，要立刻还原。
-            if (!on && prefOn && panelRows().isNotEmpty()) {
+            if (!on && prefOn && !HostBigMirror.isFailed() && panelRows().isNotEmpty()) {
                 IslandTapDiag.recordEvent(
                     context, "BIGINJ", "宿主大胶囊", "MediaIslandView",
                     "保持宿主画｜开关开着 行=${panelRows().size} 原因=回执抖动"
@@ -2642,6 +2642,15 @@ class MediaIslandView(private val context: Context) {
                 // 背景是窗级玻璃（磨砂+描边），关掉时要按当前配置重新铺回来
                 runCatching { refreshMaterials() }
                 publishCarrierState()
+                // 宿主判失败才走这里：把宿主那几扇行窗当场收掉（poke 在 !active 时发的就是空快照），
+                // 否则 App 亮起来之后，宿主那排窗还停在屏上，同一位置两套像素。
+                if (HostBigMirror.isFailed()) {
+                    HostBigMirror.poke(context)
+                    IslandTapDiag.recordEvent(
+                        context, "BIGINJ", "宿主大胶囊", "MediaIslandView",
+                        "失败收回自绘：App 亮 + 通知宿主收窗（行=${panelRows().size}）"
+                    )
+                }
             }
             IslandTapDiag.recordEvent(
                 context, "BIGINJ", "宿主大胶囊", "MediaIslandView",
