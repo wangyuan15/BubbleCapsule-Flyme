@@ -2239,7 +2239,21 @@ class IslandOverlayService : Service() {
                 scheduleTestCallHangup()
             }
             "host_big_1" -> showHostBigPoc(1)
-            "host_big_2" -> showHostBigPoc(2)
+            // 二行必须走 App 的真实链路：以前 here 直塞 hostBigSnapshot，App 没有这局的模型，
+            // 划走一行只有事件回来、没人改行序，宿主永远等不到「剩几行、在哪」的新快照 ——
+            // 看起来就是「上方收走、下方不补位」（17:34 那局）。
+            "host_big_2" -> {
+                val (pkg, name) = CapsuleTest.appPool(this).random()
+                big?.showDownload(
+                    key = "test-dl-${System.currentTimeMillis()}",
+                    pkg = pkg,
+                    line1 = "$name 正在下载",
+                    line2 = "${CapsuleTest.TAG}${CapsuleTest.digits5()}",
+                    pct = (5..95).random(),
+                    onOpen = null
+                )
+                testBigMessage()
+            }
             "host_big_4" -> showHostBigPoc(4)
             "host_big_off" -> {
                 hostBigRevision += 1
