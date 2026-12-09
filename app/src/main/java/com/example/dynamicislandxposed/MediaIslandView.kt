@@ -2038,6 +2038,7 @@ class MediaIslandView(private val context: Context) {
      * 消息行自动升到第一行，面板高度从 122 回到 58，小面板跟着上移。
      */
     private fun hideMusicOnly(reason: String = "音乐结束", manual: Boolean = false) {
+        if (manual) gestureCloseAt = SystemClock.uptimeMillis()
         // 幂等：拆窗上滑是「先播完淡出再回调收行」，期间可能被别处再叫一次；
         // 已在退场队列里也不能再起第二条 230ms 右出（18:21:54.535 / .838 的重复音乐 EXIT）。
         if (!musicRowVisible() || isLeaving(musicBlock)) return
@@ -2183,6 +2184,12 @@ class MediaIslandView(private val context: Context) {
         // 手势划走后的这一次收起：整窗原地淡出，不做 230ms 右出（用户口径 12-07）
         val gestureExit = gestureCloseAt > 0L &&
             SystemClock.uptimeMillis() - gestureCloseAt <= 700L
+        // 手势收起不收小胶囊（口径 12-09：上划只收本行，小胶囊不联动）。
+        // 记在局部，teardown 里要用；不能只判 gestureExit，因为它下面会被清零。
+        val closeFromGesture = gestureExit
+        // 这次退场的起点：退场是 230ms 动画，期间用户点了花会把小面板开出来，
+        // 那一块不能被这一次「大面板收起」顺手带走（电话刚挂断时最容易撞上）
+        val hideStartedAt = SystemClock.uptimeMillis()
         if (gestureExit) {
             gestureCloseAt = 0L
             IslandTapDiag.recordEvent(
@@ -2348,8 +2355,16 @@ class MediaIslandView(private val context: Context) {
             // 统一生命周期：先收小面板，再通知大胶囊让位重排。
             // 反过来的话 `onMediaLayoutChanged` 会先按 0 高把宿主小面板挪到 y=247，
             // 两毫秒后才 hide，屏上会多一次「先跳上去再消失」。
-            if (!keepMessage) {
+            val panelOpenedAfter = DockBus.lastPanelOpenAt > hideStartedAt
+            if (!keepMessage && !closeFromGesture && !panelOpenedAfter) {
                 runCatching { DockBus.onBigPanelClosed?.invoke() }
+            } else if (!keepMessage) {
+                // 手势划没 / 退场途中刚点花开的面板：小胶囊留着，别联动收，只把位置重新贴一遍
+                IslandTapDiag.recordEvent(
+                    context, "SKIP", "小胶囊面板", "CapsuleLifecycle",
+                    if (closeFromGesture) "手势收起，小胶囊保留（不调 onBigPanelClosed）"
+                    else "退场途中新开了面板（距退场 ${SystemClock.uptimeMillis() - hideStartedAt}ms），不联动收"
+                )
             }
             // 必须等 root/字段都清完再通知：否则小面板判高度会以为大胶囊还在，反而多让 58dp
             DockBus.onMediaLayoutChanged?.invoke()
@@ -3465,6 +3480,7 @@ class MediaIslandView(private val context: Context) {
      * keep=false：真正结束（完成转消息 / 横滑取消下载 / 通知消失），留存一起清掉。
      */
     fun hideDownload(reason: String = "结束", keep: Boolean = false) {
+        if (reason.contains("上滑") || reason.contains("横滑")) gestureCloseAt = SystemClock.uptimeMillis()
         disarmDownloadTimer()
         if (!keep) {
             downloadContent = null
@@ -3676,6 +3692,7 @@ class MediaIslandView(private val context: Context) {
         splitSlots.firstOrNull { it.row === row }
 
     fun hideCall(reason: String = "结束") {
+        if (reason.contains("上滑") || reason.contains("横滑")) gestureCloseAt = SystemClock.uptimeMillis()
         if (!callShowing) return
         // 这是「显式结束」：放行 hide() 把通话带走（挂断后若没别的行，整块要收）
         callEndRequested = true
@@ -4085,6 +4102,7 @@ class MediaIslandView(private val context: Context) {
      * 手动点掉/删除消息 = 只收消息行，音乐保留并重新起自己的回缩计时。
      */
     fun hideMessage(reason: String = "手动") {
+        if (reason.contains("上滑") || reason.contains("横滑")) gestureCloseAt = SystemClock.uptimeMillis()
         if (!messageShowing) return
         // 作废点花那次的整组截止时间：否则旧 deadline 还没到，消息一收、音乐被它提前带走
         CapsuleCountdown.clearSession()

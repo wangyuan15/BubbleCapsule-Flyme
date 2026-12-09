@@ -143,7 +143,8 @@ internal object HostBigGesture {
                         // 先登记「这行是被上滑划走的」：宿主补位时会按上浮淡出退场，不再右出；
                         // 动画当场就起跑，不等 App 那 24ms 一帧的快照，手感才跟手。
                         panel.markGestureExit(row, fadeUp = true)
-                        CapsuleAnimator.fadeUpRow(row, dp(ctx, 28f)).start()
+                        // 上浮淡出只起这一遍：动画登记在行窗上，快照晚到也会等它跑完再摘窗
+                        panel.startRiseExit(dp(ctx, 28f))
                         emit(key, "swipe_up")
                     }
                     // 划走的行由 App 回快照重排；没过的在这里回弹。
@@ -164,7 +165,9 @@ internal object HostBigGesture {
                     } else {
                         spring.run()
                     }
-                    panel.releaseRowDrag(row)
+                    // 划走的行不弹回（spring=false）：上浮淡出正在跑，弹回会拽回原位再淡一遍
+                    val swipedAway = !cancel && (upReached || horizontalReached)
+                    panel.releaseRowDrag(row, spring = !swipedAway)
                     true
                 }
 

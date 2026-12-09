@@ -211,6 +211,10 @@ object DockBus {
     /** 由当前画花的那一方注册：play/pause 时重排花的窗口宽度 */
     var onMusicLiveChanged: ((Boolean) -> Unit)? = null
 
+    /** 最近一次「点花打开小面板」的 uptime：大胶囊在退场时用它判断面板是不是刚开、别被旧的一次收起带走 */
+    @Volatile
+    var lastPanelOpenAt: Long = 0L
+
     /** 由 IslandView 注册：把花画进它自己的窗口里，成功返回 true */
     var islandFlowerShow: ((Int) -> Boolean)? = null
 

@@ -300,14 +300,28 @@ internal object HostInboxPanel {
         )
     }
     fun hide(reason: String = "宿主收起") {
+        val was = panel?.isShowing() == true
         panel?.let { publishCarrier(it, false) }
         runCatching { panel?.hide(reason) }
+        if (was) reportSelfHide(reason)
     }
 
     /** 大胶囊接管时要立即让位，不能留小面板在下面演 200ms 的右出。 */
     fun forceHide(reason: String = "宿主强制收起") {
+        val was = panel?.isShowing() == true
         panel?.let { publishCarrier(it, false) }
         runCatching { panel?.forceHide(reason) }
+        if (was) reportSelfHide(reason)
+    }
+
+    /**
+     * 宿主自己把面板收掉时回告 App：App 那边整组计时里还挂着 hostPanelOwner 的 action，
+     * 不摘掉的话下一次点花会沿用已经到点的旧 deadline，面板刚展开就被收。
+     * 只回「清计时」这一条，不触发 App 再发 panelHide，避免两边回声。
+     */
+    private fun reportSelfHide(reason: String) {
+        val c = ctxRef ?: return
+        runCatching { emit(c, "panel_hide", reason.take(40)) }
     }
 
     private fun emit(context: Context, event: String, key: String) {

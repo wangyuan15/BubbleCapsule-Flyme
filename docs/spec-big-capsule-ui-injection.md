@@ -606,3 +606,24 @@ if (App API 建窗失败) -> APP_LEGACY / 宿主单条
 - **API 画法（宿主失败回落）**：`MediaIslandView.ensureWindow()` 里 `DockBus.dock()` 在 `attachWindow()` 之前，胶囊盒垫在下面；音乐行独占时 `restY() = FlowerSlot.pillTop() + LiveReserve`，上沿与胶囊盒重合。同样不撤、不藏。
 
 **唯一真收条件**：`FlowerCarrier.refresh()` 里「没消息 **且** 没在播」→ `hide()`：撤窗、清角标、通知宿主收花。
+
+### 12.3 手势收起的口径（2026-12-09 定）
+
+- **上滑/横滑只收被划的那一行**：其他行、小胶囊都不动。
+- 划走的是最后一行（整块没了）时，大胶囊收起**也不联动收小胶囊**：
+  `MediaIslandView.hide()` 的 teardown 里 `onBigPanelClosed`（= `closeSmallCarriers` + `panelHide`）在手势来源时跳过，日志记 `手势收起，小胶囊保留`。
+- **退场途中新开的面板不联动收**：退场是 230ms 动画，这期间用户点花会开小面板；teardown 用 `DockBus.lastPanelOpenAt > hideStartedAt` 判断，跳过 `onBigPanelClosed`（日志 `退场途中新开了面板…不联动收`）。
+
+### 12.4 上滑动画只跑一遍（2026-12-09 定）
+
+宿主侧上滑原来会跑两遍 + 中间闪一下，两个原因都修了：
+
+1. `HostBigGesture` 松手先本地 `fadeUpRow`（28dp 上浮淡出，跟手不等快照），App 的移除快照到手时**只有几十毫秒**，`HostRowWindow.finishGestureExit` 见 alpha 还没到 0，就又起一段 `rowSwipeOut` —— 两段动画叠着跑。现在上浮动画登记在 `HostRowWindow.startRiseExit()`，`finishGestureExit` 有它就直接「等它跑完再摘窗」，不再叠第二段。
+2. `releaseRowDrag` 无条件 `springBack()` + 310ms 后 `snapToBase()`：`snapToBase` 会把 `row.alpha = 1f; row.translationY = 0f`，已经淡完的行被复亮一次（就是「闪一下」），`springBack` 又把窗拽回原位（第二遍上滑）。现在划走的行传 `spring=false`，既不回弹也不复亮；`snapToBase()` 自己也加了 `isGestureExiting` 守卫。
+
+### 12.5 面板展开后马上被收（2026-09 排查结论）
+
+两个来源，都修了：
+
+1. **整组计时里留了陈旧的 `hostPanelOwner` action**：宿主自己把面板收掉（大胶囊到点 `hideHostBig → HostInboxPanel.hide`）时 App 不知道，`panelAction` 还挂着、`isPending()` 为真；下一次点花 `showPanel` 判成「原地刷新」沿用旧 deadline，面板刚展开就被收。现在宿主收面板会回一条 `panel_hide`（`HostInboxPanel.reportSelfHide`），App 收到只清计时归属、不回发 `panelHide`；`handlePanelEvent` 的 `hide` 分支也补了 `CapsuleCountdown.hidePanel(hostPanelOwner)`。
+2. **挂断后的退场竞态**：`hideCall` 走 230ms 退场，退完 `hide()` 的 teardown 调 `onBigPanelClosed`；用户在这 230ms 里点花开的面板会被这一次收起带走。现在用 `DockBus.lastPanelOpenAt`（点花时刻）对比 `hideStartedAt`，退场之后才开的面板跳过联动收。

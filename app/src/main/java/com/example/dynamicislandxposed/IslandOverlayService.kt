@@ -426,6 +426,8 @@ class IslandOverlayService : Service() {
             return
         }
         lastPanelOpenAt = now
+        // 同进程给大胶囊退场用：面板是这次点花之后才开的，别让正在退场的那一次收起把它带走
+        DockBus.lastPanelOpenAt = android.os.SystemClock.uptimeMillis()
         // 和宿主用同一个点花时间戳：面板/消息胶囊和音乐岛都排到同一截止时间
         CapsuleCountdown.beginSession(tapAt + durationMs, tapAt + 1500L)
         IslandTapDiag.record(this, "收到开花请求")
@@ -1125,6 +1127,20 @@ class IslandOverlayService : Service() {
             "hide" -> {
                 IslandBridge.panelHide(this)
                 hostPanelActive = false
+                // 宿主自己收的面板也要把整组计时里那条 action 摘掉：留着它，
+                // 下一次点花 showPanel 会判「原地刷新」沿用已经到点的旧 deadline，
+                // 面板刚展开就被收（用户看到的「展开后马上收」）
+                CapsuleCountdown.hidePanel(hostPanelOwner)
+            }
+            "panel_hide" -> {
+                // 宿主侧任何路径把面板收掉（大胶囊到点、宿主自己收）都回报一条：
+                // 只清计时归属，不再回发 panelHide，避免两边互相回声
+                hostPanelActive = false
+                CapsuleCountdown.hidePanel(hostPanelOwner)
+                IslandTapDiag.recordEvent(
+                    this, "SKIP", "宿主小面板", "CapsuleLifecycle",
+                    "宿主回报 panel_hide，清整组里面板那条 action"
+                )
             }
         }
     }

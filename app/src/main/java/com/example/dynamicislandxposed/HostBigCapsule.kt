@@ -377,6 +377,9 @@ internal object HostBigCapsule {
         w.row?.let { gestureExit[it] = fadeUp }
     }
 
+    /** 这一行是不是已经被手势划走（上浮淡出中）：别再把它按回原位复亮 */
+    fun isGestureExiting(v: View?): Boolean = v != null && gestureExit.containsKey(v)
+
     /** 竖向拖动（由行窗转来）：上划只动这一扇窗；下划带动它下面的行窗和小胶囊 */
     fun dragRow(w: HostRowWindow, row: View, dyPx: Int) {
         setDragging(true)
@@ -398,16 +401,21 @@ internal object HostBigCapsule {
     }
 
     /** 竖向松手：所有跟手的行窗和小胶囊一起回弹 */
-    fun releaseRow(w: HostRowWindow, row: View) {
+    fun releaseRow(w: HostRowWindow, row: View, spring: Boolean = true) {
+        // spring=false 表示这一行已经被上滑/横滑划走，别再拉回原位
+        val swiped: HostRowWindow? = if (spring) null else w
         handler.removeCallbacks(dragEnd)
         handler.postDelayed(dragEnd, CapsuleSwipe.H_SPRING_MS + 60L)
-        windows.values.forEach { it.springBack() }
+        // 划走的行不回弹：它已经在往上浮 + 淡出了，springBack 会把它拽回原位再淡一遍
+        //（用户看到的就是「上滑动画走了两遍、中间还闪一下」）
+        windows.values.forEach { if (spring || it !== swiped) it.springBack() }
         DockBus.panelGroupRelease?.invoke()
         // 回弹落定后按行窗的真实位置再发一帧：App 拿到正确底边，
         // 小面板才有正确的贴边依据（拖动期间不发，避免把手指位置当落点）
+        // 划走的行不做 snapToBase：那一步会把行 alpha 复位成 1（淡完闪一下）。
         val ctx = context
         handler.postDelayed({
-            windows.values.forEach { it.snapToBase() }
+            windows.values.forEach { if (spring || it !== swiped) it.snapToBase() }
             if (ctx != null && isShowing()) publish(ctx, true)
             else if (ctx != null) publish(ctx, false)
         }, CapsuleSwipe.H_SPRING_MS + 90L)

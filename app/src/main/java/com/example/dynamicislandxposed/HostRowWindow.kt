@@ -86,6 +86,9 @@ internal class HostRowWindow(private val context: Context) {
     private var pausedByTouch = false
     private var yAnimator: android.animation.ValueAnimator? = null
     private var exitAnimator: android.animation.ValueAnimator? = null
+    /** 上滑那一遍本地动画（跟手先起跑）：要能被 finishGestureExit 等，不能叠第二段 */
+    private var fadeUpAnimator: android.animation.ValueAnimator? = null
+    private var fadeUpEnd: (() -> Unit)? = null
     private var preDraw: ViewTreeObserver.OnPreDrawListener? = null
     private var regionSig = ""
     private val realBlur: Boolean
@@ -211,8 +214,12 @@ internal class HostRowWindow(private val context: Context) {
         yAnimator?.cancel()
         yAnimator = null
         params.y = baseY
-        root.alpha = 1f
-        row?.let { it.alpha = 1f; it.translationY = 0f }
+        // 已经被上滑划走的行：这一帧不能把它按回原位复亮，否则就是「淡完闪一下」
+        val exiting = row?.let { HostBigCapsule.isGestureExiting(it) } == true
+        if (!exiting) {
+            root.alpha = 1f
+            row?.let { it.alpha = 1f; it.translationY = 0f }
+        }
         relayout()
         syncRegions(force = true)
     }
@@ -242,10 +249,40 @@ internal class HostRowWindow(private val context: Context) {
         exitAnimator = CapsuleAnimator.rowSwipeOut(v, v.translationX, onEnd = onEnd).also { it.start() }
     }
 
+    /** 上滑跟手：本地先起跑（不等 App 那 24ms 的快照），跑完由 [finishGestureExit] 接摘窗 */
+    fun startRiseExit(risePx: Float) {
+        val v = row ?: return
+        if (!CapsuleAnimator.ENABLED) {
+            v.translationY = -risePx
+            v.alpha = 0f
+            return
+        }
+        fadeUpAnimator?.cancel()
+        fadeUpNextEnd = null
+        fadeUpAnimator = CapsuleAnimator.fadeUpRow(v, risePx) {
+            fadeUpAnimator = null
+            val next = fadeUpNextEnd
+            fadeUpNextEnd = null
+            next?.invoke()
+        }
+        fadeUpAnimator?.start()
+    }
+
+    private var fadeUpNextEnd: (() -> Unit)? = null
+
     /** 手势划走的行：上浮淡出还没播完就收到了新快照，等它淡完再摘，别突然消失 */
     fun finishGestureExit(onEnd: () -> Unit) {
         val v = row
-        if (v == null || v.alpha < 0.05f || !CapsuleAnimator.ENABLED) {
+        if (v == null || !CapsuleAnimator.ENABLED) {
+            onEnd()
+            return
+        }
+        // 本地那一遍上浮淡出还在跑：让它跑完再摘，绝不再叠第二段（否则就是「走两遍上滑」）
+        if (fadeUpAnimator != null) {
+            fadeUpNextEnd = onEnd
+            return
+        }
+        if (v.alpha < 0.05f) {
             onEnd()
             return
         }
@@ -260,6 +297,8 @@ internal class HostRowWindow(private val context: Context) {
         preDraw = null
         yAnimator?.cancel(); yAnimator = null
         exitAnimator?.cancel(); exitAnimator = null
+        fadeUpAnimator?.cancel(); fadeUpAnimator = null
+        fadeUpNextEnd = null
         if (attached) runCatching { wm.removeViewImmediate(root) }
         attached = false
         row = null
@@ -325,8 +364,8 @@ internal class HostRowWindow(private val context: Context) {
         HostBigCapsule.dragRow(this, row, dyPx)
     }
 
-    fun releaseRowDrag(row: View) {
-        HostBigCapsule.releaseRow(this, row)
+    fun releaseRowDrag(row: View, spring: Boolean = true) {
+        HostBigCapsule.releaseRow(this, row, spring)
     }
 
     fun markGestureExit(row: View, fadeUp: Boolean) {
