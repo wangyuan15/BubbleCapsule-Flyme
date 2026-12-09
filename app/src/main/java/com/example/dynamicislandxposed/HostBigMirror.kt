@@ -334,6 +334,7 @@ internal object HostBigMirror {
             IslandTapDiag.recordEvent(
                 ctx, "BIGINJ", "宿主大胶囊", "HostBigMirror",
                 "首帧快照 rev=$revision 行=${model.rows.size} " +
+                    "入场推迟=${(model.enterAt - SystemClock.uptimeMillis()).coerceAtLeast(0L)}ms " +
                     "App侧=${if (arriveAt > 0L) SystemClock.uptimeMillis() - arriveAt else -1}ms"
             )
         }

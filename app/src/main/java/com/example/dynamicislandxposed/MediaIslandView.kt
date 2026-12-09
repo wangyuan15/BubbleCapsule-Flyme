@@ -2869,8 +2869,10 @@ class MediaIslandView(private val context: Context) {
                 DockBus.deferEnter -> SystemClock.uptimeMillis()
                 // 没挂锁但小面板在屏（测试台直发、14:29 那局「直接起跑」）：
                 // 按面板让出纵向带的时间量推迟，下移和左入不撞
-                DockBus.smallPanelShowing && !adjustSample &&
-                    SystemClock.uptimeMillis() - yieldSettledAt > 400L ->
+                // 宿主小面板在屏时 DockBus.smallPanelShowing 在 App 进程是 false（那是宿主进程的静态），
+                // 必须查跨进程承载，否则这条闸门永远不生效（14:29、16:45 两次「直接起跑」都是它）。
+                (DockBus.smallPanelShowing || CarrierState.hostPanelShowing()) &&
+                    !adjustSample && SystemClock.uptimeMillis() - yieldSettledAt > 400L ->
                     SystemClock.uptimeMillis() + CapsuleSwipe.yieldClearMs(bigHeightPx())
                 else -> enterStartedAt
             },
