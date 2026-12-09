@@ -583,40 +583,33 @@ object StatusBarIsland {
     }
 
     /**
-     * 大胶囊在屏时，花不收起、不重开：只是被胶囊「压住」——
-     * 角标、计时、花的窗口一概不动，胶囊一收原样露出来。
-     * 以前这里走 hideAll/重新 showFlower，花就会在「收起 → 再冒出」之间抖一下。
+     * 大胶囊在屏时，胶囊盒**照样显示**，不藏视图、不停转。
+     *
+     * 口径（2026-12-09 统一）：除了「没有信息且没在播」，胶囊盒一直显示——
+     * 应用盒（图标环+角标）、唱片盒（单独唱片盘）、音乐盒（封面+音柱+唱片盘）都算。
+     * 大胶囊只是叠在它上面（窗口层序天然在上面），胶囊盒在底下继续转、继续挂角标；
+     * 胶囊挪开/收起时不用重建、不会闪。
+     *
+     * 以前这里把 flowerHit / outBox / touchPad / cutoutPad 全 GONE、还 stopSpin，
+     * 结果「胶囊在屏」这段时间胶囊盒是真的没了（不是被盖住），收起还要等看门狗补一拍。
      */
     private var hostBigCovered = false
 
     fun setHostBigCovered(covered: Boolean) {
         if (hostBigCovered == covered) return
         hostBigCovered = covered
-        if (covered) {
-            flower?.stopSpin()
-            flowerHit?.visibility = View.GONE
-            outBox?.visibility = View.GONE
-            touchPad?.visibility = View.GONE
-            cutoutPad?.visibility = View.GONE
-        } else {
-            showFlowerIfNeeded()
-        }
+        // 只记状态，不动视图：胶囊盒一直显示
+        showFlowerIfNeeded()
         IslandTapDiag.recordEvent(
             flowerHit?.context ?: return, "FLOWER", "花", "StatusBarIsland",
-            if (covered) "大胶囊压住花（只藏视图，不动角标）" else "大胶囊收走，花原样露出"
+            if (covered) "大胶囊在屏，胶囊盒照常显示（不藏视图）" else "大胶囊收走，胶囊盒原样"
         )
     }
 
     /** badge 有值就把花朵摆出来，位置跟着「位置调整」里的花朵偏移走，允许负值挪到状态栏上面 */
     private fun showFlowerIfNeeded() {
         val box = flowerHit ?: return
-        if (hostBigCovered) {
-            box.visibility = View.GONE
-            outBox?.visibility = View.GONE
-            touchPad?.visibility = View.GONE
-            cutoutPad?.visibility = View.GONE
-            return
-        }
+        // 大胶囊在屏也不藏（2026-12-09 统一口径）：原来这里 hostBigCovered 就整组 GONE
         if (gameHidden || GameGuard.isSuppressed()) {
             box.visibility = View.GONE
             flower?.stopSpin()
