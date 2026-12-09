@@ -1837,7 +1837,7 @@ class InboxPanelView(
         )
         LiveReserve.observe(reserveHook)
         ConfigWatch.observe(context, reserveHook)
-        if (!bigMode) DockBus.smallPanelShowing = true
+        if (!bigMode) DockBus.setSmallPanelVisible(true, "hostview")
         // 行是异步量出来的：布局一落定就按真实行位重挂轮廓（签名没变时是空转）
         container.viewTreeObserver.addOnGlobalLayoutListener { applyPanelOutline() }
         container.post { applyPanelOutline(force = true) }
@@ -2203,7 +2203,7 @@ class InboxPanelView(
         params = null
         shownAt = 0L
         sharedTimer = false
-        DockBus.smallPanelShowing = false
+        DockBus.setSmallPanelVisible(false, "hostview")
         DockBus.panelGroupDrag = null
         DockBus.panelGroupRelease = null
         // 面板收起：花朵态旧窗回到固定落位（防止它停在让位时挪过去的半空）

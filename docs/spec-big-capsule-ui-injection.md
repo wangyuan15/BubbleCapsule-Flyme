@@ -860,3 +860,12 @@ POC87 为了消「空一下再出现」，把隐身改成了「等宿主首帧�
    下限 80ms）；让位锁那条路（真实通知）面板让完由 `startDeferredEnter` 放行，不再叠加推迟
    （`yieldSettledAt` 400ms 内不重复计）。测试台直发消息不挂让位锁，也按本条算。
 2. **右出 → 上移**：有行右出时，存活行补位推迟 `230ms + 60ms × (右出行数 − 1)`，右出完再上移。
+
+### 18.4 面板在屏状态归一口径（用户定，2026-12-09，POC96）
+
+「小面板是否在屏」只保留一份状态、一个写入口：
+- 存储：`DockBus` 按 owner 分槽（host / api / hostview），`smallPanelShowing` 是只读汇总；
+- 写：`DockBus.setSmallPanelVisible(visible, owner)`，App 侧只由命令层调用（panelShow / panelHide）；
+- 读：App 的入场闸门、`holdPanel`、宿主只读，不反查对方进程；`hostPanelActive` 只是 host 槽的视图。
+
+入场时刻仍由 App 算好放进快照 `enterAt`，宿主只按 `panelShow` 几何 + `enterAt` 执行。

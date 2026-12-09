@@ -1763,7 +1763,7 @@ class AppRowPanel(private val context: Context) {
             }
         }
         visible = items.isNotEmpty()
-        DockBus.smallPanelShowing = visible
+        DockBus.setSmallPanelVisible(visible, "api")
         IslandTapDiag.recordEvent(
             context, "API", "小面板行窗", "AppRowPanel",
             "对账 n=${items.size} 新=${freshOrder} 旧=${kept.size} topY=$topY w=$widthPx"
@@ -1821,7 +1821,7 @@ class AppRowPanel(private val context: Context) {
     /** 面板真的空了：清显示标记并让花朵/岛窗回到固定落位 */
     private fun notePanelGone() {
         if (isShowing()) return
-        DockBus.smallPanelShowing = false
+        DockBus.setSmallPanelVisible(false, "api")
         DockBus.onPanelClosed?.invoke()
         // 面板摘干净后补一张无自己的快照：碎纸碎片拿它当糊底，玻璃里不会出现自己的鬼影
         if (GlassStyle.enabled(context)) runCatching { GlassSnapshot.refreshAfterHide(context) }

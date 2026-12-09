@@ -75,9 +75,35 @@ object DockBus {
     @Volatile
     var callExpanded = false
 
-    /** 小胶囊列表（应用层/联系人层）当前是否在屏幕上：大胶囊入场要先让它下移 */
-    @Volatile
-    var smallPanelShowing = false
+    /**
+     * 小胶囊列表是否在屏（用户定 2026-12-09，统一管理）：**一份状态、一个写入口**。
+     * 以前有三份（DockBus 的静态、hostPanelActive、跨进程承载），每条路径各写各的，
+     * 换一个入口就有一份没人写——14:29、16:45 两次「让位锁=直接起跑」都是这么来的。
+     * 现在只按 owner 分槽，App 侧由命令层（panelShow/panelHide）写，宿主只读。
+     */
+    @Volatile private var smallHost = false
+    @Volatile private var smallApi = false
+    /** 宿主进程自己那份（同一个类在 SystemUI 里跑，只影响宿主内部判断，不跨进程） */
+    @Volatile private var smallHostView = false
+
+    val smallPanelShowing: Boolean get() = smallHost || smallApi || smallHostView
+
+    fun isSmallPanelOn(owner: String): Boolean = when (owner) {
+        "host" -> smallHost
+        "api" -> smallApi
+        "hostview" -> smallHostView
+        else -> smallPanelShowing
+    }
+
+    /** 唯一写入口：owner=host（App 的宿主面板）/ api（App 的 API 面板）/ hostview（宿主进程内） */
+    fun setSmallPanelVisible(visible: Boolean, owner: String) {
+        when (owner) {
+            "host" -> smallHost = visible
+            "api" -> smallApi = visible
+            "hostview" -> smallHostView = visible
+            else -> return
+        }
+    }
 
     /**
      * 大胶囊正在入场：先别让小胶囊列表让位，等大胶囊落位后再下移。

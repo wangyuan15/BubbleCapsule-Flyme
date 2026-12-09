@@ -116,11 +116,6 @@ internal object CarrierState {
                 it.frame.width > 0 && it.frame.height > 0
         }
 
-    /** 宿主小面板是否在屏（宿主进程画的 INJECT_PANEL/HOST_PANEL；App 进程的 DockBus 看不到它） */
-    fun hostPanelShowing(): Boolean = host.values.any {
-        it.visible && it.kind == "HOST_PANEL" && it.frame.width > 0 && it.frame.height > 0
-    }
-
     /** 宿主大胶囊的实际底边；窗口态优先，没有窗口时回落到状态栏注入胶囊。 */
     fun hostBigBottom(): Int =
         findBig(host, "HOST_WINDOW")?.frame?.bottom

@@ -688,7 +688,13 @@ class IslandOverlayService : Service() {
 
     /** 推应用层给宿主；不可用/空列表返回 false，调用方退回本地面板 */
     /** 面板此刻到底谁在画：宿主画=true。删除/清空后决定「收谁的面板」「撤回交给谁」全靠它 */
-    private var hostPanelActive = false
+    /**
+     * 宿主小面板是否在屏：只是 DockBus「host」槽的视图，不再另存一份。
+     * 写还是走 DockBus.setSmallPanelVisible(_, "host") 这一个入口。
+     */
+    private var hostPanelActive: Boolean
+        get() = DockBus.isSmallPanelOn("host")
+        set(value) { DockBus.setSmallPanelVisible(value, "host") }
     /** 小面板每次新露面/重推都递增：延迟收起只能收发起时那一代，不能误伤延迟窗口内新来的面板 */
     private var hostPanelEpoch = 0
     /**
@@ -767,6 +773,7 @@ class IslandOverlayService : Service() {
         IslandBridge.panelShow(this, 1, "", 0, rows, gy, gw, lead)
         lastHostGeomY = gy
         lastHostGeomW = gw
+        // 先记「已让宿主画」，再让闸门算入场：顺序不能反，反了这一拍宿主快照会读到 false
         hostPanelActive = true
         hostPanelEpoch++
         // 新开一层必须重排 5s；只有队列变化后的原地重推才沿用原 deadline。
