@@ -53,10 +53,11 @@ internal object HostBigGesture {
                     touching = true
                     // 一按下就先让 App 停表：等到越过 slop 才停，广播在路上慢一步，
                     // 到点的那一下可能已经排进队了（21:40:52 拖到 93px 时整组到点）。
-                    if (!panel.isPausedByTouch()) {
-                        paused = true
-                        panel.pauseGroupByTouch()
-                    }
+                    // 一律重新发一对 DOWN/UP：以前这里看 isPausedByTouch() 跳过，
+                    // 一旦上一次手势漏了 UP，这个旧标记会让后面每次手势都不再发 UP，
+                    // 整组计时就永久停在「已暂停（按住中）」（11:29 诊断复现）
+                    paused = true
+                    panel.pauseGroupByTouch()
                     // 返回 false：让这一行原本的点击（打开音乐 / 点消息）照常走，
                     // 只有真的划起来（MOVE 越过 slop）才由我们接管
                     false

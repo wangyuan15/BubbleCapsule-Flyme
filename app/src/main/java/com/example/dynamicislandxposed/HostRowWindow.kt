@@ -337,20 +337,41 @@ internal class HostRowWindow(private val context: Context) {
 
     fun isPausedByTouch(): Boolean = pausedByTouch
 
+    /**
+     * 暂停看门狗：手指不可能按着一颗胶囊十几秒。宿主快照每次落定都查一遍，
+     * 发现「暂停还挂着、但当前没有任何手势」就补一次松手，把整组计时救回来。
+     */
+    fun resumeIfStaleTouch() {
+        if (!pausedByTouch) return
+        if (HostBigGesture.isTouching()) return
+        val held = android.os.SystemClock.uptimeMillis() - touchPausedAt
+        if (touchPausedAt <= 0L || held < 12_000L) return
+        IslandTapDiag.recordEvent(
+            context, "TIMER", "整组", "HostRowWindow",
+            "拖动暂停超时 ${held}ms（漏了 UP），补一次松手"
+        )
+        resumeGroupByTouch()
+    }
+
+    /** 按住开始的时刻：超过 12 秒还挂着「按住」，一定是漏了 UP，看门狗要补一次松手 */
+    private var touchPausedAt = 0L
+
     /** 按下：让 App 的整组计时停表（App 窗在注入模式下碰不到手指，只能由这里代发） */
     fun pauseGroupByTouch() {
-        if (pausedByTouch) return
+        // 不再因为「已经暂停」就跳过：重复的 DOWN 对计时器是幂等的，
+        // 但跳过会让上一次漏下的暂停状态永远留着
         pausedByTouch = true
+        touchPausedAt = android.os.SystemClock.uptimeMillis()
         CapsuleCountdown.touchDown()
         IslandBridge.capsuleTimer(
             context, IslandBridge.CAPSULE_EVENT_DOWN, IslandPrefs.load(context).messageDwellMs, true
         )
     }
 
-    /** 松手：解除暂停、从零重数 */
+    /** 松手：解除暂停、从零重数（无条件发，重复 UP 对 App 也是幂等的空操作） */
     fun resumeGroupByTouch() {
-        if (!pausedByTouch) return
         pausedByTouch = false
+        touchPausedAt = 0L
         val d = IslandPrefs.load(context).messageDwellMs
         CapsuleCountdown.touchUp(d)
         IslandBridge.capsuleTimer(

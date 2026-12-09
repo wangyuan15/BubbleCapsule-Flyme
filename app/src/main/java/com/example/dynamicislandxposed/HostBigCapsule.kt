@@ -277,6 +277,8 @@ internal object HostBigCapsule {
         if (lastRevision != snapshot.revision) return
         if (windows.values.none { it.isAttached() }) return
         windows.values.forEach { it.syncRegions(force = true) }
+        // 每次快照落定都查一次「暂停还挂着但手指早走了」：漏 UP 的整组计时在这里救回来
+        windows.values.forEach { runCatching { it.resumeIfStaleTouch() } }
         publish(ctx, true)
         runCatching {
             IslandBridge.hostBigAck(

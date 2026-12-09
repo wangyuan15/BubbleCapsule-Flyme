@@ -548,7 +548,7 @@ class InboxPanelView(
 
     /** 面板在手指按住期间被收起/摘窗：统一在这里解暂停，别让整组计时永久停住 */
     private fun releasePausedTouchIfNeeded() {
-        if (!pausedByTouch) return
+        // 无条件发 UP：没暂停时接收端会直接忽略，漏 UP 的场景靠它兜回来
         pausedByTouch = false
         val d = IslandPrefs.load(context).messageDwellMs
         CapsuleCountdown.touchUp(d)
@@ -570,7 +570,7 @@ class InboxPanelView(
         if (hostGestureActive) return
         hostGestureActive = true
         if (!usesSharedTimer() || root == null) return
-        if (pausedByTouch) return
+        // 和宿主行窗同一条口径：重复 DOWN 是幂等的，跳过反而会把漏 UP 的暂停状态留死
         CapsuleCountdown.touchDown()
         pausedByTouch = true
         IslandBridge.capsuleTimer(
