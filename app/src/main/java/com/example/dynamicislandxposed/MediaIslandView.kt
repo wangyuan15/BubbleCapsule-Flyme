@@ -3912,6 +3912,13 @@ class MediaIslandView(private val context: Context) {
     }
 
     private fun startRowExit(row: View, delayMs: Long, then: () -> Unit) {
+        // 宿主接管期：App 这扇窗是隐身的，230ms 右出屏上根本看不到，
+        // 只会把「这张快照发出去 → 下面一行补位」拖慢一拍（17:18:02 划走下载行，238ms 后才重排）。
+        // 立即收尾，让模型和快照当拍更新；视觉退场由宿主按它自己的手势淡出处理。
+        if (mirrorMode) {
+            finishExit(row, then)
+            return
+        }
         val slot = splitSlots.firstOrNull { it.row === row }
         val win = slot?.win
         if (slot != null && win != null && mirrorMode) {

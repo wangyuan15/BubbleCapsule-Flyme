@@ -218,8 +218,12 @@ internal object HostBigCapsule {
             // 再叠 220ms 补位动画，拖动时看到的永远是上一格的位置。
             // 右出→上移的闸门（用户定）：补位第一帧就进右出那行的槽位，必撞；
             // 有行在右出时，等它出屏（230ms + 错峰）再起补位。
-            val backfillDelay = if (removed.isEmpty()) 0L
-                else CapsuleSwipe.EXIT_STEP_MS * (removed.size - 1) + CapsuleSwipe.EXIT_MS
+            // 手势划走的行不走右出，它们是原地淡出，补位不用等 230ms；只有真正右出的行才要等。
+            val rightOutCount = removed.count { (_, w) ->
+                w.row?.let { HostBigCapsule.isGestureExiting(it) } != true
+            }
+            val backfillDelay = if (rightOutCount == 0) 0L
+                else CapsuleSwipe.EXIT_STEP_MS * (rightOutCount - 1) + CapsuleSwipe.EXIT_MS
             w.place(topY + i * step(), animate = retained && !snapshot.adjust, delayMs = backfillDelay)
         }
         // 旧状态栏注入那颗如果先一步冒出来（窗口还没建好时的兜底），这里收掉，
