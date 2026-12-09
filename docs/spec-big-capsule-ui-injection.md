@@ -575,3 +575,26 @@ if (App API 建窗失败) -> APP_LEGACY / 宿主单条
 清掉了两条临时探针（`首帧可见`、`宿主换层 600ms 帧数`）；`点行即退` 那条记录留在宿主侧（本来就进不了 App 的日志流，无副作用）。
 
 常驻打点只留 `CLICK 宿主面板 event=… 宿主发出→收到=Nms via=直连` 这一行：以后哪台机器上直连被打回广播，这条会立刻现形。
+
+## 12. 术语与「音乐胶囊在屏时，胶囊盒怎么处理」
+
+### 12.1 术语对照（2026-12-09 定）
+
+| 说法 | 代码里的东西 |
+| --- | --- |
+| **胶囊盒** | 「花」：`FlowerView` / `FlowerCarrier` / `DockBus`，收起后停在顶部中间那枚（有消息是圆花+角标，只有音乐是 96dp 唱片胶囊） |
+| **音乐胶囊** | 「音乐岛」：`MediaIslandView` 的音乐行（宿主侧是 `HostBigCapsule` 的 `music` 行），展开时一行 58dp，收起就是胶囊盒的唱片形态 |
+| **小胶囊** | 小面板（`InboxPanelView` / `HostInboxPanel`）里的每一行 |
+
+代码与链路日志里仍沿用 `花`、`FlowerCarrier`、`FLOWER` 这些旧标识，不再改名；只在文档和对话里用「胶囊盒」「音乐胶囊」。
+
+### 12.2 结论：音乐胶囊在屏时，胶囊盒「收」，但是收视图、不收状态
+
+两种画法都是同一个口径，不分音乐行还是消息行：
+
+- **注入画法（宿主画，默认）**：`IslandSystemUiHost.showHostBig()` 一进来就 `StatusBarIsland.setHostBigCovered(true)` —— 胶囊盒的 `flowerHit` / `outBox`（那扇 2038 补窗）/ `touchPad` / `cutoutPad` 全部 `GONE`，**角标、计时、窗口一概不动**；大胶囊收起时 `setHostBigCovered(false)` → `showFlowerIfNeeded()` 原样露出（在播就是唱片胶囊形态）。
+- **API 画法（宿主失败回落）**：`MediaIslandView.ensureWindow()` 里 `DockBus.dock()` 在 `attachWindow()` **之前**，胶囊盒垫在胶囊窗下面被完全盖住；音乐行独占时 `restY() = FlowerSlot.pillTop() + LiveReserve`，上沿与胶囊盒严格重合（宽度是屏宽 60%~100%，胶囊盒只有 ~3.2×26dp，盖得干净）。
+- **为什么不真收**：胶囊盒是入口，也是这枚盘的"落点"。入场=从胶囊盒长出来，退场=缩回胶囊盒；真撤窗/清角标会在收胶囊那一拍出现「入口空一下」（dev-209 撤花导致空拍、dev-210/211 才改成"压住、不撤"）。
+- **唯一真收条件**：`FlowerCarrier.refresh()` 里「没消息 **且** 没在播」→ `hide()`，撤窗、清角标、通知宿主收花。音乐还在播就永远留一枚（唱片花）。
+
+**要盯的边界**：`setHostBigCovered(true)` 只藏视图，所以注入侧在胶囊在屏期间如果再收到一次 `showFlowerOnly`，必须被 `hostBigCovered` 守卫挡回去（`showFlowerIfNeeded()` 开头就判），否则会出现「胶囊在屏、花又冒出来」。
