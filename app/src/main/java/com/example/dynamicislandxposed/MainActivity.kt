@@ -1337,23 +1337,6 @@ class MainActivity : AppCompatActivity() {
                 syncPackagesToSystemServer(savedSet)
             }
         }
-        val bigInjectSwitch = Switch(this@MainActivity).apply {
-            isChecked = sp.getBoolean(IslandPrefs.KEY_HOST_BIG_INJECT, false)
-            setOnCheckedChangeListener { _, checked ->
-                sp.edit().putBoolean(IslandPrefs.KEY_HOST_BIG_INJECT, checked).apply()
-                // 立即生效：正在屏上的大胶囊要当场换承载，不用等下一次弹出
-                HostBigMirror.resetFailure()
-                if (checked && !IslandPrefs.hostInjected(this@MainActivity)) {
-                    android.widget.Toast.makeText(
-                        this@MainActivity,
-                        "宿主还没接管状态栏，这条先不生效：请先打开上面的「接管状态栏」",
-                        android.widget.Toast.LENGTH_SHORT
-                    ).show()
-                }
-                BigCapsulePanelHost.peek()?.refreshHostMirror()
-                HostBigMirror.poke(this@MainActivity)
-            }
-        }
         addView(sectionTitle("系统注入"))
         addView(card {
             addView(
@@ -1364,25 +1347,73 @@ class MainActivity : AppCompatActivity() {
                     hostSwitch, null
                 )
             )
-            addView(divider())
-            addView(
-                settingRow(
-                    "🪟", "大胶囊交给状态栏画",
-                    if (bigInjectSwitch.isChecked) "真行（通话/音乐/下载/消息）由 SystemUI 单窗四行渲染"
-                    else "App 自绘；打开后宿主单窗接管，App 只留不可见的量位窗",
-                    bigInjectSwitch, null
-                )
-            )
         })
         addView(sectionTitle("胶囊承载"))
+        val modeChecks = arrayOfNulls<TextView>(4)
+        val modeHint = TextView(this@MainActivity).apply {
+            textSize = 13f
+            setTextColor(0xFF6B7280.toInt())
+            setPadding(dp(58), dp(4), dp(16), dp(14))
+        }
+        fun refreshModeRows() {
+            val cur = sp.getInt(IslandPrefs.KEY_CARRIER_MODE, IslandPrefs.CARRIER_AUTO)
+            modeChecks.forEachIndexed { i, v -> v?.text = if (i == cur) "✓" else "" }
+            modeHint.text = if (!IslandPrefs.systemUiHost(this@MainActivity))
+                "接管状态栏已关闭：没有 UI 注入这一级，自动模式从公开 API 开始。"
+            else "接管状态栏是 UI 注入这一级的开关；关掉后自动模式从公开 API 开始。"
+        }
+        fun applyCarrierMode(mode: Int) {
+            sp.edit().putInt(IslandPrefs.KEY_CARRIER_MODE, mode).apply()
+            // 宿主进程读不到 App 的 prefs：模式必须随 CONFIG 广播同步过去（老注入门也读它）
+            IslandBridge.updateConfig(this@MainActivity, IslandPrefs.load(this@MainActivity))
+            // 换承载时两边的旧小面板都要收：宿主那扇（SystemUI）和 App 那扇（自己）。
+            // 不收的话，新模式还没起来，旧面板会停在屏上按老口径继续走计时。
+            CapsuleCommandBus.send(
+                this@MainActivity, toSystemUi = true, origin = CapsuleCommandBus.ORIGIN_APP,
+                target = CapsuleCommandBus.TARGET_SMALL, command = CapsuleCommandBus.CMD_CLOSE,
+                reason = "承载模式切换"
+            )
+            CapsuleCommandBus.send(
+                this@MainActivity, toSystemUi = false, origin = CapsuleCommandBus.ORIGIN_APP,
+                target = CapsuleCommandBus.TARGET_SMALL, command = CapsuleCommandBus.CMD_CLOSE,
+                reason = "承载模式切换"
+            )
+            // 当场换承载：先清失败标记，再让宿主收/接，最后刷 App 面板可见性
+            HostBigMirror.resetFailure()
+            BigCapsulePanelHost.peek()?.refreshHostMirror()
+            HostBigMirror.poke(this@MainActivity)
+            refreshModeRows()
+            android.widget.Toast.makeText(
+                this@MainActivity,
+                when (mode) {
+                    IslandPrefs.CARRIER_UI -> "已切到强制 UI 注入（不回落）"
+                    IslandPrefs.CARRIER_API -> "已切到强制公开 API（不回落）"
+                    IslandPrefs.CARRIER_APP -> "已切到强制 App 自绘（不回落）"
+                    else -> "已切到自动：UI → API → App"
+                },
+                android.widget.Toast.LENGTH_SHORT
+            ).show()
+        }
         addView(card {
-            addView(settingRow("🧱", "大 / 小胶囊走公开 API", null, null, null))
-            addView(TextView(this@MainActivity).apply {
-                text = "已固定启用：大胶囊 MediaIslandView 主窗 + CapsuleRowWindow 行窗；小胶囊 AppRowPanel 一行一窗。回落由内部统一管理。"
-                textSize = 13f
-                setTextColor(0xFF6B7280.toInt())
-                setPadding(dp(58), 0, dp(16), dp(14))
-            })
+            val rows = listOf(
+                Triple("🧩", "自动", "UI 注入 → 公开 API → App 自绘，逐级回落"),
+                Triple("🖥", "UI 注入", "只走 SystemUI 承载；起不来不回落"),
+                Triple("🧱", "公开 API", "只走拆窗承载（大胶囊主窗 + 行窗，小胶囊一行一窗）；不回落"),
+                Triple("🎨", "App 自绘", "只走 App 旧窗单窗；不回落")
+            )
+            rows.forEachIndexed { i, (glyph, title, desc) ->
+                val check = TextView(this@MainActivity).apply {
+                    textSize = 18f
+                    setTextColor(0xFF14B8A6.toInt())
+                    gravity = Gravity.CENTER
+                    layoutParams = LinearLayout.LayoutParams(dp(28), dp(28))
+                }
+                modeChecks[i] = check
+                addView(settingRow(glyph, title, desc, check) { applyCarrierMode(i) })
+                if (i != rows.lastIndex) addView(divider())
+            }
+            addView(modeHint)
+            refreshModeRows()
         })
         addView(sectionTitle("让改动生效"))
         addView(card {

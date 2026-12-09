@@ -2637,6 +2637,16 @@ class MediaIslandView(private val context: Context) {
                     "暂不收回｜宿主仍在屏画着（回执抖动，不是真失败）"
                 )
             } else {
+                // 强制 UI：宿主失败也不许回落，App 保持隐身（花还在，等下一局再试）
+                if (HostBigMirror.isFailed() &&
+                    IslandPrefs.carrierMode(context) == IslandPrefs.CARRIER_UI
+                ) {
+                    IslandTapDiag.recordEvent(
+                        context, "BIGINJ", "宿主大胶囊", "MediaIslandView",
+                        "强制 UI 不回落：宿主失败仍在屏外保持隐身（行=${panelRows().size}）"
+                    )
+                    return
+                }
                 // 收回：窗口必须当场可见，别留一扇隐身空窗
                 setMirrorHidden(false)
                 // 背景是窗级玻璃（磨砂+描边），关掉时要按当前配置重新铺回来

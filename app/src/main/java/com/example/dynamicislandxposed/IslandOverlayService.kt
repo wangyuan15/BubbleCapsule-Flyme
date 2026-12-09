@@ -764,6 +764,14 @@ class IslandOverlayService : Service() {
         if (EntryQueue.running || EntryQueue.queued) EntryQueue.panelLeadMs() else 0L
 
     private fun showAppLayerOnHost(resetTimer: Boolean = false): Boolean {
+        // 强制 API / APP 时不许再碰宿主承载（接管状态栏关掉也进不来）
+        if (!IslandPrefs.uiCarrierAllowed(this)) {
+            IslandTapDiag.recordEvent(
+                this, "SKIP", "小面板", "HostInboxPanel",
+                "承载模式=${IslandPrefs.carrierMode(this)}，不走 UI 注入"
+            )
+            return false
+        }
         if (!hostPanelAvailable()) return false
         val rows = appRows()
         if (rows.isEmpty()) return false
@@ -862,6 +870,17 @@ class IslandOverlayService : Service() {
         }
 
     private fun showAppLayerApi(resetTimer: Boolean = true): Boolean {
+        // 强制 App 自绘时不许再开拆窗；强制 UI 且 UI 这一级在（接管开着）时也不许回落 API。
+        // 接管关掉的情况例外：没有 UI 承载，按用户口径就从 API 开始。
+        val modeNow = IslandPrefs.carrierMode(this)
+        if (modeNow == IslandPrefs.CARRIER_APP ||
+            (modeNow == IslandPrefs.CARRIER_UI && IslandPrefs.uiCarrierAllowed(this))
+        ) {
+            IslandTapDiag.recordEvent(
+                this, "SKIP", "小面板", "AppRowPanel", "承载模式=强制 App，不走公开 API"
+            )
+            return false
+        }
         val groups = IslandInbox.appGroups()
         if (groups.isEmpty()) return false
         panelMode = 1
@@ -1234,7 +1253,20 @@ class IslandOverlayService : Service() {
         syncHostFlower()
     }
 
-    private fun showAppLayer(p: InboxPanelView) {        panelMode = 1
+    private fun showAppLayer(p: InboxPanelView) {
+        // 强制 UI（且 UI 在）/ API 时 App 单窗只是兜底残留，不许再起。
+        // 强制 UI 但接管关掉时例外：没有 UI 承载，允许 API → App 这条链走到底。
+        val m = IslandPrefs.carrierMode(this)
+        if ((m == IslandPrefs.CARRIER_UI && IslandPrefs.uiCarrierAllowed(this)) ||
+            m == IslandPrefs.CARRIER_API
+        ) {
+            IslandTapDiag.recordEvent(
+                this, "SKIP", "小面板", "InboxPanelView",
+                "承载模式=$m，不回落 App 单窗"
+            )
+            return
+        }
+        panelMode = 1
         p.bindSharedTimer()
         p.showApps(
             groups = IslandInbox.appGroups(),
@@ -1641,6 +1673,16 @@ class IslandOverlayService : Service() {
         message: IslandMessage,
         onApiShown: (() -> Unit)? = null
     ) {
+        val mode = IslandPrefs.carrierMode(this)
+        // 强制 App 自绘：不走 API 主窗、不碰宿主，直接旧岛窗
+        if (mode == IslandPrefs.CARRIER_APP) {
+            IslandTapDiag.recordEvent(
+                this, "ROUTE", "大胶囊", "CapsuleRouter",
+                "承载模式=强制 App，直接旧岛窗 pkg=${message.pkg}"
+            )
+            showMessage(message, preview = false)
+            return
+        }
         // 统一路由：已经有一组大面板时，先追加行，不再另开宿主单条窗。
         // 点花、测试台、无面板新消息都从这里过，避免只有通知入口修了、别的入口还另开。
         if (CapsuleRouter.shouldAppendBigPanel()) {
@@ -1680,6 +1722,14 @@ class IslandOverlayService : Service() {
                 this, "ROUTE", "大胶囊", "CapsuleRouter",
                 "App 大面板失败，准备回落 pkg=${message.pkg}"
             )
+            // 强制模式下不回落：这一级起不来就留花，等下一局再试
+            if (mode != IslandPrefs.CARRIER_AUTO) {
+                IslandTapDiag.recordEvent(
+                    this, "ROUTE", "大胶囊", "CapsuleRouter",
+                    "承载模式=$mode 强制不回落，本次不换承载 pkg=${message.pkg}"
+                )
+                return
+            }
             // APP_LEGACY 还在屏时，真正的回落目标是旧岛窗，不是再开一扇宿主 2038。
             // 旧岛窗只能显示当前一条，不能追加行；这里先把新消息更新进去。
             if (CapsuleRouter.legacyBigActive() && legacyFallbackAllowed()) {
@@ -1742,6 +1792,8 @@ class IslandOverlayService : Service() {
         message: IslandMessage,
         onEntered: (() -> Unit)? = null
     ): Boolean {
+        // 强制 App 自绘：大胶囊走旧岛窗，不建 API 主窗
+        if (IslandPrefs.carrierMode(this) == IslandPrefs.CARRIER_APP) return false
         if (showBigMessageAttempt(message, onEntered)) return true
         // API 是 Flyme 上 UI 注入失败后的唯一承载：一次失败先重建实例再试，
         // 不能直接落到旧岛窗（那扇窗在 Flyme 上已经禁用）。
@@ -1815,7 +1867,8 @@ class IslandOverlayService : Service() {
      * Flyme 上 UI 注入/API 都能接住，本地旧窗一旦画出来又会被宿主心跳 ACK 撤掉，
      * 表现就是「实心胶囊一闪而过」；所以这里直接禁掉，不再让它上屏。
      */
-    private fun legacyFallbackAllowed(): Boolean = !RomCompat.isFlyme
+    private fun legacyFallbackAllowed(): Boolean =
+        !RomCompat.isFlyme || IslandPrefs.carrierMode(this) == IslandPrefs.CARRIER_APP
 
     private fun showMessage(message: IslandMessage, preview: Boolean) {
         if (!legacyFallbackAllowed()) {

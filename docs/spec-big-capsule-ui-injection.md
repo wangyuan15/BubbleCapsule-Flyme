@@ -920,3 +920,23 @@ POC87 为了消「空一下再出现」，把隐身改成了「等宿主首帧�
 App 的 `IslandOverlayService` 收到后调本进程 `DockBus.panelGroupDrag/Release`。
 拖动按 16ms 节流；松手不受节流，必须发，否则面板不回弹/不清空。
 宿主侧有本地回调时不发广播，避免两套面板同时被动。
+
+### 18.10 承载模式四档（用户定，2026-12-09，POC106）
+
+设置页「胶囊承载」由固定文案改为四选一，存 `carrier_mode`：
+
+| 模式 | 大胶囊 | 小胶囊 | 回落 |
+|---|---|---|---|
+| 自动（默认） | UI 注入 → 公开 API → 旧岛窗 | 宿主面板 → AppRowPanel → InboxPanelView | 逐级 |
+| 强制 UI | 只走 HOST_WINDOW | 只走 HOST_PANEL | 不回落 |
+| 强制公开 API | 只走 MediaIslandView（App 不隐身） | 只走 AppRowPanel | 不回落 |
+| 强制 App 自绘 | 只走旧岛窗 | 只走 InboxPanelView | 不回落 |
+
+配套口径：
+- **「接管状态栏」就是 UI 注入这一级的开关，默认打开**；关掉就没有 UI 承载，自动模式从公开 API 开始。
+- 删掉「大胶囊交给状态栏画」这个独立开关；`host_big_inject` 不再读，改为推导：
+  `接管状态栏 && (模式=自动 || 模式=强制UI)`。
+- 强制的那一级起不来就留花、不换承载（日志 `承载模式=x 强制不回落`）。
+  例外：强制 UI 但接管关掉时，UI 这一级不存在，按用户口径从 API 起、再回落 App。
+- 宿主进程读不到 App 的 prefs：`carrier_mode` / `host_big_inject` 随 CONFIG 广播一起带（`EXTRA_CARRIER_MODE` / `EXTRA_HOST_BIG_INJECT`）。
+- 旧状态栏注入（`IslandSystemUiHost` 的 statusbar 兜底）只在自动模式允许；强制 UI 交给 HOST_WINDOW，强制 API / APP 不许它补画。

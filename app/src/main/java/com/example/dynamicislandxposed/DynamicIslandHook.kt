@@ -420,6 +420,10 @@ class DynamicIslandHook {
             animationsEnabled = intent.getBooleanExtra(
                 IslandBridge.EXTRA_ANIMATIONS_ENABLED, base.animationsEnabled
             ),
+            carrierMode = intent.getIntExtra(IslandBridge.EXTRA_CARRIER_MODE, base.carrierMode),
+            hostBigInject = intent.getBooleanExtra(
+                IslandBridge.EXTRA_HOST_BIG_INJECT, base.hostBigInject
+            ),
             messageDwellMs = intent.getLongExtra(
                 IslandBridge.EXTRA_MESSAGE_DWELL_MS, base.messageDwellMs
             ),

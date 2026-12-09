@@ -13,7 +13,7 @@ internal object CapsuleRouter {
 
     /** 宿主注入这条通路在不在（系统界面作用域 + 10 分钟内有回执） */
     fun hostAvailable(context: Context): Boolean =
-        IslandPrefs.systemUiHost(context) && IslandPrefs.hostInjected(context)
+        IslandPrefs.uiCarrierAllowed(context) && IslandPrefs.hostInjected(context)
 
     /**
      * App 进程里的大面板根窗是否真的在屏上（不是花态、不是退场中）。

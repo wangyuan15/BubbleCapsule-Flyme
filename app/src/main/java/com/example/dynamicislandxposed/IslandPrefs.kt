@@ -190,6 +190,18 @@ object IslandPrefs {
      */
     const val KEY_HOST_BIG_INJECT = "host_big_inject"
 
+    /**
+     * 承载模式（用户定，2026-12-09）：
+     * - AUTO：UI 注入 → 公开 API → App 自绘，逐级回落；
+     * - UI / API / APP：强制这一级，不回落。
+     * 「接管状态栏」是 UI 这一级的开关；关掉就只有 API → App 两条。
+     */
+    const val KEY_CARRIER_MODE = "carrier_mode"
+    const val CARRIER_AUTO = 0
+    const val CARRIER_UI = 1
+    const val CARRIER_API = 2
+    const val CARRIER_APP = 3
+
     const val DEFAULT_PACKAGE = "com.tencent.mm"
 
     const val DEFAULT_Y_DP = 8
@@ -226,8 +238,13 @@ object IslandPrefs {
         val animationsEnabled: Boolean = true,
         val clearNotifOnDismiss: Boolean = false,
         val undoCapsule: Boolean = true,
-        /** 默认值见 [defaultHostInject]：Flyme 上默认把大胶囊交给宿主画 */
-        val hostBigInject: Boolean = defaultHostInject()
+        /** 承载模式：0 自动 / 1 UI / 2 API / 3 APP，见 [CARRIER_AUTO] */
+        val carrierMode: Int = CARRIER_AUTO,
+        /**
+         * 大胶囊是不是交给宿主画。不再是独立开关，由「接管状态栏 + 承载模式」推出来：
+         * 接管开着、且模式是自动或 UI 才为真；API / APP 强制模式下永远为假。
+         */
+        val hostBigInject: Boolean = false
     )
 
     /**
@@ -294,7 +311,10 @@ object IslandPrefs {
 
     fun load(context: Context): Snapshot {
         val sp = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val mode = sp.getInt(KEY_CARRIER_MODE, CARRIER_AUTO)
+        val hostOn = (mode == CARRIER_AUTO || mode == CARRIER_UI) && systemUiHost(context)
         return Snapshot(
+            carrierMode = mode,
             yDp = sp.getInt(KEY_Y_DP, DEFAULT_Y_DP).coerceIn(-60, 400),
             xDp = sp.getInt(KEY_X_DP, DEFAULT_X_DP).coerceIn(-300, 300),
             widthPercent = sp.getInt(KEY_WIDTH_PERCENT, DEFAULT_WIDTH_PERCENT).coerceIn(60, 100),
@@ -320,7 +340,7 @@ object IslandPrefs {
             animationsEnabled = sp.getBoolean(KEY_ANIMATIONS_ENABLED, true),
             clearNotifOnDismiss = sp.getBoolean(KEY_CLEAR_NOTIF, false),
             undoCapsule = sp.getBoolean(KEY_UNDO_CAPSULE, true),
-            hostBigInject = sp.getBoolean(KEY_HOST_BIG_INJECT, defaultHostInject())
+            hostBigInject = hostOn
         )
     }
 
@@ -416,8 +436,18 @@ object IslandPrefs {
     fun systemUiHost(context: Context): Boolean {
         if (RomCompat.isHarmonyOS) return false
         return context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-            .getBoolean(KEY_SYSTEM_UI_HOST, false)
+            .getBoolean(KEY_SYSTEM_UI_HOST, true)
     }
+
+    /** 承载模式：0 自动 / 1 强制 UI / 2 强制 API / 3 强制 App 自绘 */
+    fun carrierMode(context: Context): Int =
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .getInt(KEY_CARRIER_MODE, CARRIER_AUTO)
+
+    /** UI 这一级能不能用：接管状态栏开着，且模式不是 API / APP */
+    fun uiCarrierAllowed(context: Context): Boolean =
+        (carrierMode(context) == CARRIER_AUTO || carrierMode(context) == CARRIER_UI) &&
+            systemUiHost(context)
 
     fun controlPanelEnabled(context: Context): Boolean =
         context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)

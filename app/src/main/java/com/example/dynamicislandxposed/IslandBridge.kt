@@ -257,6 +257,9 @@ object IslandBridge {
     const val EXTRA_FLOWER_CUTOUT = "extra_flower_cutout"
     /** 胶囊动画总开关 */
     const val EXTRA_ANIMATIONS_ENABLED = "extra_animations_enabled"
+    /** 承载模式 + 推导出的大胶囊注入开：宿主进程读不到 App 的 SharedPreferences，必须随配置带 */
+    const val EXTRA_CARRIER_MODE = "extra_carrier_mode"
+    const val EXTRA_HOST_BIG_INJECT = "extra_host_big_inject"
 
     /** 显示时长：消息停留 / 音乐回缩，宿主按同一份数，避免两边收得不一样快 */
     const val EXTRA_MESSAGE_DWELL_MS = "extra_message_dwell_ms"
@@ -517,6 +520,8 @@ object IslandBridge {
                 putExtra(EXTRA_DOCK_Y_HALF, (snapshot.dockYDp * 2).roundToInt())
                 putExtra(EXTRA_FLOWER_CUTOUT, snapshot.flowerInCutout)
                 putExtra(EXTRA_ANIMATIONS_ENABLED, snapshot.animationsEnabled)
+                putExtra(EXTRA_CARRIER_MODE, snapshot.carrierMode)
+                putExtra(EXTRA_HOST_BIG_INJECT, snapshot.hostBigInject)
                 putExtra(EXTRA_MESSAGE_DWELL_MS, snapshot.messageDwellMs)
                 putExtra(EXTRA_MEDIA_COLLAPSE_MS, snapshot.mediaCollapseMs)
                 putExtra(EXTRA_GAME_HIDE, IslandPrefs.gameHideEnabled(context))
@@ -610,6 +615,8 @@ object IslandBridge {
                 putExtra(EXTRA_DOCK_Y_HALF, (snapshot.dockYDp * 2).roundToInt())
                 putExtra(EXTRA_FLOWER_CUTOUT, snapshot.flowerInCutout)
                 putExtra(EXTRA_ANIMATIONS_ENABLED, snapshot.animationsEnabled)
+                putExtra(EXTRA_CARRIER_MODE, snapshot.carrierMode)
+                putExtra(EXTRA_HOST_BIG_INJECT, snapshot.hostBigInject)
                 putExtra(EXTRA_MESSAGE_DWELL_MS, snapshot.messageDwellMs)
                 putExtra(EXTRA_MEDIA_COLLAPSE_MS, snapshot.mediaCollapseMs)
                 putExtra(EXTRA_TOP_PKGS, IslandInbox.groups().take(6).map { it.pkg }.toTypedArray())

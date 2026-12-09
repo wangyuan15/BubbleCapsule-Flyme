@@ -188,8 +188,8 @@ class CapsuleTestActivity : AppCompatActivity() {
         // P1 注入开关：不用跑设置页，在这一页就能切并看到三道门的状态
         root.addView(buttonRow(
             listOf(
-                "注入开（真行走宿主）" to "inject_on",
-                "注入关（回 App 自绘）" to "inject_off"
+                "强制 UI 注入" to "inject_on",
+                "回到自动" to "inject_off"
             ), primary = "inject_on"
         ), rowParams(extraTop = dp(10)))
         root.addView(buttonRow(
@@ -238,13 +238,18 @@ class CapsuleTestActivity : AppCompatActivity() {
     private fun fire(kind: String, label: String) {
         // P1 开关不走服务：就地写偏好、当场换承载，反馈最快
         if (kind == "inject_on" || kind == "inject_off") {
-            val on = kind == "inject_on"
+            // 大胶囊注入不再是单独开关：切到「强制 UI」或「自动」两档
+            val mode = if (kind == "inject_on") IslandPrefs.CARRIER_UI else IslandPrefs.CARRIER_AUTO
             getSharedPreferences(IslandPrefs.PREFS_NAME, MODE_PRIVATE)
-                .edit().putBoolean(IslandPrefs.KEY_HOST_BIG_INJECT, on).apply()
+                .edit().putInt(IslandPrefs.KEY_CARRIER_MODE, mode).apply()
+            IslandBridge.updateConfig(this, IslandPrefs.load(this))
             HostBigMirror.resetFailure()
             BigCapsulePanelHost.peek()?.refreshHostMirror()
             HostBigMirror.poke(this)
-            toast(if (on) "已打开：真行交给宿主（需已接管状态栏）" else "已关闭：回到 App 自绘")
+            toast(
+                if (mode == IslandPrefs.CARRIER_UI) "已切到强制 UI 注入（需已接管状态栏，不回落）"
+                else "已切到自动：UI → API → App"
+            )
             handler.postDelayed({ refreshInfo() }, 300L)
             return
         }
@@ -259,11 +264,15 @@ class CapsuleTestActivity : AppCompatActivity() {
     private fun refreshInfo() {
         val host = IslandPrefs.systemUiHost(this) && IslandPrefs.hostInjected(this)
         val carrier = if (host) "统一大面板（单条也走同一块），失败回落宿主/旧岛窗" else "公开 API（App 自绘）"
-        val injectOn = getSharedPreferences(IslandPrefs.PREFS_NAME, MODE_PRIVATE)
-            .getBoolean(IslandPrefs.KEY_HOST_BIG_INJECT, false)
+        val mode = IslandPrefs.carrierMode(this)
+        val modeLabel = when (mode) {
+            IslandPrefs.CARRIER_UI -> "强制 UI（不回落）"
+            IslandPrefs.CARRIER_API -> "强制公开 API（不回落）"
+            IslandPrefs.CARRIER_APP -> "强制 App 自绘（不回落）"
+            else -> "自动（UI → API → App）"
+        }
         info.text = "承载：$carrier\n队列：${IslandInbox.size} 条（含测试）" +
-            "\n旧岛窗：最终兜底（固定）" +
-            "\nP1 注入：${if (injectOn) "开" else "关"}" +
+            "\n承载模式：$modeLabel" +
             "｜宿主接管=${if (IslandPrefs.hostInjected(this)) "是" else "否"}" +
             "｜回执=${if (HostBigMirror.isFailed()) "失败(已退回自绘)" else "正常"}" +
             "\n当前画法：${HostBigMirror.drawPathText(BigCapsulePanelHost.peek()?.isMirroring() == true)}"
