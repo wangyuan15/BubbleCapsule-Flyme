@@ -320,7 +320,9 @@ open class RowWindowCore(private val context: Context) {
     private fun applyFrame(w: Window, x: Int, alpha: Float) {
         val p = w.attributes ?: return
         p.x = x
-        p.alpha = alpha.coerceIn(0f, 1f)
+        // 强制隐身期间不许逐帧点亮：宿主接管后这扇窗的行入场如果还在跑，
+        // 每帧都会把 alpha 从 0 拉回 1 —— 屏上就是「App 一枚 + 宿主一枚」两颗一起滑进来
+        p.alpha = if (forcedHidden) 0f else alpha.coerceIn(0f, 1f)
         host?.alpha = 1f
         runCatching { w.attributes = p }
     }
@@ -607,8 +609,9 @@ open class RowWindowCore(private val context: Context) {
     fun setAlpha(a: Float) {
         val w = dialog?.window ?: return
         val p = w.attributes ?: return
-        if (p.alpha == a) return
-        p.alpha = a
+        val want = if (forcedHidden) 0f else a
+        if (p.alpha == want) return
+        p.alpha = want
         runCatching { w.attributes = p }
     }
 
@@ -627,6 +630,14 @@ open class RowWindowCore(private val context: Context) {
         forcedHidden = on
         val w = dialog?.window ?: return
         val p = w.attributes ?: return
+        if (on) {
+            // 正在跑的行入场动画每帧都会 applyFrame：只把 alpha 设成 0 会被下一帧点亮，
+            // 而且窗会继续「隐身地」滑到落点。这里直接掐掉，把 x 落回静止位。
+            enterAnimator?.cancel()
+            enterAnimator = null
+            selfEntering = false
+            p.x = baseX
+        }
         p.alpha = if (on) 0f else baseAlpha
         val flag = android.view.WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
         p.flags = if (on) p.flags or flag else p.flags and flag.inv()
