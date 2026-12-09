@@ -5,7 +5,11 @@ import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
 import android.view.View
+import android.view.ViewGroup
 import android.view.WindowManager
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 import java.util.WeakHashMap
 
 /**
@@ -13,25 +17,29 @@ import java.util.WeakHashMap
  *
  * 为什么要这么量：
  * - Flyme 的实况常态是状态栏里的一颗胶囊，**不占额外高度**；
- * - 点一下才展开成「悬浮快捷控制窗口」，那是 SystemUI 自己的一扇窗；
+ * - 点一下才展开成「悬浮快捷控制窗口」（魅族文档原话），展开以后才会压到胶囊头顶；
  * - 展开态既不在通知 extras 里（`capsuleStatus` 只有 0/1），也不改 `statusBars` inset，
  *   所以拿通知字段、拿 insets 都判断不出来。
  *
- * 做法：钩 `WindowManagerImpl.addView` / `WindowManagerGlobal.addView`，把每扇窗登记下来；
- * 一轮轮询里挑出「贴着顶、比状态栏高、名字像实况」的那扇，算出它压下去多少像素，
- * 回告 App（`LiveReserve`）。没有这扇窗 = 只是颗胶囊 = 不让位。
+ * 两条路一起找：
+ * 1. 独立窗：钩 `WindowManagerImpl.addView` / `WindowManagerGlobal.addView`，把每扇窗登记进弱引用表，
+ *    挑「贴顶、比状态栏高、名字像实况」的窗；
+ * 2. 状态栏视图树：有的 ROM 把弹窗当状态栏窗里的一层，直接扫挂在状态栏容器下的子视图。
  *
- * 名字先按 live / capsule / 实况 认。认不出来也不会乱让位：宁可不动，等诊断里的
- * `实况窗：…` 列出真名再补一个关键字 —— 这样「不展开不让位」永远成立。
+ * 认名字先按 live / capsule / 实况。认不出来也不会乱让位：宁可不动，等诊断里的
+ * `实况窗候选` / `近 30 秒见过` 列出真名再补关键字 —— 这样「不展开不让位」永远成立。
  */
 object LiveWindows {
 
-    private const val TAG = "DynamicIsland"
     private const val POLL_MS = 700L
     private const val PUSH_MIN_MS = 400L
 
     /** 名字像实况的关键字（大小写不敏感） */
     private val NAME_KEYS = arrayOf("live", "capsule", "实况")
+
+    /** 只记最近 30 秒见过的窗，诊断里能翻旧账（展开完就收起来也不影响判断） */
+    private const val HISTORY_MAX = 6
+    private const val HISTORY_KEEP_MS = 30_000L
 
     private val roots = WeakHashMap<View, Boolean>()
 
@@ -45,6 +53,10 @@ object LiveWindows {
 
     private var lastKey = ""
     private var lastPushAt = 0L
+
+    private val history = ArrayList<String>()
+    private val historyAt = ArrayList<Long>()
+    private val timeFormat = SimpleDateFormat("HH:mm:ss", Locale.US)
 
     /** 装钩子 + 起轮询。SystemUI 主进程只调一次 */
     fun install(cl: ClassLoader, context: Context?) {
@@ -78,9 +90,11 @@ object LiveWindows {
         val base = LiveReserve.baseStatusBarPx(c)
         if (base <= 0) return
         val screenH = c.resources.displayMetrics.heightPixels
+        val dump = StringBuilder()
         var bestExtra = 0
         var bestName = ""
-        val dump = StringBuilder()
+
+        // ---- 1) 独立窗 ----
         val views = synchronized(roots) { roots.keys.toList() }
         for (v in views) {
             if (!v.isShown || v.width <= 0 || v.height <= 0) continue
@@ -106,8 +120,71 @@ object LiveWindows {
                 bestName = nm
             }
         }
+
+        // ---- 2) 状态栏视图树 ----
+        val bar = runCatching { StatusBarIsland.statusBarRoot() }.getOrNull()
+        if (bar != null) {
+            val stack = ArrayList<View>(64)
+            stack.add(bar)
+            var visited = 0
+            while (stack.isNotEmpty() && visited < 400) {
+                val v = stack.removeAt(stack.size - 1)
+                visited++
+                if (v !== bar && v.isShown && v.width > 0 && v.height > 0) {
+                    val full = v.javaClass.name
+                    val nm = if (full.startsWith("com.example.dynamicislandxposed")) {
+                        ""
+                    } else {
+                        full.substringAfterLast('.')
+                    }
+                    if (nm.isNotEmpty() && looksLive(nm)) {
+                        val loc = IntArray(2)
+                        v.getLocationOnScreen(loc)
+                        val top = loc[1]
+                        val bottom = top + v.height
+                        val extra = (bottom - base).coerceAtLeast(0)
+                        if (dump.length < 700) {
+                            dump.append("树:").append(nm).append(" y=").append(top)
+                                .append(" h=").append(v.height).append(" ｜ ")
+                        }
+                        if (extra > bestExtra) {
+                            bestExtra = extra
+                            bestName = "树:$nm"
+                        }
+                    }
+                }
+                if (v is ViewGroup) {
+                    for (i in 0 until v.childCount) stack.add(v.getChildAt(i))
+                }
+            }
+        }
+
+        // 胶囊本身就比状态栏高一点点（几 dp）不算「展开」：低于 16dp 一律当 0，
+        // 否则常态那颗胶囊会让胶囊盒天天挪几像素
+        if (bestExtra < (16 * c.resources.displayMetrics.density).toInt()) bestExtra = 0
+        if (bestExtra > 0) remember("${timeFormat.format(Date())} $bestName → ${bestExtra}px")
+        if (history.isNotEmpty()) dump.append(" ‖ 近30秒：").append(historyText())
         push(c, bestExtra, bestName, dump.toString())
     }
+
+    private fun remember(line: String) {
+        val now = SystemClock.uptimeMillis()
+        if (history.lastOrNull() == line) return
+        history.add(line)
+        historyAt.add(now)
+        while (history.size > HISTORY_MAX) {
+            history.removeAt(0)
+            historyAt.removeAt(0)
+        }
+        // 只留 30 秒内的：太久以前的尺寸对现在的让位没意义
+        while (historyAt.isNotEmpty() && now - historyAt.first() > HISTORY_KEEP_MS) {
+            history.removeAt(0)
+            historyAt.removeAt(0)
+        }
+    }
+
+    fun historyText(): String =
+        if (history.isEmpty()) "近 30 秒没有展开记录" else history.joinToString(" ；")
 
     private fun nameOf(lp: WindowManager.LayoutParams, v: View): String {
         val title = lp.title?.toString().orEmpty()

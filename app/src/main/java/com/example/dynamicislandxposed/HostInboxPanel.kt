@@ -234,6 +234,10 @@ internal object HostInboxPanel {
         publishCarrier(p, true)
     }
 
+    /** 上一次跟过去的落点：同一落点不再重复推事件（拖动时会一帧一次，日志和 IPC 都受不了） */
+    private var lastFollowY = -1
+    private var lastFollowW = -1
+
     /** 宿主大胶囊换位/换高后，面板按真实底边跟过去；没有宿主大胶囊时不动。 */
     fun followHostCapsule() {
         val ctx = appCtx ?: return
@@ -256,12 +260,18 @@ internal object HostInboxPanel {
         val y = bottom + dp(ctx, 8)
         p.setHostGeometry(y, width)
         p.applyHostGeometry()
+        // 同一个落点（同一底边、同一宽度）不用每帧都回传：拖动中会被每帧调一次，
+        // 以前一次拖动能刷出几百条 follow 事件，日志看不见别的、还白占 IPC
+        val dragging = HostBigCapsule.isDragging()
+        if (y == lastFollowY && width == lastFollowW) return
+        lastFollowY = y
+        lastFollowW = width
         publishCarrier(p, true)
         // 诊断：小面板每次贴底都回传 App，拖大胶囊时看它有没有被带着走
         runCatching {
             IslandBridge.hostBigEvent(
                 ctx, 0, "panel",
-                "follow y=$y src=${if (hostBottom > 0) "宿主大胶囊" else "App"} dragging=${HostBigCapsule.isDragging()}"
+                "follow y=$y src=${if (hostBottom > 0) "宿主大胶囊" else "App"} dragging=$dragging"
             )
         }
     }
@@ -303,6 +313,8 @@ internal object HostInboxPanel {
         )
     }
     fun hide(reason: String = "宿主收起") {
+        lastFollowY = -1
+        lastFollowW = -1
         val was = panel?.isShowing() == true
         panel?.let { publishCarrier(it, false) }
         runCatching { panel?.hide(reason) }
@@ -311,6 +323,8 @@ internal object HostInboxPanel {
 
     /** 大胶囊接管时要立即让位，不能留小面板在下面演 200ms 的右出。 */
     fun forceHide(reason: String = "宿主强制收起") {
+        lastFollowY = -1
+        lastFollowW = -1
         val was = panel?.isShowing() == true
         panel?.let { publishCarrier(it, false) }
         runCatching { panel?.forceHide(reason) }

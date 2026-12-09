@@ -43,6 +43,11 @@ object StatusBarIsland {
     private const val BAND_DP = 180
 
     private var parent: FrameLayout? = null
+
+    /** 最近一次 attach 的状态栏宿主视图（LiveWindows 要在它里面找实况弹窗） */
+    private var attachedHost: ViewGroup? = null
+
+    fun statusBarRoot(): ViewGroup? = attachedHost
     private var capsule: FrameLayout? = null
     private var iconView: ImageView? = null
     private var titleView: TextView? = null
@@ -198,6 +203,7 @@ object StatusBarIsland {
         // RegionInterceptingFrameLayout，它的窗口触摸区只算「摄像头挖孔」那一小块，
         // 花画进去看着没问题，点上去的事件全被那块装饰窗吃掉 —— 这就是 v1.15.101 点不动的根因。
         val host = statusBarView
+        attachedHost = host
         if (parent != null && parent?.parent === host) return true
         // 旋转屏幕时 Flyme 会重建状态栏视图：旧容器还挂在旧视图上，再 attach 一次就是两朵花
         // （横屏截图里「状态栏一朵、屏幕中间一朵」就是这么来的）。这里先把旧的摘掉。
