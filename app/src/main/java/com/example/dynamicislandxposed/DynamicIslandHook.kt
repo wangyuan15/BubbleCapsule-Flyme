@@ -1100,6 +1100,12 @@ class DynamicIslandHook {
         return "监听钩子=$hookedListenerCount｜$bar｜接收器=${if (isReceiverRegistered) "已注册" else "未注册"}" +
             "｜窗口类型=${IslandSystemUiHost.windowType()}" +
             "｜注入就绪=${if (StatusBarIsland.isReady) "是" else "否"}" +
+            "｜承载模式=${when (config.carrierMode) {
+                IslandPrefs.CARRIER_UI -> "强制UI"
+                IslandPrefs.CARRIER_API -> "强制API"
+                IslandPrefs.CARRIER_APP -> "强制APP"
+                else -> "自动"
+            }}" +
             "｜注入花=${if (StatusBarIsland.flowerVisible) "在" else "无"}" +
             (IslandWindowDiag.lastFailure.takeIf { it.isNotBlank() }?.let { "｜建窗失败=$it" } ?: "") +
             "｜宿主=${if (appContext != null) "有Context" else "无Context"}" +

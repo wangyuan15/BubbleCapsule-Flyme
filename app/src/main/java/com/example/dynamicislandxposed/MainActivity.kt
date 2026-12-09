@@ -1820,6 +1820,17 @@ class MainActivity : AppCompatActivity() {
         val diagText = buildString {
             appendLine(if (granted) "通知使用权：已开启" else "通知使用权：未开启")
             appendLine("App 版本：${BuildConfig.VERSION_NAME}（vc${BuildConfig.VERSION_CODE}）")
+            val modeNow = IslandPrefs.carrierMode(this@MainActivity)
+            appendLine(
+                "承载模式：" + when (modeNow) {
+                    IslandPrefs.CARRIER_UI -> "强制 UI 注入（不回落）"
+                    IslandPrefs.CARRIER_API -> "强制公开 API（不回落）"
+                    IslandPrefs.CARRIER_APP -> "强制 App 自绘（不回落）"
+                    else -> "自动（UI → API → App）"
+                } +
+                    " ｜ 接管状态栏=" + if (IslandPrefs.systemUiHost(this@MainActivity)) "开" else "关" +
+                    " ｜ 大胶囊注入=" + if (IslandPrefs.load(this@MainActivity).hostBigInject) "开" else "关"
+            )
             appendLine("监听器连接：${if (IslandNotificationListener.connected) "已连接" else "未连接（去系统设置把通知使用权关掉再打开）"}")
             appendLine("root：${if (RootShell.suAvailable()) "可用（可用「重启作用域 / 重启 Zygote」换代码）" else "未检测到 su"}")
             appendLine("最近一条：${IslandNotificationListener.debugInfo()}")
