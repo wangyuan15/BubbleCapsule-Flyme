@@ -143,6 +143,10 @@ object IslandBridge {
     const val ACTION_HOST_BIG_SNAPSHOT = "com.example.dynamicislandxposed.HOST_BIG_SNAPSHOT"
     const val ACTION_HOST_BIG_ACK = "com.example.dynamicislandxposed.HOST_BIG_ACK"
     const val ACTION_HOST_BIG_EVENT = "com.example.dynamicislandxposed.HOST_BIG_EVENT"
+    /** 宿主画大胶囊、App 画小面板：下划要带动面板，跨进程把位移送过去（DockBus 是进程内静态） */
+    const val ACTION_PANEL_GROUP_DRAG = "com.example.dynamicislandxposed.PANEL_GROUP_DRAG"
+    const val ACTION_PANEL_GROUP_RELEASE = "com.example.dynamicislandxposed.PANEL_GROUP_RELEASE"
+    const val EXTRA_PANEL_GROUP_OFFSET = "panel_group_offset"
     const val EXTRA_HOST_BIG_REVISION = "extra_host_big_revision"
     const val EXTRA_HOST_BIG_VISIBLE = "extra_host_big_visible"
     const val EXTRA_HOST_BIG_Y = "extra_host_big_y"
@@ -1011,6 +1015,22 @@ object IslandBridge {
             }
         }.isSuccess
         if (!queued) fallback.run()
+    }
+
+    /** 宿主大胶囊下划：本进程没有小面板（面板在 App 画）时，把累计位移送给 App */
+    fun panelGroupDrag(context: Context, offsetPx: Int) {
+        broadcast(
+            context,
+            Intent(ACTION_PANEL_GROUP_DRAG).apply {
+                setPackage(MODULE_PACKAGE)
+                putExtra(EXTRA_PANEL_GROUP_OFFSET, offsetPx)
+            }
+        )
+    }
+
+    /** 宿主大胶囊松手：让 App 那边的小面板回弹/清空判定接上 */
+    fun panelGroupRelease(context: Context) {
+        broadcast(context, Intent(ACTION_PANEL_GROUP_RELEASE).apply { setPackage(MODULE_PACKAGE) })
     }
 
     /** SystemUI → App：行点击/按钮/手势。宿主不直接执行业务，App 拿到 key 再处理。 */

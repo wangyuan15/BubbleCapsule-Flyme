@@ -909,3 +909,14 @@ POC87 为了消「空一下再出现」，把隐身改成了「等宿主首帧�
 
 只有这几种才放行：用户点花（`force`）、换会话/换播放器、距到点 ≥1.5s 的暂停→播放（1.5s 内算收行摘 controller 的抖动）、清空/dismissAll。
 这条是口径，不是缺陷；后续不要以「换歌了胶囊没弹」为由改它。
+
+### 18.9 下划带动小面板跨进程（POC104）
+
+口径「大胶囊下划包含小胶囊」两边都要成立，但 `DockBus.panelGroupDrag` 是**进程内静态**：
+- 小面板在宿主画（`HostInboxPanel`）：本地回调在，`HostBigCapsule.dragRow` 直接调；
+- 小面板在 App 画（API 回落）：宿主进程里那份回调是 null，以前就断在这里——大胶囊下拖、面板不动。
+
+补法：本进程没有回调时，`IslandBridge.panelGroupDrag/Release` 发显式广播到 App，
+App 的 `IslandOverlayService` 收到后调本进程 `DockBus.panelGroupDrag/Release`。
+拖动按 16ms 节流；松手不受节流，必须发，否则面板不回弹/不清空。
+宿主侧有本地回调时不发广播，避免两套面板同时被动。

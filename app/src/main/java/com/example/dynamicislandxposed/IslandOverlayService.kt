@@ -2629,6 +2629,18 @@ class IslandOverlayService : Service() {
                     )
                     return
                 }
+                if (action == IslandBridge.ACTION_PANEL_GROUP_DRAG) {
+                    // 宿主画的大胶囊在下划，小面板在 App 进程画：DockBus 那份静态跨不了进程，
+                    // 只能由这条广播把累计位移接过来（本进程没有面板时回调是 null，空转即可）
+                    DockBus.panelGroupDrag?.invoke(
+                        intent.getIntExtra(IslandBridge.EXTRA_PANEL_GROUP_OFFSET, 0)
+                    )
+                    return
+                }
+                if (action == IslandBridge.ACTION_PANEL_GROUP_RELEASE) {
+                    DockBus.panelGroupRelease?.invoke()
+                    return
+                }
                 if (action == IslandBridge.ACTION_HOST_BIG_EVENT) {
                     val rev = intent.getLongExtra(IslandBridge.EXTRA_HOST_BIG_REVISION, 0L)
                     val row = intent.getStringExtra(IslandBridge.EXTRA_HOST_BIG_ROW).orEmpty()
@@ -2821,6 +2833,8 @@ class IslandOverlayService : Service() {
             addAction(IslandBridge.ACTION_PANEL_ACK)
             addAction(IslandBridge.ACTION_HOST_BIG_ACK)
             addAction(IslandBridge.ACTION_HOST_BIG_EVENT)
+            addAction(IslandBridge.ACTION_PANEL_GROUP_DRAG)
+            addAction(IslandBridge.ACTION_PANEL_GROUP_RELEASE)
             addAction(IslandBridge.ACTION_OPEN_PANEL)
             addAction(IslandBridge.ACTION_OPEN_INBOX)
             addAction(IslandBridge.ACTION_MINI_JUMP_ACK)

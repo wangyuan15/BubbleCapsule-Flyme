@@ -433,8 +433,34 @@ internal object HostBigCapsule {
             windows.values.forEachIndexed { i, ew ->
                 if (CapsuleSwipe.rowFollows(touched, i, dyPx)) ew.dragTo(damped, 1f)
             }
-            DockBus.panelGroupDrag?.invoke(damped)
+            applyPanelGroupDrag(damped)
         }
+    }
+
+    private var lastGroupDragSentAt = 0L
+
+    /**
+     * 下划带动小面板。
+     * 面板在宿主进程画（HostInboxPanel）时本地回调就在，直接调用；
+     * 面板在 App 进程画（API 回落）时，DockBus 这份静态在宿主进程里是空的 ——
+     * 以前这里就断了，大胶囊往下拖，面板一动不动。现在改走显式广播送给 App，
+     * 按 16ms 节流（手指一帧一次已经够，广播再密也只是排队）。
+     */
+    private fun applyPanelGroupDrag(offsetPx: Int) {
+        val local = DockBus.panelGroupDrag
+        if (local != null) { local.invoke(offsetPx); return }
+        val ctx = context ?: return
+        val now = android.os.SystemClock.uptimeMillis()
+        if (now - lastGroupDragSentAt < 16L) return
+        lastGroupDragSentAt = now
+        IslandBridge.panelGroupDrag(ctx, offsetPx)
+    }
+
+    private fun applyPanelGroupRelease() {
+        val local = DockBus.panelGroupRelease
+        if (local != null) { local.invoke(); return }
+        context?.let { IslandBridge.panelGroupRelease(it) }
+        lastGroupDragSentAt = 0L
     }
 
     /** 竖向松手：所有跟手的行窗和小胶囊一起回弹 */
@@ -446,7 +472,7 @@ internal object HostBigCapsule {
         // 划走的行不回弹：它已经在往上浮 + 淡出了，springBack 会把它拽回原位再淡一遍
         //（用户看到的就是「上滑动画走了两遍、中间还闪一下」）
         windows.values.forEach { if (spring || it !== swiped) it.springBack() }
-        DockBus.panelGroupRelease?.invoke()
+        applyPanelGroupRelease()
         // 回弹落定后按行窗的真实位置再发一帧：App 拿到正确底边，
         // 小面板才有正确的贴边依据（拖动期间不发，避免把手指位置当落点）
         // 划走的行不做 snapToBase：那一步会把行 alpha 复位成 1（淡完闪一下）。
