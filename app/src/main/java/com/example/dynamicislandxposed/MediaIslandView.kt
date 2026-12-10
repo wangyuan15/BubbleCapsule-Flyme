@@ -4558,7 +4558,11 @@ class MediaIslandView(private val context: Context) {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) return
         val d = dialog ?: return
         if (mirrorMode || closing || exiting || rowRegionsActive) return
-        val multi = visibleRowList().size > 1
+        // 0 行也要按「可能多行」保守关掉：建窗那一刻行还没挂上，这时候判成单行会把窗级模糊
+        // 打开（日志里就是「行=0 窗级真模糊=true」），等真出多行再关就是闪一下整块板。
+        // 行挂上后 n=1、multi 变 false、want 变 true，状态一变这里自然会重判并打开。
+        val n = visibleRowList().size
+        val multi = n > 1 || n == 0
         val want = !multi && GlassStyle.enabled(context) && GlassStyle.crossBlurEnabled &&
             IslandPrefs.carrierMode(context) != IslandPrefs.CARRIER_APP
         // 状态一致也要看窗上有没有真落实：建窗时按保守值走了，这里必须补一次
