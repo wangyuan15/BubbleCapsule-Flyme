@@ -214,7 +214,8 @@ class CapsuleTestActivity : AppCompatActivity() {
             listOf(
                 "抓窗40秒" to "window_watch",
                 "复制抓窗" to "window_watch_copy",
-                "清抓窗记录" to "window_watch_clear"
+                "清抓窗记录" to "window_watch_clear",
+                "root自检" to "root_check"
             )
         ), rowParams(extraTop = dp(10)))
         return root
@@ -261,6 +262,14 @@ class CapsuleTestActivity : AppCompatActivity() {
             getSharedPreferences(IslandPrefs.PREFS_NAME, MODE_PRIVATE)
                 .edit().remove(IslandPrefs.KEY_WINDOW_HIST).apply()
             toast("已清空抓窗记录")
+            return
+        }
+        if (kind == "root_check") {
+            toast("正在跑 root 自检…")
+            Thread {
+                val r = RootShell.selfCheck()
+                handler.post { toast("root 自检：${RootShell.summarize(r)}") }
+            }.start()
             return
         }
         // 抓窗记录单独给一个复制键：诊断正文几千字，混在里面不好挑
@@ -330,21 +339,17 @@ class CapsuleTestActivity : AppCompatActivity() {
         var lastKey = ""
         val fmt = java.text.SimpleDateFormat("HH:mm:ss", java.util.Locale.US)
 
-        fun tick() {
-            if (System.currentTimeMillis() > endAt) {
-                getSharedPreferences(IslandPrefs.PREFS_NAME, MODE_PRIVATE).edit()
-                    .putString(IslandPrefs.KEY_WINDOW_HIST, hist.joinToString("\n"))
-                    .apply()
-                toast("抓窗结束，${hist.size} 条变化，去诊断页看")
-                return
-            }
+        // 两者互相调用，用变量先占位，避免局部函数前向引用
+        var loop: () -> Unit = {}
+
+        fun runOnce() {
             Thread {
-                val raw = runCatching {
-                    RootShell.run(
-                        "dumpsys window windows | grep -E 'Window #|mFrame=' | head -160",
-                        6000L
-                    ).output
-                }.getOrDefault("")
+                // 一次 dumpsys 落盘，再分别 grep 窗名和 frame：两次 dumpsys 之间窗口会变，
+                // 分两次拿到的名字和 frame 对不上。grep 只用 -F，和诊断页那条已验证过的命令一致。
+                val cmd = "dumpsys window windows > /data/local/tmp/bc_win.txt 2>/dev/null; " +
+                    "grep -F 'Window #' /data/local/tmp/bc_win.txt | head -40; echo '---'; " +
+                    "grep -F 'mFrame=' /data/local/tmp/bc_win.txt | head -40"
+                val raw = runCatching { RootShell.run(cmd, 12_000L).output }.getOrDefault("")
                 val sum = summarizeWindows(raw)
                 handler.post {
                     if (sum.isNotBlank() && sum != lastKey) {
@@ -352,29 +357,66 @@ class CapsuleTestActivity : AppCompatActivity() {
                         hist.add("${fmt.format(java.util.Date())} $sum")
                         while (hist.size > 10) hist.removeAt(0)
                     }
-                    handler.postDelayed({ tick() }, 500L)
+                    handler.postDelayed(loop, 400L)
                 }
             }.start()
         }
-        tick()
-    }
 
-    /** 每扇窗压成「名字[frame]」，一行一条，方便看哪扇是新冒出来的 */
-    private fun summarizeWindows(raw: String): String {
-        if (raw.isBlank()) return ""
-        val out = ArrayList<String>(24)
-        val nameRe = Regex("u0\\s+([^}]+)}")
-        var name: String? = null
-        for (line in raw.lineSequence()) {
-            val t = line.trim()
-            if (t.startsWith("Window #")) {
-                name = nameRe.find(t)?.groupValues?.get(1)?.trim() ?: t.take(36)
-            } else if (t.startsWith("mFrame=") && name != null) {
-                out += "$name ${t.removePrefix("mFrame=").trim()}"
-                name = null
+        loop = {
+            if (System.currentTimeMillis() > endAt) {
+                getSharedPreferences(IslandPrefs.PREFS_NAME, MODE_PRIVATE).edit()
+                    .putString(IslandPrefs.KEY_WINDOW_HIST, hist.joinToString("\n"))
+                    .apply()
+                toast("抓窗结束，${hist.size} 条，去诊断页看")
+            } else {
+                runOnce()
             }
         }
-        return out.joinToString(" ｜ ")
+
+        // 先自检：诊断页的「root：可用」只证明 su 这个二进制在，不代表真能执行。
+        // 自检结果写进时间线第一条，抓不到窗时一眼能看出是 su 不通还是命令有问题。
+        Thread {
+            val chk = RootShell.selfCheck()
+            val line = "[自检] ${RootShell.summarize(chk)}"
+            handler.post {
+                hist.add(line)
+                toast("root 自检：${RootShell.summarize(chk)}")
+                loop()
+            }
+        }.start()
+    }
+
+    /**
+     * 窗名段 + frame 段按顺序配对。
+     *
+     * 输出形如：
+     *   Window #0 Window{7aaad46 u0 ScreenDecorOverlayBottom}:
+     *   ...
+     *   ---
+     *   mFrame=[0,2226][1080,2400]
+     */
+    private fun summarizeWindows(raw: String): String {
+        if (raw.isBlank() || !raw.contains("mFrame=")) return ""
+        val parts = raw.split("---")
+        val nameRe = Regex("u0\\s+([^}]+)}")
+        val names = parts.getOrNull(0).orEmpty().lineSequence()
+            .filter { it.contains("Window #") }
+            .map { line ->
+                val t = line.trim()
+                nameRe.find(t)?.groupValues?.get(1)?.trim() ?: t.take(36)
+            }.toList()
+        val frames = parts.getOrNull(1).orEmpty().lineSequence()
+            .filter { it.contains("mFrame=") }
+            .map { it.substringAfter("mFrame=").trim() }
+            .toList()
+        val n = minOf(names.size, frames.size)
+        if (n == 0) return ""
+        return buildString {
+            for (i in 0 until n) {
+                if (i > 0) append(" ｜ ")
+                append(names[i]).append(' ').append(frames[i])
+            }
+        }
     }
 
     private fun refreshInfo() {
