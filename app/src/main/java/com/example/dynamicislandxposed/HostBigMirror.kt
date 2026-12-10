@@ -212,6 +212,9 @@ internal object HostBigMirror {
             mediaLive = m?.mediaLive ?: false,
             exitFade = fade
         )
+        // 收起也是一帧：发送时刻要跟着刷新，否则 ACK 日志会拿上一帧的时刻算，
+        // 出现「收起回执 +9973ms」这种假延迟
+        lastSendAt = SystemClock.uptimeMillis()
         runCatching { IslandBridge.hostBigSnapshot(ctx, snap) }
     }
 
