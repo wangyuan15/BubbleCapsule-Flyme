@@ -456,7 +456,7 @@ internal object HostBigCapsule {
         if (lastGroupDragSentAt == 0L) {
             IslandTapDiag.recordEvent(
                 ctx, "HOST", "小面板", "HostBigCapsule",
-                "本进程无面板回调，下划转广播（首帧 offset=${offsetPx}px）"
+                "本进程无面板回调，下划转直连（首帧 offset=${offsetPx}px）"
             )
         }
         lastGroupDragSentAt = now

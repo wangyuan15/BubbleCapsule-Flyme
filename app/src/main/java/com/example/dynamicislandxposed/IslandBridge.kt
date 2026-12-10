@@ -1025,19 +1025,58 @@ object IslandBridge {
     }
 
     /** 宿主大胶囊下划：本进程没有小面板（面板在 App 画）时，把累计位移送给 App */
+    /**
+     * 宿主大胶囊下划带动小面板：每帧一条。
+     *
+     * 以前走广播：后台 App 的广播要经 AMS 排队，一帧一条排下去，
+     * 面板总是慢半拍。现在改 Provider 直连；直连不通就直接丢 ——
+     * 不再退广播，那种迟到的拖动帧比没有还糟。面板在 App 自己画时，
+     * 这条本来就不用发（本地拖动自己就接上了）。
+     */
     fun panelGroupDrag(context: Context, offsetPx: Int) {
-        broadcast(
-            context,
-            Intent(ACTION_PANEL_GROUP_DRAG).apply {
-                setPackage(MODULE_PACKAGE)
-                putExtra(EXTRA_PANEL_GROUP_OFFSET, offsetPx)
+        // offset=0 是每轮拖动的起点：把「本轮已记过失败」清掉，下一轮还能再报一条
+        if (offsetPx == 0) panelDragFailLogged = false
+        val extras = android.os.Bundle().apply { putInt(EXTRA_PANEL_GROUP_OFFSET, offsetPx) }
+        runCatching {
+            panelDirectExec.execute {
+                val ok = runCatching {
+                    context.contentResolver.call(
+                        android.net.Uri.parse("content://$MODULE_PACKAGE.capsuletimer"),
+                        CapsuleClockProvider.METHOD_PANEL_GROUP_DRAG, null, extras
+                    )?.getBoolean("ok", false) ?: false
+                }.getOrDefault(false)
+                if (!ok) notePanelDragFail(context, "drag")
             }
-        )
+        }
     }
 
-    /** 宿主大胶囊松手：让 App 那边的小面板回弹/清空判定接上 */
+    /** 宿主大胶囊松手：让 App 那边的小面板回弹/清空判定接上（同样只走直连） */
     fun panelGroupRelease(context: Context) {
-        broadcast(context, Intent(ACTION_PANEL_GROUP_RELEASE).apply { setPackage(MODULE_PACKAGE) })
+        runCatching {
+            panelDirectExec.execute {
+                val ok = runCatching {
+                    context.contentResolver.call(
+                        android.net.Uri.parse("content://$MODULE_PACKAGE.capsuletimer"),
+                        CapsuleClockProvider.METHOD_PANEL_GROUP_RELEASE, null, android.os.Bundle()
+                    )?.getBoolean("ok", false) ?: false
+                }.getOrDefault(false)
+                if (!ok) notePanelDragFail(context, "release")
+            }
+        }
+    }
+
+    /** 一轮拖动只记一条：每帧都记会把日志本身变成负担 */
+    @Volatile private var panelDragFailLogged = false
+
+    private fun notePanelDragFail(context: Context, what: String) {
+        if (panelDragFailLogged) return
+        panelDragFailLogged = true
+        runCatching {
+            IslandTapDiag.recordEvent(
+                context, "HOST", "小面板", "IslandBridge",
+                "面板拖动直连不通（$what），按规则不转广播"
+            )
+        }
     }
 
     /**

@@ -104,6 +104,34 @@ class CapsuleClockProvider : ContentProvider() {
                 main.post { IslandOverlayService.dispatchHostBigEvent(ctx, rev, row, event, "直连") }
                 return Bundle().apply { putBoolean("ok", true) }
             }
+            // 宿主大胶囊下划带动小面板：每帧一条，必须直连。
+            // 面板在 App 进程画时 DockBus 回调就在本进程，收到直接调；
+            // 面板在宿主画时宿主那边有本地回调，压根不会走到这里。
+            METHOD_PANEL_GROUP_DRAG -> {
+                val uid = android.os.Binder.getCallingUid()
+                val mine = android.os.Process.myUid()
+                val ctx = context ?: return Bundle.EMPTY
+                val pkgs = runCatching { ctx.packageManager.getPackagesForUid(uid) }
+                    .getOrNull().orEmpty()
+                val allowed = uid == mine || uid == 0 || uid == 1000 ||
+                    pkgs.any { it == "com.android.systemui" || it == "android" }
+                if (!allowed) return Bundle.EMPTY
+                val off = extras?.getInt(IslandBridge.EXTRA_PANEL_GROUP_OFFSET, 0) ?: 0
+                main.post { DockBus.panelGroupDrag?.invoke(off) }
+                return Bundle().apply { putBoolean("ok", true) }
+            }
+            METHOD_PANEL_GROUP_RELEASE -> {
+                val uid = android.os.Binder.getCallingUid()
+                val mine = android.os.Process.myUid()
+                val ctx = context ?: return Bundle.EMPTY
+                val pkgs = runCatching { ctx.packageManager.getPackagesForUid(uid) }
+                    .getOrNull().orEmpty()
+                val allowed = uid == mine || uid == 0 || uid == 1000 ||
+                    pkgs.any { it == "com.android.systemui" || it == "android" }
+                if (!allowed) return Bundle.EMPTY
+                main.post { DockBus.panelGroupRelease?.invoke() }
+                return Bundle().apply { putBoolean("ok", true) }
+            }
             METHOD_LIVE_STATE -> {
                 val extra = extras?.getInt(EXTRA_LIVE_EXTRA, 0) ?: 0
                 val source = extras?.getString(EXTRA_LIVE_SOURCE).orEmpty()
@@ -157,6 +185,8 @@ class CapsuleClockProvider : ContentProvider() {
         const val METHOD_PANEL_EVENT = "panel_event"
         const val METHOD_HOST_BIG_ACK = "host_big_ack"
         const val METHOD_HOST_BIG_EVENT = "host_big_event"
+        const val METHOD_PANEL_GROUP_DRAG = "panel_group_drag"
+        const val METHOD_PANEL_GROUP_RELEASE = "panel_group_release"
         const val EXTRA_EVENT = "event"
         const val EXTRA_DURATION = "duration"
         const val EXTRA_DEADLINE = "deadline"
