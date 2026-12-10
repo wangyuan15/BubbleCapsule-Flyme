@@ -40,6 +40,49 @@ object IslandTapDiag {
         }
     }
 
+    // 内存缓冲：以前每条事件都要把 prefs 里那 80 条 JSON 全解析一遍、再全序列化写回。
+    // 一版快照要打二三十条日志时，主线程就耗在这上面 —— 宿主「建窗排队 791ms」「回执 1.4s」
+    // 都是这么来的。现在只往内存里加，1.2 秒落一次盘；诊断页读的也是内存。
+    private val buffer = ArrayList<JSONObject>()
+    private var bufferLoaded = false
+    private var flushScheduled = false
+    private var appCtx: Context? = null
+    private val flushHandler by lazy { android.os.Handler(android.os.Looper.getMainLooper()) }
+
+    private fun ensureLoaded(context: Context) {
+        if (bufferLoaded) return
+        bufferLoaded = true
+        appCtx = context.applicationContext ?: context
+        runCatching {
+            val raw = (appCtx ?: context)
+                .getSharedPreferences(IslandPrefs.PREFS_NAME, Context.MODE_PRIVATE)
+                .getString(KEY_TIMELINE, "[]").orEmpty()
+            val array = JSONArray(raw)
+            for (i in 0 until array.length()) {
+                array.optJSONObject(i)?.let { buffer.add(it) }
+            }
+        }
+    }
+
+    private fun scheduleFlush() {
+        if (flushScheduled) return
+        flushScheduled = true
+        flushHandler.postDelayed({ flushNow() }, 1200L)
+    }
+
+    private fun flushNow() {
+        synchronized(lock) {
+            flushScheduled = false
+            val ctx = appCtx ?: return
+            runCatching {
+                val out = JSONArray()
+                buffer.forEach { out.put(it) }
+                ctx.getSharedPreferences(IslandPrefs.PREFS_NAME, Context.MODE_PRIVATE)
+                    .edit().putString(KEY_TIMELINE, out.toString()).apply()
+            }
+        }
+    }
+
     /**
      * 记录一条链路事件。kind 建议：
      * SHOW / HIDE / CLICK / TIMER / REMOVE / EXPAND / FALLBACK
@@ -54,62 +97,54 @@ object IslandTapDiag {
     ) {
         if (context == null) return
         val now = System.currentTimeMillis()
-        val entry = Entry(now, kind, target, painter, detail)
         android.util.Log.d(
             "DynamicIsland",
             "链路 ${timeFormat.format(Date(now))} $kind $target [$painter] $detail"
         )
         runCatching {
             synchronized(lock) {
-                val prefs = context.getSharedPreferences(IslandPrefs.PREFS_NAME, Context.MODE_PRIVATE)
-                val array = runCatching {
-                    JSONArray(prefs.getString(KEY_TIMELINE, "[]").orEmpty())
-                }.getOrElse { JSONArray() }
-                val arr = ArrayList<JSONObject>()
-                for (i in 0 until array.length()) {
-                    array.optJSONObject(i)?.let { arr.add(it) }
-                }
-                arr.add(JSONObject().apply {
+                ensureLoaded(context)
+                buffer.add(JSONObject().apply {
                     put("t", now)
                     put("k", kind)
                     put("target", target)
                     put("painter", painter)
                     put("detail", detail)
                 })
-                while (arr.size > MAX_EVENTS) arr.removeAt(0)
-                val out = JSONArray()
-                arr.forEach { out.put(it) }
-                prefs.edit().putString(KEY_TIMELINE, out.toString()).apply()
+                while (buffer.size > MAX_EVENTS) buffer.removeAt(0)
+                scheduleFlush()
             }
         }
     }
 
     fun readEvents(context: Context): List<Entry> {
-        val raw = runCatching {
-            context.getSharedPreferences(IslandPrefs.PREFS_NAME, Context.MODE_PRIVATE)
-                .getString(KEY_TIMELINE, "[]").orEmpty()
-        }.getOrDefault("[]")
-        val array = runCatching { JSONArray(raw) }.getOrNull() ?: return emptyList()
-        val out = ArrayList<Entry>()
-        for (i in 0 until array.length()) {
-            val o = array.optJSONObject(i) ?: continue
-            out.add(
-                Entry(
-                    at = o.optLong("t", 0L),
-                    kind = o.optString("k", "?"),
-                    target = o.optString("target", ""),
-                    painter = o.optString("painter", ""),
-                    detail = o.optString("detail", "")
+        synchronized(lock) {
+            ensureLoaded(context)
+            val out = ArrayList<Entry>(buffer.size)
+            buffer.forEach { o ->
+                out.add(
+                    Entry(
+                        at = o.optLong("t", 0L),
+                        kind = o.optString("k", "?"),
+                        target = o.optString("target", ""),
+                        painter = o.optString("painter", ""),
+                        detail = o.optString("detail", "")
+                    )
                 )
-            )
+            }
+            return out
         }
-        return out
     }
 
     fun clearEvents(context: Context) {
-        runCatching {
-            context.getSharedPreferences(IslandPrefs.PREFS_NAME, Context.MODE_PRIVATE)
-                .edit().remove(KEY_TIMELINE).apply()
+        synchronized(lock) {
+            ensureLoaded(context)
+            buffer.clear()
+            flushScheduled = false
+            runCatching {
+                (appCtx ?: context).getSharedPreferences(IslandPrefs.PREFS_NAME, Context.MODE_PRIVATE)
+                    .edit().remove(KEY_TIMELINE).apply()
+            }
         }
     }
 
