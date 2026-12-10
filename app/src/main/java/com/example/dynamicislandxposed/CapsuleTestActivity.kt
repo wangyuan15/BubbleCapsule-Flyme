@@ -113,16 +113,10 @@ class CapsuleTestActivity : AppCompatActivity() {
             background = rounded(0xFFFFFFFF.toInt(), 18f)
             setPadding(dp(16), dp(14), dp(16), dp(14))
         }
-        card.addView(TextView(this).apply {
-            text = "点下面任意一键，胶囊会直接弹在屏幕顶部；用的就是 App 自绘那一套渲染器。"
-            textSize = 13.5f
-            setTextColor(0xFF4B5563.toInt())
-            setLineSpacing(dp(4).toFloat(), 1f)
-        })
         info = TextView(this).apply {
             textSize = 12.5f
             setTextColor(0xFF8A8F9C.toInt())
-            setPadding(0, dp(8), 0, 0)
+            setPadding(0, 0, 0, 0)
             setLineSpacing(dp(4).toFloat(), 1f)
         }
         card.addView(info)
@@ -172,9 +166,8 @@ class CapsuleTestActivity : AppCompatActivity() {
             listOf(
                 "应用小胶囊" to "app_rows",
                 "联系人小胶囊" to "contact_rows",
-                "4大+4小同拍" to "burst",
-                "4大→4小接续" to "burst_seq"
-            ), primary = "burst_seq"
+                "4大+4小同拍" to "burst"
+            )
         ), rowParams(extraTop = dp(10)))
         // 宿主大胶囊 POC：验证 SystemUI 单窗四行，不影响默认路由。
         root.addView(buttonRow(
@@ -185,20 +178,15 @@ class CapsuleTestActivity : AppCompatActivity() {
                 "收宿主大" to "host_big_off"
             )
         ), rowParams(extraTop = dp(10)))
-        // P1 注入开关：不用跑设置页，在这一页就能切并看到三道门的状态
+        // 承载四档：一排全放，设置页只露「自动」，这里才切得到
         root.addView(buttonRow(
             listOf(
-                "强制 UI 注入" to "inject_on",
+                "强制UI" to "inject_on",
+                "强制API" to "inject_api",
+                "强制自绘" to "inject_app",
                 "回到自动" to "inject_off"
-            ), primary = "inject_on"
-        ), rowParams(extraTop = dp(10)))
-        // 其余两档：设置页默认只露「自动」，这里保留入口，四档都能切到
-        root.addView(buttonRow(
-            listOf(
-                "强制公开 API" to "inject_api",
-                "强制 App 自绘" to "inject_app"
             )
-        ), rowParams(extraTop = dp(8)))
+        ), rowParams(extraTop = dp(10)))
         root.addView(buttonRow(
             listOf(
                 "发一条实况" to "live",
@@ -229,7 +217,12 @@ class CapsuleTestActivity : AppCompatActivity() {
             val isPrimary = kind == primary
             row.addView(TextView(this).apply {
                 text = label
-                textSize = if (isPrimary) 14f else 13.5f
+                textSize = when {
+                    items.size >= 4 -> 12f
+                    isPrimary -> 14f
+                    else -> 13.5f
+                }
+                maxLines = 1
                 gravity = Gravity.CENTER
                 setTextColor(if (isPrimary) 0xFFFFFFFF.toInt() else 0xFF17181C.toInt())
                 background = rounded(if (isPrimary) 0xFF17181C.toInt() else 0xFFFFFFFF.toInt(), 16f)
