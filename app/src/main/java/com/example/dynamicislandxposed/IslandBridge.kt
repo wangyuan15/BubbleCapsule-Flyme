@@ -934,13 +934,27 @@ object IslandBridge {
      */
     // ------------------------------------------------------------- 宿主大胶囊
 
+    /** 快照通道计数：每 40 帧汇总一条，避免每帧刷日志 */
+    private var snapDirect = 0
+    private var snapFallback = 0
+
     internal fun hostBigSnapshot(context: Context, snapshot: HostBigSnapshot) {
         val extras = hostBigSnapshotExtras(snapshot)
         // 直连优先：宿主建窗时注册过 Messenger，就一帧直接投过去，不进广播队列
-        if (HostBigDirect.push(extras)) return
-        // 通道还没建（首帧 / App 刚重启）或宿主进程刚没：只补一帧广播把 sink 建起来。
-        // 宿主收到这一帧会重新注册，下一帧起仍走直连 —— 广播只做兜底，不做常驻通道。
-        broadcast(context, Intent(ACTION_HOST_BIG_SNAPSHOT).putExtras(extras))
+        if (HostBigDirect.push(extras)) {
+            snapDirect++
+        } else {
+            // 通道还没建（首帧 / App 刚重启）或宿主进程刚没：只补一帧广播把 sink 建起来。
+            // 宿主收到这一帧会重新注册，下一帧起仍走直连 —— 广播只做兜底，不做常驻通道。
+            snapFallback++
+            broadcast(context, Intent(ACTION_HOST_BIG_SNAPSHOT).putExtras(extras))
+        }
+        if ((snapDirect + snapFallback) % 40 == 0) {
+            IslandTapDiag.recordEvent(
+                context, "CMD", "直连", "IslandBridge",
+                "快照通道 直连=$snapDirect 广播兜底=$snapFallback sink=${HostBigDirect.available()}"
+            )
+        }
     }
 
     private fun hostBigSnapshotExtras(snapshot: HostBigSnapshot): Bundle {
