@@ -349,8 +349,8 @@ class CapsuleTestActivity : AppCompatActivity() {
                 // 到时候看原文就知道该 grep 什么。
                 val cmd = "dumpsys window windows > /data/local/tmp/bc_win.txt 2>/dev/null; " +
                     "echo '===NAME==='; grep -F 'Window #' /data/local/tmp/bc_win.txt | head -40; " +
-                    "echo '===FRAME==='; grep -F 'mFrame=' /data/local/tmp/bc_win.txt | head -40; " +
-                    "echo '===RAW==='; head -40 /data/local/tmp/bc_win.txt"
+                    "echo '===FRAME==='; grep -F 'mFrame' /data/local/tmp/bc_win.txt | head -40; " +
+                    "echo '===RAW==='; grep -A7 -F 'Window #' /data/local/tmp/bc_win.txt | head -150"
                 val raw = runCatching { RootShell.run(cmd, 12_000L).output }.getOrDefault("")
                 val sum = summarizeWindows(raw)
                 val preview = rawPreview(raw)
@@ -404,7 +404,7 @@ class CapsuleTestActivity : AppCompatActivity() {
         if (raw.isBlank()) return ""
         val namePart = raw.substringAfter("===NAME===", "").substringBefore("===FRAME===")
         val framePart = raw.substringAfter("===FRAME===", "").substringBefore("===RAW===")
-        if (!framePart.contains("mFrame=")) return ""
+        if (!framePart.contains("mFrame")) return ""
         val nameRe = Regex("u0\\s+([^}]+)}")
         val names = namePart.lineSequence()
             .filter { it.contains("Window #") }
@@ -426,11 +426,11 @@ class CapsuleTestActivity : AppCompatActivity() {
         }
     }
 
-    /** 原始输出只留 ===RAW=== 之后的前 500 字，够看出结构就行 */
+    /** 原始输出只留 ===RAW=== 之后的前 2000 字：每扇窗前 7 行，够看清 frame 字段叫什么 */
     private fun rawPreview(raw: String): String {
         val seg = raw.substringAfter("===RAW===", "").trim()
         if (seg.isBlank()) return ""
-        return seg.replace("\n", " ⏎ ").take(500)
+        return seg.replace("\n", " ⏎ ").take(2000)
     }
 
     private fun refreshInfo() {
