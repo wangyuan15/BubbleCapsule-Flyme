@@ -862,18 +862,10 @@ class DynamicIslandHook {
                             val snapshot = IslandBridge.readHostBigSnapshot(intent) ?: return
                             handler.post {
                                 runCatching {
-                                    if (!snapshot.visible || snapshot.rows.isEmpty()) {
-                                        // App 主动发的空快照：只收，不回告，避免 App 再跑一遍统一收起
-                                        IslandSystemUiHost.hideHostBig(
-                                            c, "App 空快照", keepFlower = true, notifyApp = false,
-                                            fade = snapshot.exitFade,
-                                            badge = snapshot.badge,
-                                            docked = snapshot.mediaDocked,
-                                            live = snapshot.mediaLive
-                                        )
-                                    } else {
-                                        IslandSystemUiHost.showHostBig(c, snapshot)
-                                    }
+                                    // 走到广播说明直连没建起来（首帧 / App 或宿主刚重启）：
+                                    // 作废旧 Messenger，落点里的 showHostBig 会重新注册一次
+                                    HostBigCapsule.invalidateSink()
+                                    IslandSystemUiHost.applyHostBigSnapshot(c, snapshot)
                                 }.onFailure {
                                     log("host big show failed: ${it.message}")
                                     IslandBridge.hostBigAck(

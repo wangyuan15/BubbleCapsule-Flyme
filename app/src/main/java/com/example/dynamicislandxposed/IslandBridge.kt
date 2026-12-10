@@ -935,24 +935,30 @@ object IslandBridge {
     // ------------------------------------------------------------- 宿主大胶囊
 
     internal fun hostBigSnapshot(context: Context, snapshot: HostBigSnapshot) {
+        val extras = hostBigSnapshotExtras(snapshot)
+        // 直连优先：宿主建窗时注册过 Messenger，就一帧直接投过去，不进广播队列
+        if (HostBigDirect.push(extras)) return
+        // 通道还没建（首帧 / App 刚重启）或宿主进程刚没：只补一帧广播把 sink 建起来。
+        // 宿主收到这一帧会重新注册，下一帧起仍走直连 —— 广播只做兜底，不做常驻通道。
+        broadcast(context, Intent(ACTION_HOST_BIG_SNAPSHOT).putExtras(extras))
+    }
+
+    private fun hostBigSnapshotExtras(snapshot: HostBigSnapshot): Bundle {
         val rows = ArrayList<Bundle>(snapshot.rows.size)
         snapshot.rows.forEach { rows.add(it.toBundle()) }
-        broadcast(
-            context,
-            Intent(ACTION_HOST_BIG_SNAPSHOT).apply {
-                putExtra(EXTRA_HOST_BIG_REVISION, snapshot.revision)
-                putExtra(EXTRA_HOST_BIG_VISIBLE, snapshot.visible)
-                putExtra(EXTRA_HOST_BIG_Y, snapshot.yPx)
-                putExtra(EXTRA_HOST_BIG_WIDTH, snapshot.widthPx)
-                putParcelableArrayListExtra(EXTRA_HOST_BIG_ROWS, rows)
-                putExtra(EXTRA_HOST_BIG_BADGE, snapshot.badge)
-                putExtra(EXTRA_HOST_BIG_MEDIA_DOCKED, snapshot.mediaDocked)
-                putExtra(EXTRA_HOST_BIG_MEDIA_LIVE, snapshot.mediaLive)
-                putExtra(EXTRA_HOST_BIG_DEADLINE, snapshot.deadlineUptimeMs)
-                putExtra(EXTRA_HOST_BIG_EXIT_FADE, snapshot.exitFade)
-                putExtra(EXTRA_HOST_BIG_ENTER_AT, snapshot.enterAtUptimeMs)
-            }
-        )
+        return Bundle().apply {
+            putLong(EXTRA_HOST_BIG_REVISION, snapshot.revision)
+            putBoolean(EXTRA_HOST_BIG_VISIBLE, snapshot.visible)
+            putInt(EXTRA_HOST_BIG_Y, snapshot.yPx)
+            putInt(EXTRA_HOST_BIG_WIDTH, snapshot.widthPx)
+            putParcelableArrayList(EXTRA_HOST_BIG_ROWS, rows)
+            putInt(EXTRA_HOST_BIG_BADGE, snapshot.badge)
+            putBoolean(EXTRA_HOST_BIG_MEDIA_DOCKED, snapshot.mediaDocked)
+            putBoolean(EXTRA_HOST_BIG_MEDIA_LIVE, snapshot.mediaLive)
+            putLong(EXTRA_HOST_BIG_DEADLINE, snapshot.deadlineUptimeMs)
+            putBoolean(EXTRA_HOST_BIG_EXIT_FADE, snapshot.exitFade)
+            putLong(EXTRA_HOST_BIG_ENTER_AT, snapshot.enterAtUptimeMs)
+        }
     }
 
     internal fun readHostBigSnapshot(intent: Intent): HostBigSnapshot? {

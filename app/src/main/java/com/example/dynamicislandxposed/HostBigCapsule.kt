@@ -136,6 +136,45 @@ internal object HostBigCapsule {
     /** 正在右出的行窗：此时不再算「在屏」，但仍挂在屏幕上 */
     private val exiting = HashMap<String, HostRowWindow>()
 
+    /**
+     * App ← 宿主 的画布入口。宿主建窗时把自己的 Handler 包成 Messenger 交给 App，
+     * 之后 App 的每一帧快照直接 send 过来，不再走广播。
+     * 注册失败（App 进程还没起来）不缓存，下次建窗再试。
+     */
+    private var sink: android.os.Messenger? = null
+
+    fun invalidateSink() { sink = null }
+
+    fun ensureSink(ctx: Context) {
+        if (sink != null) return
+        val h = android.os.Handler(android.os.Looper.getMainLooper()) { msg ->
+            if (msg.what == HostBigDirect.MSG_SNAPSHOT) {
+                val data = msg.data
+                if (data != null) {
+                    val snap = runCatching {
+                        IslandBridge.readHostBigSnapshot(android.content.Intent().putExtras(data))
+                    }.getOrNull()
+                    if (snap != null) {
+                        handler.post {
+                            runCatching { IslandSystemUiHost.applyHostBigSnapshot(ctx, snap) }
+                        }
+                    }
+                }
+            }
+            true
+        }
+        val m = android.os.Messenger(h)
+        val ret = runCatching {
+            ctx.contentResolver.call(
+                CapsuleClockProvider.URI,
+                CapsuleClockProvider.METHOD_REGISTER_SINK,
+                null,
+                Bundle().apply { putParcelable(HostBigDirect.EXTRA_SINK, m) }
+            )
+        }.getOrNull()
+        if (ret?.getBoolean("ok") == true) sink = m
+    }
+
     fun isShowing(): Boolean = windows.values.any { it.isAttached() }
 
     /** 最近一次真正收起宿主大胶囊的时刻：小面板用它判断"这是换手的一拍，还是真没了" */

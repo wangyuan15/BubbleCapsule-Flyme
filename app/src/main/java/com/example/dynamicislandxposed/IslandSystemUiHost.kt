@@ -531,7 +531,28 @@ object IslandSystemUiHost {
      * 宿主大胶囊 POC：单窗四行。和 IslandView/StatusBarIsland 互斥，
      * 先安静收掉旧单条和注入层，再交给 HostBigCapsule 画。
      */
+    /**
+     * 一帧快照的统一落点：广播（兜底）/ App 直连（Messenger）两条路都走这里，
+     * 免得以后加通道时又各写一份 show/hide 判断。
+     */
+    internal fun applyHostBigSnapshot(ctx: Context, snapshot: HostBigSnapshot) {
+        if (!snapshot.visible || snapshot.rows.isEmpty()) {
+            // App 主动发的空快照：只收，不回告，避免 App 再跑一遍统一收起
+            hideHostBig(
+                ctx, "App 空快照", keepFlower = true, notifyApp = false,
+                fade = snapshot.exitFade,
+                badge = snapshot.badge,
+                docked = snapshot.mediaDocked,
+                live = snapshot.mediaLive
+            )
+        } else {
+            showHostBig(ctx, snapshot)
+        }
+    }
+
     internal fun showHostBig(ctx: Context, snapshot: HostBigSnapshot): Boolean {
+        // 建窗这一拍把反向通道建起来：成功之后 App 的帧直接投，不再进广播队列
+        runCatching { HostBigCapsule.ensureSink(ctx) }
         // 旧单条/注入花必须先让位：否则同一帧会出现「四行大胶囊 + 一朵花/一条单行」。
         // 只在「从没有到有」这一拍做：P1 每 1 秒都会推一次歌词/进度快照，
         // 每次都去 hideAll/forceHide 会把宿主自己的小面板反复掐掉。

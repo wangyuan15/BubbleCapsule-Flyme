@@ -57,6 +57,33 @@ class CapsuleClockProvider : ContentProvider() {
                 )
                 return Bundle().apply { putBoolean("ok", ok) }
             }
+            // 宿主把「画布入口」交给 App：App → 宿主的快照原来只能广播，
+            // 这里换成宿主注册一个 Messenger，之后 App 直接 send。
+            // 只在宿主建窗时调一次，不参与每帧。
+            METHOD_REGISTER_SINK -> {
+                val uid = android.os.Binder.getCallingUid()
+                val mine = android.os.Process.myUid()
+                val ctx = context ?: return Bundle.EMPTY
+                val pkgs = runCatching { ctx.packageManager.getPackagesForUid(uid) }
+                    .getOrNull().orEmpty()
+                val allowed = uid == mine || uid == 0 || uid == 1000 ||
+                    pkgs.any { it == "com.android.systemui" || it == "android" }
+                if (!allowed) {
+                    IslandTapDiag.recordEvent(
+                        ctx, "CMD", "直连", "CapsuleClockProvider",
+                        "拒绝注册画布 uid=$uid pkgs=${pkgs.joinToString(",")}"
+                    )
+                    return Bundle.EMPTY
+                }
+                @Suppress("DEPRECATION")
+                val sink = extras?.getParcelable(HostBigDirect.EXTRA_SINK) as? android.os.Messenger
+                val ok = HostBigDirect.install(sink)
+                IslandTapDiag.recordEvent(
+                    ctx, "CMD", "直连", "CapsuleClockProvider",
+                    "画布注册=$ok uid=$uid"
+                )
+                return Bundle().apply { putBoolean("ok", ok) }
+            }
             // 宿主大胶囊回执：宿主 → App 的这一跳原来是广播（后台排队 ~500ms、还会丢），
             // 改成和点按同一条 binder 通道，回执 1ms 到，600ms 的故障判定才算得准。
             METHOD_HOST_BIG_ACK -> {
@@ -183,6 +210,7 @@ class CapsuleClockProvider : ContentProvider() {
         const val EXTRA_LIVE_SOURCE = "live_source"
         const val EXTRA_LIVE_DUMP = "live_dump"
         const val METHOD_PANEL_EVENT = "panel_event"
+        const val METHOD_REGISTER_SINK = "register_sink"
         const val METHOD_HOST_BIG_ACK = "host_big_ack"
         const val METHOD_HOST_BIG_EVENT = "host_big_event"
         const val METHOD_PANEL_GROUP_DRAG = "panel_group_drag"
