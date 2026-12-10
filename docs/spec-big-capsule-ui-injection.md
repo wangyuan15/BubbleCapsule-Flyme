@@ -929,8 +929,8 @@ App 的 `IslandOverlayService` 收到后调本进程 `DockBus.panelGroupDrag/Rel
 |---|---|---|---|
 | 自动（默认） | UI 注入 → 公开 API → 旧岛窗 | 宿主面板 → AppRowPanel → InboxPanelView | 逐级 |
 | 强制 UI | 只走 HOST_WINDOW | 只走 HOST_PANEL | 不回落 |
-| 强制公开 API | 只走 MediaIslandView（App 不隐身） | 只走 AppRowPanel | 不回落 |
-| 强制 App 自绘 | 只走旧岛窗 | 只走 InboxPanelView | 不回落 |
+| 强制公开 API | 只走 MediaIslandView（App 不隐身，拆窗照常） | 只走 AppRowPanel | 不回落 |
+| 强制 App 自绘 | 只走 MediaIslandView（拆窗照常，材质走快照） | 只走 InboxPanelView | 不回落 |
 
 配套口径：
 - **「接管状态栏」就是 UI 注入这一级的开关，默认打开**；关掉就没有 UI 承载，自动模式从公开 API 开始。
@@ -940,3 +940,51 @@ App 的 `IslandOverlayService` 收到后调本进程 `DockBus.panelGroupDrag/Rel
   例外：强制 UI 但接管关掉时，UI 这一级不存在，按用户口径从 API 起、再回落 App。
 - 宿主进程读不到 App 的 prefs：`carrier_mode` / `host_big_inject` 随 CONFIG 广播一起带（`EXTRA_CARRIER_MODE` / `EXTRA_HOST_BIG_INJECT`）。
 - 旧状态栏注入（`IslandSystemUiHost` 的 statusbar 兜底）只在自动模式允许；强制 UI 交给 HOST_WINDOW，强制 API / APP 不许它补画。
+
+
+## 19. 承载分档下的统一口径（2026-12-11 用户定）
+
+### 19.1 统一的是哪几层
+
+| 层 | 是否统一 | 落地 |
+|---|---|---|
+| 动画 | **统一** | `CapsuleSwipe` 一套参数：入场 320ms、退场 230ms、上浮 190ms、回弹 220ms、Cascade 60ms；三档不各写 |
+| 行为 | **统一** | 点行、上滑、横滑、拖动带动小面板、超时收起、通话常驻，全走同一条状态机 |
+| 样式 | **统一** | 行高 58dp、圆角=行高/2、分开外观行距 6dp、一行一枚胶囊 |
+| 材质 | **不统一** | UI 注入=宿主 `setBlurRegions`；公开 API=窗级 `setBackgroundBlurRadius`；App 自绘=快照玻璃 |
+
+用户口径（2026-12-11）：「app 自绘肯定不会模糊，是兜底用的，材质无所谓；但样式肯定需要一样的，动画和行为要统一。」
+所以不要再试图把材质拉齐，也不要用材质差异去反推承载分档。
+
+### 19.2 一窗几行决定窗级模糊
+
+- `setBackgroundBlurRadius` 只认窗口 outline，一窗多行一定糊成一整块板（行缝、圆角外全被填平）。
+- 一窗一行 → 开窗级模糊，行透明；
+- 一窗多行 → 窗半径 0、窗背景透明，行各自铺材质。
+- 判据用 `visibleRowList()`（主窗实际在屏行数），**不得用 `content.childCount` 猜**。
+- 「强制 App 自绘」在代码里就是 `MediaIslandView`，拆窗与公开 API 档完全一致（一行一窗）。
+
+### 19.3 半径只有一个出口
+
+- `MediaIslandView` 的所有窗级半径设置收口到 `syncWindowBlurForRows(force)`；
+- `InboxPanelView` 收口到 `panelRealBlur` + `applyWindowBlur`；
+- 其它地方不得再各写一份 `if (multi) 0 else px`。历史上两处手写半径与单一出口打架，导致退回分支清不掉整窗模糊。
+
+### 19.4 能力与状态分离
+
+- `GlassStyle.nativeBlur` = 这台机器**能不能**设半径（能力），与当前行数无关；
+- `windowBlurOn` = 本窗**此刻**是否真的开着（状态）；
+- 主窗行材质看状态，拆窗行 `CapsuleRowWindow` 看能力。
+  混用会让「主窗暂时 0 行」把能力判死，拆窗行跟着全变快照。
+
+### 19.5 自绘档的边界
+
+- 不调用 `setBackgroundBlurRadius`，材质走快照玻璃；
+- 拆窗、动画、行为、样式与强制 API 档完全一致；
+- `pumpRowRegions` 直接跳过，不去每局撞一次拿不到的隐藏 API；
+- 真逐行模糊只有三条路：宿主代发 `setBlurRegions`、一行一窗吃窗级模糊、注入档本身。自绘多行不在其中。
+
+### 19.6 建窗保守
+
+- 建窗时行还没量出来，一律按「多行」建：窗背景透明、半径 0；
+- `root` 赋值后立刻 `syncWindowBlurForRows(force = true)` 重落一次，避免第一帧闪一块整窗底色。
