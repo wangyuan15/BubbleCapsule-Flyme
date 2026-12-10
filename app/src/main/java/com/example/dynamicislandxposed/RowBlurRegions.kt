@@ -130,10 +130,14 @@ object RowBlurRegions {
             row.getLocationInWindow(loc)
             // 行入场/出场时整条飞在窗口外：越界的区域 SF 会丢或错位，
             // 屏上就是一块糊停在原处（拖影）。夹进窗口，只糊看得见的那一截。
+            // 横向夹进窗口：入场/出场是整条横着飞出，越界那截 SF 会丢或错位。
+            // 纵向**不能**夹：小面板拖动会先把窗撑高、再把内容层往下补（translationY），
+            // 内容根的高度要晚一帧布局才更新，拿旧高度当边界会把行整条裁没 ——
+            // 表现就是「小胶囊一拖，磨砂整块消失」。
             val left = (loc[0] - origin[0]).toFloat().coerceAtLeast(0f)
-            val top = (loc[1] - origin[1]).toFloat().coerceAtLeast(0f)
             val right = (loc[0] - origin[0] + row.width).toFloat().coerceAtMost(root.width.toFloat())
-            val bottom = (loc[1] - origin[1] + row.height).toFloat().coerceAtMost(root.height.toFloat())
+            val top = (loc[1] - origin[1]).toFloat()
+            val bottom = top + row.height
             val w = right - left
             val h = bottom - top
             if (w < 1f || h < 1f) return@forEach
