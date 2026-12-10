@@ -35,171 +35,179 @@ internal object HostBigGesture {
     @Volatile private var touching = false
     fun isTouching(): Boolean = touching
 
-    /** 行窗换了实例就重挂：同一行、同一扇窗才跳过 */
+    /** 每扇行窗自己的手势状态（按下点、接管标记、暂停标记） */
+    private class St(val gesture: BigCapsuleGesture) {
+        var claimed = false
+        var paused = false
+        /** 接管那一刻手指已经划过的距离：跟手位移要把它扣掉，否则一按下就先跳这一小段 */
+        var claimDx = 0f
+        var claimDy = 0f
+    }
+
+    private val states = WeakHashMap<HostRowWindow, St>()
+
+    /**
+     * 登记一扇行窗的手势。
+     *
+     * 判定不再挂在行/子控件上，改由 [HostRowWindow.root] 的 dispatchTouchEvent 喂进来：
+     * 播放键、封面、标题这些子 View 会把 DOWN 吃掉，挂在它们身上的 listener 一旦漏掉 DOWN，
+     * 后面 MOVE 拿的起点就还是上一次手势的，屏上表现就是「划了半天胶囊一动不动，
+     * 松手却报出一个几百像素的位移」。窗口根的 dispatch 一定先经过，任何子 View 都截不住。
+     */
     fun attach(panel: HostRowWindow, row: View, key: String, emit: (String, String) -> Unit) {
+        panel.gestureEmit = emit
         val prev = boundPanel[row]?.get()
-        if (prev === panel) return
         boundPanel[row] = java.lang.ref.WeakReference(panel)
-        if (prev != null) {
+        if (prev != null && prev !== panel) {
             IslandTapDiag.recordEvent(
                 row.context, "TOUCH", "宿主大胶囊", "HostBigGesture",
                 "行窗换实例，重挂手势 key=$key 旧窗=${System.identityHashCode(prev)} " +
                     "新窗=${System.identityHashCode(panel)}"
             )
         }
+    }
 
-        val ctx = row.context
+    private fun stateOf(panel: HostRowWindow): St {
+        states[panel]?.let { return it }
+        val ctx = panel.gestureRoot().context
         val density = ctx.resources.displayMetrics.density
         val slop = ViewConfiguration.get(ctx).scaledTouchSlop.toFloat()
         // 主窗用 slop×0.5，和 MediaIslandView 主窗那条一致
-        val gesture = BigCapsuleGesture(density, slop * 0.5f, slop * 0.5f)
-        var claimed = false
-        var paused = false
-        /** 接管那一刻手指已经划过的距离：跟手位移要把它扣掉，否则一按下就先跳这一小段 */
-        var claimDx = 0f
-        var claimDy = 0f
-
-        // 判定挂在整行和它的所有子控件上：以前只挂行，手指落在播放/上一首/绿钮红钮上时
-        // 事件被按钮自己吃掉，滑动就「从按钮上起手也划不动」。DOWN 一律放行（点击照旧），
-        // 只有越过 slop 才由这里接管，接管后按钮的 click 不会再触发。
-        val listener = View.OnTouchListener label@{ _, event ->
-            when (event.actionMasked) {
-                MotionEvent.ACTION_DOWN -> {
-                    gesture.down(event)
-                    claimed = false
-                    paused = false
-                    touching = true
-                    // 一按下就先让 App 停表：等到越过 slop 才停，广播在路上慢一步，
-                    // 到点的那一下可能已经排进队了（21:40:52 拖到 93px 时整组到点）。
-                    // 一律重新发一对 DOWN/UP：以前这里看 isPausedByTouch() 跳过，
-                    // 一旦上一次手势漏了 UP，这个旧标记会让后面每次手势都不再发 UP，
-                    // 整组计时就永久停在「已暂停（按住中）」（11:29 诊断复现）
-                    paused = true
-                    panel.pauseGroupByTouch()
-                    // 返回 false：让这一行原本的点击（打开音乐 / 点消息）照常走，
-                    // 只有真的划起来（MOVE 越过 slop）才由我们接管
-                    false
-                }
-
-                MotionEvent.ACTION_MOVE -> {
-                    if (!gesture.move(event)) return@label false
-                    if (!claimed) {
-                        claimed = true
-                        if (!panel.isPausedByTouch()) {
-                            paused = true
-                            panel.pauseGroupByTouch()
-                        }
-                        row.animate().cancel()
-                        claimDx = gesture.dx(event)
-                        claimDy = gesture.dy(event)
-                        IslandTapDiag.recordEvent(
-                            ctx, "TOUCH", "宿主大胶囊", "HostBigGesture",
-                            "DOWN key=$key"
-                        )
-                    }
-                    // 门槛判定用原始位移（和 BigCapsuleGesture 同一条），跟手位移扣掉接管前已划过的那段
-                    val rawDy = gesture.dy(event)
-                    val dx = gesture.dx(event) - claimDx
-                    val dy = rawDy - claimDy
-                    // 触摸中不再每帧回传 App：这是跨进程调用 + 一条写盘日志，
-                    // 60 次/秒把宿主主线程的位移更新全挡在后面，屏上就是「手在动、胶囊不动」。
-                    // 过程位移宿主自己就够用，App 只需要松手那一条结果（drag_v_up / swipe_*）。
-                    if (gesture.horizontal) {
-                        // 横滑：只挪手指按住的这一行。以前挪的是整窗内容层，两行以上时
-                        // 下面的行会跟着一起平移（20:40 截图：划音乐行，支付宝那行也走了）。
-                        // 磨砂区域每帧按行真实位置重下，行飞到哪磨砂贴到哪，不会再留半块方板。
-                        row.translationX = dx
-                        row.alpha = RowGesture.followAlpha(true, density, dx)
-                    } else if (dy < 0f) {
-                        // 上滑：只有按住的这一行跟手（松手过门槛就上浮淡出），其余行不动
-                        panel.applyRowDrag(row, dy.toInt())
-                    } else {
-                        // 下划：这一行和它下面的行跟手，松手回弹（0.7 阻尼在 dragRow 里统一加）
-                        panel.applyRowDrag(row, dy.toInt())
-                    }
-                    true
-                }
-
-                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
-                    touching = false
-                    if (!claimed) {
-                        // 只是点一下没划起来：DOWN 时停的表要在这里恢复，否则整组永远不到点；
-                        // 按下时撑开的窗也要收回去
-                        if (paused) {
-                            paused = false
-                            panel.resumeGroupByTouch()
-                        }
-                        return@label false
-                    }
-                    val cancel = event.actionMasked == MotionEvent.ACTION_CANCEL
-                    claimed = false
-                    claimDx = 0f
-                    claimDy = 0f
-                    if (paused) {
-                        paused = false
-                        panel.resumeGroupByTouch()
-                    }
-                    val dx = gesture.dx(event)
-                    val dy = gesture.dy(event)
-                    val upReached = !gesture.horizontal && dy < 0f && gesture.upReached(event)
-                    if (!gesture.horizontal) {
-                        emit(key, "drag_v_up d=${dx.toInt()},${dy.toInt()} 过门=$upReached 取消=$cancel")
-                    }
-                    val horizontalReached = gesture.horizontal && gesture.horizontalReached(event)
-                    IslandTapDiag.recordEvent(
-                        ctx, "TOUCH", "宿主大胶囊", "HostBigGesture",
-                        "UP key=$key d=${dx.toInt()},${dy.toInt()} " +
-                            "向=${if (gesture.horizontal) "横" else "竖"} " +
-                            "门=${CapsuleSwipe.horizontalDismissPx(density).toInt()}/" +
-                            "${CapsuleSwipe.upDismissPx(density).toInt()}"
-                    )
-                    if (!cancel && horizontalReached) {
-                        // 左右滑都算「收掉当前这一行」，方向只用于日志；退场是原地淡出，不是右出
-                        panel.markGestureExit(row, fadeUp = false)
-                        emit(key, if (dx > 0f) "swipe_right" else "swipe_left")
-                    } else if (!cancel && upReached) {
-                        // 先登记「这行是被上滑划走的」：宿主补位时会按上浮淡出退场，不再右出；
-                        // 动画当场就起跑，不等 App 那 24ms 一帧的快照，手感才跟手。
-                        panel.markGestureExit(row, fadeUp = true)
-                        // 上浮淡出只起这一遍：动画登记在行窗上，快照晚到也会等它跑完再摘窗
-                        panel.startRiseExit(dp(ctx, 28f))
-                        emit(key, "swipe_up")
-                    }
-                    // 划走的行由 App 回快照重排；没过的在这里回弹。
-                    // 两条都先把本地几何归零，别让宿主停在半路等 App。
-                    val root = panel.gestureRoot()
-                    val spring = Runnable {
-                        root?.animate()?.translationX(0f)?.alpha(1f)?.setDuration(180)?.start()
-                        row.animate().translationX(0f).translationY(0f).alpha(1f)
-                            .setDuration(180).start()
-                    }
-                    if (!cancel && (upReached || horizontalReached)) {
-                        if (horizontalReached) {
-                            // 横滑：原地淡出（和 App 横滑同口径，不做右出位移）
-                            row.animate().alpha(0f).setDuration(120).start()
-                        }
-                        // 上滑已经起跑了 fadeUpRow，这里只把整窗的横滑位移收回来
-                        root?.animate()?.alpha(1f)?.translationX(0f)?.setDuration(120)?.start()
-                    } else {
-                        spring.run()
-                    }
-                    // 划走的行不弹回（spring=false）：上浮淡出正在跑，弹回会拽回原位再淡一遍
-                    val swipedAway = !cancel && (upReached || horizontalReached)
-                    panel.releaseRowDrag(row, spring = !swipedAway)
-                    true
-                }
-
-                else -> false
-            }
-        }
-        bindTree(row, listener)
+        val st = St(BigCapsuleGesture(density, slop * 0.5f, slop * 0.5f))
+        states[panel] = st
+        return st
     }
 
-    /** 整行 + 所有子控件都挂同一份判定（行里只有按钮/文本，没有需要自己滚的控件） */
-    private fun bindTree(view: View, listener: View.OnTouchListener) {
-        view.setOnTouchListener(listener)
+    /**
+     * 窗口根的触摸旁路。
+     *
+     * 返回 true = 这串手势已被拖动接管，根不再往下派发（子按钮的点击随之作废）；
+     * 返回 false = 交回原有派发，点击/长按照常走。
+     */
+    fun dispatch(panel: HostRowWindow, event: MotionEvent): Boolean {
+        val row = panel.row ?: return false
+        val emit = panel.gestureEmit ?: return false
+        val st = stateOf(panel)
+        val gesture = st.gesture
+        val ctx = row.context
+        val key = panel.key
+        val density = ctx.resources.displayMetrics.density
+
+        when (event.actionMasked) {
+            MotionEvent.ACTION_DOWN -> {
+                gesture.down(event)
+                st.claimed = false
+                st.paused = false
+                touching = true
+                // 一按下就先让 App 停表：等到越过 slop 才停，跨进程在路上慢一步，
+                // 到点的那一下可能已经排进队了。一律重发一对 DOWN/UP，不看旧标记，
+                // 否则上一次漏了 UP 会让整组永久停在「已暂停（按住中）」。
+                st.paused = true
+                panel.pauseGroupByTouch()
+                // 先放行：这一下如果只是点一下（打开音乐 / 点消息），点击照常
+                return false
+            }
+
+            MotionEvent.ACTION_MOVE -> {
+                if (!gesture.move(event)) return false
+                if (!st.claimed) {
+                    st.claimed = true
+                    if (!panel.isPausedByTouch()) {
+                        st.paused = true
+                        panel.pauseGroupByTouch()
+                    }
+                    row.animate().cancel()
+                    clearPressed(row)
+                    st.claimDx = gesture.dx(event)
+                    st.claimDy = gesture.dy(event)
+                    IslandTapDiag.recordEvent(
+                        ctx, "TOUCH", "宿主大胶囊", "HostBigGesture",
+                        "接管 key=$key 起点=${st.claimDx.toInt()},${st.claimDy.toInt()}" +
+                            " 向=${if (gesture.horizontal) "横" else "竖"}"
+                    )
+                }
+                // 门槛判定用原始位移（和 BigCapsuleGesture 同一条），跟手位移扣掉接管前已划过的那段
+                val dx = gesture.dx(event) - st.claimDx
+                val dy = gesture.dy(event) - st.claimDy
+                // 触摸中不回传 App：跨进程调用 + 写盘日志一秒 60 次会把主线程的位移更新全挡在后面。
+                // 过程位移宿主自己够用，App 只需要松手那一条结果（drag_v_up / swipe_*）。
+                if (gesture.horizontal) {
+                    row.translationX = dx
+                    row.alpha = RowGesture.followAlpha(true, density, dx)
+                } else {
+                    panel.applyRowDrag(row, dy.toInt())
+                }
+                return true
+            }
+
+            MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                touching = false
+                if (!st.claimed) {
+                    // 只是点一下没划起来：DOWN 时停的表要在这里恢复，否则整组永远不到点
+                    if (st.paused) {
+                        st.paused = false
+                        panel.resumeGroupByTouch()
+                    }
+                    return false
+                }
+                val cancel = event.actionMasked == MotionEvent.ACTION_CANCEL
+                st.claimed = false
+                st.claimDx = 0f
+                st.claimDy = 0f
+                if (st.paused) {
+                    st.paused = false
+                    panel.resumeGroupByTouch()
+                }
+                val dx = gesture.dx(event)
+                val dy = gesture.dy(event)
+                val upReached = !gesture.horizontal && dy < 0f && gesture.upReached(event)
+                if (!gesture.horizontal) {
+                    emit(key, "drag_v_up d=${dx.toInt()},${dy.toInt()} 过门=$upReached 取消=$cancel")
+                }
+                val horizontalReached = gesture.horizontal && gesture.horizontalReached(event)
+                IslandTapDiag.recordEvent(
+                    ctx, "TOUCH", "宿主大胶囊", "HostBigGesture",
+                    "UP key=$key d=${dx.toInt()},${dy.toInt()} " +
+                        "向=${if (gesture.horizontal) "横" else "竖"} " +
+                        "门=${CapsuleSwipe.horizontalDismissPx(density).toInt()}/" +
+                        "${CapsuleSwipe.upDismissPx(density).toInt()}"
+                )
+                if (!cancel && horizontalReached) {
+                    // 左右滑都算「收掉当前这一行」，方向只用于日志；退场是原地淡出，不是右出
+                    panel.markGestureExit(row, fadeUp = false)
+                    emit(key, if (dx > 0f) "swipe_right" else "swipe_left")
+                } else if (!cancel && upReached) {
+                    // 先登记「这行是被上滑划走的」：宿主补位时会按上浮淡出退场，不再右出；
+                    // 动画当场起跑，不等 App 那 24ms 一帧的快照，手感才跟手
+                    panel.markGestureExit(row, fadeUp = true)
+                    panel.startRiseExit(dp(ctx, 28f))
+                    emit(key, "swipe_up")
+                }
+                // 划走的行由 App 回快照重排；没过的在这里回弹。两条都先把本地几何归零
+                val root = panel.gestureRoot()
+                if (!cancel && (upReached || horizontalReached)) {
+                    if (horizontalReached) {
+                        row.animate().alpha(0f).setDuration(120).start()
+                    }
+                    root.animate().alpha(1f).translationX(0f).setDuration(120).start()
+                } else {
+                    root.animate().translationX(0f).alpha(1f).setDuration(180).start()
+                    row.animate().translationX(0f).translationY(0f).alpha(1f).setDuration(180).start()
+                }
+                // 划走的行不弹回（spring=false）：上浮淡出正在跑，弹回会拽回原位再淡一遍
+                val swipedAway = !cancel && (upReached || horizontalReached)
+                panel.releaseRowDrag(row, spring = !swipedAway)
+                return true
+            }
+        }
+        return false
+    }
+
+    /** 接管后把子按钮的按下态清掉：它们收不到后续 UP/CANCEL，会一直亮着 */
+    private fun clearPressed(view: View) {
+        view.isPressed = false
         if (view is android.view.ViewGroup) {
-            for (i in 0 until view.childCount) bindTree(view.getChildAt(i), listener)
+            for (i in 0 until view.childCount) clearPressed(view.getChildAt(i))
         }
     }
 

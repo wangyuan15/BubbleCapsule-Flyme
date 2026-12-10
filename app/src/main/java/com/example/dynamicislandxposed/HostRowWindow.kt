@@ -36,8 +36,21 @@ internal class HostRowWindow(private val context: Context) {
     private val wm = context.getSystemService(Context.WINDOW_SERVICE) as WindowManager
     private val handler = Handler(Looper.getMainLooper())
 
-    /** 窗根：满屏宽，行在中间，横滑时行可以整条飞出屏外 */
-    val root: FrameLayout = FrameLayout(context).apply {
+    /** 手势回调（由 HostBigGesture.attach 注入，窗口根的 dispatch 用它回传事件） */
+    internal var gestureEmit: ((String, String) -> Unit)? = null
+
+    /**
+     * 窗根：满屏宽，行在中间，横滑时行可以整条飞出屏外。
+     *
+     * dispatchTouchEvent 是所有触摸的必经入口 —— 子 View（播放键、封面、标题）再怎么
+     * 消费事件，也拦不住这里先看一眼。拖动判定挂这儿，才不会出现「点按钮上起手划不动」。
+     */
+    val root: FrameLayout = object : FrameLayout(context) {
+        override fun dispatchTouchEvent(ev: android.view.MotionEvent): Boolean {
+            if (HostBigGesture.dispatch(this@HostRowWindow, ev)) return true
+            return super.dispatchTouchEvent(ev)
+        }
+    }.apply {
         clipChildren = false
         clipToPadding = false
     }
