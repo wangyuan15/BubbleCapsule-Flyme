@@ -38,6 +38,14 @@ class CapsuleTestActivity : AppCompatActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         setContentView(buildUi())
+        // Android 13+ 发通知要运行时授权：没授权时 notify() 不抛异常但什么都不显示，
+        // 实况自测就会表现成「发=true，系统里查不到」。
+        if (android.os.Build.VERSION.SDK_INT >= 33 &&
+            checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS) !=
+            android.content.pm.PackageManager.PERMISSION_GRANTED
+        ) {
+            requestPermissions(arrayOf(android.Manifest.permission.POST_NOTIFICATIONS), 0x4c)
+        }
     }
 
     override fun onResume() {

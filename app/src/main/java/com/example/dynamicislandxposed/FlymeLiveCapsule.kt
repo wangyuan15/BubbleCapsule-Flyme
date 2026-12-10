@@ -103,8 +103,13 @@ object FlymeLiveCapsule {
 
         notification.contentView = card
 
+        val mgr = appCtx.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+        // 没授权时 notify() 既不抛异常也不出现：不先拦一下，测试台只会看到「发=true、系统里没有」
+        if (!mgr.areNotificationsEnabled()) {
+            Log.d(TAG, "live post skipped: notifications disabled pkg=$pkg")
+            return false
+        }
         val ok = runCatching {
-            val mgr = appCtx.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
             mgr.notify(NOTIFICATION_ID, notification)
         }.onFailure {
             Log.d(TAG, "live notify failed: ${it.message}")
@@ -122,8 +127,10 @@ object FlymeLiveCapsule {
     fun selfCheck(context: Context): String {
         val nm = context.getSystemService(android.app.NotificationManager::class.java)
             ?: return "拿不到 NotificationManager"
+        val allowed = nm.areNotificationsEnabled()
         val mine = nm.activeNotifications.firstOrNull { it.id == NOTIFICATION_ID }
-            ?: return "系统里没有 id=$NOTIFICATION_ID 的通知（可能被渠道拦了）"
+            ?: return "系统里没有 id=$NOTIFICATION_ID 的通知（通知权限=${if (allowed) "开" else "关"}，" +
+                "渠道=${nm.getNotificationChannel(CHANNEL_ID)?.importance ?: "无"}）"
         val n = mine.notification
         val ex = n.extras ?: return "通知在，但 extras 空"
         val keys = ex.keySet()
