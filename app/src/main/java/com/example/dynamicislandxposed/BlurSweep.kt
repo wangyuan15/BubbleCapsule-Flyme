@@ -284,11 +284,6 @@ object BlurSweep {
         return parts.joinToString(" ｜ ").also { lastLive = it }
     }
 
-    private var txClsCache: Class<*>? = null
-    private var txCtorCache: java.lang.reflect.Constructor<*>? = null
-    private var applyCache: java.lang.reflect.Method? = null
-    private val methodCache = HashMap<String, List<java.lang.reflect.Method>>()
-
     /**
      * 发一条 Transaction 并 apply。
      *
@@ -308,10 +303,9 @@ object BlurSweep {
                 }
             }
         }
-        val txCls = txClsCache ?: Class.forName("android.view.SurfaceControl\$Transaction").also { txClsCache = it }
-        val tx = txCtorCache?.newInstance()
-            ?: txCls.getConstructor().also { it.isAccessible = true; txCtorCache = it }.newInstance()
-        val hit = methodCache[name] ?: txCls.methods.filter { it.name == name }.also { methodCache[name] = it }
+        val txCls = Class.forName("android.view.SurfaceControl\$Transaction")
+        val tx = txCls.getConstructor().newInstance()
+        val hit = txCls.methods.filter { it.name == name }
         if (hit.isEmpty()) throw NoSuchMethodException("$name 不在 methods 里")
         // 同名的可能不止一个；优先参数个数正好对上的，其次多一个 int（radius 之类的尾巴）
         val m = hit.firstOrNull { it.parameterCount == args.size }
@@ -320,8 +314,8 @@ object BlurSweep {
         val real = if (m.parameterCount == args.size) args else args + 0
         m.isAccessible = true
         m.invoke(tx, *real)
-        (applyCache ?: txCls.methods.firstOrNull { it.name == "apply" && it.parameterCount == 0 }
-            ?.also { it.isAccessible = true; applyCache = it })?.invoke(tx)
+        txCls.methods.firstOrNull { it.name == "apply" && it.parameterCount == 0 }
+            ?.apply { isAccessible = true }?.invoke(tx)
         "成功(${m.parameterTypes.joinToString(",") { it.simpleName }})"
     }.getOrElse { t ->
         val c = (t as? java.lang.reflect.InvocationTargetException)?.targetException ?: t
