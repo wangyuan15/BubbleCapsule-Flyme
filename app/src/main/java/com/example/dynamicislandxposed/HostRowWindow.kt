@@ -91,6 +91,7 @@ internal class HostRowWindow(private val context: Context) {
     private var fadeUpEnd: (() -> Unit)? = null
     private var preDraw: ViewTreeObserver.OnPreDrawListener? = null
     private var regionSig = ""
+    private var dragLogged = false
     /** 拖动时窗口撑开一次、全程不动窗；行在窗内平移，磨砂按行真实位置每帧重下 */
     private var dragWinOpen = false
     private var dragWinTop = 0
@@ -196,6 +197,17 @@ internal class HostRowWindow(private val context: Context) {
         val d = dy.coerceIn(-dragWinTop, dragWinBottom)
         v.translationY = d.toFloat()
         root.alpha = fade
+        if (!dragLogged) {
+            dragLogged = true
+            runCatching {
+                IslandTapDiag.recordEvent(
+                    root.context, "DRAG", "宿主行窗", "HostRowWindow",
+                    "起手 上=$dragWinTop 下=$dragWinBottom 行高=${v.height}" +
+                        " 窗高=${params.height}(实=${root.height}) 窗y=${params.y}" +
+                        " dy=$dy→$d translation=${v.translationY}"
+                )
+            }
+        }
         // 模糊回头跟内容：按行「此刻的真实位置」重下这一帧的区域。
         // 以前窗口动、区域相对层不变，SF 沿用上一帧的模糊采样，屏幕上就是磨砂拖在文字后面。
         syncRegions(force = true)
@@ -493,7 +505,8 @@ internal class HostRowWindow(private val context: Context) {
         regionSig = sig
         val a = (v.alpha * root.alpha).coerceIn(0f, 1f)
         if (a < 0.02f || !GlassStyle.enabled(context) || !GlassStyle.rowRegions(context)) {
-            RowBlurRegions.clearOn(root)
+            // 已经清过一次就不再重复下发：拖动时这里原本每帧一次事务 apply，纯烧主线程
+            if (regionSig.isNotEmpty() || force) { regionSig = ""; RowBlurRegions.clearOn(root) }
             return
         }
         RowBlurRegions.applyOn(root, listOf(v), regionAlpha = a)
