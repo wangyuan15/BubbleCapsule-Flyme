@@ -213,6 +213,7 @@ class CapsuleTestActivity : AppCompatActivity() {
         root.addView(buttonRow(
             listOf(
                 "抓窗40秒" to "window_watch",
+                "复制抓窗" to "window_watch_copy",
                 "清抓窗记录" to "window_watch_clear"
             )
         ), rowParams(extraTop = dp(10)))
@@ -260,6 +261,21 @@ class CapsuleTestActivity : AppCompatActivity() {
             getSharedPreferences(IslandPrefs.PREFS_NAME, MODE_PRIVATE)
                 .edit().remove(IslandPrefs.KEY_WINDOW_HIST).apply()
             toast("已清空抓窗记录")
+            return
+        }
+        // 抓窗记录单独给一个复制键：诊断正文几千字，混在里面不好挑
+        if (kind == "window_watch_copy") {
+            val h = getSharedPreferences(IslandPrefs.PREFS_NAME, MODE_PRIVATE)
+                .getString(IslandPrefs.KEY_WINDOW_HIST, null)
+            if (h.isNullOrBlank()) {
+                toast("还没有抓窗记录，先点「抓窗40秒」")
+            } else {
+                val ok = runCatching {
+                    getSystemService(android.content.ClipboardManager::class.java)
+                        .setPrimaryClip(android.content.ClipData.newPlainText("抓窗记录", h))
+                }.isSuccess
+                toast(if (ok) "已复制抓窗记录（${h.length} 字）" else "复制被系统拦")
+            }
             return
         }
         // P1 开关不走服务：就地写偏好、当场换承载，反馈最快
