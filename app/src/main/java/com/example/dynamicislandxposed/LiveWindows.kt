@@ -53,6 +53,12 @@ object LiveWindows {
     private const val OVER_MAX = 8
     private const val OVER_KEEP_MS = 180_000L
 
+    /** 状态栏前 3 层结构的变化历史：高度不变时只能靠它看展开 */
+    private val treeHist = ArrayList<String>(6)
+    private val treeHistAt = ArrayList<Long>(6)
+    private var lastTreeKey = ""
+    private const val TREE_MAX = 6
+
     private val roots = WeakHashMap<View, Boolean>()
 
     private val handler = Handler(Looper.getMainLooper())
@@ -355,7 +361,27 @@ object LiveWindows {
         } else {
             overHist.joinToString(" ； ")
         }
-        push(c, bestExtra, bestName, "$overKey ‖ 超基线历史：$histText ‖ " + dump)
+        // 状态栏前 3 层结构：展开时哪一层冒出来，靠这条认
+        val treeNow = if (bar != null) barTree(bar) else "无状态栏"
+        if (treeNow != lastTreeKey) {
+            lastTreeKey = treeNow
+            val now = SystemClock.uptimeMillis()
+            treeHist.add("${timeFormat.format(Date())} $treeNow")
+            treeHistAt.add(now)
+            while (treeHist.size > TREE_MAX) {
+                treeHist.removeAt(0)
+                treeHistAt.removeAt(0)
+            }
+            while (treeHistAt.isNotEmpty() && now - treeHistAt.first() > OVER_KEEP_MS) {
+                treeHist.removeAt(0)
+                treeHistAt.removeAt(0)
+            }
+        }
+        val treeHistText = if (treeHist.isEmpty()) "无" else treeHist.joinToString(" ； ")
+        push(
+            c, bestExtra, bestName,
+            "$overKey ‖ 超基线历史：$histText ‖ 栏树：$treeNow ‖ 栏树历史：$treeHistText ‖ " + dump
+        )
     }
 
     private fun noteAppear(v: View, line: String, force: Boolean = false) {
@@ -377,6 +403,39 @@ object LiveWindows {
     }
 
     private fun appearText(): String = appear.joinToString("；")
+
+    /**
+     * 状态栏前 3 层的结构快照：类名 / 高 / y / 可见性 / 透明度。
+     *
+     * 高度那条路已经证明抓不到实况展开（`PhoneStatusBarView` 下那层 FrameLayout 恒为 495），
+     * 但展开时很可能只是某个子层的 visibility / alpha 从 0 变 1 —— 高度不变、isShown 也不变，
+     * 只看 h 永远发现不了。把结构摊开记历史，展开前后一对比就知道是哪一层。
+     */
+    private fun barTree(b: View, maxDepth: Int = 3, maxNodes: Int = 14): String {
+        val sb = StringBuilder()
+        var n = 0
+        fun walk(v: View, depth: Int) {
+            if (n >= maxNodes || depth > maxDepth) return
+            if (v !== b) {
+                val loc = IntArray(2)
+                v.getLocationOnScreen(loc)
+                if (n > 0) sb.append(" ｜ ")
+                sb.append(v.javaClass.simpleName).append(" h=").append(v.height)
+                    .append(" y=").append(loc[1])
+                    .append(" v=").append(v.visibility)
+                    .append(" a=").append(String.format(java.util.Locale.US, "%.2f", v.alpha))
+                n++
+            }
+            if (v is ViewGroup) {
+                for (i in 0 until v.childCount) {
+                    if (n >= maxNodes) break
+                    walk(v.getChildAt(i), depth + 1)
+                }
+            }
+        }
+        walk(b, 1)
+        return if (sb.isEmpty()) "无子视图" else sb.toString()
+    }
 
     private fun remember(line: String) {
         val now = SystemClock.uptimeMillis()
