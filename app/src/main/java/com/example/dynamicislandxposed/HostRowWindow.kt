@@ -91,6 +91,12 @@ internal class HostRowWindow(private val context: Context) {
     private var fadeUpEnd: (() -> Unit)? = null
     private var preDraw: ViewTreeObserver.OnPreDrawListener? = null
     private var regionSig = ""
+    /** 拖动时窗口撑开一次、全程不动窗；行在窗内平移，磨砂按行真实位置每帧重下 */
+    private var dragWinOpen = false
+    private var dragWinTop = 0
+    private var dragWinBottom = 0
+    private var dragWinBaseY = 0
+    private var dragWinBaseH = 0
     private val realBlur: Boolean
 
     init {
@@ -184,22 +190,59 @@ internal class HostRowWindow(private val context: Context) {
         dragging = true
         yAnimator?.cancel()
         yAnimator = null
-        params.y = baseY + dy
+        beginDragWindow()
+        val v = row ?: return
+        // 窗一格都不动：行在窗内平移，手指相对窗口的坐标不变，输入不会被打断
+        val d = dy.coerceIn(-dragWinTop, dragWinBottom)
+        v.translationY = d.toFloat()
         root.alpha = fade
-        relayout()
+        // 模糊回头跟内容：按行「此刻的真实位置」重下这一帧的区域。
+        // 以前窗口动、区域相对层不变，SF 沿用上一帧的模糊采样，屏幕上就是磨砂拖在文字后面。
+        syncRegions(force = true)
+    }
+
+    /** 按下时把窗口上下各撑一段余量，内容用 translationY 补回原位（屏幕上看不出） */
+    private fun beginDragWindow() {
+        if (dragWinOpen) return
+        val dm = context.resources.displayMetrics
+        val contentH = maxOf(root.height, root.measuredHeight).coerceAtLeast(1)
+        val top = minOf(dp(150), params.y).coerceAtLeast(0)
+        val bottom = minOf(dm.heightPixels / 2, dm.heightPixels - params.y - contentH).coerceAtLeast(0)
+        if (top <= 0 && bottom <= 0) return
+        dragWinOpen = true
+        dragWinTop = top
+        dragWinBottom = bottom
+        dragWinBaseY = params.y
+        dragWinBaseH = contentH
+        params.y = params.y - top
+        params.height = contentH + top + bottom
+        root.translationY = top.toFloat()
+        runCatching { relayout() }
+    }
+
+    /** 回弹结束后收窗：早收会裁到还在回弹的行 */
+    private fun endDragWindow() {
+        if (!dragWinOpen) return
+        dragWinOpen = false
+        dragWinTop = 0
+        dragWinBottom = 0
+        root.translationY = 0f
+        params.y = dragWinBaseY
+        params.height = WindowManager.LayoutParams.WRAP_CONTENT
+        runCatching { relayout() }
     }
 
     /** 松手：窗回到落位（和大胶囊同一条 220ms 回弹） */
     fun springBack(onEnd: (() -> Unit)? = null) {
         dragging = false
-        val target = baseY
-        val from = params.y
+        val v = row
+        val fromTy = v?.translationY ?: 0f
         val fromAlpha = root.alpha
         yAnimator?.cancel()
-        if (!CapsuleAnimator.ENABLED || from == target) {
-            params.y = target
+        if (!CapsuleAnimator.ENABLED || v == null || fromTy == 0f) {
+            v?.translationY = 0f
             root.alpha = 1f
-            relayout()
+            settleDrag()
             onEnd?.invoke()
             return
         }
@@ -207,19 +250,31 @@ internal class HostRowWindow(private val context: Context) {
             duration = CapsuleSwipe.H_SPRING_MS
             addUpdateListener { a ->
                 val f = a.animatedValue as Float
-                params.y = (from + (target - from) * f).toInt()
+                v.translationY = fromTy * (1f - f)
                 root.alpha = fromAlpha + (1f - fromAlpha) * f
-                relayout()
+                syncRegions(force = true)
             }
             addListener(object : android.animation.AnimatorListenerAdapter() {
                 override fun onAnimationEnd(animation: android.animation.Animator) {
                     yAnimator = null
-                    if (!dragging) { params.y = target; root.alpha = 1f; relayout() }
+                    if (!dragging) {
+                        v.translationY = 0f
+                        root.alpha = 1f
+                        settleDrag()
+                    }
                     onEnd?.invoke()
                 }
             })
             start()
         }
+    }
+
+    /** 回弹落定：收窗、位置回落位、磨砂按最终位置补一次 */
+    private fun settleDrag() {
+        endDragWindow()
+        params.y = baseY
+        runCatching { relayout() }
+        syncRegions(force = true)
     }
 
     /** 回弹动画结束后强制落到落点：防止中途被新快照的补位动画停在半路 */
@@ -321,6 +376,13 @@ internal class HostRowWindow(private val context: Context) {
         attached = false
         row = null
         regionSig = ""
+        // 划走的行不走回弹：窗口还停在撑开状态，必须收回去，否则复用时位置和高度都是错的
+        dragWinOpen = false
+        dragWinTop = 0
+        dragWinBottom = 0
+        root.translationY = 0f
+        params.height = WindowManager.LayoutParams.WRAP_CONTENT
+        if (dragWinBaseY > 0) params.y = dragWinBaseY
     }
 
     fun isAttached(): Boolean = attached
