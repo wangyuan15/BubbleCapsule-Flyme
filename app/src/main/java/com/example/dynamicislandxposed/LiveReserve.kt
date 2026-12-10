@@ -71,6 +71,11 @@ object LiveReserve {
     var hostExtraPx: Int = 0
         private set
 
+    /** 宿主判断的「实况是否展开」：高度超过状态栏即算展开 */
+    @Volatile
+    var hostExpanded: Boolean = false
+        private set
+
     /** 量的是哪扇窗（诊断用） */
     @Volatile
     var hostSource: String = "还没回"
@@ -87,6 +92,7 @@ object LiveReserve {
         hostSource = source.ifBlank { "未命名窗" }
         hostDump = dump
         val next = extraPx.coerceAtLeast(0)
+        hostExpanded = next > 0
         if (kotlin.math.abs(next - hostExtraPx) >= 4) {
             hostExtraPx = next
             notifyChanged()
@@ -138,13 +144,9 @@ object LiveReserve {
      * 实测只在「比基线高 2px 以上」才认，避免状态栏高度取整误差把胶囊多推一格。
      */
     fun px(context: Context): Int {
-        val n = rows
-        if (n <= 0) {
-            lastPx = 0
-            lastSource = "无实况"
-            return 0
-        }
-        // 宿主量过实况窗就只认它：0 = 只有状态栏胶囊、没展开 → 不让位（用户口径 12-09）
+        // 宿主实测排在最前面：它已经在 SystemUI 里看到实况窗了，
+        // 不能因为 App 这边读不到活动通知（rows=0）就判「无实况」把让位抹成 0。
+        // 12-10 之前 rows 短路在前，宿主明明报了展开，胶囊还是压着实况不动。
         if (hostReported) {
             val measured = hostExtraPx.coerceAtLeast(0)
             lastPx = measured
@@ -154,6 +156,12 @@ object LiveReserve {
                 "实况未展开（${hostSource}），不让位"
             }
             return measured
+        }
+        val n = rows
+        if (n <= 0) {
+            lastPx = 0
+            lastSource = "无实况"
+            return 0
         }
         // 宿主没回（模块没进 SystemUI / 旧内核）：退回实测 insets，再不行才按条数 × dp
         val base = baseStatusBarPx(context)
@@ -182,7 +190,8 @@ object LiveReserve {
             java.text.SimpleDateFormat("HH:mm:ss", java.util.Locale.US)
                 .format(java.util.Date(insetsAt))
         } else "未采"
-        val host = if (!hostReported) "还没回" else "${hostExtraPx}px（${hostSource}）"
+        val host = if (!hostReported) "还没回"
+        else "${hostExtraPx}px 展开=${if (hostExpanded) "是" else "否"}（${hostSource}）"
         return "insets=${if (insetsPx < 0) "未取到" else "${insetsPx}px"} ｜ 基线=${base}px ｜ " +
             "采样=$at ｜ 采用=${lastPx}px（${lastSource}）\n实况弹窗：$host\n实况窗候选：$hostDump"
     }

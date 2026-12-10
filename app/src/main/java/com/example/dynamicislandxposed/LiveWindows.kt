@@ -53,6 +53,8 @@ object LiveWindows {
 
     private var lastKey = ""
     private var lastPushAt = 0L
+    /** 上一次推过去的让位高度：0→大于0 是「刚展开」，这一刻要立刻推，不能等最小间隔 */
+    private var lastExtra = 0
 
     /** 补种成功的窗数（诊断用） */
     private var seedCount = 0
@@ -333,9 +335,12 @@ object LiveWindows {
         val key = "$extra|$name|$dump"
         val now = SystemClock.uptimeMillis()
         if (key == lastKey) return
-        if (now - lastPushAt < PUSH_MIN_MS) return
+        // 刚展开（0 → 有高度）必须当拍推：等 400ms 就是胶囊先压上去、再弹下来
+        val justExpanded = extra > 0 && lastExtra <= 0
+        if (!justExpanded && now - lastPushAt < PUSH_MIN_MS) return
         lastKey = key
         lastPushAt = now
+        lastExtra = extra
         val src = name.ifBlank { "没有实况弹窗" }
         IslandBridge.liveState(c, extra, src, dump)
         if (extra > 0) {
