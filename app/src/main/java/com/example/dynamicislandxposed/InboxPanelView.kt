@@ -1780,8 +1780,12 @@ class InboxPanelView(
         val crossBlur = runCatching {
             Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && wm.isCrossWindowBlurEnabled()
         }.getOrElse { false }
-        panelRealBlur = glassOn && crossBlur && BlurProbe.state != BlurProbe.BROKEN
-        blurWhy = "磨砂=$glassOn 跨窗=$crossBlur 探针=${BlurProbe.state}"
+        // App 本地面板一扇 Dialog 装多行，窗级模糊只认窗口整体轮廓：
+        // 把 N 个圆角矩形塞进一个 Path，系统会并成一整块矩形 —— 屏上就是「一大块磨砂背景盘」，
+        // 行间的 6dp 缝和圆角外全被糊进去。所以本地面板不再用窗级真模糊，
+        // 逐行改走快照玻璃（和大胶囊自绘同一套材质，每行一枚独立胶囊）。
+        panelRealBlur = false
+        blurWhy = "本地面板不用窗级模糊（多行会并成一块板）；磨砂=$glassOn 跨窗=$crossBlur 探针=${BlurProbe.state}"
         // 开关只在这里读一次：宿主 onPreDraw 每帧都会过，不能每帧读 SharedPreferences。
         rowRegionsOn = systemWindow && GlassStyle.enabled(context) && GlassStyle.rowRegions(context)
         val blurPx = (GlassStyle.radiusDp(context) * context.resources.displayMetrics.density).toInt()
