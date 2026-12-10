@@ -149,6 +149,15 @@ object FlymeLiveCapsule {
                 sb.append(k).append('=').append((v?.toString() ?: "null").take(26)).append(' ')
             }
         }
+        // 实况通知被系统转成胶囊后，activeNotifications 里可能查不到它 ——
+        // 真正决定「有没有让位」的是宿主有没有测到展开，这里一并打出来
+        sb.append(" ｜ 让位=").append(LiveReserve.px(context)).append("px（")
+            .append(LiveReserve.lastSource).append("）")
+        sb.append(" ｜ 宿主=").append(
+            if (LiveReserve.hostReported) {
+                "${LiveReserve.hostExtraPx}px 展开=${if (LiveReserve.hostExpanded) "是" else "否"}"
+            } else "未上报"
+        )
         val parsed = FlymeLive.parse(n)
         sb.append(" ｜ 解析=").append(
             if (parsed == null) "null" else "drawn=${parsed.drawn} status=${parsed.capsuleStatus} 键=${FlymeLive.lastCapsuleKey}"
