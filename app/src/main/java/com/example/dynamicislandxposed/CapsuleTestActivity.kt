@@ -251,6 +251,8 @@ class CapsuleTestActivity : AppCompatActivity() {
                 .edit().putInt(IslandPrefs.KEY_CARRIER_MODE, mode).apply()
             IslandBridge.updateConfig(this, IslandPrefs.load(this))
             HostBigMirror.resetFailure()
+            // 拆窗/单窗形态是建窗那一刻定的：换承载就丢掉旧实例，下一次按新形态重建
+            BigCapsulePanelHost.reset()
             BigCapsulePanelHost.peek()?.refreshHostMirror()
             HostBigMirror.poke(this)
             toast(

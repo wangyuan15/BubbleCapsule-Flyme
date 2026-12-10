@@ -400,6 +400,19 @@ class MediaIslandView(private val context: Context) {
      * 一行一窗的拆窗槽位。除主窗里那一行之外，其余在屏的附加行（通话 / 下载 / 消息）
      * 各自独占一扇 CapsuleRowWindow，入场 / 跟手 / 退场 / 材质都复用大胶囊同一套口径。
      */
+    /**
+     * 拆不拆窗按承载模式现判。
+     *
+     * 以前这是写死的 const，于是「强制 App 自绘」按了等于没按 —— 面板永远是一行一窗的
+     * 公开 API 结构，日志也永远写 APP_API。现在强制 App 自绘就不拆窗，所有行回主窗 stack。
+     */
+    private fun splitAllNow(): Boolean =
+        SPLIT_ALL && !mirrorMode &&
+            IslandPrefs.carrierMode(context) != IslandPrefs.CARRIER_APP
+
+    private fun singleWindowNow(): Boolean =
+        SINGLE_WINDOW || IslandPrefs.carrierMode(context) == IslandPrefs.CARRIER_APP
+
     private inner class SplitSlot(
         val label: String,
         val rowRef: () -> View?,
@@ -586,7 +599,7 @@ class MediaIslandView(private val context: Context) {
         // 全拆窗：主窗不再带货，四行各占一扇窗，槽位顺序就是面板顺序（通话→音乐→下载→消息）。
         // 这样「音乐让位给通话 / 通话挂断后音乐顶上」都不用再搬行、重复建窗。
         // 宿主接管时不拆：宿主只有一扇窗，App 这边再拆出几扇独立窗就会在屏上多画一份。
-        if (SPLIT_ALL && !mirrorMode) return null
+        if (splitAllNow()) return null
         fun pick(row: View?, showing: Boolean): View? =
             row?.takeIf { showing && !isLeaving(it) }
         return pick(callRow, callShowing)
@@ -785,7 +798,7 @@ class MediaIslandView(private val context: Context) {
             // 收主窗回栈时该行还在，必须回可见；只有该行自己被收才置 GONE。
             // 全拆窗模式下主窗永远是 0 高锚点：行回栈只为复用，一律 GONE，
             // 否则主窗会突然长出一条 58dp 的可见旧行（收完音乐后那一枚空壳）。
-            row.visibility = if (SPLIT_ALL && !mirrorMode) View.GONE
+            row.visibility = if (splitAllNow()) View.GONE
             else if (slot.isShowing()) View.VISIBLE else View.GONE
             IslandTapDiag.recordEvent(
                 context, "STACK", slot.label, "MediaIslandView",
@@ -826,7 +839,7 @@ class MediaIslandView(private val context: Context) {
                 residencyRules().count { it.showing }
             )
         )
-        if (SINGLE_WINDOW || mirrorMode) {
+        if (singleWindowNow() || mirrorMode) {
             // 单窗：行一律回主窗，只维护 stack 里的顺序、间距和可见性。
             // 拆窗那条路（attachSlot / splitYFor / syncSplitWindowX）整条不再进入。
             splitOrder = buildSplitOrder(mainRow())
@@ -843,7 +856,7 @@ class MediaIslandView(private val context: Context) {
         // 兜底：主窗必须有一行占位。若没有任何「还在屏上」的行被选成主行，
         // 但拆窗里还有行，就把第一枚收回主窗 —— 否则主窗留一条 58dp 空壳，
         // 那一行孤零零挂在第二行，就是用户看到的「上划后空开一个位置」。
-        if (main == null && !SPLIT_ALL) main = layoutRows().firstOrNull()
+        if (main == null && !splitAllNow()) main = layoutRows().firstOrNull()
         // 槽位顺序在本轮开始就定死，中途谁挂窗都不再改口，否则槽位会互相错位
         splitOrder = buildSplitOrder(main)
         // 本轮拆窗的入场序号：整组从零开始数。但「一轮」不能按 reconcile 次数算 ——
@@ -878,7 +891,7 @@ class MediaIslandView(private val context: Context) {
         // 全拆窗：没有主行占第 0 槽，每扇窗的 y 全靠槽位序号算。一次刷里连着建两扇窗时，
         // 第二扇拿到的是上一轮冻住的 splitOrder（那时第一扇还没建），两扇就会落在同一槽
         // （日志 `音乐行 y=247` / `通话行 y=247`，423 空着）。这里统一按当前真实行序重排一遍。
-        if (SPLIT_ALL) relayoutSplitWindows()
+        if (splitAllNow()) relayoutSplitWindows()
     }
 
     /**
@@ -2253,7 +2266,7 @@ class MediaIslandView(private val context: Context) {
         // 结果窗留在屏上变成一枚不再更新的空壳胶囊（就是「收完留一个空位」）。
         // 全拆窗模式下不在这里硬摘：主窗是 0 高锚点，没有壳可飞，四颗胶囊要靠自己的
         // 右出动画依次飞走（见下面的 groupExitSlots），这里只把清单摘出来。
-        val groupExitSlots = if (SPLIT_ALL && !mirrorMode) {
+        val groupExitSlots = if (splitAllNow()) {
             splitSlots.filter { it.win != null }
         } else {
             splitSlots.forEach { slot ->
@@ -2383,7 +2396,7 @@ class MediaIslandView(private val context: Context) {
         }
         // 全拆窗：主窗只剩 0 高锚点，没有壳可以飞。退场交给每颗胶囊自己的右出，
         // 按槽位顺序错开 60ms —— 一组胶囊依次飞出屏右，而不是同时「啪」一下没了。
-        if (SPLIT_ALL && groupExitSlots.isNotEmpty() && !preAnimated && !invisible &&
+        if (splitAllNow() && groupExitSlots.isNotEmpty() && !preAnimated && !invisible &&
             CapsuleAnimator.ENABLED
         ) {
             exiting = true
@@ -2443,7 +2456,7 @@ class MediaIslandView(private val context: Context) {
         }
         // 全拆窗 + 屏上一行不剩：主窗只剩 0 高锚点，飞它 230ms 纯属浪费，
         // 直接摘窗（否则最后一行收完还要空等 230ms 才落花）。
-        if (SPLIT_ALL && visibleRowList().isEmpty() && splitWins.isEmpty()) {
+        if (splitAllNow() && visibleRowList().isEmpty() && splitWins.isEmpty()) {
             safeTeardown()
             return
         }
@@ -3019,7 +3032,7 @@ class MediaIslandView(private val context: Context) {
 
     /** 行尾缝：区域模糊时各行分开（6dp），整窗连续时缩到 1dp 连成一条长胶囊 */
     private fun gapDp(): Int =
-        if (SINGLE_WINDOW) ROW_GAP_REGION_DP
+        if (singleWindowNow()) ROW_GAP_REGION_DP
         else if (GlassStyle.rowRegions(context)) ROW_GAP_REGION_DP else MESSAGE_GAP_DP
 
     /** n 行 = n×58dp + (n-1)×行尾缝 */
@@ -3327,7 +3340,7 @@ class MediaIslandView(private val context: Context) {
      * 599 槽空着、775 直接给了消息行。
      */
     private fun relayoutSplitWindows() {
-        if (SINGLE_WINDOW || mirrorMode) return
+        if (singleWindowNow() || mirrorMode) return
         // 窗高还在收（230/190ms 曲线）时不要重排：这段时间每一帧 reconcile 都会再叫一次，
         // 每次拿到的 yNow() 都是上一个 moveTo 的中间值，于是日志里就是
         // 775→599 / 669→599 / 617→599 / 608→599 连续四次「微调」——
