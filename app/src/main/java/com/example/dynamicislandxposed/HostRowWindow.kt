@@ -129,13 +129,11 @@ internal class HostRowWindow(private val context: Context) {
         val tag = liveTag
         livePushes = 0
         liveTag = ""
-        if (n > 0) {
-            runCatching {
-                IslandTapDiag.recordEvent(
-                    root.context, "BLUR", "宿主大胶囊", "HostRowWindow",
-                    "$tag 跟随结束 重下发=$n 次"
-                )
-            }
+        runCatching {
+            IslandTapDiag.recordEvent(
+                root.context, "BLUR", "宿主大胶囊", "HostRowWindow",
+                "$tag 跟随结束 重下发=$n 次 末态=${RowBlurRegions.lastResult}"
+            )
         }
     }
     private val realBlur: Boolean
@@ -526,16 +524,27 @@ internal class HostRowWindow(private val context: Context) {
             "${(v.alpha * 100).toInt()},${(root.alpha * 100).toInt()}," +
             "${v.width}x${v.height},${params.x},${params.y}"
         if (!force && !liveRegions && sig == regionSig) return
-        regionSig = sig
         val a = (v.alpha * root.alpha).coerceIn(0f, 1f)
-        if (a < 0.02f || !GlassStyle.enabled(context) || !GlassStyle.rowRegions(context)) {
+        // 磨砂总开关/逐行开关还没就绪（宿主进程刚起、配置还在路上）：这里绝不能把签名记死。
+        // 记住了就只在「画面属性再变」时才重试，而入场动画一停属性就不再变 ——
+        // 21:17 那局就是窗口出现后空了 650ms，落定那一下才突然糊上。
+        if (!GlassStyle.enabled(context) || !GlassStyle.rowRegions(context)) {
             if (regionsOn) { regionsOn = false; RowBlurRegions.clearOn(root) }
+            regionSig = ""
+            return
+        }
+        // 行几乎全透明时本来就不该糊，签名照记（变化少，不必每帧清）
+        if (a < 0.02f) {
+            if (regionsOn) { regionsOn = false; RowBlurRegions.clearOn(root) }
+            regionSig = sig
             return
         }
         regionsOn = true
         regionPushes++
         if (liveRegions) livePushes++
-        RowBlurRegions.applyOn(root, listOf(v), regionAlpha = a)
+        val r = RowBlurRegions.applyOn(root, listOf(v), regionAlpha = a)
+        // 下发改失败（窗还没量出尺寸 / SC 取不到）也留空，下一帧接着试
+        regionSig = if (r.startsWith("已下发")) sig else ""
     }
 
     fun dp(v: Int): Int = (v * context.resources.displayMetrics.density).toInt()
