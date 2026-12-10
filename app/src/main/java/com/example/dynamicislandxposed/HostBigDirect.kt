@@ -26,6 +26,13 @@ internal object HostBigDirect {
     /** 宿主收到的消息类型：一帧大胶囊快照 */
     const val MSG_SNAPSHOT = 1
 
+    /** 宿主收到的消息类型：一条收起命令（CLOSE） */
+    const val MSG_COMMAND = 2
+
+    const val KEY_COMMAND_TARGET = "target"
+    const val KEY_COMMAND_REASON = "reason"
+    const val KEY_COMMAND_ID = "id"
+
     /** 注册 sink 时 extras 里的键 */
     const val EXTRA_SINK = "sink"
 
@@ -66,6 +73,26 @@ internal object HostBigDirect {
     }
 
     fun available(): Boolean = alive && sink != null
+
+    /** 同一条反向通道发收起命令：CLOSE 不用再等广播排队 */
+    fun pushCommand(target: Int, reason: String, commandId: String): Boolean {
+        val m = sink ?: return false
+        if (!alive) return false
+        return runCatching {
+            m.send(Message.obtain(null, MSG_COMMAND).apply {
+                data = Bundle().apply {
+                    putInt(KEY_COMMAND_TARGET, target)
+                    putString(KEY_COMMAND_REASON, reason)
+                    putString(KEY_COMMAND_ID, commandId)
+                }
+            })
+            true
+        }.getOrElse {
+            alive = false
+            sink = null
+            false
+        }
+    }
 
     /**
      * 推一帧给宿主。返回 false 表示通道不可用或已死 ——

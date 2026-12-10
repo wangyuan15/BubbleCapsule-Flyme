@@ -148,6 +148,20 @@ internal object HostBigCapsule {
     fun ensureSink(ctx: Context) {
         if (sink != null) return
         val h = android.os.Handler(android.os.Looper.getMainLooper()) { msg ->
+            if (msg.what == HostBigDirect.MSG_COMMAND) {
+                val d = msg.data
+                if (d != null) {
+                    val target = d.getInt(HostBigDirect.KEY_COMMAND_TARGET, 0)
+                    val reason = d.getString(HostBigDirect.KEY_COMMAND_REASON).orEmpty()
+                    val cmdId = d.getString(HostBigDirect.KEY_COMMAND_ID).orEmpty()
+                    handler.post {
+                        if (cmdId.isBlank() || CapsuleCommandBus.accept(cmdId, CapsuleCommandBus.CMD_CLOSE)) {
+                            runCatching { IslandSystemUiHost.runCloseCommand(ctx, cmdId, target, reason) }
+                        }
+                    }
+                }
+                return@Handler true
+            }
             if (msg.what == HostBigDirect.MSG_SNAPSHOT) {
                 val data = msg.data
                 if (data != null) {

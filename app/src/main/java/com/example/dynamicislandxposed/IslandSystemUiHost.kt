@@ -535,6 +535,30 @@ object IslandSystemUiHost {
      * 一帧快照的统一落点：广播（兜底）/ App 直连（Messenger）两条路都走这里，
      * 免得以后加通道时又各写一份 show/hide 判断。
      */
+    /**
+     * 收起命令的唯一执行点：广播（兜底）和 Messenger 直连都落到这里。
+     * 执行完按原协议回一条 ACK（宿主 → App 仍走广播，App 侧原本就只认这条）。
+     */
+    internal fun runCloseCommand(ctx: Context, commandId: String, target: Int, reason: String) {
+        // 去重由调用方做：广播入口已经在 handleCapsuleCommand 里 accept 过，
+        // 这里再 accept 一次会把自己判成重复，命令直接不执行
+        runCatching {
+            when (target) {
+                CapsuleCommandBus.TARGET_BIG -> hideCapsuleOnly()
+                CapsuleCommandBus.TARGET_SMALL -> HostInboxPanel.hide("命令收起小面板[$reason]")
+                CapsuleCommandBus.TARGET_ALL -> {
+                    hideCapsuleOnly()
+                    HostInboxPanel.hide("命令收起全部[$reason]")
+                }
+            }
+        }
+        CapsuleCommandBus.send(
+            ctx, toSystemUi = false, origin = CapsuleCommandBus.ORIGIN_HOST,
+            target = target, command = CapsuleCommandBus.CMD_ACK,
+            reason = "ack:$reason", commandId = commandId
+        )
+    }
+
     internal fun applyHostBigSnapshot(ctx: Context, snapshot: HostBigSnapshot) {
         if (!snapshot.visible || snapshot.rows.isEmpty()) {
             // App 主动发的空快照：只收，不回告，避免 App 再跑一遍统一收起

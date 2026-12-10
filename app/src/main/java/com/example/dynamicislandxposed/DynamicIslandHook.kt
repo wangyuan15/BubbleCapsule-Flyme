@@ -718,21 +718,8 @@ class DynamicIslandHook {
         if (command != CapsuleCommandBus.CMD_CLOSE) return
         val c = ctx ?: appContext ?: resolveContext(null) ?: return
         handler.post {
-            runCatching {
-                when (target) {
-                    CapsuleCommandBus.TARGET_BIG -> IslandSystemUiHost.hideCapsuleOnly()
-                    CapsuleCommandBus.TARGET_SMALL -> HostInboxPanel.hide("命令收起小面板[$reason]")
-                    CapsuleCommandBus.TARGET_ALL -> {
-                        IslandSystemUiHost.hideCapsuleOnly()
-                        HostInboxPanel.hide("命令收起全部[$reason]")
-                    }
-                }
-            }.onFailure { log("capsule command close failed: ${it.message}") }
-            CapsuleCommandBus.send(
-                c, toSystemUi = false, origin = CapsuleCommandBus.ORIGIN_HOST,
-                target = target, command = CapsuleCommandBus.CMD_ACK,
-                reason = "ack:$reason", commandId = id
-            )
+            runCatching { IslandSystemUiHost.runCloseCommand(c, id, target, reason) }
+                .onFailure { log("capsule command close failed: ${it.message}") }
         }
     }
 
