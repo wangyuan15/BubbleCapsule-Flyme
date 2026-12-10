@@ -292,11 +292,46 @@ object LiveReserve {
     @Volatile
     private var lastLive: List<String> = emptyList()
 
+    /**
+     * 实况操作态的时间线。
+     *
+     * 用户没法在展开时看诊断——一点 App 实况就收。所以 `op` / `capsuleStatus` 一变就记一条，
+     * 展开那几秒的值留在历史里，收起后再翻。
+     */
+    private val opHist = ArrayList<String>(8)
+    private val opHistAt = ArrayList<Long>(8)
+    private var lastOpKey = ""
+    private val opFmt = java.text.SimpleDateFormat("HH:mm:ss", java.util.Locale.US)
+    private const val OP_MAX = 8
+    private const val OP_KEEP_MS = 180_000L
+
+    private fun recordOp(occupants: List<String>) {
+        val key = if (occupants.isEmpty()) "无实况" else occupants.joinToString(" ｜ ")
+        if (key == lastOpKey) return
+        lastOpKey = key
+        val now = android.os.SystemClock.uptimeMillis()
+        opHist.add("${opFmt.format(java.util.Date())} $key")
+        opHistAt.add(now)
+        while (opHist.size > OP_MAX) {
+            opHist.removeAt(0)
+            opHistAt.removeAt(0)
+        }
+        while (opHistAt.isNotEmpty() && now - opHistAt.first() > OP_KEEP_MS) {
+            opHist.removeAt(0)
+            opHistAt.removeAt(0)
+        }
+    }
+
     /** 诊断：当前是谁在占实况位（逐条包名 + 位数 + 文案），没有就写无 */
     fun diagText(): String {
         val list = lastLive
-        if (list.isEmpty()) return "无实况占用（命中键=${FlymeLive.lastCapsuleKey}）"
-        return "命中键=${FlymeLive.lastCapsuleKey} ｜ " + list.joinToString(" ｜ ")
+        val head = if (list.isEmpty()) {
+            "无实况占用（命中键=${FlymeLive.lastCapsuleKey}）"
+        } else {
+            "命中键=${FlymeLive.lastCapsuleKey} ｜ " + list.joinToString(" ｜ ")
+        }
+        val hist = if (opHist.isEmpty()) "无" else opHist.joinToString(" ； ")
+        return "$head\n操作态历史：$hist"
     }
 
     /** 按当前活动通知重算条数；条数变了才回调（避免每秒 notify 触发无意义重排） */
@@ -315,6 +350,7 @@ object LiveReserve {
             occupants.add("${sbn.packageName}（$why）×$w")
         }
         lastLive = occupants
+        recordOp(occupants)
         if (n == rows) return
         Log.d(TAG, "live reserve rows: $rows -> $n")
         rows = n

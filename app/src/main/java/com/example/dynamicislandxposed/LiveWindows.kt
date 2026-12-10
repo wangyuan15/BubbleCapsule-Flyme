@@ -41,6 +41,18 @@ object LiveWindows {
     private const val HISTORY_MAX = 6
     private const val HISTORY_KEEP_MS = 30_000L
 
+    /**
+     * 「栏窗高 + 超基线」的变化历史。
+     *
+     * 实况一展开，用户为了看诊断就得点开 App，一进 App 实况立刻收起 —— 实时值永远看不到。
+     * 所以这里按变化记时间线：展开那几秒的值留在历史里，回去翻就行。
+     */
+    private val overHist = ArrayList<String>(8)
+    private val overHistAt = ArrayList<Long>(8)
+    private var lastOverKey = ""
+    private const val OVER_MAX = 8
+    private const val OVER_KEEP_MS = 180_000L
+
     private val roots = WeakHashMap<View, Boolean>()
 
     private val handler = Handler(Looper.getMainLooper())
@@ -322,7 +334,28 @@ object LiveWindows {
             over.sortedByDescending { it.first }.take(3).joinToString(" ｜ ") { it.second }
         }
         val barText = if (barH < 0) "未见" else "${barH}px"
-        push(c, bestExtra, bestName, "栏窗=$barText（基线${base}px） 超基线：$overText ‖ " + dump)
+        val overKey = "栏窗=$barText 超基线=$overText"
+        // 变化才记：每 700ms 一条会把历史冲干净
+        if (overKey != lastOverKey) {
+            lastOverKey = overKey
+            val now = SystemClock.uptimeMillis()
+            overHist.add("${timeFormat.format(Date())} $overKey")
+            overHistAt.add(now)
+            while (overHist.size > OVER_MAX) {
+                overHist.removeAt(0)
+                overHistAt.removeAt(0)
+            }
+            while (overHistAt.isNotEmpty() && now - overHistAt.first() > OVER_KEEP_MS) {
+                overHist.removeAt(0)
+                overHistAt.removeAt(0)
+            }
+        }
+        val histText = if (overHist.isEmpty()) {
+            "无"
+        } else {
+            overHist.joinToString(" ； ")
+        }
+        push(c, bestExtra, bestName, "$overKey ‖ 超基线历史：$histText ‖ " + dump)
     }
 
     private fun noteAppear(v: View, line: String, force: Boolean = false) {
