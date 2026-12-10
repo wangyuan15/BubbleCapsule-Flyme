@@ -147,20 +147,27 @@ object LiveReserve {
         // 宿主实测排在最前面：它已经在 SystemUI 里看到实况窗了，
         // 不能因为 App 这边读不到活动通知（rows=0）就判「无实况」把让位抹成 0。
         // 12-10 之前 rows 短路在前，宿主明明报了展开，胶囊还是压着实况不动。
-        if (hostReported) {
-            val measured = hostExtraPx.coerceAtLeast(0)
+        //
+        // 但「宿主说了算」不等于「宿主独占」：LiveWindows 靠 WindowManager 窗表找实况窗，
+        // Flyme 16 把实况画在状态栏那一层里，宿主一扇都认不出来，恒报 0（06:38 dev-443 dump：
+        // 登记 14 窗，最高的是 StatusBarWindowView h=84）。那时候通知里明明有
+        // capsuleStatus=1 的卡片在占位（06:33「卫星信号弱」就压在胶囊行头上），
+        // 宿主的 0 却把条数兜底整段短路掉了，胶囊一路画到实况底下。
+        // 所以只有宿主真的量到高度才认它；报 0 继续往下走条数兜底。
+        if (hostReported && hostExtraPx > 0) {
+            val measured = hostExtraPx
             lastPx = measured
-            lastSource = if (measured > 0) {
-                "宿主实测：实况弹窗压下来 ${measured}px（${hostSource}）"
-            } else {
-                "实况未展开（${hostSource}），不让位"
-            }
+            lastSource = "宿主实测：实况弹窗压下来 ${measured}px（${hostSource}）"
             return measured
         }
         val n = rows
         if (n <= 0) {
             lastPx = 0
-            lastSource = "无实况"
+            lastSource = if (hostReported) {
+                "无实况（宿主没认出实况窗：${hostSource}）"
+            } else {
+                "无实况"
+            }
             return 0
         }
         // 宿主没回（模块没进 SystemUI / 旧内核）：退回实测 insets，再不行才按条数 × dp
@@ -179,7 +186,11 @@ object LiveReserve {
         }
         val px = (perDp * n * context.resources.displayMetrics.density).toInt()
         lastPx = px
-        lastSource = "按条数 ${n}×${perDp}dp"
+        lastSource = if (hostReported) {
+            "按条数 ${n}×${perDp}dp（宿主没认出实况窗）"
+        } else {
+            "按条数 ${n}×${perDp}dp"
+        }
         return px
     }
 
@@ -268,7 +279,14 @@ object LiveReserve {
     }
 
     /** 一条实况占几个位：双行包 ×2，其余 ×1 */
-    private fun weight(pkg: String?): Int = if (pkg in DOUBLE_ROW_PKGS) 2 else 1
+    private fun weight(pkg: String?): Int = when {
+        // 魅族系统生成的实况卡（导航 / 卫星信号 / 骑行中…）实测只有一行、约 78dp，
+        // 06:33 那颗「卫星信号弱」在屏上量出来 ~200px。跟着 DOUBLE_ROW_PKGS 算 2 位，
+        // 让位会翻成 156dp，把下面小面板顶出屏幕。外卖那种带进度条的另算，先只认双行包。
+        pkg == "com.meizu.suggestion" -> 1
+        pkg in DOUBLE_ROW_PKGS -> 2
+        else -> 1
+    }
 
     /** 最近一次实况占用的逐条快照（诊断用）：包名 / 位 / 文案 */
     @Volatile
