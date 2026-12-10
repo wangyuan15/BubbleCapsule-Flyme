@@ -105,6 +105,10 @@ internal class HostRowWindow(private val context: Context) {
     private var preDraw: ViewTreeObserver.OnPreDrawListener? = null
     private var regionSig = ""
     private var dragLogged = false
+
+    /** 这扇窗有没有正下发着区域 / 本轮拖动重下发了几次（只用于收尾那条日志） */
+    private var regionsOn = false
+    private var regionPushes = 0
     private val realBlur: Boolean
 
     init {
@@ -212,6 +216,8 @@ internal class HostRowWindow(private val context: Context) {
         params.y = target
         root.alpha = fade
         relayout()
+        // 同一帧把区域跟着窗口推下去：等 predraw 会晚一帧，快速拖动时就是肉眼可见的滞后
+        syncRegions()
     }
 
     /** 松手：窗回到落位（和大胶囊同一条 220ms 回弹） */
@@ -225,6 +231,8 @@ internal class HostRowWindow(private val context: Context) {
             params.y = target
             root.alpha = 1f
             relayout()
+            syncRegions(force = true)
+            regionPushes = 0
             onEnd?.invoke()
             return
         }
@@ -240,12 +248,15 @@ internal class HostRowWindow(private val context: Context) {
                 override fun onAnimationEnd(animation: android.animation.Animator) {
                     yAnimator = null
                     if (!dragging) { params.y = target; root.alpha = 1f; relayout() }
+                    // 落位这一帧再强推一次区域，收尾不会停在半路
+                    syncRegions(force = true)
                     runCatching {
                         IslandTapDiag.recordEvent(
                             root.context, "DRAG", "宿主行窗", "HostRowWindow",
-                            "回弹落定 窗y=${params.y} baseY=$baseY 挂=$attached"
+                            "回弹落定 窗y=${params.y} baseY=$baseY 挂=$attached 区域重下发=$regionPushes 次"
                         )
                     }
+                    regionPushes = 0
                     dragLogged = false
                     onEnd?.invoke()
                 }
@@ -457,15 +468,28 @@ internal class HostRowWindow(private val context: Context) {
 
     fun syncRegions(force: Boolean = false) {
         val v = row
-        if (v == null) { if (force || regionSig.isNotEmpty()) { regionSig = ""; RowBlurRegions.clearOn(root) }; return }
-        val sig = "${v.translationX.toInt()},${v.translationY.toInt()},${"%.2f".format(v.alpha)},${"%.2f".format(root.alpha)},${v.width},x${v.height}"
+        if (v == null) {
+            if (force || regionSig.isNotEmpty()) {
+                regionSig = ""
+                if (regionsOn) { regionsOn = false; RowBlurRegions.clearOn(root) }
+            }
+            return
+        }
+        // 窗口位置也算进签名：拖动是整扇窗在动（params.y 每帧变），区域虽是层本地坐标、
+        // 数值不变，但 SF 那边窗口几何一改就要重新 apply 才认这组区域 —— 不补这一下，
+        // 模糊块会留在起手处、行已经走了，屏上就是拖影。
+        val sig = "${v.translationX.toInt()},${v.translationY.toInt()}," +
+            "${(v.alpha * 100).toInt()},${(root.alpha * 100).toInt()}," +
+            "${v.width}x${v.height},${params.x},${params.y}"
         if (!force && sig == regionSig) return
         regionSig = sig
         val a = (v.alpha * root.alpha).coerceIn(0f, 1f)
         if (a < 0.02f || !GlassStyle.enabled(context) || !GlassStyle.rowRegions(context)) {
-            RowBlurRegions.clearOn(root)
+            if (regionsOn) { regionsOn = false; RowBlurRegions.clearOn(root) }
             return
         }
+        regionsOn = true
+        regionPushes++
         RowBlurRegions.applyOn(root, listOf(v), regionAlpha = a)
     }
 
