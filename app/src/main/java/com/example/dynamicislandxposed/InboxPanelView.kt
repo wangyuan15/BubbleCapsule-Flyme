@@ -205,7 +205,8 @@ class InboxPanelView(
                 .append(loc[0] - base[0]).append(',')
                 .append(loc[1] - base[1]).append(',')
                 .append(row.width).append(',')
-                .append(row.height).append(';')
+                .append(row.height).append(',')
+                .append((row.alpha * 100).toInt()).append(';')
         }
         return sb.toString()
     }
@@ -234,11 +235,19 @@ class InboxPanelView(
         val rootAlpha = r.alpha
         val colAlpha = column?.alpha ?: 1f
         val rows = ArrayList<View>()
+        val alphas = ArrayList<Float>()
         rowViews().forEach { row ->
             val a = row.alpha * colAlpha * rootAlpha
-            if (a < 0.985f || row.getTag(TAG_EXIT) == true) rowFadePlate(row, on = true) else {
+            // 只有真在退场的行（打了退出标记，或已经淡得几乎看不见）才换成实色快照底。
+            // 以前阈值是 0.985：只要手指一划、行走 0.9/0.5 的跟手淡出，这一行就被踢出
+            // 区域列表并换上实色板 —— 屏上就是「一按小胶囊颜色就变了」。
+            // 其余的行照旧挂真模糊，透明度靠每区自己的 alpha 跟着淡。
+            if (row.getTag(TAG_EXIT) == true || a < 0.05f) {
+                rowFadePlate(row, on = true)
+            } else {
                 rowFadePlate(row, on = false)
                 rows.add(row)
+                alphas.add(a.coerceIn(0f, 1f))
             }
         }
         if (rows.isEmpty()) {
@@ -255,7 +264,8 @@ class InboxPanelView(
             RowBlurRegions.applyOn(
                 r, rows,
                 RowBlurRegions.PANEL_RADIUS_SCALE,
-                RowBlurRegions.PANEL_RADIUS_MAX_DP
+                RowBlurRegions.PANEL_RADIUS_MAX_DP,
+                rowAlphas = alphas
             )
         }
     }

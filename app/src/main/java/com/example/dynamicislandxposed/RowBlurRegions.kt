@@ -103,7 +103,9 @@ object RowBlurRegions {
         rows: List<View>,
         radiusScale: Float = 1f,
         maxRadiusDp: Float = Float.MAX_VALUE,
-        regionAlpha: Float = 1f
+        regionAlpha: Float = 1f,
+        /** 每一行自己的透明度（横滑/淡出时只淡被划那一行，别的行保持实） */
+        rowAlphas: List<Float>? = null
     ): String {
         if (root == null) return done("无根视图")
         if (rows.isEmpty()) return done("无行")
@@ -125,8 +127,8 @@ object RowBlurRegions {
         val radiusPx = (dp * density).toInt().coerceIn(1, 300)
         val regions = ArrayList<FloatArray>(rows.size)
         val rects = ArrayList<String>(rows.size)
-        rows.forEach { row ->
-            if (row.width <= 0 || row.height <= 0) return@forEach
+        rows.forEachIndexed { idx, row ->
+            if (row.width <= 0 || row.height <= 0) return@forEachIndexed
             row.getLocationInWindow(loc)
             // 行入场/出场时整条飞在窗口外：越界的区域 SF 会丢或错位，
             // 屏上就是一块糊停在原处（拖影）。夹进窗口，只糊看得见的那一截。
@@ -140,10 +142,13 @@ object RowBlurRegions {
             val bottom = top + row.height
             val w = right - left
             val h = bottom - top
-            if (w < 1f || h < 1f) return@forEach
+            if (w < 1f || h < 1f) return@forEachIndexed
             val corner = minOf(w, h) / 2f
+            // 每区自带的 alpha 跟着行自己的透明度走：行淡到 0.6，糊也跟着淡到 0.6，
+            // 不用把这一行的模糊整个撤掉换成实色板（那样一按就变色）
+            val a = (regionAlpha * (rowAlphas?.getOrNull(idx) ?: 1f)).coerceIn(0f, 1f)
             regions += floatArrayOf(
-                radiusPx.toFloat(), regionAlpha.coerceIn(0f, 1f),
+                radiusPx.toFloat(), a,
                 left, top, right, bottom,
                 corner, corner, corner, corner
             )
