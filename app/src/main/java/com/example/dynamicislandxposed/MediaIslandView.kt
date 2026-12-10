@@ -180,11 +180,10 @@ class MediaIslandView(private val context: Context) {
      * 系统按窗背景 Drawable 的 outline（圆角）裁模糊区域，行 View 不再各画一块。
      * Dialog 的 x / alpha / 让位控制继续沿用。
      */
-    /** attach 那一刻还没拿到 root：按容器里已挂的行数判断（行都是先挂齐再建窗） */
-    private var willBeMultiRow = true
-
     private fun attachWindow(content: View, p: WindowManager.LayoutParams): Boolean {
-        willBeMultiRow = ((content as? android.view.ViewGroup)?.childCount ?: 2) > 1
+        // 建窗这一刻 root 还没赋值，量不出可见行：一律按「多行」保守处理 ——
+        // 窗背景透明、不设半径。真只有一行时，syncWindowBlurForRows() 会再把真模糊开回来。
+        // 上一版用 content.childCount 猜，容器外面还套了一层，恒等于 1，于是每回都当单行。
         GlassStyle.attachFail = ""
         // 两个半径解耦：
         //  · 圆角固定按行高一半（真胶囊），不跟滑杆走，滑杆调到 5dp 也不会变成方角；
@@ -217,12 +216,12 @@ class MediaIslandView(private val context: Context) {
             w.setDimAmount(0f)
             w.setGravity(Gravity.TOP or Gravity.CENTER_HORIZONTAL)
             // 一扇窗装多行时窗级模糊一定糊成一块板，直接不设半径
-            val realBlur = glassOn && crossBlur && !willBeMultiRow
+            val realBlur = glassOn && crossBlur && !windowBlurMulti
             // 窗背景就是这枚胶囊：形状（圆角 outline）+ 32% 薄着色 + 高光/颗粒/描边。
             // 模糊交给系统算，且只糊这一扇窗 → 模糊区域和胶囊形状一一对应。
             // 真模糊不通时窗背景也走快照取样兜底，避免行透明、窗只剩一层薄黑板。
             w.setBackgroundDrawable(
-                if (glassOn && !willBeMultiRow) GlassStyle.windowPill(content, cornerPx, blurBacked = realBlur, trackSnapshot = !realBlur)
+                if (glassOn && !windowBlurMulti) GlassStyle.windowPill(content, cornerPx, blurBacked = realBlur, trackSnapshot = !realBlur)
                 else ColorDrawable(Color.TRANSPARENT)
             )
             if (realBlur && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
@@ -974,6 +973,8 @@ class MediaIslandView(private val context: Context) {
     @Volatile private var windowBlurMulti = true
     /** 窗级真模糊当前是否真的开着（多行恒为 false） */
     @Volatile private var windowBlurOn = false
+    /** 窗上的半径/背景是否已按 windowBlurOn / windowBlurMulti 落实过一次 */
+    @Volatile private var windowBlurApplied = false
     private var lastHeightLoggedDp = -1
     private var lastRecordLogSig = ""
     private var lastHeightLoggedRows = -1
@@ -998,6 +999,9 @@ class MediaIslandView(private val context: Context) {
         ) {
             regionFailed = true
             applyRowRegionMode(false)
+            // applyRowRegionMode 在「本来就是 false」时会直接 return，什么都不清：
+            // 这里必须强制把半径和整窗背景按当前行数重落一次，否则那块板一直挂着
+            syncWindowBlurForRows(force = true)
             runCatching {
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
                     d.window?.setBackgroundBlurRadius(
@@ -1007,7 +1011,7 @@ class MediaIslandView(private val context: Context) {
                 }
             }
             IslandTapDiag.recordEvent(
-                context, "GLASS", "逐行区域失败，退回整窗", "MediaIslandView", result
+                context, "GLASS", "逐行区域不可用，改逐行快照", "MediaIslandView", result
             )
             return
         }
@@ -1073,6 +1077,7 @@ class MediaIslandView(private val context: Context) {
         regionFailed = false
         windowBlurOn = false
         windowBlurMulti = true
+        windowBlurApplied = false
         dialog = null
         GlassStyle.nativeBlur = false
         if (d != null) runCatching { d.dismiss() }
@@ -4551,15 +4556,19 @@ class MediaIslandView(private val context: Context) {
      * 一窗一行 → 开（系统按胶囊 outline 糊，最真实）；一窗多行 → 关（否则一整块板），
      * 关掉后窗背景透明、每行自己铺快照玻璃。
      */
-    private fun syncWindowBlurForRows() {
+    private fun syncWindowBlurForRows(force: Boolean = false) {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) return
         val d = dialog ?: return
         if (mirrorMode || closing || exiting || rowRegionsActive) return
         val multi = visibleRowList().size > 1
         val want = !multi && GlassStyle.enabled(context) && GlassStyle.crossBlurEnabled
-        if (want == windowBlurOn && multi == windowBlurMulti) return
+        // 状态一致也要看窗上有没有真落实：建窗时按保守值走了，这里必须补一次
+        if (!force && windowBlurApplied && want == windowBlurOn && multi == windowBlurMulti) return
         windowBlurMulti = multi
         windowBlurOn = want
+        windowBlurApplied = true
+        // 单行且真开上了，才让全局材质判定也认「真模糊」；多行恒 false
+        GlassStyle.nativeBlur = want
         val px = (GlassStyle.radiusDp(context) * context.resources.displayMetrics.density).toInt()
         runCatching { d.window?.setBackgroundBlurRadius(if (want) px else 0) }
         runCatching {
@@ -4899,7 +4908,8 @@ class MediaIslandView(private val context: Context) {
         if (GlassStyle.enabled(context)) {
             IslandTapDiag.recordEvent(
                 context, "GLASS", "胶囊磨砂", "MediaIslandView",
-                if (GlassStyle.nativeBlur) "窗级系统真模糊，行透明；实测=${BlurProbe.label()}"
+                if (windowBlurMulti) "多行：窗透明，逐行快照玻璃；窗级半径=0"
+                else if (GlassStyle.nativeBlur) "窗级系统真模糊，行透明；实测=${BlurProbe.label()}"
                 else "View 自绘快照兜底，每行一枚；快照=${if (GlassSnapshot.ready()) "就绪" else "待抓"}" +
                     "；实测=${BlurProbe.label()}"
             )
