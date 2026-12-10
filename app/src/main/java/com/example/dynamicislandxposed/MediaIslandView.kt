@@ -216,7 +216,10 @@ class MediaIslandView(private val context: Context) {
             w.setDimAmount(0f)
             w.setGravity(Gravity.TOP or Gravity.CENTER_HORIZONTAL)
             // 一扇窗装多行时窗级模糊一定糊成一块板，直接不设半径
-            val realBlur = glassOn && crossBlur && !windowBlurMulti
+            // 强制 App 自绘这一档不碰公开 API 的窗级模糊，材质走快照兜底；
+            // 动画 / 行为 / 样式仍和公开 API 档完全同一套
+            val selfDraw = IslandPrefs.carrierMode(context) == IslandPrefs.CARRIER_APP
+            val realBlur = glassOn && crossBlur && !windowBlurMulti && !selfDraw
             // 窗背景就是这枚胶囊：形状（圆角 outline）+ 32% 薄着色 + 高光/颗粒/描边。
             // 模糊交给系统算，且只糊这一扇窗 → 模糊区域和胶囊形状一一对应。
             // 真模糊不通时窗背景也走快照取样兜底，避免行透明、窗只剩一层薄黑板。
@@ -411,11 +414,10 @@ class MediaIslandView(private val context: Context) {
      * 公开 API 结构，日志也永远写 APP_API。现在强制 App 自绘就不拆窗，所有行回主窗 stack。
      */
     private fun splitAllNow(): Boolean =
-        SPLIT_ALL && !mirrorMode &&
-            IslandPrefs.carrierMode(context) != IslandPrefs.CARRIER_APP
+        SPLIT_ALL && !mirrorMode
 
     private fun singleWindowNow(): Boolean =
-        SINGLE_WINDOW || IslandPrefs.carrierMode(context) == IslandPrefs.CARRIER_APP
+        SINGLE_WINDOW
 
     private inner class SplitSlot(
         val label: String,
@@ -983,6 +985,8 @@ class MediaIslandView(private val context: Context) {
     private fun pumpRowRegions() {
         // 宿主接管时这扇窗整块透明，再去取 SurfaceControl 只会刷「逐行区域失败」
         if (mirrorMode) return
+        // 强制 App 自绘：本来就用快照兜底材质，不必每局都去撞一次隐藏 API
+        if (IslandPrefs.carrierMode(context) == IslandPrefs.CARRIER_APP) return
         val d = dialog ?: return
         if (!GlassStyle.rowRegions(context) || regionFailed) return
         // 收起/退场途中高度已经归 0：这时候量不出行，不能算「逐行区域失败」，
@@ -4561,7 +4565,8 @@ class MediaIslandView(private val context: Context) {
         val d = dialog ?: return
         if (mirrorMode || closing || exiting || rowRegionsActive) return
         val multi = visibleRowList().size > 1
-        val want = !multi && GlassStyle.enabled(context) && GlassStyle.crossBlurEnabled
+        val want = !multi && GlassStyle.enabled(context) && GlassStyle.crossBlurEnabled &&
+            IslandPrefs.carrierMode(context) != IslandPrefs.CARRIER_APP
         // 状态一致也要看窗上有没有真落实：建窗时按保守值走了，这里必须补一次
         if (!force && windowBlurApplied && want == windowBlurOn && multi == windowBlurMulti) return
         windowBlurMulti = multi
