@@ -106,9 +106,38 @@ internal class HostRowWindow(private val context: Context) {
     private var regionSig = ""
     private var dragLogged = false
 
-    /** 这扇窗有没有正下发着区域 / 本轮拖动重下发了几次（只用于收尾那条日志） */
+    /** 这扇窗有没有正下发着区域 / 本轮重下发了几次（只用于收尾那条日志） */
     private var regionsOn = false
     private var regionPushes = 0
+
+    /** 入场/出场/拖动期间：签名之外每帧都推，帧内属性变化一律不落 */
+    private var liveRegions = false
+    private var liveTag = ""
+    private var livePushes = 0
+
+    private fun beginLive(tag: String) {
+        liveRegions = true
+        liveTag = tag
+        livePushes = 0
+    }
+
+    private fun endLive() {
+        if (!liveRegions) return
+        liveRegions = false
+        syncRegions(force = true)
+        val n = livePushes
+        val tag = liveTag
+        livePushes = 0
+        liveTag = ""
+        if (n > 0) {
+            runCatching {
+                IslandTapDiag.recordEvent(
+                    root.context, "BLUR", "宿主大胶囊", "HostRowWindow",
+                    "$tag 跟随结束 重下发=$n 次"
+                )
+            }
+        }
+    }
     private val realBlur: Boolean
 
     init {
@@ -290,7 +319,13 @@ internal class HostRowWindow(private val context: Context) {
         // 不这么做那一百多毫秒里行已经站在落点上（alpha=1），看着就是「先出现在终点、再缩回左边飞一遍」。
         v.translationX = fromX
         v.alpha = 0f
-        CapsuleAnimator.rowInX(v, fromX, delayMs = delayMs.coerceAtLeast(0L)) { onEnd?.invoke() }.start()
+        beginLive("入场")
+        // 起点这一帧先摆一次：上一局残留的区域不清，入场第一帧就是一块糊在终点
+        syncRegions(force = true)
+        CapsuleAnimator.rowInX(v, fromX, delayMs = delayMs.coerceAtLeast(0L)) {
+            endLive()
+            onEnd?.invoke()
+        }.start()
     }
 
     /** 退场：整行右出屏外并淡出，结束后摘窗 */
@@ -298,7 +333,9 @@ internal class HostRowWindow(private val context: Context) {
         val v = row ?: return
         exitAnimator?.cancel()
         val toX = (context.resources.displayMetrics.widthPixels + dp(16)).toFloat()
-        exitAnimator = CapsuleAnimator.rowSwipeOut(v, toX, onEnd = onEnd)
+        beginLive("右出")
+        syncRegions(force = true)
+        exitAnimator = CapsuleAnimator.rowSwipeOut(v, toX, onEnd = { endLive(); onEnd() })
         exitAnimator?.startDelay = delayMs.coerceAtLeast(0L)
         exitAnimator?.start()
     }
@@ -307,7 +344,9 @@ internal class HostRowWindow(private val context: Context) {
     fun exitFade(onEnd: () -> Unit) {
         val v = row ?: return
         exitAnimator?.cancel()
-        exitAnimator = CapsuleAnimator.rowSwipeOut(v, v.translationX, onEnd = onEnd).also { it.start() }
+        beginLive("淡出")
+        syncRegions(force = true)
+        exitAnimator = CapsuleAnimator.rowSwipeOut(v, v.translationX, onEnd = { endLive(); onEnd() }).also { it.start() }
     }
 
     /** 上滑跟手：本地先起跑（不等 App 那 24ms 的快照），跑完由 [finishGestureExit] 接摘窗 */
@@ -320,7 +359,10 @@ internal class HostRowWindow(private val context: Context) {
         }
         fadeUpAnimator?.cancel()
         fadeUpNextEnd = null
+        beginLive("上浮")
+        syncRegions(force = true)
         fadeUpAnimator = CapsuleAnimator.fadeUpRow(v, risePx) {
+            endLive()
             fadeUpAnimator = null
             val next = fadeUpNextEnd
             fadeUpNextEnd = null
@@ -354,6 +396,8 @@ internal class HostRowWindow(private val context: Context) {
 
     /** 行自己淡完后的收尾：摘窗 */
     fun dismiss() {
+        liveRegions = false
+        livePushes = 0
         preDraw?.let { runCatching { root.viewTreeObserver.removeOnPreDrawListener(it) } }
         preDraw = null
         yAnimator?.cancel(); yAnimator = null
@@ -481,7 +525,7 @@ internal class HostRowWindow(private val context: Context) {
         val sig = "${v.translationX.toInt()},${v.translationY.toInt()}," +
             "${(v.alpha * 100).toInt()},${(root.alpha * 100).toInt()}," +
             "${v.width}x${v.height},${params.x},${params.y}"
-        if (!force && sig == regionSig) return
+        if (!force && !liveRegions && sig == regionSig) return
         regionSig = sig
         val a = (v.alpha * root.alpha).coerceIn(0f, 1f)
         if (a < 0.02f || !GlassStyle.enabled(context) || !GlassStyle.rowRegions(context)) {
@@ -490,6 +534,7 @@ internal class HostRowWindow(private val context: Context) {
         }
         regionsOn = true
         regionPushes++
+        if (liveRegions) livePushes++
         RowBlurRegions.applyOn(root, listOf(v), regionAlpha = a)
     }
 

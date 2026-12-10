@@ -128,19 +128,28 @@ object RowBlurRegions {
         rows.forEach { row ->
             if (row.width <= 0 || row.height <= 0) return@forEach
             row.getLocationInWindow(loc)
-            val left = (loc[0] - origin[0]).toFloat()
-            val top = (loc[1] - origin[1]).toFloat()
-            val w = row.width.toFloat()
-            val h = row.height.toFloat()
+            // 行入场/出场时整条飞在窗口外：越界的区域 SF 会丢或错位，
+            // 屏上就是一块糊停在原处（拖影）。夹进窗口，只糊看得见的那一截。
+            val left = (loc[0] - origin[0]).toFloat().coerceAtLeast(0f)
+            val top = (loc[1] - origin[1]).toFloat().coerceAtLeast(0f)
+            val right = (loc[0] - origin[0] + row.width).toFloat().coerceAtMost(root.width.toFloat())
+            val bottom = (loc[1] - origin[1] + row.height).toFloat().coerceAtMost(root.height.toFloat())
+            val w = right - left
+            val h = bottom - top
+            if (w < 1f || h < 1f) return@forEach
             val corner = minOf(w, h) / 2f
             regions += floatArrayOf(
                 radiusPx.toFloat(), regionAlpha.coerceIn(0f, 1f),
-                left, top, left + w, top + h,
+                left, top, right, bottom,
                 corner, corner, corner, corner
             )
-            if (rects.size < 3) rects += "[${left.toInt()},${top.toInt()},${(left + w).toInt()},${(top + h).toInt()}]"
+            if (rects.size < 3) rects += "[${left.toInt()},${top.toInt()},${right.toInt()},${bottom.toInt()}]"
         }
-        if (regions.isEmpty()) return done("没有量出有效行")
+        if (regions.isEmpty()) {
+            // 整条还在窗外的这一帧要真把旧区域清掉，否则上一帧那块糊会留在原处
+            BlurSweep.transactionCall("setBlurRegions", arrayOf(sc, emptyArray<FloatArray>()))
+            return done("行全在窗外（已清空）")
+        }
         val r = BlurSweep.transactionCall("setBlurRegions", arrayOf(sc, regions.toTypedArray()))
         val detail = "半径=${"%.1f".format(dp)}dp 高=${rows.first().height}px 区=${rects.joinToString(" ")}"
         return done(if (r.startsWith("成功")) "已下发 ${regions.size} 区（$r）$detail" else "失败 $r $detail")
