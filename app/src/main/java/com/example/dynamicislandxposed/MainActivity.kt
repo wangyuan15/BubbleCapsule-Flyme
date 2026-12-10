@@ -1985,6 +1985,9 @@ class MainActivity : AppCompatActivity() {
                 appendLine("窗口列表（root）：")
                 winDump.lineSequence().take(14).forEach { appendLine("  " + it.trim().take(70)) }
             }
+            val winHist = getSharedPreferences(IslandPrefs.PREFS_NAME, MODE_PRIVATE)
+                .getString(IslandPrefs.KEY_WINDOW_HIST, null)
+            appendLine("实况窗抓取（40 秒时间线）：${winHist ?: "还没抓（测试台点「抓窗40秒」，然后去点开实况）"}")
             appendLine("── 系统通知 ──")
             appendLine("当前系统通知数：${list.size}")
             if (list.isEmpty()) {

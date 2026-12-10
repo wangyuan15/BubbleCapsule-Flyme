@@ -102,6 +102,9 @@ object IslandPrefs {
     /** root 抓到的窗口列表（谁在画顶部那几颗胶囊，靠它定） */
     const val KEY_WINDOW_DUMP = "window_dump"
 
+    /** 实况展开时段的窗口时间线（测试台「抓窗40秒」写，诊断页只读） */
+    const val KEY_WINDOW_HIST = "window_hist"
+
     /** 宿主那朵花现在画着没有（由 SystemUI 回传，App 判断「有没有落点」用） */
     const val KEY_HOST_FLOWER = "host_flower_visible"
 

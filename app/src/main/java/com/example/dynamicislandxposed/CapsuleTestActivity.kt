@@ -209,6 +209,13 @@ class CapsuleTestActivity : AppCompatActivity() {
                 "模拟宿主收全部" to "host_close_all"
             )
         ), rowParams(extraTop = dp(10)))
+        // 实况展开那段窗口时间线：点完立刻去点开实况，40 秒后回诊断页看
+        root.addView(buttonRow(
+            listOf(
+                "抓窗40秒" to "window_watch",
+                "清抓窗记录" to "window_watch_clear"
+            )
+        ), rowParams(extraTop = dp(10)))
         return root
     }
 
@@ -244,6 +251,17 @@ class CapsuleTestActivity : AppCompatActivity() {
     }
 
     private fun fire(kind: String, label: String) {
+        // 实况展开不在 SystemUI 的窗表/视图树里，只能趁那几秒用 root 抓窗口时间线
+        if (kind == "window_watch") {
+            startWindowWatch()
+            return
+        }
+        if (kind == "window_watch_clear") {
+            getSharedPreferences(IslandPrefs.PREFS_NAME, MODE_PRIVATE)
+                .edit().remove(IslandPrefs.KEY_WINDOW_HIST).apply()
+            toast("已清空抓窗记录")
+            return
+        }
         // P1 开关不走服务：就地写偏好、当场换承载，反馈最快
         if (kind == "inject_on" || kind == "inject_off" ||
             kind == "inject_api" || kind == "inject_app"
@@ -280,6 +298,67 @@ class CapsuleTestActivity : AppCompatActivity() {
         })
         toast("已发送：$label")
         handler.postDelayed({ refreshInfo() }, 700L)
+    }
+
+    /**
+     * 40 秒窗口时间线。
+     *
+     * 点状态栏那颗实况胶囊弹出来的卡片，SystemUI 的 WindowManagerGlobal 里看不到
+     * （dev-448 栏树历史全程没变化），只可能是别的进程建的 overlay 窗。
+     * 跨进程窗表只有 dumpsys 能看，所以这里趁展开那几秒反复抓，把窗名和 frame 记下来。
+     */
+    private fun startWindowWatch() {
+        toast("开始抓窗 40 秒，现在去点开实况")
+        val endAt = System.currentTimeMillis() + 40_000L
+        val hist = ArrayList<String>(10)
+        var lastKey = ""
+        val fmt = java.text.SimpleDateFormat("HH:mm:ss", java.util.Locale.US)
+
+        fun tick() {
+            if (System.currentTimeMillis() > endAt) {
+                getSharedPreferences(IslandPrefs.PREFS_NAME, MODE_PRIVATE).edit()
+                    .putString(IslandPrefs.KEY_WINDOW_HIST, hist.joinToString("\n"))
+                    .apply()
+                toast("抓窗结束，${hist.size} 条变化，去诊断页看")
+                return
+            }
+            Thread {
+                val raw = runCatching {
+                    RootShell.run(
+                        "dumpsys window windows | grep -E 'Window #|mFrame=' | head -160",
+                        6000L
+                    ).output
+                }.getOrDefault("")
+                val sum = summarizeWindows(raw)
+                handler.post {
+                    if (sum.isNotBlank() && sum != lastKey) {
+                        lastKey = sum
+                        hist.add("${fmt.format(java.util.Date())} $sum")
+                        while (hist.size > 10) hist.removeAt(0)
+                    }
+                    handler.postDelayed({ tick() }, 500L)
+                }
+            }.start()
+        }
+        tick()
+    }
+
+    /** 每扇窗压成「名字[frame]」，一行一条，方便看哪扇是新冒出来的 */
+    private fun summarizeWindows(raw: String): String {
+        if (raw.isBlank()) return ""
+        val out = ArrayList<String>(24)
+        val nameRe = Regex("u0\\s+([^}]+)}")
+        var name: String? = null
+        for (line in raw.lineSequence()) {
+            val t = line.trim()
+            if (t.startsWith("Window #")) {
+                name = nameRe.find(t)?.groupValues?.get(1)?.trim() ?: t.take(36)
+            } else if (t.startsWith("mFrame=") && name != null) {
+                out += "$name ${t.removePrefix("mFrame=").trim()}"
+                name = null
+            }
+        }
+        return out.joinToString(" ｜ ")
     }
 
     private fun refreshInfo() {
