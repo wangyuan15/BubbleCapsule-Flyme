@@ -1040,16 +1040,47 @@ object IslandBridge {
         broadcast(context, Intent(ACTION_PANEL_GROUP_RELEASE).apply { setPackage(MODULE_PACKAGE) })
     }
 
-    /** SystemUI → App：行点击/按钮/手势。宿主不直接执行业务，App 拿到 key 再处理。 */
+    /**
+     * SystemUI → App：行点击/按钮/手势。
+     *
+     * 拖动时这里每帧一条：只走 Provider 直连（binder）。
+     * 广播不用了 —— 后台 App 的广播要经 AMS 排队几百毫秒，
+     * 迟到的拖动帧比没有还糟（手指早走了，胶囊才开始动），所以直连失败就丢掉，
+     * 最多记一条诊断，绝不再退广播。
+     */
     fun hostBigEvent(context: Context, revision: Long, row: String, event: String) {
-        broadcast(
-            context,
-            Intent(ACTION_HOST_BIG_EVENT).apply {
-                putExtra(EXTRA_HOST_BIG_REVISION, revision)
-                putExtra(EXTRA_HOST_BIG_ROW, row)
-                putExtra(EXTRA_HOST_BIG_EVENT, event)
+        val extras = android.os.Bundle().apply {
+            putLong(EXTRA_HOST_BIG_REVISION, revision)
+            putString(EXTRA_HOST_BIG_ROW, row)
+            putString(EXTRA_HOST_BIG_EVENT, event)
+        }
+        val queued = runCatching {
+            panelDirectExec.execute {
+                val r = runCatching {
+                    context.contentResolver.call(
+                        android.net.Uri.parse("content://$MODULE_PACKAGE.capsuletimer"),
+                        CapsuleClockProvider.METHOD_HOST_BIG_EVENT, null, extras
+                    )?.getBoolean("ok", false) ?: false
+                }
+                val ok = r.getOrDefault(false)
+                if (!ok && !event.startsWith("drag_v")) {
+                    // 非拖动事件丢一条也算事故（点击/划走会失效），留个记录
+                    runCatching {
+                        IslandTapDiag.recordEvent(
+                            context, "CMD", "直连", "IslandBridge",
+                            "事件直连失败 event=$event 已丢弃（不再退广播）err=${r.exceptionOrNull()?.javaClass?.simpleName ?: "ok=false"}"
+                        )
+                    }
+                }
             }
-        )
+        }.isSuccess
+        if (!queued) {
+            runCatching {
+                IslandTapDiag.recordEvent(
+                    context, "CMD", "直连", "IslandBridge", "直连线程池满，事件丢弃 event=$event"
+                )
+            }
+        }
     }
 
     private fun broadcast(context: Context, intent: Intent) {

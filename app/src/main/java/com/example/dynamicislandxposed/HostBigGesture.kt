@@ -101,10 +101,9 @@ internal object HostBigGesture {
                     val rawDy = gesture.dy(event)
                     val dx = gesture.dx(event) - claimDx
                     val dy = rawDy - claimDy
-                    if (!gesture.horizontal) {
-                        // 诊断：竖向拖动的起手/位置回传 App（宿主自己的日志 App 那边看不到）
-                        emit(key, "drag_v d=${dx.toInt()},${dy.toInt()}")
-                    }
+                    // 触摸中不再每帧回传 App：这是跨进程调用 + 一条写盘日志，
+                    // 60 次/秒把宿主主线程的位移更新全挡在后面，屏上就是「手在动、胶囊不动」。
+                    // 过程位移宿主自己就够用，App 只需要松手那一条结果（drag_v_up / swipe_*）。
                     if (gesture.horizontal) {
                         // 横滑：只挪手指按住的这一行。以前挪的是整窗内容层，两行以上时
                         // 下面的行会跟着一起平移（20:40 截图：划音乐行，支付宝那行也走了）。

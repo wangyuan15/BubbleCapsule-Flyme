@@ -87,6 +87,23 @@ class CapsuleClockProvider : ContentProvider() {
                 }
                 return Bundle().apply { putBoolean("ok", true) }
             }
+            // 宿主大胶囊的手势事件：拖动时每帧一条，走广播会排在后台队列里，
+            // 位移更新被它挡在后面，屏上就是「手在动、胶囊不动」。
+            METHOD_HOST_BIG_EVENT -> {
+                val uid = android.os.Binder.getCallingUid()
+                val mine = android.os.Process.myUid()
+                val ctx = context ?: return Bundle.EMPTY
+                val pkgs = runCatching { ctx.packageManager.getPackagesForUid(uid) }
+                    .getOrNull().orEmpty()
+                val allowed = uid == mine || uid == 0 || uid == 1000 ||
+                    pkgs.any { it == "com.android.systemui" || it == "android" }
+                if (!allowed) return Bundle.EMPTY
+                val rev = extras?.getLong(IslandBridge.EXTRA_HOST_BIG_REVISION, 0L) ?: 0L
+                val row = extras?.getString(IslandBridge.EXTRA_HOST_BIG_ROW).orEmpty()
+                val event = extras?.getString(IslandBridge.EXTRA_HOST_BIG_EVENT).orEmpty()
+                main.post { IslandOverlayService.dispatchHostBigEvent(ctx, rev, row, event, "直连") }
+                return Bundle().apply { putBoolean("ok", true) }
+            }
             METHOD_LIVE_STATE -> {
                 val extra = extras?.getInt(EXTRA_LIVE_EXTRA, 0) ?: 0
                 val source = extras?.getString(EXTRA_LIVE_SOURCE).orEmpty()
@@ -139,6 +156,7 @@ class CapsuleClockProvider : ContentProvider() {
         const val EXTRA_LIVE_DUMP = "live_dump"
         const val METHOD_PANEL_EVENT = "panel_event"
         const val METHOD_HOST_BIG_ACK = "host_big_ack"
+        const val METHOD_HOST_BIG_EVENT = "host_big_event"
         const val EXTRA_EVENT = "event"
         const val EXTRA_DURATION = "duration"
         const val EXTRA_DEADLINE = "deadline"

@@ -92,6 +92,25 @@ class IslandOverlayService : Service() {
          * 以前只有广播一条路，后台 App 被系统排队 ~500ms，甚至整版丢（14:10 rev=21），
          * 回执就既判不准故障，也让小面板读不到新底边。
          */
+        /** 拖动中的 drag_v 每帧一条：只留起手和每 200ms 一条，别把日志区刷爆、也别每帧都写盘 */
+        @Volatile private var lastDragLogAt = 0L
+
+        /**
+         * 宿主大胶囊的手势事件入口（直连和广播共用）。
+         * 拖动帧只做业务分发，日志降频；其余事件照旧一条一记。
+         */
+        fun dispatchHostBigEvent(ctx: Context, rev: Long, row: String, event: String, via: String) {
+            val handled = HostBigMirror.dispatch(row, event)
+            val noisy = event.startsWith("drag_v")
+            val now = android.os.SystemClock.uptimeMillis()
+            if (noisy && now - lastDragLogAt < 200L) return
+            if (noisy) lastDragLogAt = now
+            IslandTapDiag.recordEvent(
+                ctx, "BIGINJ", "宿主大胶囊", "HostBigCapsule",
+                "EVENT rev=$rev row=$row event=$event 已执行=$handled via=$via"
+            )
+        }
+
         fun dispatchHostBigAck(
             ctx: Context,
             rev: Long,
@@ -2695,14 +2714,12 @@ class IslandOverlayService : Service() {
                     return
                 }
                 if (action == IslandBridge.ACTION_HOST_BIG_EVENT) {
-                    val rev = intent.getLongExtra(IslandBridge.EXTRA_HOST_BIG_REVISION, 0L)
-                    val row = intent.getStringExtra(IslandBridge.EXTRA_HOST_BIG_ROW).orEmpty()
-                    val event = intent.getStringExtra(IslandBridge.EXTRA_HOST_BIG_EVENT).orEmpty()
-                    // P1：宿主上的点击/按键回到 App 的动作表里跑，业务仍在 App
-                    val handled = HostBigMirror.dispatch(row, event)
-                    IslandTapDiag.recordEvent(
-                        this@IslandOverlayService, "BIGINJ", "宿主大胶囊", "HostBigCapsule",
-                        "EVENT rev=$rev row=$row event=$event 已执行=$handled"
+                    dispatchHostBigEvent(
+                        this@IslandOverlayService,
+                        intent.getLongExtra(IslandBridge.EXTRA_HOST_BIG_REVISION, 0L),
+                        intent.getStringExtra(IslandBridge.EXTRA_HOST_BIG_ROW).orEmpty(),
+                        intent.getStringExtra(IslandBridge.EXTRA_HOST_BIG_EVENT).orEmpty(),
+                        "广播"
                     )
                     return
                 }

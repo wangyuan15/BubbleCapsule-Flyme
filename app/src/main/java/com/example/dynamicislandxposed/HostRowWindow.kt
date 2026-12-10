@@ -91,6 +91,7 @@ internal class HostRowWindow(private val context: Context) {
     private var fadeUpEnd: (() -> Unit)? = null
     private var preDraw: ViewTreeObserver.OnPreDrawListener? = null
     private var regionSig = ""
+    private var dragLogged = false
     private val realBlur: Boolean
 
     init {
@@ -184,7 +185,18 @@ internal class HostRowWindow(private val context: Context) {
         dragging = true
         yAnimator?.cancel()
         yAnimator = null
-        params.y = baseY + dy
+        val target = baseY + dy
+        if (!dragLogged) {
+            dragLogged = true
+            runCatching {
+                IslandTapDiag.recordEvent(
+                    root.context, "DRAG", "宿主行窗", "HostRowWindow",
+                    "起手 baseY=$baseY dy=$dy→窗y=$target 原窗y=${params.y}" +
+                        " 挂=$attached 行高=${row?.height ?: -1} 窗高=${params.height}"
+                )
+            }
+        }
+        params.y = target
         root.alpha = fade
         relayout()
     }
@@ -215,6 +227,13 @@ internal class HostRowWindow(private val context: Context) {
                 override fun onAnimationEnd(animation: android.animation.Animator) {
                     yAnimator = null
                     if (!dragging) { params.y = target; root.alpha = 1f; relayout() }
+                    runCatching {
+                        IslandTapDiag.recordEvent(
+                            root.context, "DRAG", "宿主行窗", "HostRowWindow",
+                            "回弹落定 窗y=${params.y} baseY=$baseY 挂=$attached"
+                        )
+                    }
+                    dragLogged = false
                     onEnd?.invoke()
                 }
             })
