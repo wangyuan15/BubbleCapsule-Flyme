@@ -110,6 +110,20 @@ internal class HostRowWindow(private val context: Context) {
     private var regionsOn = false
     private var regionPushes = 0
 
+    /** 区域没下发成功时的自驱重试（不依赖重绘：窗口刚建好、画面静止时压根没有下一帧绘制） */
+    private var retryScheduled = false
+    private var regionRetry = 0
+
+    private fun scheduleRegionRetry() {
+        if (retryScheduled || regionRetry >= 60) return
+        retryScheduled = true
+        regionRetry++
+        root.postOnAnimation {
+            retryScheduled = false
+            syncRegions()
+        }
+    }
+
     /** 入场/出场/拖动期间：签名之外每帧都推，帧内属性变化一律不落 */
     private var liveRegions = false
     private var liveTag = ""
@@ -531,6 +545,7 @@ internal class HostRowWindow(private val context: Context) {
         if (!GlassStyle.enabled(context) || !GlassStyle.rowRegions(context)) {
             if (regionsOn) { regionsOn = false; RowBlurRegions.clearOn(root) }
             regionSig = ""
+            scheduleRegionRetry()
             return
         }
         // 行几乎全透明时本来就不该糊，签名照记（变化少，不必每帧清）
@@ -543,8 +558,14 @@ internal class HostRowWindow(private val context: Context) {
         regionPushes++
         if (liveRegions) livePushes++
         val r = RowBlurRegions.applyOn(root, listOf(v), regionAlpha = a)
-        // 下发改失败（窗还没量出尺寸 / SC 取不到）也留空，下一帧接着试
-        regionSig = if (r.startsWith("已下发")) sig else ""
+        // 下发改失败（窗还没量出尺寸 / SC 取不到）也留空，自己排下一帧接着试
+        if (r.startsWith("已下发")) {
+            regionSig = sig
+            regionRetry = 0
+        } else {
+            regionSig = ""
+            scheduleRegionRetry()
+        }
     }
 
     fun dp(v: Int): Int = (v * context.resources.displayMetrics.density).toInt()
