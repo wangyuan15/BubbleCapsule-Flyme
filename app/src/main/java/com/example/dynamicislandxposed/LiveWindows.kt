@@ -127,6 +127,8 @@ object LiveWindows {
         val screenH = c.resources.displayMetrics.heightPixels
         val screenW = c.resources.displayMetrics.widthPixels
         val minOver = base + (16 * c.resources.displayMetrics.density).toInt()
+        // 只认「贴顶」的：底部导航栏、屏下装饰的底边也是 2400，只看 bottom 会把它们全捞进来
+        val topMax = base + (120 * c.resources.displayMetrics.density).toInt()
         val wideMin = (screenW * 0.5f).toInt()
         // 「超出状态栏基线的大块视图」：不按名字、只按几何收集。
         // 实况展开成那张卡片时，屏上一定会多出一块宽、高都超过基线的 View；
@@ -142,9 +144,12 @@ object LiveWindows {
         // 所有窗都先记一笔（含全屏的通知中心窗）：卡片出现时哪怕名字认不出，
         // 至少能在「近10分钟新出现」里看到它的尺寸和时间
         val allDump = StringBuilder()
+        var barH = -1
         for (v in views) {
             val lp0 = v.layoutParams as? WindowManager.LayoutParams
             val shown = v.isShown && v.width > 0 && v.height > 0
+            // 状态栏窗自己的高度：实况展开成卡片时最可能跟着变的就是它（84 → 495）
+            if (shown && lp0?.type == WindowManager.LayoutParams.TYPE_STATUS_BAR) barH = v.height
             if (shown && lastShown[v] != true) {
                 val l0 = IntArray(2)
                 v.getLocationOnScreen(l0)
@@ -160,7 +165,7 @@ object LiveWindows {
                 val l1 = IntArray(2)
                 v.getLocationOnScreen(l1)
                 val vb = l1[1] + v.height
-                if (vb > minOver) {
+                if (vb > minOver && l1[1] <= topMax) {
                     val nm = lp0?.let { nameOf(it, v) } ?: v.javaClass.simpleName
                     over += vb to "窗:$nm h=${v.height} y=${l1[1]} b=$vb"
                 }
@@ -220,8 +225,10 @@ object LiveWindows {
                         val l3 = IntArray(2)
                         v.getLocationOnScreen(l3)
                         val vb = l3[1] + v.height
-                        if (vb > minOver) {
-                            over += vb to "树:${full.substringAfterLast('.')} h=${v.height} y=${l3[1]} b=$vb"
+                        if (vb > minOver && l3[1] <= topMax) {
+                            // 只给 simpleName 全是 FrameLayout，认不出是谁；带上父类区分
+                            val par = v.parent?.javaClass?.simpleName ?: "-"
+                            over += vb to "树:$par.${full.substringAfterLast('.')} h=${v.height} y=${l3[1]} b=$vb"
                         }
                     }
                     if (!isOwn &&
@@ -314,7 +321,8 @@ object LiveWindows {
         } else {
             over.sortedByDescending { it.first }.take(3).joinToString(" ｜ ") { it.second }
         }
-        push(c, bestExtra, bestName, "超基线：$overText ‖ " + dump)
+        val barText = if (barH < 0) "未见" else "${barH}px"
+        push(c, bestExtra, bestName, "栏窗=$barText（基线${base}px） 超基线：$overText ‖ " + dump)
     }
 
     private fun noteAppear(v: View, line: String, force: Boolean = false) {
