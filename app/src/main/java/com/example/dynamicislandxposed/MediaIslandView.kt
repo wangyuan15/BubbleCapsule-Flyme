@@ -3598,7 +3598,12 @@ class MediaIslandView(private val context: Context) {
         } else {
             downloadSuppressed = true
         }
-        if (!downloadShowing) return
+        if (!downloadShowing) {
+            // App 侧已经没有这行了，但宿主那扇窗里可能还挂着它（上一轮只清了本地状态）：
+            // 照样推一帧快照，让宿主按行数重建，否则测试台怎么点都收不掉。
+            if (mirrorMode) HostBigMirror.poke(context)
+            return
+        }
         IslandTapDiag.recordEvent(context, "HIDE", "下载行", "MediaIslandView", "原因=$reason")
         val row = downloadRow
         val removedTop = row?.top ?: 0
@@ -3612,6 +3617,8 @@ class MediaIslandView(private val context: Context) {
             downloadShowing = false
             downloadKey = null
             DockBus.downloadExpanded = false
+            // 注入模式下这行是宿主画的：本地状态清了还必须推快照，宿主才会把它从窗里摘掉
+            if (mirrorMode) HostBigMirror.poke(context)
             row?.let { resetRow(it); it.visibility = View.GONE }
             slotFor(row)?.let { detachSlot(it, returnToStack = false) }
             if (panelRows().isEmpty()) {
