@@ -321,12 +321,14 @@ object LiveReserve {
         notifyChanged()
     }
 
-    /** 诊断用的短标签：实况类型 + 文案前几个字，够认出是哪张卡片 */
+    /** 诊断用的短标签：实况类型 + 操作态 + 文案前几个字，够认出是哪张卡片 */
     private fun liveLabel(n: Notification?): String {
         val info = FlymeLive.parse(n) ?: return "实况"
         val content = info.content?.replace('\n', ' ')?.take(14)
+        // operation 是 Flyme 给的「操作态」，展不展开只能指望它（capsuleStatus 只有 0/1）
         val type = info.liveType?.let { "type$it" } ?: "实况"
-        return if (content.isNullOrBlank()) type else "$type $content"
+        val op = info.operation?.let { "/op$it" }.orEmpty()
+        return if (content.isNullOrBlank()) "$type$op" else "$type$op $content"
     }
 
     fun isLiveCapsule(n: Notification?): Boolean =

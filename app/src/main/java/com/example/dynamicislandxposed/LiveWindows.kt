@@ -125,6 +125,13 @@ object LiveWindows {
         val base = LiveReserve.baseStatusBarPx(c)
         if (base <= 0) return
         val screenH = c.resources.displayMetrics.heightPixels
+        val screenW = c.resources.displayMetrics.widthPixels
+        val minOver = base + (16 * c.resources.displayMetrics.density).toInt()
+        val wideMin = (screenW * 0.5f).toInt()
+        // 「超出状态栏基线的大块视图」：不按名字、只按几何收集。
+        // 实况展开成那张卡片时，屏上一定会多出一块宽、高都超过基线的 View；
+        // 认不出窗名就靠这条把真身捞出来（dev-445 起只做记录，不参与让位判断）。
+        val over = ArrayList<Pair<Int, String>>(8)
         val dump = StringBuilder()
         var bestExtra = 0
         var bestName = ""
@@ -148,6 +155,16 @@ object LiveWindows {
                 )
             }
             lastShown[v] = shown
+            // 只记几何：够宽、底边压到基线以下就算「多出来的一块」
+            if (shown && v.width >= wideMin && !v.javaClass.name.startsWith("com.example.dynamicislandxposed")) {
+                val l1 = IntArray(2)
+                v.getLocationOnScreen(l1)
+                val vb = l1[1] + v.height
+                if (vb > minOver) {
+                    val nm = lp0?.let { nameOf(it, v) } ?: v.javaClass.simpleName
+                    over += vb to "窗:$nm h=${v.height} y=${l1[1]} b=$vb"
+                }
+            }
             if (allDump.length < 700) {
                 val l0 = IntArray(2)
                 if (shown) v.getLocationOnScreen(l0)
@@ -196,14 +213,25 @@ object LiveWindows {
                 visited++
                 if (v !== bar && v.isShown && v.width > 0 && v.height > 0) {
                     val full = v.javaClass.name
-                    if (!full.startsWith("com.example.dynamicislandxposed") &&
+                    val isOwn = full.startsWith("com.example.dynamicislandxposed")
+                    // 状态栏这条里也可能挂着展开的实况卡片：名字是 FrameLayout 之类，
+                    // 靠类名永远认不出，只能按「够宽 + 底边过基线」捞
+                    if (!isOwn && v.width >= wideMin) {
+                        val l3 = IntArray(2)
+                        v.getLocationOnScreen(l3)
+                        val vb = l3[1] + v.height
+                        if (vb > minOver) {
+                            over += vb to "树:${full.substringAfterLast('.')} h=${v.height} y=${l3[1]} b=$vb"
+                        }
+                    }
+                    if (!isOwn &&
                         v.height > (32 * c.resources.displayMetrics.density).toInt()
                     ) {
                         val l2 = IntArray(2)
                         v.getLocationOnScreen(l2)
                         noteAppear(v, "树:${full.substringAfterLast('.')} h=${v.height} y=${l2[1]}")
                     }
-                    val nm = if (full.startsWith("com.example.dynamicislandxposed")) {
+                    val nm = if (isOwn) {
                         ""
                     } else {
                         full.substringAfterLast('.')
@@ -280,7 +308,13 @@ object LiveWindows {
         dump.append(" ‖ 扫=").append(treeCount).append("/").append(winScanned)
         if (appear.isNotEmpty()) dump.append(" ‖ 近120秒新出现：").append(appearText())
         if (history.isNotEmpty()) dump.append(" ‖ 近30秒展开：").append(historyText())
-        push(c, bestExtra, bestName, dump.toString())
+        // 探针放最前面：dump 后面几段有长度上限，会被截，这条不能丢
+        val overText = if (over.isEmpty()) {
+            "无"
+        } else {
+            over.sortedByDescending { it.first }.take(3).joinToString(" ｜ ") { it.second }
+        }
+        push(c, bestExtra, bestName, "超基线：$overText ‖ " + dump)
     }
 
     private fun noteAppear(v: View, line: String, force: Boolean = false) {
