@@ -347,10 +347,12 @@ class CapsuleTestActivity : AppCompatActivity() {
                 // 三段分开打标记：窗名、frame、原始前 40 行。
                 // 原始那段只在抓不到 frame 时救命用 —— Flyme 可能把 mFrame 换名字，
                 // 到时候看原文就知道该 grep 什么。
-                val cmd = "dumpsys window windows > /data/local/tmp/bc_win.txt 2>/dev/null; " +
+                // Flyme 的精简 dumpsys 只打 mAttrs，不打 mFrame。先试 -a（all），
+                // 再单独 grep 一次 Frame，两段都带回来就知道该用哪个字段。
+                val cmd = "dumpsys window windows -a > /data/local/tmp/bc_win.txt 2>/dev/null; " +
                     "echo '===NAME==='; grep -F 'Window #' /data/local/tmp/bc_win.txt | head -40; " +
-                    "echo '===FRAME==='; grep -F 'mFrame' /data/local/tmp/bc_win.txt | head -40; " +
-                    "echo '===RAW==='; grep -A7 -F 'Window #' /data/local/tmp/bc_win.txt | head -150"
+                    "echo '===FRAME==='; grep -F 'Frame' /data/local/tmp/bc_win.txt | head -30; " +
+                    "echo '===RAW==='; grep -A25 -F 'Window #' /data/local/tmp/bc_win.txt | head -60"
                 val raw = runCatching { RootShell.run(cmd, 12_000L).output }.getOrDefault("")
                 val sum = summarizeWindows(raw)
                 val preview = rawPreview(raw)
@@ -404,7 +406,7 @@ class CapsuleTestActivity : AppCompatActivity() {
         if (raw.isBlank()) return ""
         val namePart = raw.substringAfter("===NAME===", "").substringBefore("===FRAME===")
         val framePart = raw.substringAfter("===FRAME===", "").substringBefore("===RAW===")
-        if (!framePart.contains("mFrame")) return ""
+        if (!framePart.contains("Frame")) return ""
         val nameRe = Regex("u0\\s+([^}]+)}")
         val names = namePart.lineSequence()
             .filter { it.contains("Window #") }
@@ -413,8 +415,8 @@ class CapsuleTestActivity : AppCompatActivity() {
                 nameRe.find(t)?.groupValues?.get(1)?.trim() ?: t.take(36)
             }.toList()
         val frames = framePart.lineSequence()
-            .filter { it.contains("mFrame=") }
-            .map { it.substringAfter("mFrame=").trim() }
+            .filter { it.contains("Frame") }
+            .map { it.trim() }
             .toList()
         val n = minOf(names.size, frames.size)
         if (n == 0) return ""
