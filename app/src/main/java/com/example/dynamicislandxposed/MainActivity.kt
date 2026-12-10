@@ -1401,7 +1401,12 @@ class MainActivity : AppCompatActivity() {
                 Triple("🧱", "公开 API", "只走拆窗承载（大胶囊主窗 + 行窗，小胶囊一行一窗）；不回落"),
                 Triple("🎨", "App 自绘", "只走 App 旧窗单窗；不回落")
             )
-            rows.forEachIndexed { i, (glyph, title, desc) ->
+            // 默认只显示「自动」这一档；只有当前离线（强制某档）时才把其余三档摆出来，
+            // 这样普通用户的开屏就是干净的，强制档位又不会被藏死、能原路切回来。
+            val count = if (sp.getInt(IslandPrefs.KEY_CARRIER_MODE, IslandPrefs.CARRIER_AUTO) ==
+                IslandPrefs.CARRIER_AUTO
+            ) 1 else rows.size
+            rows.take(count).forEachIndexed { i, (glyph, title, desc) ->
                 val check = TextView(this@MainActivity).apply {
                     textSize = 18f
                     setTextColor(0xFF14B8A6.toInt())
@@ -1410,7 +1415,7 @@ class MainActivity : AppCompatActivity() {
                 }
                 modeChecks[i] = check
                 addView(settingRow(glyph, title, desc, check) { applyCarrierMode(i) })
-                if (i != rows.lastIndex) addView(divider())
+                if (i != count - 1) addView(divider())
             }
             addView(modeHint)
             refreshModeRows()

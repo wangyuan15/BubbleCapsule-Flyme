@@ -11,8 +11,8 @@ android {
         applicationId = "io.github.wangyuan15.bubblecapsule"
         minSdk = 26
         targetSdk = 34
-        versionCode = 375
-        versionName = "1.04.10"
+        versionCode = 376
+        versionName = "1.04.11"
         // 只保留中英资源：appcompat 自带几十种语言，用不到却要占 resources.arsc
         resourceConfigurations += listOf("zh", "en")
     }

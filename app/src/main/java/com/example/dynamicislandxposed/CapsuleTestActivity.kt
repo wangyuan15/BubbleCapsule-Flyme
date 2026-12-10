@@ -192,6 +192,13 @@ class CapsuleTestActivity : AppCompatActivity() {
                 "回到自动" to "inject_off"
             ), primary = "inject_on"
         ), rowParams(extraTop = dp(10)))
+        // 其余两档：设置页默认只露「自动」，这里保留入口，四档都能切到
+        root.addView(buttonRow(
+            listOf(
+                "强制公开 API" to "inject_api",
+                "强制 App 自绘" to "inject_app"
+            )
+        ), rowParams(extraTop = dp(8)))
         root.addView(buttonRow(
             listOf(
                 "发一条实况" to "live",
@@ -237,9 +244,16 @@ class CapsuleTestActivity : AppCompatActivity() {
 
     private fun fire(kind: String, label: String) {
         // P1 开关不走服务：就地写偏好、当场换承载，反馈最快
-        if (kind == "inject_on" || kind == "inject_off") {
-            // 大胶囊注入不再是单独开关：切到「强制 UI」或「自动」两档
-            val mode = if (kind == "inject_on") IslandPrefs.CARRIER_UI else IslandPrefs.CARRIER_AUTO
+        if (kind == "inject_on" || kind == "inject_off" ||
+            kind == "inject_api" || kind == "inject_app"
+        ) {
+            // 承载模式切换：设置页默认只露「自动」，四档入口都在这一页
+            val mode = when (kind) {
+                "inject_on" -> IslandPrefs.CARRIER_UI
+                "inject_api" -> IslandPrefs.CARRIER_API
+                "inject_app" -> IslandPrefs.CARRIER_APP
+                else -> IslandPrefs.CARRIER_AUTO
+            }
             getSharedPreferences(IslandPrefs.PREFS_NAME, MODE_PRIVATE)
                 .edit().putInt(IslandPrefs.KEY_CARRIER_MODE, mode).apply()
             IslandBridge.updateConfig(this, IslandPrefs.load(this))
@@ -247,8 +261,12 @@ class CapsuleTestActivity : AppCompatActivity() {
             BigCapsulePanelHost.peek()?.refreshHostMirror()
             HostBigMirror.poke(this)
             toast(
-                if (mode == IslandPrefs.CARRIER_UI) "已切到强制 UI 注入（需已接管状态栏，不回落）"
-                else "已切到自动：UI → API → App"
+                when (mode) {
+                    IslandPrefs.CARRIER_UI -> "已切到强制 UI 注入（需已接管状态栏，不回落）"
+                    IslandPrefs.CARRIER_API -> "已切到强制公开 API（不回落）"
+                    IslandPrefs.CARRIER_APP -> "已切到强制 App 自绘（不回落）"
+                    else -> "已切到自动：UI → API → App"
+                }
             )
             handler.postDelayed({ refreshInfo() }, 300L)
             return
