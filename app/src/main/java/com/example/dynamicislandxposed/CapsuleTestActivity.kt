@@ -344,14 +344,19 @@ class CapsuleTestActivity : AppCompatActivity() {
 
         fun runOnce() {
             Thread {
-                // 一次 dumpsys 落盘，再分别 grep 窗名和 frame：两次 dumpsys 之间窗口会变，
-                // 分两次拿到的名字和 frame 对不上。grep 只用 -F，和诊断页那条已验证过的命令一致。
+                // 三段分开打标记：窗名、frame、原始前 40 行。
+                // 原始那段只在抓不到 frame 时救命用 —— Flyme 可能把 mFrame 换名字，
+                // 到时候看原文就知道该 grep 什么。
                 val cmd = "dumpsys window windows > /data/local/tmp/bc_win.txt 2>/dev/null; " +
-                    "grep -F 'Window #' /data/local/tmp/bc_win.txt | head -40; echo '---'; " +
-                    "grep -F 'mFrame=' /data/local/tmp/bc_win.txt | head -40"
+                    "echo '===NAME==='; grep -F 'Window #' /data/local/tmp/bc_win.txt | head -40; " +
+                    "echo '===FRAME==='; grep -F 'mFrame=' /data/local/tmp/bc_win.txt | head -40; " +
+                    "echo '===RAW==='; head -40 /data/local/tmp/bc_win.txt"
                 val raw = runCatching { RootShell.run(cmd, 12_000L).output }.getOrDefault("")
                 val sum = summarizeWindows(raw)
+                val preview = rawPreview(raw)
                 handler.post {
+                    // 第一条窗口快照顺手带一份原文，只带一次，免得历史爆掉
+                    if (hist.size <= 1 && preview.isNotBlank()) hist.add("[原文] $preview")
                     if (sum.isNotBlank() && sum != lastKey) {
                         lastKey = sum
                         hist.add("${fmt.format(java.util.Date())} $sum")
@@ -390,22 +395,24 @@ class CapsuleTestActivity : AppCompatActivity() {
      * 窗名段 + frame 段按顺序配对。
      *
      * 输出形如：
+     *   ===NAME===
      *   Window #0 Window{7aaad46 u0 ScreenDecorOverlayBottom}:
-     *   ...
-     *   ---
+     *   ===FRAME===
      *   mFrame=[0,2226][1080,2400]
      */
     private fun summarizeWindows(raw: String): String {
-        if (raw.isBlank() || !raw.contains("mFrame=")) return ""
-        val parts = raw.split("---")
+        if (raw.isBlank()) return ""
+        val namePart = raw.substringAfter("===NAME===", "").substringBefore("===FRAME===")
+        val framePart = raw.substringAfter("===FRAME===", "").substringBefore("===RAW===")
+        if (!framePart.contains("mFrame=")) return ""
         val nameRe = Regex("u0\\s+([^}]+)}")
-        val names = parts.getOrNull(0).orEmpty().lineSequence()
+        val names = namePart.lineSequence()
             .filter { it.contains("Window #") }
             .map { line ->
                 val t = line.trim()
                 nameRe.find(t)?.groupValues?.get(1)?.trim() ?: t.take(36)
             }.toList()
-        val frames = parts.getOrNull(1).orEmpty().lineSequence()
+        val frames = framePart.lineSequence()
             .filter { it.contains("mFrame=") }
             .map { it.substringAfter("mFrame=").trim() }
             .toList()
@@ -417,6 +424,13 @@ class CapsuleTestActivity : AppCompatActivity() {
                 append(names[i]).append(' ').append(frames[i])
             }
         }
+    }
+
+    /** 原始输出只留 ===RAW=== 之后的前 500 字，够看出结构就行 */
+    private fun rawPreview(raw: String): String {
+        val seg = raw.substringAfter("===RAW===", "").trim()
+        if (seg.isBlank()) return ""
+        return seg.replace("\n", " ⏎ ").take(500)
     }
 
     private fun refreshInfo() {
