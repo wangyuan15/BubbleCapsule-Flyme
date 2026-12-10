@@ -218,29 +218,19 @@ object GlassStyle {
         if (light(context)) Color.parseColor("#F2101214") else Color.parseColor("#F0FFFFFF")
 
     fun applyTextContrast(view: View) {
-        // 先按当前配置给一版；窗口挂上后再按真实背景快照采一次。
-        // 只看 tint 的 RGB 不够：默认近黑底 + 低浓度叠在白壁纸上，实际是一块浅灰，
-        // 再配白字就会“字和底一个亮度”（小胶囊在白色背景上看不清就是这个场景）。
+        // 只按配置底色判一次明暗；不再事后采壁纸快照改字色 ——
+        // 一层底色被采样纠正过一遍，整行颜色会跟着壁纸漂，看着就是「脏」。
         paintTextContrast(view, light(view.context))
-        view.post {
-            if (!view.isAttachedToWindow) return@post
-            val sampled = sampledBackgroundLight(view)
-            if (sampled != null && sampled != light(view.context)) {
-                paintTextContrast(view, sampled)
-            }
-        }
     }
 
     private fun paintTextContrast(view: View, lightBackground: Boolean) {
-        val ctx = view.context
-        val density = ctx.resources.displayMetrics.density
-        // 深底白字配黑影、浅底深字配白影：两种底都能把字从背景里分出来
-        val halo = if (lightBackground) 0xB0FFFFFF.toInt() else 0xB0000000.toInt()
+        // 描影全部取消：深底黑晕、浅底白晕铺在玻璃上都发灰，
+        // 一行字看起来像蒙了层脏东西。字色只按明暗切一次，不再叠任何 halo。
         val title = if (lightBackground) Color.parseColor("#FF101014") else Color.WHITE
         val sub = if (lightBackground) Color.parseColor("#F2101214") else Color.parseColor("#F0FFFFFF")
         var titleDone = false
         walkText(view) { tv ->
-            tv.setShadowLayer(2.4f * density, 0f, 1f * density, halo)
+            tv.setShadowLayer(0f, 0f, 0f, 0)
             if (!titleDone) {
                 tv.setTextColor(title)
                 titleDone = true
