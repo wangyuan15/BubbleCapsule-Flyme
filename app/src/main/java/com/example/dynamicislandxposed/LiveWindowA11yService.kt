@@ -507,6 +507,16 @@ object A11yWindows {
                 lastDump = dump + " ｜展开=读不到字（保持上一拍）"
                 return
             }
+            // 两条否决：把「打开自己/面板时状态栏被盖掉」和「卡片真展开」分开。
+            // 16:02、16:39、16:56 那几次 236px 白下移，全是前一种。
+            if (missedTicks == 0) {
+                val veto = vetoMissing(list, dm)
+                if (veto != null) {
+                    lastDump = dump + " ｜展开=否决（$veto）"
+                    feed(0, "", lastDump, hard = true)
+                    return
+                }
+            }
             missedTicks++
             val fixedMiss = (86 * dm.density).toInt()
             if (missedTicks >= 2) {
@@ -579,6 +589,34 @@ object A11yWindows {
             // 确认收起就直接归零，不再等 1.2 秒保持：用户要的是「跟着走」
             hard = !confirmedExpanded
         )
+    }
+
+    /**
+     * 「状态栏窗消失」要不要当成实况展开？返回 null 表示放行，返回文字表示否决。
+     *
+     * 两种假展开：
+     * 1. 前台是我们自己（诊断页、测试台）。整窗盖上去，状态栏窗自然就没了。
+     * 2. 探针活着、而且明确说「没有卡片」。它在 SystemUI 里量的是卡片窗本身，
+     *    比窗口表可信；它说没有，那就不是卡片。
+     */
+    private fun vetoMissing(list: List<AccessibilityWindowInfo>, dm: DisplayMetrics): String? {
+        for (w in list) {
+            if (w.type != AccessibilityWindowInfo.TYPE_APPLICATION) continue
+            val r = Rect()
+            if (!runCatching { w.getBoundsInScreen(r) }.isSuccess) continue
+            if (r.width() < dm.widthPixels * 0.9f || r.height() < dm.heightPixels * 0.6f) continue
+            val root = runCatching { w.root }.getOrNull() ?: continue
+            val pkg = runCatching { root.packageName?.toString() }.getOrNull().orEmpty()
+            runCatching { root.recycle() }
+            if (pkg == BuildConfig.APPLICATION_ID) return "前台是自己"
+        }
+        if (LiveReserve.probeFresh() && LiveReserve.probeBottomPx in 0..LiveReserve.baseStatusBarPx(
+                service ?: return null
+            )
+        ) {
+            return "探针说没卡片(底=${LiveReserve.probeBottomPx})"
+        }
+        return null
     }
 
     /** 诊断：一次把窗口表摊开（type + bounds），最多 8 扇 + 总数 */

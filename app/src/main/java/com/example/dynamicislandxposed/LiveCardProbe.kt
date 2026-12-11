@@ -30,7 +30,7 @@ internal object LiveCardProbe {
 
     private const val SCAN_NODES = 260
 
-    private const val SCAN_GAP_MS = 8L
+    private const val SCAN_GAP_MS = 40L
 
     private val fmt = java.text.SimpleDateFormat("HH:mm:ss.SSS", java.util.Locale.US)
 
@@ -238,6 +238,9 @@ internal object LiveCardProbe {
             if (g != null && g.isAttachedToWindow) watchOngoing(g)
         }
 
+        // 只伺候三扇有意义的窗：状态栏、卡片、通知栏。其余窗（音量条、角标、手势层）
+        // 每帧遍历纯属浪费——实测 SystemUI 里已经建过 149 扇窗。
+        if (ty != 2000 && ty != 2038 && ty != 2040) return
         val w0 = screenW
         if (w0 <= 0) return
         if (root.width < w0 * 0.9f && root.height < 1000) return
@@ -476,7 +479,7 @@ internal object LiveCardProbe {
         val st = synchronized(stateHist) {
             if (stateHist.isEmpty()) "无" else stateHist.joinToString(" ； ")
         }
-        return "卡片探针 v506 hooks=$hookCount vr=$rootCalls setView=$setViewCalls crop=$cropHits " +
+        return "卡片探针 v507 hooks=$hookCount vr=$rootCalls setView=$setViewCalls crop=$cropHits " +
             "底=$cardBottom 卡=ty$cardTy ${cardH}@${cardTop}($cardDesc) @$now ｜ 高窗:$tall ｜ " +
             "组=${lastOnH}@t${lastOnTop} 栏=$lastBarH ｜ 快照:$st ｜ 事件:$evs"
     }
