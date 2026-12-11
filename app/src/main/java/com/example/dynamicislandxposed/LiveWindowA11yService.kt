@@ -67,14 +67,29 @@ class LiveWindowA11yService : AccessibilityService() {
 /** 无障碍窗口表的采样器：700ms 一轮，变化才回调重排 */
 object A11yWindows {
 
-    private const val POLL_MS = 700L
+    private const val POLL_MS = 250L
+
+    /** 事件触发采样的最小间隔：实况展开动画期间窗口事件会连发，不节流会狂扫窗口表 */
+    private const val MIN_GAP_MS = 50L
 
     private val handler = Handler(Looper.getMainLooper())
 
     @Volatile
     private var service: AccessibilityService? = null
 
-    private var scheduled = false
+    /** 兜底轮询：窗口尺寸渐变时不一定有事件，250ms 扫一遍 */
+    private val poller = object : Runnable {
+        override fun run() {
+            runCatching { tick() }
+            handler.postDelayed(this, POLL_MS)
+        }
+    }
+
+    /** 事件触发的即时采样（只排一次，新事件会把它顶掉） */
+    private val oneShot = Runnable { runCatching { tick() } }
+
+    /** 上一次真正采样完成的时间（节流用） */
+    private var lastTickAt = 0L
 
     /** 诊断：上一轮看到几扇窗、最高压到多少 */
     @Volatile
@@ -155,32 +170,38 @@ object A11yWindows {
 
     fun attach(s: AccessibilityService) {
         service = s
-        schedule(0L)
+        handler.removeCallbacks(poller)
+        handler.post(poller)
     }
 
     fun detach(reason: String) {
         service = null
+        handler.removeCallbacks(poller)
+        handler.removeCallbacks(oneShot)
         LiveReserve.onA11yState(0, reason, lastDump)
     }
 
-    fun kick() = schedule(120L)
+    /**
+     * 事件一来说明实况正在动，必须马上量。
+     *
+     * 之前是 `schedule(120)`：事件到了还要再等 120ms，加上 700ms 轮询，
+     * 实况展开到判出来最坏接近 1 秒，胶囊明显「慢半拍」。现在事件直接触发采样，
+     * 只留 [MIN_GAP_MS] 的最小间隔——`TYPE_WINDOWS_CHANGED` 在动画期间会连发，
+     * 不节流会一秒扫几十次窗口表。
+     */
+    fun kick() {
+        handler.removeCallbacks(oneShot)
+        val since = android.os.SystemClock.uptimeMillis() - lastTickAt
+        handler.postDelayed(oneShot, if (since >= MIN_GAP_MS) 0L else MIN_GAP_MS - since)
+    }
 
     fun isRunning(): Boolean = service != null
-
-    private fun schedule(delay: Long) {
-        if (scheduled) return
-        scheduled = true
-        handler.postDelayed({
-            scheduled = false
-            runCatching { tick() }
-            schedule(POLL_MS)
-        }, delay)
-    }
 
     private fun tick() {
         val s = service ?: return
         val base = LiveReserve.baseStatusBarPx(s)
         if (base <= 0) return
+        lastTickAt = android.os.SystemClock.uptimeMillis()
         val dm = s.resources.displayMetrics
         val minExtra = (16 * dm.density).toInt()
         val wideMin = (dm.widthPixels * 0.5f).toInt()
