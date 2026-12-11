@@ -119,6 +119,17 @@ object A11yWindows {
     private val hitHistAt = ArrayList<Long>(HIT_MAX)
     private var lastHitExtra = -1
 
+    /** 稳定化：最近见到的正值样本（值 + 时刻），用来算中位数和「多久没见到」 */
+    private val hitSamples = ArrayList<Int>(8)
+    private val hitSampleAt = ArrayList<Long>(8)
+    private var lastHitAt = 0L
+
+    /** 最近一次见到正值后，保持多久才认「已收起」 */
+    private const val HOLD_MS = 600L
+
+    /** 中位数只取这段时间内的样本，滤掉很久以前的旧值 */
+    private const val SAMPLE_KEEP_MS = 1500L
+
     private val fmt = java.text.SimpleDateFormat("HH:mm:ss", java.util.Locale.US)
 
     /**
@@ -254,15 +265,39 @@ object A11yWindows {
                 bestName = nm
             }
         }
-        lastExtra = best
-        lastExtra = best
+        // 稳定化：12-11 08:47 实测窗口表每 250ms 采样一次，结果在 0/215/216/217/359 之间
+        // 乱跳（同一秒四个不同值），实况卡片明明在屏上十来秒。直接跟着 raw 走，
+        // 胶囊会原地抽动。这里改成「见到就不轻易丢 + 取中位数」：
+        //   - 只要最近 600ms 内见过正值，就继续认为展开；
+        //   - 采用最近 1.5 秒内所有正样本的中位数，滤掉 359 这种单次异常；
+        //   - 连续 600ms 一次正值都没有，才归零（收起）。
+        val now = android.os.SystemClock.uptimeMillis()
+        if (best > 0) {
+            lastHitAt = now
+            hitSamples += best
+            hitSampleAt += now
+        }
+        while (hitSampleAt.isNotEmpty() && now - hitSampleAt.first() > SAMPLE_KEEP_MS) {
+            hitSamples.removeAt(0)
+            hitSampleAt.removeAt(0)
+        }
+        val fresh = lastHitAt > 0L && now - lastHitAt <= HOLD_MS
+        val settled: Int
+        if (fresh && hitSamples.isNotEmpty()) {
+            val sorted = hitSamples.sorted()
+            settled = sorted[sorted.size / 2]
+        } else {
+            settled = 0
+            hitSamples.clear()
+            hitSampleAt.clear()
+        }
+        lastExtra = settled
         // 让位值一变就记一行：用户点开实况再收起，回来能看见「展开那一下让了多少」
-        if (best != lastHitExtra) {
-            lastHitExtra = best
-            val now = android.os.SystemClock.uptimeMillis()
+        if (settled != lastHitExtra) {
+            lastHitExtra = settled
             hitHist.add(
-                "${fmt.format(java.util.Date())} ${best}px" +
-                    if (best > 0) "（${bestName}）" else "（无）"
+                "${fmt.format(java.util.Date())} ${settled}px" +
+                    if (settled > 0) "（${bestName}）" else "（无）"
             )
             hitHistAt.add(now)
             while (hitHist.size > HIT_MAX) {
@@ -291,9 +326,9 @@ object A11yWindows {
             }
         }
         LiveReserve.onA11yState(
-            best,
-            bestName.ifBlank { "无障碍：没有展开的实况卡片" },
-            lastDump
+            settled,
+            if (settled > 0) bestName else "无障碍：没有展开的实况卡片",
+            lastDump + if (best != settled) " ｜稳=${settled}px(原${best})" else ""
         )
     }
 
