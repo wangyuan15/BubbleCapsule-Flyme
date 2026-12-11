@@ -135,14 +135,15 @@ object A11yWindows {
     private val hitSampleAt = ArrayList<Long>(8)
     private var lastHitAt = 0L
 
-    /* ── dev-479 探针：只观测，不动判据 ──────────────────────────────────
-     * 12-11 10:31 / 10:37 两轮实测暴露的问题：让位史里的 215 / 282 / 286 / 292
-     * 全部来自**同一扇 236 高的窗**，差异只是它的 y（63 / 130 / 134 / 300）。
-     * 判据量的是「底边减基线」，所以窗一往下滑，算出来的让位就变大 ——
-     * 量到的其实是位移，不是卡片大小。要定案必须先回答两个问题：
-     *   1) 到底有没有出现过比 236 更高的宽窗？（真展开的卡片一定更高）
-     *   2) 那扇窗的节点树里有没有卡片标题？（有字 = 真卡片；空 = 装饰窗）
-     * 下面三组字段就是为这两个问题准备的。
+    /* ── dev-480 探针：只观测，不动判据 ──────────────────────────────────
+     * 10:45 两份对照（未展开 / 展开过）里，「窗内容」完全一样 —— 说明探针只在
+     * 每 700ms 的那一拍取快照，卡片展开的那几秒被跳过去了。这版改成：
+     *   1) 每一拍都留一条**窗口表 + 节点文字**的快照，保留最近 8 条不同状态，
+     *      这样即使抓包时卡片已经收起，历史里也能翻到它展开时的样子；
+     *   2) 节点树不只取根，还捞出「比一行高」的子节点（h≥100、w≥600），
+     *      卡片如果真是 View 画出来的，会以一个大节点的形式露出来；
+     *   3) 高度统计只贴顶区（top ≤ 基线 + 300dp），排掉最近任务/输入法那种无关大窗。
+     * 判据一行没改。
      */
     private var maxWinH = 0
     private var maxWinDesc = ""
@@ -151,9 +152,13 @@ object A11yWindows {
     private var tallDesc = ""
     private var tallAt = 0L
     private var lastTallSig = ""
-    /** 贴顶宽窗的根节点快照（每 700ms 刷一次，节点树遍历开销大） */
+    /** 贴顶宽窗的根节点快照（最新一拍） */
     private var lastProbe = "还没探"
     private var probeAt = 0L
+    /** 窗口表 + 节点文字的快照历史：卡片展开那几秒靠它留住 */
+    private val probeHist = ArrayList<String>(8)
+    private val probeHistAt = ArrayList<Long>(8)
+    private var lastProbeSig = ""
 
     /**
      * 最近一次见到正值后，保持多久才认「已收起」。
@@ -229,16 +234,18 @@ object A11yWindows {
         return "让位史：$h\n窗史：$w\n事件史：$e"
     }
 
-    /** 记「宽度够、又不满屏」的窗，看历史最高到过多少（dev-479 探针） */
-    private fun noteHeight(r: Rect, type: Int) {
+    /** 记「贴顶区、宽度够、又不满屏」的窗，看历史最高到过多少（dev-480 探针） */
+    private fun noteHeight(r: Rect, type: Int, base: Int) {
         val dm = service?.resources?.displayMetrics ?: return
         if (r.width() < (dm.widthPixels * 0.5f).toInt()) return
         if (r.height() <= 0 || r.height() > (dm.heightPixels * 0.4f).toInt()) return
-        val now = android.os.SystemClock.uptimeMillis()
+        // 只统计贴顶区：最近任务、输入法那种屏幕下半部的大窗不算
+        if (r.top > base + (300 * dm.density).toInt()) return
+        val wall = System.currentTimeMillis()
         if (r.height() > maxWinH) {
             maxWinH = r.height()
             maxWinDesc = "ty$type[${r.left},${r.top}][${r.right},${r.bottom}]"
-            maxWinAt = now
+            maxWinAt = wall
         }
         if (r.height() >= 300) {
             val sig = "ty$type[${r.left},${r.top}][${r.right},${r.bottom}] h=${r.height()}"
@@ -247,16 +254,16 @@ object A11yWindows {
                 tallCount++
                 tallDesc = sig
             }
-            tallAt = now
+            tallAt = wall
         }
     }
 
     /**
-     * 读一扇窗的根节点：bounds + 头三条文字（dev-479 探针）。
+     * 读一扇窗的根节点：bounds + 头三条文字 + 比一行高的子节点（dev-480 探针）。
      *
-     * 实况卡片如果真展开，它的节点树里会有卡片标题（「您已偏离路线」这类）；
-     * 如果只是一层装饰用的空窗，root 会取不到或者没有文字。
-     * 单次最多走 200 个节点、深度 8，避免通知面板那种大树把主线程拖住。
+     * 实况卡片如果真是 View 画出来的，它的节点树里会多出一个又宽又高的节点，
+     * 带卡片标题；如果它整层是 SurfaceControl（不参与无障碍），这里就只有空壳。
+     * 单次最多走 160 个节点、深度 10，避免通知面板那种大树把主线程拖住。
      */
     private fun probeRoot(w: AccessibilityWindowInfo): String {
         val root = runCatching { w.root }.getOrNull() ?: return "根=取不到"
@@ -264,8 +271,12 @@ object A11yWindows {
             val rr = Rect()
             val ok = runCatching { root.getBoundsInScreen(rr) }.isSuccess
             val texts = ArrayList<String>(3)
-            collectTexts(root, texts, 0, intArrayOf(200))
-            val body = if (texts.isEmpty()) "·无字" else "·字=" + texts.joinToString("/")
+            val bigs = ArrayList<String>(2)
+            walk(root, texts, bigs, 0, intArrayOf(160))
+            val body = buildString {
+                if (texts.isEmpty()) append("·无字") else append("·字=").append(texts.joinToString("/"))
+                if (bigs.isNotEmpty()) append("·大节=").append(bigs.joinToString("/"))
+            }
             (if (ok) "根=[${rr.left},${rr.top}][${rr.right},${rr.bottom}]" else "根=无bounds") + body
         } catch (t: Throwable) {
             "根=异常"
@@ -274,29 +285,43 @@ object A11yWindows {
         }
     }
 
-    private fun collectTexts(
+    private fun walk(
         node: AccessibilityNodeInfo,
-        out: MutableList<String>,
+        texts: MutableList<String>,
+        bigs: MutableList<String>,
         depth: Int,
         budget: IntArray
     ) {
-        if (out.size >= 3 || depth > 8 || budget[0] <= 0) return
+        if (depth > 10 || budget[0] <= 0) return
         budget[0]--
         val t = runCatching { node.text?.toString() }.getOrNull()?.trim().orEmpty()
         val d = runCatching { node.contentDescription?.toString() }.getOrNull()?.trim().orEmpty()
         val s = if (t.isNotEmpty()) t else d
-        if (s.isNotEmpty() && !out.contains(s)) out.add(s.take(18))
+        if (s.isNotEmpty() && texts.size < 3 && !texts.contains(s)) texts.add(s.take(18))
+        val rr = Rect()
+        if (runCatching { node.getBoundsInScreen(rr) }.isSuccess &&
+            rr.height() >= 100 && rr.width() >= 600 && bigs.size < 2
+        ) {
+            val tag = "[${rr.left},${rr.top}][${rr.right},${rr.bottom}]" +
+                if (s.isNotEmpty()) "字=${s.take(12)}" else ""
+            if (!bigs.contains(tag)) bigs.add(tag)
+        }
         val n = runCatching { node.childCount }.getOrDefault(0)
         for (i in 0 until n) {
-            if (out.size >= 3 || budget[0] <= 0) break
+            if (budget[0] <= 0 || (texts.size >= 3 && bigs.size >= 2)) break
             val c = runCatching { node.getChild(i) }.getOrNull() ?: continue
-            collectTexts(c, out, depth + 1, budget)
+            walk(c, texts, bigs, depth + 1, budget)
             runCatching { c.recycle() }
         }
     }
 
-    /** 诊断：窗内容 + 高度统计（dev-479 新增的一行） */
+    /** 诊断：窗内容 + 快照历史 + 高度统计（dev-480 新增） */
     fun contentText(): String {
+        val now = android.os.SystemClock.uptimeMillis()
+        while (probeHistAt.isNotEmpty() && now - probeHistAt.first() > HIST_KEEP_MS) {
+            probeHist.removeAt(0)
+            probeHistAt.removeAt(0)
+        }
         val at = if (maxWinAt > 0L) fmt.format(java.util.Date(maxWinAt)) else "未采"
         val tall = if (tallCount == 0) {
             "0 次"
@@ -304,7 +329,10 @@ object A11yWindows {
             val whenAt = if (tallAt > 0L) " @" + fmt.format(java.util.Date(tallAt)) else ""
             "$tallCount 次（最后 $tallDesc$whenAt）"
         }
-        return "窗内容：$lastProbe\n最高宽窗：${maxWinH}px（${maxWinDesc.ifEmpty { "无" }} @$at）｜≥300px 高的宽窗：$tall"
+        val hist = if (probeHist.isEmpty()) "无" else probeHist.joinToString("\n")
+        return "窗内容：$lastProbe\n" +
+            "最高宽窗：${maxWinH}px（${maxWinDesc.ifEmpty { "无" }} @$at）｜≥300px 高的宽窗：$tall\n" +
+            "窗内容史：$hist"
     }
 
     fun attach(s: AccessibilityService) {
@@ -382,10 +410,10 @@ object A11yWindows {
         } else {
             "窗=${list.size} ｜ 命中 " + hits.joinToString(" ｜ ") + " ‖ $sig"
         }
-        // dev-479 探针：每 700ms 读一次「贴顶宽窗」的根节点。
-        // 只探够宽、不满屏、贴顶的那几扇；通知面板那种全屏大树不探，免得拖慢 250ms 采样。
+        // dev-480 探针：每 350ms 拍一次「贴顶宽窗的节点内容」，状态一变就存一条历史。
+        // 卡片展开往往只有几秒，只在诊断那一刻取快照会漏掉，所以按变化存。
         val nowMs = android.os.SystemClock.uptimeMillis()
-        if (nowMs - probeAt >= 700L) {
+        if (nowMs - probeAt >= 350L) {
             probeAt = nowMs
             val parts = ArrayList<String>(2)
             for (w in list) {
@@ -394,10 +422,21 @@ object A11yWindows {
                 if (!runCatching { w.getBoundsInScreen(rr) }.isSuccess) continue
                 if (rr.width() < dm.widthPixels * 0.5f) continue
                 if (rr.height() <= 0 || rr.height() > (dm.heightPixels * 0.4f)) continue
-                if (rr.top > base + (200 * dm.density).toInt()) continue
-                parts += "ty${w.type}[${rr.left},${rr.top}][${rr.right},${rr.bottom}] " + probeRoot(w)
+                if (rr.top > base + (300 * dm.density).toInt()) continue
+                val act = runCatching { w.isActive() }.getOrDefault(false)
+                parts += "ty${w.type}${if (act) "A" else ""}" +
+                    "[${rr.left},${rr.top}][${rr.right},${rr.bottom}] " + probeRoot(w)
             }
             lastProbe = if (parts.isEmpty()) "无可探的窗" else parts.joinToString(" ｜ ")
+            if (lastProbe != lastProbeSig) {
+                lastProbeSig = lastProbe
+                probeHist.add("${fmt.format(java.util.Date())} $lastProbe")
+                probeHistAt.add(nowMs)
+                while (probeHist.size > 8) {
+                    probeHist.removeAt(0)
+                    probeHistAt.removeAt(0)
+                }
+            }
         }
         feed(best, bestName, dump)
     }
@@ -472,7 +511,7 @@ object A11yWindows {
         // 2316px 让位把胶囊推到屏幕中间。实况卡片是贴在状态栏下面的一条，不可能占满屏。
         val fullWinH = (dm.heightPixels * 0.4f).toInt()
         // dev-479 探针：顺手记一笔「这扇窗多高」，判据本身不看它
-        noteHeight(r, w.type)
+        noteHeight(r, w.type, base)
         // 实况卡片再高也就两三百 dp。09:14:58 抓到过 [0,239][1080,475]（extra 391px = 142dp），
         // 之前卡在 140dp 会把这种更高的展开态判成"太高"漏掉，放到 220dp。
         // 更主要的防呆在"通栏"那条：自己的大胶囊是 880 宽居中，过不了通栏。
