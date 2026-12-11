@@ -48,6 +48,9 @@ internal object LiveCardProbe {
     /** 紧凑事件线：只记「哪扇窗长高/变矮了」和栏高、组高，毫秒级 */
     private val evHist = ArrayList<String>(EV_MAX)
 
+    /** 稳态快照：每 3 秒一条，谁在什么时候多高，不受「发诊断的时机」影响 */
+    private val stateHist = ArrayList<String>(8)
+
     @Volatile
     private var installed = false
 
@@ -95,6 +98,9 @@ internal object LiveCardProbe {
 
     @Volatile
     private var screenW = 0
+
+    @Volatile
+    private var lastStateAt = 0L
 
     fun install(cl: ClassLoader) {
         if (installed) return
@@ -180,7 +186,13 @@ internal object LiveCardProbe {
         if (now - last < SCAN_GAP_MS) return
         scanOf[root] = now
 
-        if (ty == 2000) watchBar(root)
+        if (ty == 2000) {
+            watchBar(root)
+            if (now - lastStateAt > 3000) {
+                lastStateAt = now
+                snapshot()
+            }
+        }
         if (ty == 2040) {
             var g = ongoing
             if (g == null || !g.isAttachedToWindow) {
@@ -236,6 +248,28 @@ internal object LiveCardProbe {
         cardDesc = bestDesc
         cardAt = System.currentTimeMillis()
         ev("高 ty$ty ${prev?.get(0) ?: "?"}→$bestH $bestDesc@t$bestTop")
+    }
+
+    /** 稳态快照：把当下的关键几何记一条，方便事后对时间线 */
+    private fun snapshot() {
+        val g = ongoing
+        val gh = g?.height ?: -1
+        var gt = -1
+        if (g != null) {
+            val loc = IntArray(2)
+            runCatching { g.getLocationOnScreen(loc) }
+            gt = loc[1]
+        }
+        val kids = (g as? ViewGroup)?.childCount ?: 0
+        val tall = synchronized(tallOf) {
+            tallOf.entries.joinToString(" ") { "ty${it.key}=${it.value[0]}@${it.value[1]}" }
+        }
+        synchronized(stateHist) {
+            stateHist.add(
+                "${fmt.format(java.util.Date())} 组=$gh@t$gt(n$kids) 栏=$lastBarH $tall"
+            )
+            while (stateHist.size > 8) stateHist.removeAt(0)
+        }
     }
 
     private fun watchBar(root: View) {
@@ -298,12 +332,15 @@ internal object LiveCardProbe {
             if (evHist.isEmpty()) "无" else evHist.joinToString(" ； ")
         }
         val now = if (cardAt > 0L) fmt.format(java.util.Date(cardAt)) else "未采"
-        return "卡片探针 v501 hooks=$hookCount vr=$rootCalls setView=$setViewCalls crop=$cropHits " +
+        val st = synchronized(stateHist) {
+            if (stateHist.isEmpty()) "无" else stateHist.joinToString(" ； ")
+        }
+        return "卡片探针 v502 hooks=$hookCount vr=$rootCalls setView=$setViewCalls crop=$cropHits " +
             "卡=ty$cardTy ${cardH}@${cardTop}($cardDesc) @$now ｜ 高窗:$tall ｜ " +
-            "组=${lastOnH}@t${lastOnTop} 栏=$lastBarH ｜ 事件:$evs"
+            "组=${lastOnH}@t${lastOnTop} 栏=$lastBarH ｜ 快照:$st ｜ 事件:$evs"
     }
 
-    fun historyText(): String = synchronized(evHist) {
-        if (evHist.isEmpty()) "无" else evHist.joinToString("\n")
+    fun historyText(): String = synchronized(stateHist) {
+        if (stateHist.isEmpty()) "无" else stateHist.joinToString("\n")
     }
 }
