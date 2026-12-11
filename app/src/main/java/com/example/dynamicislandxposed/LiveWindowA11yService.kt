@@ -174,6 +174,8 @@ object A11yWindows {
     private var confirmedExpanded = false
     private var pendingExpanded = false
     private var pendingSince = 0L
+    /** 这一轮「展开」是什么时候确认的：认了很久就别再为收起加门槛 */
+    private var expandedSince = 0L
 
     /**
      * 最近一次见到正值后，保持多久才认「已收起」。
@@ -520,12 +522,22 @@ object A11yWindows {
                 pendingExpanded = bar.expanded
                 pendingSince = now3
             }
-            // 两个方向的门槛不一样：
-            // - 认「展开」要 500ms，因为卡片动画期间栏高会假长一下；
-            // - 认「收起」只要 300ms，因为收起时用户盯着胶囊，多等就是「慢半拍」。
-            //   300ms = 两拍（150ms 轮询），仍能跨过单拍抖动。
-            val gate = if (bar.expanded) 500L else 300L
-            if (now3 - pendingSince >= gate) confirmedExpanded = bar.expanded
+            // 三个门槛，按「用户眼睛在哪」分：
+            // - 认「展开」500ms：卡片动画期间栏高会假长一下，必须滤；
+            // - 认「收起」300ms：卡片刚展开那 800ms 内，栏高可能假落一下，
+            //   这时宁可慢一点也不能让胶囊上下跳；
+            // - 卡片已经稳稳展开超过 800ms 之后再收起：**0 门槛，看见就收**。
+            //   12:xx 实测 500ms 延迟里有 300ms 是这里白等的，用户盯着胶囊看得很清楚。
+            val stable = now3 - expandedSince >= 800L
+            val gate = when {
+                bar.expanded -> 500L
+                stable -> 0L
+                else -> 300L
+            }
+            if (now3 - pendingSince >= gate) {
+                confirmedExpanded = bar.expanded
+                if (bar.expanded) expandedSince = now3
+            }
         } else {
             pendingExpanded = bar.expanded
             pendingSince = now3
