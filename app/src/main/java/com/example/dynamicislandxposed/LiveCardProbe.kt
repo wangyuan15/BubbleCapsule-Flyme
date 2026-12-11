@@ -50,6 +50,9 @@ internal object LiveCardProbe {
      */
     private val tallOf = java.util.WeakHashMap<View, IntArray>()
 
+    /** 已识别并跳过的自家窗 title（只记一次，避免每帧刷日志） */
+    private val ownRoots = HashSet<String>()
+
     private val hist = ArrayList<String>(MAX)
 
     /** 紧凑事件线：只记「哪扇窗长高/变矮了」和栏高、组高，毫秒级 */
@@ -214,6 +217,16 @@ internal object LiveCardProbe {
             screenW = runCatching { root.resources.displayMetrics.widthPixels }.getOrDefault(0)
         }
         val ty = lp?.type ?: -1
+        // 自家窗一律不量：宿主大胶囊的承接窗（HostRowWindow）是 type=2038、
+        // 1080 通栏、贴顶，和 Flyme 实况卡片的几何一模一样（见 HostRowWindow 的 title 注释）。
+        // 探针以前不看 title，把它当卡片量：让位推下去 → 它跟着下去 → 量到底边变大/超出 top 上限归零
+        // → 胶囊弹回 → 再被命中，形成自激振荡，这正是 dev-509 打开探针驱动后才出现的抖动。
+        // 无障碍那条早就靠 title 排除了自家窗（LiveWindowA11yService），探针这边漏了。
+        val winTitle = runCatching { lp?.title?.toString().orEmpty() }.getOrDefault("")
+        if (winTitle.contains("bubblecapsule", ignoreCase = true)) {
+            if (ownRoots.add(winTitle)) note("自家窗跳过 $winTitle ty=$ty")
+            return
+        }
         if (!roots.add(root)) return
         runCatching {
             root.viewTreeObserver.addOnPreDrawListener(object : ViewTreeObserver.OnPreDrawListener {
@@ -491,7 +504,7 @@ internal object LiveCardProbe {
         val st = synchronized(stateHist) {
             if (stateHist.isEmpty()) "无" else stateHist.joinToString(" ； ")
         }
-        return "卡片探针 v515 hooks=$hookCount vr=$rootCalls setView=$setViewCalls crop=$cropHits " +
+        return "卡片探针 v516 hooks=$hookCount vr=$rootCalls setView=$setViewCalls crop=$cropHits " +
             "底=$cardBottom 卡=ty$cardTy ${cardH}@${cardTop}($cardDesc) @$now ｜ 高窗:$tall ｜ " +
             "组=${lastOnH}@t${lastOnTop} 栏=$lastBarH ｜ 快照:$st ｜ 事件:$evs"
     }
