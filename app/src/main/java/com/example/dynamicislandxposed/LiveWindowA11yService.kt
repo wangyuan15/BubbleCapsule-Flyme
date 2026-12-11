@@ -111,6 +111,18 @@ object A11yWindows {
     /** 窗口表签名（可见性 + 尺寸），变了记一条历史：展开那几秒的窗口表靠它留下 */
     private var lastSig = ""
 
+    /**
+     * 窗口 id → 上一拍的 [top, height]。
+     *
+     * 用途是把「我们自己画的大胶囊承接窗」从实况卡片里摘出去：两者的形状、
+     * 宽度、贴顶程度完全一样（1080 通栏、236 高），唯一的区别是承接窗会跟着
+     * 让位一起平移，而系统画的实况卡片位置固定。
+     */
+    private val geoHist = HashMap<Int, IntArray>()
+
+    /** 已确认是承接窗的 id：永久排除，直到该窗口消失（id 会被系统复用，消失就解封） */
+    private val followerIds = HashSet<Int>()
+
     private const val HIST_MAX = 8
     private const val HIST_KEEP_MS = 120_000L
     private val winHist = ArrayList<String>(HIST_MAX)
@@ -244,6 +256,30 @@ object A11yWindows {
         var best = 0
         var bestName = ""
         var bestTop = -1
+        val alive = HashSet<Int>(list.size)
+        // 第一遍：只记账，把「被我们推动的承接窗」先认出来。
+        // 必须在判定之前，否则第一次平移那一拍还会被当成实况卡片用一次
+        // （09:53:39 的 274/489 就是这么来的）。
+        for (w in list) {
+            val wid = runCatching { w.id }.getOrDefault(-1)
+            if (wid < 0) continue
+            val r = Rect()
+            if (!runCatching { w.getBoundsInScreen(r) }.isSuccess) continue
+            alive += wid
+            val prev = geoHist[wid]
+            if (prev != null && !followerIds.contains(wid)) {
+                val dTop = kotlin.math.abs(r.top - prev[0])
+                val dH = kotlin.math.abs(r.height() - prev[1])
+                // 整体平移、高度不变 = 被我们推动的承接窗。
+                // 12-11 09:53 实测：宿主大胶囊窗 [0,63][1080,299] → [0,337][1080,573]
+                // → [0,552][1080,788]，高度恒 236、top 每次 +215，底边正好等于宿主自己的 788。
+                // 它被当成实况卡片后：让位→它跟着跑→跑过 top 上限判「离顶远」归零
+                // →弹回原位→再命中，无限震荡。真卡片是系统画的，位置不动，不会被这条命中。
+                if (dTop > 100 && dH < 20) followerIds += wid
+            }
+            geoHist[wid] = intArrayOf(r.top, r.height())
+        }
+        // 第二遍：正式判定
         for (w in list) {
             val v = judge(w, base, dm)
             if (v.tag.isBlank()) continue
@@ -259,6 +295,11 @@ object A11yWindows {
                 best = v.extra
                 bestName = v.name
             }
+        }
+        // 窗口消失就解封：id 会被系统复用，留着会把新的真卡片也一起拉黑
+        if (geoHist.isNotEmpty()) {
+            geoHist.keys.retainAll(alive)
+            followerIds.retainAll(alive)
         }
         // 窗口表签名变了就留一笔：用户点开实况再收起，回来翻历史能看见展开那一刻的表
         val sig = all.joinToString(" ")
@@ -308,13 +349,23 @@ object A11yWindows {
         val tag: String,
         val name: String,
         val bounds: String,
-        val top: Int
+        val top: Int,
+        val height: Int
     )
 
     private fun judge(w: AccessibilityWindowInfo, base: Int, dm: DisplayMetrics): Verdict {
         val r = Rect()
         if (!runCatching { w.getBoundsInScreen(r) }.isSuccess) {
-            return Verdict(0, "取不到", "", "", "", 0)
+            return Verdict(0, "取不到", "", "", "", 0, 0)
+        }
+        // 跟随窗：位置跟着我们的让位一起走的那一扇，是自己画的大胶囊承接窗，
+        // 不是实况卡片（见 tick() 第一遍的识别说明）。
+        val wid = runCatching { w.id }.getOrDefault(-1)
+        if (wid >= 0 && followerIds.contains(wid)) {
+            return Verdict(
+                0, "跟随窗", "ty${w.type}[${r.left},${r.top}][${r.right},${r.bottom}]",
+                "", "${r.left},${r.top}][${r.right},${r.bottom}", r.top, r.height()
+            )
         }
         // 活动标记只作诊断：无障碍窗口表没有「可见」这一个查询，能拿到的只有 isActive
         val act = runCatching { w.isActive() }.getOrDefault(false)
@@ -350,7 +401,10 @@ object A11yWindows {
             else -> null
         }
         val name = "ty${w.type}" + if (tShort.isNotEmpty()) "/$tShort" else ""
-        return Verdict(extra, why, tag, name, "${r.left},${r.top}][${r.right},${r.bottom}", r.top)
+        return Verdict(
+            extra, why, tag, name,
+            "${r.left},${r.top}][${r.right},${r.bottom}", r.top, r.height()
+        )
     }
 
     /**
