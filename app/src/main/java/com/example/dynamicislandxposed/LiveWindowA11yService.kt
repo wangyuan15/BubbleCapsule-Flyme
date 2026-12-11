@@ -176,6 +176,10 @@ object A11yWindows {
     private var pendingSince = 0L
     /** 这一轮「展开」是什么时候确认的：认了很久就别再为收起加门槛 */
     private var expandedSince = 0L
+    /** 这次展开是靠「栏窗消失」判出来的：那么栏窗一回来就该立刻回位 */
+    private var expandedViaMissing = false
+    /** 收起动画期间（栏高会假长到 117）不认 A 判据，避免又翻回展开 */
+    private var suppressUntil = 0L
 
     /**
      * 最近一次见到正值后，保持多久才认「已收起」。
@@ -500,6 +504,8 @@ object A11yWindows {
             val fixedMiss = (86 * dm.density).toInt()
             if (missedTicks >= 2) {
                 confirmedExpanded = true
+                expandedViaMissing = true
+                expandedSince = android.os.SystemClock.uptimeMillis()
                 pendingExpanded = true
                 pendingSince = android.os.SystemClock.uptimeMillis()
             }
@@ -515,11 +521,24 @@ object A11yWindows {
         // 11:03 两图实测：卡片底边 300，胶囊第一行顶只有 285 —— 让 78dp 还差 15~20px。
         // 78dp 是卡片自身高度，但胶囊内容相对窗顶有个上浮（RISE），
         // 所以让位要按「卡片高 + 上浮」算：78 + 8 = 86dp。
-        // ── 去抖：连续两拍（500ms）都这么判才改状态 ────────────────────
         val now3 = android.os.SystemClock.uptimeMillis()
-        if (bar.expanded != confirmedExpanded) {
-            if (bar.expanded != pendingExpanded) {
-                pendingExpanded = bar.expanded
+        // ── 栏窗重新出现 = 卡片开始收 ────────────────────────────────
+        // 卡片展开时状态栏会被它顶掉（栏窗消失），收起时栏窗第一个回来。
+        // 12:25 链条：卡片 04.80 起就不在窗口表里，栏窗 06.29 才回来（还带着 117 的
+        // 收起动画高度），我们一直等到 06.82 它落回 84 才回位 —— 整整白等 0.53 秒。
+        // 现在只要它重新出现就立刻回位，不等高度落定。
+        if (expandedViaMissing) {
+            expandedViaMissing = false
+            confirmedExpanded = false
+            pendingExpanded = false
+            pendingSince = now3
+            // 收起动画期间栏高会假长到 117，这 800ms 内不认 A 判据
+            suppressUntil = now3 + 800L
+        }
+        val expandedNow = bar.expanded && now3 >= suppressUntil
+        if (expandedNow != confirmedExpanded) {
+            if (expandedNow != pendingExpanded) {
+                pendingExpanded = expandedNow
                 pendingSince = now3
             }
             // 三个门槛，按「用户眼睛在哪」分：
@@ -527,19 +546,18 @@ object A11yWindows {
             // - 认「收起」300ms：卡片刚展开那 800ms 内，栏高可能假落一下，
             //   这时宁可慢一点也不能让胶囊上下跳；
             // - 卡片已经稳稳展开超过 800ms 之后再收起：**0 门槛，看见就收**。
-            //   12:xx 实测 500ms 延迟里有 300ms 是这里白等的，用户盯着胶囊看得很清楚。
             val stable = now3 - expandedSince >= 800L
             val gate = when {
-                bar.expanded -> 500L
+                expandedNow -> 500L
                 stable -> 0L
                 else -> 300L
             }
             if (now3 - pendingSince >= gate) {
-                confirmedExpanded = bar.expanded
-                if (bar.expanded) expandedSince = now3
+                confirmedExpanded = expandedNow
+                if (expandedNow) expandedSince = now3
             }
         } else {
-            pendingExpanded = bar.expanded
+            pendingExpanded = expandedNow
             pendingSince = now3
         }
         // 让位值：卡片窗量到底边就按「底边 + 上浮 8dp」算，这是实测；量不到才用 86dp 常量。
@@ -550,7 +568,7 @@ object A11yWindows {
             yieldPx,
             if (confirmedExpanded) "实况展开(${bar.desc.take(12)})" else "",
             dump + " ｜展开=" + bar.desc +
-                (if (bar.expanded != confirmedExpanded) "（待确认）" else ""),
+                (if (expandedNow != confirmedExpanded) "（待确认）" else ""),
             // 确认收起就直接归零，不再等 1.2 秒保持：用户要的是「跟着走」
             hard = !confirmedExpanded
         )
