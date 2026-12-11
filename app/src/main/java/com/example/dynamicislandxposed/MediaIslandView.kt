@@ -2841,7 +2841,10 @@ class MediaIslandView(private val context: Context) {
                 dp(IslandLayout.capsuleYDp(context, snapNow.yDp)) + LiveReserve.px(context)
             }
         }
-        val w = (fOk?.width ?: 0).takeIf { it > 0 } ?: pOk?.width?.takeIf { it > 0 }
+        // 宽度也按同样口径：p.width 是我们写进去的目标值，carrierFrame 的宽会带 ±1px 浮动。
+        // 只修 y 不修 w 的话，实况通知每秒刷新触发 mirrorTick，宿主每次都按新宽度重排，
+        // 屏上就是「实况在就一直抖」。
+        val w = pOk?.width?.takeIf { it > 0 } ?: fOk?.width?.takeIf { it > 0 }
             ?: targetWidth(snapNow).coerceAtLeast(1)
         val rows = ArrayList<HostBigRowState>(4)
         // 顺序和 App 完全一致：通话 → 音乐 → 下载 → 消息
@@ -6331,6 +6334,24 @@ class MediaIslandView(private val context: Context) {
         }
         pendingReflow = false
         val target = restY(lastSnapshot.yDp)
+        // 宿主在画的时候这扇 App 窗是隐身的（mirrorTick 无条件隐身），
+        // 给它做 190ms 动画没有任何观感价值，却制造了一个 230ms 的窗口期：
+        // 「动画跑完再推」这段时间里宿主的 model 还是旧 y，屏上就是
+        // 实况已经展开、胶囊还压在上面（12-11 09:23 用户反馈的现象）。
+        // 宿主画就一步到位，模型立刻等于目标值。
+        if (mirrorArmed || mirrorMode) {
+            reflowAnimator?.cancel()
+            if (p.y != target) {
+                p.y = target
+                runCatching { relayout(v, p) }
+            }
+            mirrorTick()
+            IslandTapDiag.record(
+                context,
+                "实况让位 y=$target（实况 ${LiveReserve.rows} 位，宿主直落）"
+            )
+            return
+        }
         if (p.y == target) return
         reflowAnimator?.cancel()
         val from = p.y
