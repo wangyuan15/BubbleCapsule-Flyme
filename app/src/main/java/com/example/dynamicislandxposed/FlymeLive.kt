@@ -171,6 +171,23 @@ object FlymeLive {
             append("｜字色=").append(i.contentColor?.let { String.format("#%08X", it) } ?: "-")
             append("｜remoteView=").append(if (i.hasRemoteView) "有" else "无")
             i.content?.takeIf { it.isNotBlank() }?.let { append("｜文案=「").append(it).append("」") }
+            // 导航实况的「左转」这类指令，可能藏在标题/正文/副标题/大文本里，
+            // 光看胶囊文案只有一个「10米」。把四个标准字段全摊出来，一次就能定位该读哪个。
+            val ex = n?.extras ?: return@buildString
+            fun dump(label: String, key: String) {
+                val t = runCatching { ex.getCharSequence(key)?.toString()?.trim() }.getOrNull()
+                if (!t.isNullOrEmpty()) append("｜").append(label).append("=「").append(t.take(24)).append("」")
+            }
+            dump("标题", Notification.EXTRA_TITLE)
+            dump("正文", Notification.EXTRA_TEXT)
+            dump("副标题", Notification.EXTRA_SUB_TEXT)
+            dump("大文本", Notification.EXTRA_BIG_TEXT)
+            dump("信息", Notification.EXTRA_INFO_TEXT)
+            val keys = ex.keySet().filter { it.contains("turn", true) || it.contains("maneuver", true) ||
+                it.contains("direction", true) || it.contains("sub", true) }
+            if (keys.isNotEmpty()) {
+                append("｜相关键=").append(keys.joinToString(","))
+            }
         }
     }
 
