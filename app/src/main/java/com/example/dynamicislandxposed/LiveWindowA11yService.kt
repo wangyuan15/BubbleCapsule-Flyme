@@ -708,8 +708,11 @@ object A11yWindows {
             val r = Rect()
             if (!runCatching { w.getBoundsInScreen(r) }.isSuccess) continue
             if (w.type != AccessibilityWindowInfo.TYPE_SYSTEM) continue
-            if (r.left > (dm.widthPixels * 0.04f).toInt()) continue
-            if (r.right < (dm.widthPixels * 0.96f).toInt()) continue
+            // 通栏判定放宽到 6% / 94%：Flyme 12 的实况卡外框是 [50,122]-[1030,330]
+            //（12-12 07:41 截图实测），左右各缩 50px，按 4% 的门槛会被当成「不够宽」漏掉。
+            // 自家的承接窗只有 880px 宽（左右各 100px = 9.3%），仍然在门槛外。
+            if (r.left > (dm.widthPixels * 0.06f).toInt()) continue
+            if (r.right < (dm.widthPixels * 0.94f).toInt()) continue
             if (r.height() <= 0 || r.height() > (dm.heightPixels * 0.4f)) continue
             val isBar = r.top == 0 && r.height() in 50..maxBarH
             if (isBar) barSeen = true

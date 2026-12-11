@@ -323,8 +323,14 @@ object LiveReserve {
         // 探针继续量、继续进诊断，等去抖验证过再打开这一支。
         if (PROBE_DRIVES_RESERVE) {
             val probePx = probeReserve(context)
-            // 探针不新鲜（返回 -1）就继续往下走宿主/条数那两级，不能拿 -1 当让位值
-            if (probePx >= 0) return probePx
+            // 探针量到高度：直接采用，它和卡片同一帧。
+            if (probePx > 0) return probePx
+            // 探针不新鲜（-1）：继续往下走无障碍/宿主/条数。
+            // 探针说 0：**不再一票否决无障碍**。探针只挂得到 SystemUI 自己的窗，
+            // 桌面那张实况卡是别的进程画的（12-12 07:41 截图：980×208 @(50,122)，
+            // SystemUI 25 扇窗里一扇都看不到），结构上就量不到；无障碍的窗口表是跨进程的。
+            // 只有无障碍也说没有（或没开）才认 0。
+            if (probePx == 0 && !a11yReported) return 0
         }
         // 探针优先：SystemUI 里每帧量出来的卡片底边，和卡片同帧；
         // 无障碍那条虽然判得准，但收起要等 Flyme 把窗高从 117 落回 84，白等 0.5 秒。
@@ -423,8 +429,9 @@ object LiveReserve {
         val layer = segs.firstOrNull { it.startsWith("层：") } ?: "无（宿主 dump 还是旧格式）"
         return "卡片探针：$probe\n层探针：$layer\n" +
             "insets=${if (insetsPx < 0) "未取到" else "${insetsPx}px"} ｜ 基线=${base}px ｜ " +
-            "采样=$at ｜ 采用=${lastPx}px（${lastSource}）\n实况弹窗：$host\n" +
-            "无障碍：${if (a11yReported) "${a11yExtraPx}px ｜ ${a11ySource} ｜ ${a11yDump}" else "未开启"}" +
+            "采样=$at ｜ 采用=${lastPx}px（${lastSource}）｜ 最近让位=${lastChangeText()}\n实况弹窗：$host\n" +
+            "无障碍：${if (a11yReported) "${a11yExtraPx}px ｜ ${a11ySource} ｜ ${a11yDump}"
+            else "未开启（探针只看得见 SystemUI 自己的窗，桌面实况卡在别的进程，量不到）"}" +
             " ｜ 消费者=${consumerCount()}\n" +
             A11yWindows.historyText() + "\n" +
             A11yWindows.contentText() + "\n" +
