@@ -70,6 +70,11 @@ internal class HostRowWindow(private val context: Context) {
             WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL,
         PixelFormat.TRANSLUCENT
     ).apply {
+        // 身份标记：无障碍窗口表里靠 title 认自己。
+        // 12-11 10:00 实测自己的承接窗是 type=2038、1080 通栏、236 高、贴顶，
+        // 和实况卡片一模一样，几何上完全分不开 —— 结果被自己的让位逻辑推着跑，
+        // 推出 top 上限后判「离顶远」归零，弹回原位再被命中，无限震荡。
+        title = "bubblecapsule_carrier"
         gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
         x = 0
         y = 0

@@ -4877,6 +4877,8 @@ class MediaIslandView(private val context: Context) {
                 WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL,
             PixelFormat.TRANSLUCENT
         ).apply {
+            // 身份标记：无障碍窗口表靠 title 认自己（见 HostRowWindow 同名改动）
+            setTitle("bubblecapsule_carrier")
             gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
             // 横屏视频：整窗 30% 透明，弹出来也不挡画面；游戏里根本走不到这里
             alpha = if (dim) VIDEO_ALPHA else 1f

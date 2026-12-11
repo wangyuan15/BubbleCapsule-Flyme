@@ -358,6 +358,20 @@ object A11yWindows {
         if (!runCatching { w.getBoundsInScreen(r) }.isSuccess) {
             return Verdict(0, "取不到", "", "", "", 0, 0)
         }
+        // title 是窗口自报的名字：自家承接窗建窗时设成 bubblecapsule_carrier，
+        // 实况卡片则是空的或系统类名。先取出来，两条身份判定都要用。
+        val title = runCatching { w.title?.toString() }.getOrNull().orEmpty()
+        val tShort = title.substringAfterLast('.').take(24)
+        // 换身份：自家承接窗把 title 设成 bubblecapsule_carrier（HostRowWindow /
+        // MediaIslandView 建窗处），这里直接认名字，比任何几何推测都硬。
+        // 12-11 10:00 实测：自己的窗是 type=2038、1080 通栏、236 高、贴顶，
+        // 和实况卡片在几何上完全一样，只能靠身份区分。
+        if (title.contains("bubblecapsule", ignoreCase = true)) {
+            return Verdict(
+                0, "自家窗", "ty${w.type}[${r.left},${r.top}][${r.right},${r.bottom}]«$tShort»",
+                "", "${r.left},${r.top}][${r.right},${r.bottom}", r.top, r.height()
+            )
+        }
         // 跟随窗：位置跟着我们的让位一起走的那一扇，是自己画的大胶囊承接窗，
         // 不是实况卡片（见 tick() 第一遍的识别说明）。
         val wid = runCatching { w.id }.getOrDefault(-1)
@@ -369,9 +383,6 @@ object A11yWindows {
         }
         // 活动标记只作诊断：无障碍窗口表没有「可见」这一个查询，能拿到的只有 isActive
         val act = runCatching { w.isActive() }.getOrDefault(false)
-        // title 是窗口自报的名字（通常是对应的 View/Activity 类），认卡片身份靠它
-        val title = runCatching { w.title?.toString() }.getOrNull().orEmpty()
-        val tShort = title.substringAfterLast('.').take(24)
         val tag = "ty${w.type}${if (act) "A" else ""}[${r.left},${r.top}][${r.right},${r.bottom}]" +
             if (tShort.isNotEmpty()) "«$tShort»" else ""
         val minExtra = (16 * dm.density).toInt()

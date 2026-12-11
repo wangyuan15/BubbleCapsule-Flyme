@@ -1754,6 +1754,9 @@ class InboxPanelView(
                 WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL,
             PixelFormat.TRANSLUCENT
         ).apply {
+            // 身份标记：无障碍窗口表靠 title 认自己（见 HostRowWindow 同名改动）。
+            // 面板是满屏宽的，形状同样能骗过实况判据，必须打标。
+            title = "bubblecapsule_panel"
             gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
             x = 0
             y = panelY()
