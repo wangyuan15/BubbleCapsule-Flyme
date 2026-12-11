@@ -338,11 +338,6 @@ object A11yWindows {
         val tag = "ty${w.type}${if (act) "A" else ""}[${r.left},${r.top}][${r.right},${r.bottom}]" +
             if (tShort.isNotEmpty()) "«$tShort»" else ""
         val minExtra = (16 * dm.density).toInt()
-        // 「展开 vs 收起」的分界：收起态是状态栏里那一行 78dp（215px），
-        // 展开态实测 430px 以上（156dp）。取 100dp，两边都留余量。
-        // 12-11 10:09 之前这条门槛被自己的窗干扰（自家窗刚好 215/430 一串），
-        // 现在自家窗都打了 title，门槛只对真卡片生效。
-        val collapsedMax = (100 * dm.density).toInt()
         val wideMin = (dm.widthPixels * 0.5f).toInt()
         val topMax = base + (120 * dm.density).toInt()
         // 满屏装饰层（通知面板 NotificationShade、手势区 EdgeBackView、状态栏容器）也是
@@ -365,7 +360,6 @@ object A11yWindows {
             r.left > barLeftMax || r.right < barRightMin -> "不通栏"
             r.top > topMax -> "离顶远"
             extra < minExtra -> "没压基线"
-            extra <= collapsedMax -> "收起"
             extra > maxExtra -> "太高"
             else -> null
         }
