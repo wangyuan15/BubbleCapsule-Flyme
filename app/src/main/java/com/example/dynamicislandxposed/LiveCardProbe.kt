@@ -144,7 +144,7 @@ internal object LiveCardProbe {
         val h = synchronized(hist) { hist.toList() }
         val tail = if (h.isEmpty()) "无记录" else h.takeLast(4).joinToString(" ； ")
         val now = if (lastAt > 0L) fmt.format(java.util.Date(lastAt)) else "未采"
-        return "卡片探针 hooks=$hookCount setView=$setViewCalls crop=$cropHits " +
+        return "卡片探针 v496 hooks=$hookCount setView=$setViewCalls crop=$cropHits " +
             "最新=$lastCls ${lastW}x$lastH @$now ｜ $tail"
     }
 
