@@ -187,13 +187,17 @@ internal object LiveCardProbe {
     /** Flyme 实况卡片所在的窗类型 */
     private const val CARD_TY = 2038
 
-    fun install(cl: ClassLoader) {
+    /** 本进程的角色：bar = SystemUI；card = 画卡片那个进程（Aicy 建议） */
+    private var role = "bar"
+
+    fun install(cl: ClassLoader, roleName: String = "bar") {
         if (installed) return
         // 只用得上 Flyme：实况卡片是 Flyme 的窗（ty2038）。别的 ROM 上挂了也是空转。
         if (!RomCompat.isFlyme) {
             Hooks.log("卡片探针：非 Flyme，跳过")
             return
         }
+        role = roleName
         val hostCls = Hooks.findClass("android.view.SurfaceControlViewHost", cl)
         if (hostCls == null) {
             Hooks.log("卡片探针：找不到 SurfaceControlViewHost")
@@ -214,6 +218,28 @@ internal object LiveCardProbe {
             hookCount += Hooks.hookAll(vri, "setFrame") { p -> onFrame(p) }
         }
         Hooks.log("卡片探针：hooks=$hookCount（ViewRootImpl=${vri != null}）")
+        if (role == "card") startCardHeartbeat()
+    }
+
+    /**
+     * 卡片进程（Aicy）里的心跳。
+     *
+     * SystemUI 那边靠状态栏窗每帧发心跳；这个进程没有状态栏窗，卡收起后没人再发，
+     * App 会一直停在最后一个高度上。这里每 500ms 发一次当前值，800ms 没再量到卡就归零。
+     */
+    private fun startCardHeartbeat() {
+        sender.execute {
+            while (true) {
+                runCatching { Thread.sleep(500L) }
+                runCatching {
+                    val now = android.os.SystemClock.uptimeMillis()
+                    if (frameCardAt == 0L || now - frameCardAt > 800L) {
+                        cardBottomMeasured = 0
+                    }
+                    publish(cardBottomMeasured)
+                }
+            }
+        }
     }
 
     private fun onCrop(args: Array<Any?>?) {
@@ -607,7 +633,10 @@ internal object LiveCardProbe {
         runCatching {
             sender.execute {
                 runCatching {
-                    val b = android.os.Bundle().apply { putInt("bottom", bottom) }
+                    val b = android.os.Bundle().apply {
+                        putInt("bottom", bottom)
+                        putString("role", role)
+                    }
                     ctx.contentResolver.call(CapsuleClockProvider.URI, "probe_state", null, b)
                 }
             }

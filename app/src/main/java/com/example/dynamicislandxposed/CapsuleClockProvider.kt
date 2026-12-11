@@ -166,15 +166,24 @@ class CapsuleClockProvider : ContentProvider() {
                 val pkgs = runCatching { ctx.packageManager.getPackagesForUid(uid) }
                     .getOrNull().orEmpty()
                 val allowed = uid == mine || uid == 0 || uid == 1000 ||
-                    pkgs.any { it == "com.android.systemui" || it == "android" }
+                    pkgs.any {
+                        it == "com.android.systemui" || it == "android" ||
+                            // Aicy 建议：桌面那张实况卡是它画的，探针要在它进程里报数
+                            it == "com.meizu.suggestion"
+                    }
                 if (!allowed) return Bundle.EMPTY
                 val bottom = extras?.getInt(EXTRA_PROBE_BOTTOM, 0) ?: 0
+                val role = extras?.getString(EXTRA_PROBE_ROLE).orEmpty()
                 val base = LiveReserve.baseStatusBarPx(ctx)
                 val margin = (8 * ctx.resources.displayMetrics.density).toInt()
                 val extra = if (bottom <= 0) 0
                 else ((bottom - base + margin).coerceAtLeast(0))
                 // 探针在 binder 线程：让位订阅者里有 View 操作，统一扔回主线程
-                main.post { LiveReserve.onProbeState(extra, bottom, "SystemUI 探针") }
+                val src = if (role == "card") "Aicy 探针" else "SystemUI 探针"
+                main.post {
+                    if (role == "card") LiveReserve.onCardProbeState(extra, bottom, src)
+                    else LiveReserve.onProbeState(extra, bottom, src)
+                }
                 return Bundle().apply { putInt("extra", extra) }
             }
             METHOD_LIVE_STATE -> {
@@ -228,6 +237,9 @@ class CapsuleClockProvider : ContentProvider() {
         /** 宿主探针 → App：实况卡片底边（0 = 没有展开的卡片）。binder 直连，同帧到。 */
         const val METHOD_PROBE_STATE = "probe_state"
         const val EXTRA_PROBE_BOTTOM = "bottom"
+
+        /** 探针角色：bar = SystemUI 状态栏窗；card = 卡片进程（Aicy）自己的窗 */
+        const val EXTRA_PROBE_ROLE = "role"
         const val EXTRA_LIVE_EXTRA = "live_extra"
         const val EXTRA_LIVE_SOURCE = "live_source"
         const val EXTRA_LIVE_DUMP = "live_dump"

@@ -148,6 +148,61 @@ object LiveReserve {
     var a11yDump: String = "还没跑"
         private set
 
+    /**
+     * 「卡片进程」探针：桌面那张实况卡不在 SystemUI 的窗里
+     *（12-12 07:41 截图：980×208 @(50,122)，SystemUI 那 25 扇窗一扇都对不上），
+     * 所以另外在画它的进程（Aicy 建议）里装一份同样的量法。
+     * 两边各报各的，取大的：谁真看见卡听谁的，不会被另一边的 0 清掉。
+     */
+    @Volatile
+    private var cardExtraPx = -1
+    @Volatile
+    private var cardBottomPx = -1
+    @Volatile
+    private var cardAt = 0L
+    @Volatile
+    private var cardSource = "还没回"
+
+    fun cardFresh(): Boolean =
+        cardAt > 0L && android.os.SystemClock.elapsedRealtime() - cardAt < 1500L
+
+    fun onCardProbeState(extraPx: Int, bottomPx: Int, source: String) {
+        cardBottomPx = bottomPx
+        cardAt = android.os.SystemClock.elapsedRealtime()
+        cardSource = source.ifBlank { "卡片进程探针" }
+        val next = extraPx.coerceAtLeast(0)
+        if (next > 0) {
+            cardZeroSince = 0L
+            cardZeroUi.removeCallbacks(cardZeroCommit)
+            if (next != cardExtraPx) {
+                cardExtraPx = next
+                notifyChanged()
+            }
+            return
+        }
+        if (cardExtraPx == 0) {
+            cardZeroSince = 0L
+            return
+        }
+        if (cardZeroSince == 0L) {
+            cardZeroSince = android.os.SystemClock.elapsedRealtime()
+            cardZeroUi.postDelayed(cardZeroCommit, PROBE_ZERO_MS)
+        }
+    }
+
+    private var cardZeroSince = 0L
+    private val cardZeroUi = android.os.Handler(android.os.Looper.getMainLooper())
+    private val cardZeroCommit = Runnable {
+        if (cardZeroSince > 0L &&
+            android.os.SystemClock.elapsedRealtime() - cardZeroSince >= PROBE_ZERO_MS &&
+            cardExtraPx != 0
+        ) {
+            cardZeroSince = 0L
+            cardExtraPx = 0
+            notifyChanged()
+        }
+    }
+
     /** 探针报上来的让位（SystemUI 进程每帧量卡片底边，binder 直连过来的） */
     @Volatile
     var probeExtraPx: Int = -1
@@ -296,16 +351,23 @@ object LiveReserve {
     private const val PROBE_MAX_DP = 160
 
     private fun probeReserve(context: Context): Int {
-        if (!probeFresh()) return -1
-        val raw = probeExtraPx.coerceAtLeast(0)
+        val barOk = probeFresh()
+        val cardOk = cardFresh()
+        if (!barOk && !cardOk) return -1
+        // 两个进程各报各的，取大的：卡片进程量到就是它，SystemUI 那边说 0 也不会把它清掉。
+        val barVal = if (barOk) probeExtraPx.coerceAtLeast(0) else -1
+        val cardVal = if (cardOk) cardExtraPx.coerceAtLeast(0) else -1
+        val raw = maxOf(barVal, cardVal).coerceAtLeast(0)
+        val bottom = if (cardVal >= barVal) cardBottomPx else probeBottomPx
+        val from = if (cardVal >= barVal) cardSource else "SystemUI 探针"
         val cap = (PROBE_MAX_DP * context.resources.displayMetrics.density).toInt()
         val value = if (raw > cap) 0 else raw
         if (value != lastPx) {
-            IslandTapDiag.recordEvent(context, "采用", "${value}px", "LiveReserve", "探针：卡底 ${probeBottomPx}px")
+            IslandTapDiag.recordEvent(context, "采用", "${value}px", "LiveReserve", "$from：卡底 ${bottom}px")
         }
         assignPx(value)
-        lastSource = if (value > 0) "探针：卡片底边 ${probeBottomPx}px → 让位 ${value}px"
-        else "探针：没有展开的卡片（底=${probeBottomPx}px）"
+        lastSource = if (value > 0) "$from：卡片底边 ${bottom}px → 让位 ${value}px"
+        else "$from：没有展开的卡片（底=${bottom}px）"
         return value
     }
 
@@ -430,6 +492,7 @@ object LiveReserve {
         return "卡片探针：$probe\n层探针：$layer\n" +
             "insets=${if (insetsPx < 0) "未取到" else "${insetsPx}px"} ｜ 基线=${base}px ｜ " +
             "采样=$at ｜ 采用=${lastPx}px（${lastSource}）｜ 最近让位=${lastChangeText()}\n实况弹窗：$host\n" +
+            "卡片进程探针：${if (cardAt > 0L) "${cardExtraPx}px 底=${cardBottomPx} ${cardSource} 新鲜=${cardFresh()}" else "还没回（Aicy 进程没装上或没在作用域里）"}\n" +
             "无障碍：${if (a11yReported) "${a11yExtraPx}px ｜ ${a11ySource} ｜ ${a11yDump}"
             else "未开启（探针只看得见 SystemUI 自己的窗，桌面实况卡在别的进程，量不到）"}" +
             " ｜ 消费者=${consumerCount()}\n" +

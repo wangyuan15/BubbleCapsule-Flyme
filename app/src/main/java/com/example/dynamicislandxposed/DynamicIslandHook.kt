@@ -125,6 +125,13 @@ class DynamicIslandHook {
             PKG_SYSTEMUI -> if (isSystemUiMainProcess()) hookSystemUi(cl)
             else Hooks.log("skip systemui subprocess")
             "android" -> hookSystemServer(cl)
+            // 桌面那张实况卡不在 SystemUI 的窗里（980×208 @(50,122)，25 扇窗一扇都对不上），
+            // 是 Aicy 建议自己画的。在它进程里装同一套只读探针，用 role=card 报卡底。
+            // 只有模块作用域里勾了「Aicy 建议」这行才会跑到；没勾就是没这行，不影响别的。
+            "com.meizu.suggestion" -> {
+                Hooks.log("aicy: install card probe")
+                LiveCardProbe.install(cl, "card")
+            }
         }
     }
 
