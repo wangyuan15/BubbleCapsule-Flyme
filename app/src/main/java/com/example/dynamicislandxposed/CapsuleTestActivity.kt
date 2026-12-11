@@ -347,12 +347,14 @@ class CapsuleTestActivity : AppCompatActivity() {
                 // 三段分开打标记：窗名、frame、原始前 40 行。
                 // 原始那段只在抓不到 frame 时救命用 —— Flyme 可能把 mFrame 换名字，
                 // 到时候看原文就知道该 grep 什么。
-                // Flyme 的精简 dumpsys 只打 mAttrs，不打 mFrame。先试 -a（all），
-                // 再单独 grep 一次 Frame，两段都带回来就知道该用哪个字段。
+                // Flyme 的 dumpsys 不打 mFrame，窗口的像素高度从这儿拿不到。
+                // 退一步看 SurfaceFlinger 的 layer 列表：真要是独立一层，layer 名会是
+                // com.meizu.suggestion#xxx 这种，再往下就能从 SF dump 里读 bounds。
                 val cmd = "dumpsys window windows -a > /data/local/tmp/bc_win.txt 2>/dev/null; " +
                     "echo '===NAME==='; grep -F 'Window #' /data/local/tmp/bc_win.txt | head -40; " +
-                    "echo '===FRAME==='; grep -F 'Frame' /data/local/tmp/bc_win.txt | head -30; " +
-                    "echo '===RAW==='; grep -A25 -F 'Window #' /data/local/tmp/bc_win.txt | head -60"
+                    "echo '===FRAME==='; grep -F 'Frame' /data/local/tmp/bc_win.txt | head -20; " +
+                    "echo '===SF==='; dumpsys SurfaceFlinger --list 2>/dev/null | head -80; " +
+                    "echo '===RAW==='; grep -A12 -F 'Window #' /data/local/tmp/bc_win.txt | head -40"
                 val raw = runCatching { RootShell.run(cmd, 12_000L).output }.getOrDefault("")
                 val sum = summarizeWindows(raw)
                 val preview = rawPreview(raw)
@@ -428,11 +430,15 @@ class CapsuleTestActivity : AppCompatActivity() {
         }
     }
 
-    /** 原始输出只留 ===RAW=== 之后的前 2000 字：每扇窗前 7 行，够看清 frame 字段叫什么 */
+    /** 原始输出只留 ===RAW=== 之后的前 1600 字 */
     private fun rawPreview(raw: String): String {
-        val seg = raw.substringAfter("===RAW===", "").trim()
-        if (seg.isBlank()) return ""
-        return seg.replace("\n", " ⏎ ").take(2000)
+        val rawSeg = raw.substringAfter("===RAW===", "").trim()
+        // SF 层列表比 window 原文更关键：window 段只有前 12 行，够认窗名不用太长
+        val sfSeg = raw.substringAfter("===SF===", "").substringBefore("===RAW===").trim()
+        val sb = StringBuilder()
+        if (sfSeg.isNotBlank()) sb.append("[SF] ").append(sfSeg.replace("\n", " ⏎ ").take(900)).append('\n')
+        if (rawSeg.isNotBlank()) sb.append("[WIN] ").append(rawSeg.replace("\n", " ⏎ ").take(700))
+        return sb.toString().trim()
     }
 
     private fun refreshInfo() {
