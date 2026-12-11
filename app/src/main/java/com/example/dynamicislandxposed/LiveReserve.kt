@@ -138,15 +138,48 @@ object LiveReserve {
      * 它是整条链路里唯一「和卡片同一帧」的信号，所以优先级最高；
      * 1.5 秒没心跳就认为探针不在了，退回无障碍。
      */
+    /**
+     * 「展开」立刻生效，「收起」必须稳定 150ms。
+     *
+     * 21:27 的展开抖动：SystemUI 那边每帧在 337 和 0 之间翻（两扇同类型窗抢一个槽），
+     * 探针侧的 stage 只挡 8px 变化、拦不住这种整值来回，App 侧再兜一道：
+     * 有高度直接认（展开要跟手），清零要连续 150ms 没有更高的值来打断才认。
+     */
     fun onProbeState(extraPx: Int, bottomPx: Int, source: String) {
         probeBottomPx = bottomPx
         probeAt = android.os.SystemClock.elapsedRealtime()
         val next = extraPx.coerceAtLeast(0)
-        if (next != probeExtraPx) {
-            probeExtraPx = next
+        if (next > 0) {
+            probeZeroSince = 0L
+            probeZeroUi.removeCallbacks(probeZeroCommit)
+            if (next != probeExtraPx) {
+                probeExtraPx = next
+                notifyChanged()
+            }
+            return
+        }
+        if (probeExtraPx == 0) {
+            probeZeroSince = 0L
+            return
+        }
+        if (probeZeroSince == 0L) {
+            probeZeroSince = android.os.SystemClock.elapsedRealtime()
+            probeZeroUi.postDelayed(probeZeroCommit, PROBE_ZERO_MS)
+        }
+    }
+
+    /** 收起去抖窗口：这段时间里没有更高的值来打断，才认「没卡片」 */
+    private const val PROBE_ZERO_MS = 150L
+    private var probeZeroSince = 0L
+    private val probeZeroUi = android.os.Handler(android.os.Looper.getMainLooper())
+    private val probeZeroCommit = Runnable {
+        if (probeZeroSince > 0L &&
+            android.os.SystemClock.elapsedRealtime() - probeZeroSince >= PROBE_ZERO_MS &&
+            probeExtraPx != 0
+        ) {
+            probeZeroSince = 0L
+            probeExtraPx = 0
             notifyChanged()
-        } else {
-            probeExtraPx = next
         }
     }
 

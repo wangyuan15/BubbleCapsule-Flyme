@@ -41,7 +41,14 @@ internal object LiveCardProbe {
     private val scanOf = WeakHashMap<View, Long>()
 
     /** ty -> 这扇窗里见过最高的「通栏子视图」：h / top */
-    private val tallOf = LinkedHashMap<Int, IntArray>()
+    /**
+     * 每扇窗各自记一次量到的高度（key 是 root View，不再按 ty 合并）。
+     *
+     * 以前按 ty 记：SystemUI 里有两扇 ty2038（实况卡片窗 + SwipeFrame 手势层），
+     * 两边每帧互相覆盖同一个槽，卡片「236@101」和手势层「175@359」来回翻，
+     * stage 收到的就是 337↔0，胶囊展开时抖成一片。按 root 分开记，各算各的。
+     */
+    private val tallOf = java.util.WeakHashMap<View, IntArray>()
 
     private val hist = ArrayList<String>(MAX)
 
@@ -285,17 +292,17 @@ internal object LiveCardProbe {
         // 卡片收起时这扇窗里就没通栏子 View 了：必须把旧值清掉，
         // 否则「236@63」会一直留着，看起来永远在展开。
         if (bestH < 0) {
-            val prev0 = synchronized(tallOf) { tallOf[ty] }
+            val prev0 = synchronized(tallOf) { tallOf[root] }
             if (prev0 != null && prev0[0] > 0) {
-                synchronized(tallOf) { tallOf[ty] = intArrayOf(0, 0) }
+                synchronized(tallOf) { tallOf.remove(root) }
                 ev("高 ty$ty ${prev0[0]}→0")
                 if (ty == CARD_TY) stage(0)
             }
             return
         }
-        val prev = synchronized(tallOf) { tallOf[ty] }
+        val prev = synchronized(tallOf) { tallOf[root] }
         if (prev != null && kotlin.math.abs(prev[0] - bestH) < 6) return
-        synchronized(tallOf) { tallOf[ty] = intArrayOf(bestH, bestTop) }
+        synchronized(tallOf) { tallOf[root] = intArrayOf(bestH, bestTop, ty) }
         cardH = bestH
         cardTop = bestTop
         cardTy = ty
@@ -366,7 +373,7 @@ internal object LiveCardProbe {
         }
         val kids = (g as? ViewGroup)?.childCount ?: 0
         val tall = synchronized(tallOf) {
-            tallOf.entries.joinToString(" ") { "ty${it.key}=${it.value[0]}@${it.value[1]}" }
+            tallOf.values.joinToString(" ") { "ty${it[2]}=${it[0]}@${it[1]}" }
         }
         synchronized(stateHist) {
             stateHist.add(
@@ -475,7 +482,7 @@ internal object LiveCardProbe {
         if (!installed) return "卡片探针未装"
         val tall = synchronized(tallOf) {
             if (tallOf.isEmpty()) "无"
-            else tallOf.entries.joinToString(" ") { "ty${it.key}=${it.value[0]}@${it.value[1]}" }
+            else tallOf.values.joinToString(" ") { "ty${it[2]}=${it[0]}@${it[1]}" }
         }
         val evs = synchronized(evHist) {
             if (evHist.isEmpty()) "无" else evHist.joinToString(" ； ")
@@ -484,7 +491,7 @@ internal object LiveCardProbe {
         val st = synchronized(stateHist) {
             if (stateHist.isEmpty()) "无" else stateHist.joinToString(" ； ")
         }
-        return "卡片探针 v513 hooks=$hookCount vr=$rootCalls setView=$setViewCalls crop=$cropHits " +
+        return "卡片探针 v514 hooks=$hookCount vr=$rootCalls setView=$setViewCalls crop=$cropHits " +
             "底=$cardBottom 卡=ty$cardTy ${cardH}@${cardTop}($cardDesc) @$now ｜ 高窗:$tall ｜ " +
             "组=${lastOnH}@t${lastOnTop} 栏=$lastBarH ｜ 快照:$st ｜ 事件:$evs"
     }
