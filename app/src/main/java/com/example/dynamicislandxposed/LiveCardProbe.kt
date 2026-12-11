@@ -102,6 +102,10 @@ internal object LiveCardProbe {
     @Volatile
     private var lastStateAt = 0L
 
+    /** 满屏拦截窗里，卡片实际的底边（px）；84 = 只有状态栏 */
+    @Volatile
+    private var cardBottom = -1
+
     fun install(cl: ClassLoader) {
         if (installed) return
         val hostCls = Hooks.findClass("android.view.SurfaceControlViewHost", cl)
@@ -188,6 +192,7 @@ internal object LiveCardProbe {
 
         if (ty == 2000) {
             watchBar(root)
+            measureBottom(root)
             if (now - lastStateAt > 3000) {
                 lastStateAt = now
                 snapshot()
@@ -250,6 +255,52 @@ internal object LiveCardProbe {
         ev("高 ty$ty ${prev?.get(0) ?: "?"}→$bestH $bestDesc@t$bestTop")
     }
 
+    /**
+     * 卡片底边：实况展开时，状态栏窗会张成满屏（2400）当「点外面收起」的拦截层，
+     * 卡片是这棵树里的一个通栏子 View。取「通栏 + 顶边在 40~800 + 高≥20」的子 View 中最靠下的底边，
+     * 就是卡片真正压到哪儿。没张满屏时底边就等于状态栏高度。
+     */
+    private fun measureBottom(root: View) {
+        val w0 = screenW
+        if (w0 <= 0) return
+        val need = w0 * 0.9f
+        var bottom = root.height
+        if (root.height > 1000) {
+            val stack = ArrayList<View>(48)
+            stack.add(root)
+            var n = 0
+            var best = 0
+            while (stack.isNotEmpty() && n < SCAN_NODES) {
+                val v = stack.removeAt(stack.size - 1)
+                n++
+                if (v.visibility != View.VISIBLE) continue
+                val name = v.javaClass.simpleName
+                if (name.contains("QS") || name.contains("QuickSettings") || name.contains("StatusBarHeader")) continue
+                val w = v.width
+                val h = v.height
+                if (w >= need && h >= 20) {
+                    val loc = IntArray(2)
+                    runCatching { v.getLocationOnScreen(loc) }
+                    val top = loc[1]
+                    if (top in 40..800) {
+                        val b = top + h
+                        if (b in 85..900 && b > best) best = b
+                    }
+                }
+                if (v is ViewGroup) {
+                    val c = v.childCount
+                    for (i in 0 until c) stack.add(v.getChildAt(i))
+                }
+            }
+            if (best > 0) bottom = best
+        }
+        if (kotlin.math.abs(bottom - cardBottom) < 4) return
+        val old = cardBottom
+        cardBottom = bottom
+        cardAt = System.currentTimeMillis()
+        ev("底 $old→$bottom 栏=${root.height}")
+    }
+
     /** 稳态快照：把当下的关键几何记一条，方便事后对时间线 */
     private fun snapshot() {
         val g = ongoing
@@ -266,7 +317,7 @@ internal object LiveCardProbe {
         }
         synchronized(stateHist) {
             stateHist.add(
-                "${fmt.format(java.util.Date())} 组=$gh@t$gt(n$kids) 栏=$lastBarH $tall"
+                "${fmt.format(java.util.Date())} 底=$cardBottom 组=$gh@t$gt(n$kids) 栏=$lastBarH $tall"
             )
             while (stateHist.size > 8) stateHist.removeAt(0)
         }
@@ -335,8 +386,8 @@ internal object LiveCardProbe {
         val st = synchronized(stateHist) {
             if (stateHist.isEmpty()) "无" else stateHist.joinToString(" ； ")
         }
-        return "卡片探针 v502 hooks=$hookCount vr=$rootCalls setView=$setViewCalls crop=$cropHits " +
-            "卡=ty$cardTy ${cardH}@${cardTop}($cardDesc) @$now ｜ 高窗:$tall ｜ " +
+        return "卡片探针 v503 hooks=$hookCount vr=$rootCalls setView=$setViewCalls crop=$cropHits " +
+            "底=$cardBottom 卡=ty$cardTy ${cardH}@${cardTop}($cardDesc) @$now ｜ 高窗:$tall ｜ " +
             "组=${lastOnH}@t${lastOnTop} 栏=$lastBarH ｜ 快照:$st ｜ 事件:$evs"
     }
 
