@@ -338,15 +338,15 @@ object A11yWindows {
         val tag = "ty${w.type}${if (act) "A" else ""}[${r.left},${r.top}][${r.right},${r.bottom}]" +
             if (tShort.isNotEmpty()) "«$tShort»" else ""
         val minExtra = (16 * dm.density).toInt()
-        // 「隐形占位」与「真卡片」的分界。
-        // 12-11 10:17 用户确认：没点状态栏实况药丸时屏幕上根本没有卡片，
-        // 但窗口表里一直挂着一扇 ty3[0,63][1080,299]（78dp）——那是实况胶囊的占位窗，
-        // 看不见却一直存在，把它当卡片就会让胶囊长年顶着一块空地。
-        // 点击药丸后真正弹出的卡片实测 391(142dp)/430(156dp)/545(188dp)。
-        // 取 120dp 卡在 78dp 和 142dp 中间，两边都留 40dp 以上余量。
-        val placeholderMax = (120 * dm.density).toInt()
         val wideMin = (dm.widthPixels * 0.5f).toInt()
-        val topMax = base + (120 * dm.density).toInt()
+        // 「贴顶」这条判据同时负责把自家的窗摘出去，所以必须收得很紧。
+        // 12-11 10:22 实测三者的 top：
+        //   实况卡片 63（固定在状态栏下沿，base=84 上方 21px）
+        //   宿主小面板 140、宿主大胶囊展开 166、花 -24（窄）
+        // 以前给到 base+120dp（414）是为了容下卡片动画中间态，
+        // 结果把自己的窗全放进来了 —— 它们被当成卡片推着跑，形成正反馈。
+        // 收到 base+22dp（144）：卡片 63 过，自家大胶囊 166 / 面板 140 都过不来。
+        val topMax = base + (22 * dm.density).toInt()
         // 满屏装饰层（通知面板 NotificationShade、手势区 EdgeBackView、状态栏容器）也是
         // 「贴顶 + 够宽 + 底边远在基线之下」。08:10 实测：无障碍报了 ty3 [0,0][1080,2400]，
         // 2316px 让位把胶囊推到屏幕中间。实况卡片是贴在状态栏下面的一条，不可能占满屏。
@@ -367,7 +367,6 @@ object A11yWindows {
             r.left > barLeftMax || r.right < barRightMin -> "不通栏"
             r.top > topMax -> "离顶远"
             extra < minExtra -> "没压基线"
-            extra <= placeholderMax -> "占位"
             extra > maxExtra -> "太高"
             else -> null
         }
