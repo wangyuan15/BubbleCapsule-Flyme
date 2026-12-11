@@ -1474,7 +1474,18 @@ class MediaIslandView(private val context: Context) {
         } else {
             layoutY(yDp)
         }
-        return base - slackPx() + LiveReserve.px(context)
+        // 让位时必须补上状态栏上浮余量，否则永远差一截贴不齐：
+        // 无障碍给的 extra 是从基线（84px）算到卡片底边的距离，
+        // 而胶囊的落位基准是 base - slack（84 - 22 = 62）。
+        // 12-11 10:26 实测：卡片底 299、extra 215，直接让 215 之后胶囊顶只到 278，
+        // 还是压在卡片下面 21px（窗口表里那扇 [0,278][1080,514] 就是它）。
+        // 让位时改成 base + px + 8dp：84 + 215 + 22 = 321，刚好落在卡片底边下 22px。
+        val reserve = LiveReserve.px(context)
+        return if (reserve > 0) {
+            base + reserve + dp(8)
+        } else {
+            base - slackPx()
+        }
     }
 
     fun show(
