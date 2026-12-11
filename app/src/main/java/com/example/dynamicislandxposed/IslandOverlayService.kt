@@ -184,6 +184,7 @@ class IslandOverlayService : Service() {
         }
         CrashLog.install(this)
         CapsuleOverlapProbe.install(this)
+        LiveReserve.observe(liveReserveHook)
         super.onCreate()
         registerAckReceiver()
         // 计时到点后主动通知宿主，保证消息胶囊和音乐岛同一帧收起
@@ -654,8 +655,25 @@ class IslandOverlayService : Service() {
             )
         }
 
-    /** 宿主面板的几何：宿主读不到 App 的 prefs，位置和宽度只能 App 算好带过去 */
+    /**
+     * 宿主小面板的最终位置 = 底边推导值，再抬到「实况卡片底边 + 8dp」这条地板之上。
+     *
+     * 大胶囊自己在让位时，它的底边本来就比这条地板低，`max` 不会把它再往下推；
+     * 只有「大胶囊整块收着、卡片却展开」这种时候，面板才会被卡片压住 —— 11:51 那次
+     * 面板在 y=140、卡片占到 300，就是这条路。
+     */
     private fun hostPanelY(): Int {
+        val y = computeHostPanelY()
+        val live = LiveReserve.px(this)
+        if (live <= 0) return y
+        val base = LiveReserve.baseStatusBarPx(this)
+        if (base <= 0) return y
+        val floor = base + live + dp(8)
+        return if (y < floor) floor else y
+    }
+
+    /** 宿主面板的几何：宿主读不到 App 的 prefs，位置和宽度只能 App 算好带过去 */
+    private fun computeHostPanelY(): Int {
         // 注入模式下大胶囊由宿主画：它的真实底边只有宿主的行窗知道，
         // App 这边量到的 liveBigBottomPx 是 App 自己那扇隐身窗的旧高度（收行后会长时间偏大）。
         // 直接信宿主，小面板才不会停在被拖下去的位置（23:03 日志 y=956 而记录底只有 582）。
@@ -721,6 +739,19 @@ class IslandOverlayService : Service() {
     private var hostPanelActive: Boolean
         get() = DockBus.isSmallPanelOn("host")
         set(value) { DockBus.setSmallPanelVisible(value, "host") }
+
+    /**
+     * 让位值一变，服务里的两样东西都要重新对位：
+     * - 宿主小面板（[hostPanelY] 里取的那些底边可能已经变了）
+     * - 宿主大胶囊（App 窗隐身时它是唯一画手，得让 HostBigMirror 重推一版模型）
+     * 11:51 的链条里 236px 之后既没有「采用」也没有「落位」，就是这一段没人接。
+     */
+    private val liveReserveHook: () -> Unit = {
+        runCatching {
+            if (hostPanelActive) syncHostPanelGeometry()
+            if (HostBigMirror.bound()) HostBigMirror.poke(this)
+        }
+    }
     /** 小面板每次新露面/重推都递增：延迟收起只能收发起时那一代，不能误伤延迟窗口内新来的面板 */
     private var hostPanelEpoch = 0
     /**
@@ -3121,6 +3152,7 @@ class IslandOverlayService : Service() {
     }
 
     override fun onDestroy() {
+        runCatching { LiveReserve.unobserve(liveReserveHook) }
         CapsuleCountdown.cancelAll()
         runCatching { IslandBridge.panelHide(this) }
         runCatching { IslandBridge.hideCapsule(this) }

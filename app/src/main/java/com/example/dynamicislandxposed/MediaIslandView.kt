@@ -6350,11 +6350,27 @@ class MediaIslandView(private val context: Context) {
         )
     }
 
+    /** 时间链：让位回调被打断时记一条——「判了但没落地」全靠它解释 */
+    private var lastSkipAt = 0L
+    private var lastSkipWhy = ""
+
+    private fun skipReflow(why: String) {
+        val now = android.os.SystemClock.uptimeMillis()
+        if (why == lastSkipWhy && now - lastSkipAt < 2000L) return
+        lastSkipAt = now
+        lastSkipWhy = why
+        IslandTapDiag.recordEvent(
+            context, "落位", "跳过", "MediaIslandView",
+            "$why ｜让位 ${LiveReserve.px(context)}px"
+        )
+    }
+
     private fun reflowForLiveReserve() {
-        val p = params ?: return
-        val v = root ?: return
+        val p = params ?: run { skipReflow("没有窗参（这局没建大胶囊窗）"); return }
+        val v = root ?: run { skipReflow("没有根视图"); return }
         if (gestureActive) {
             pendingReflow = true
+            skipReflow("手指还在屏幕上")
             return
         }
         pendingReflow = false

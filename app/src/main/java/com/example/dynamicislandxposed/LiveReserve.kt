@@ -41,6 +41,13 @@ object LiveReserve {
 
     private val listeners = CopyOnWriteArrayList<() -> Unit>()
 
+    /** 诊断用的应用上下文（记时间链用；只在 refresh/px 被调用时更新） */
+    @Volatile
+    private var appCtx: android.content.Context? = null
+
+    /** 「让位值没订阅者」这条最多 3 秒记一次 */
+    private var lastOrphanAt = 0L
+
     fun observe(block: () -> Unit) {
         if (!listeners.contains(block)) listeners.add(block)
     }
@@ -48,6 +55,9 @@ object LiveReserve {
     fun unobserve(block: () -> Unit) {
         listeners.remove(block)
     }
+
+    /** 诊断：当前有几个消费者。0 = 没人取，让位再多也不会动 */
+    fun consumerCount(): Int = listeners.size
 
     /** 最近一次状态栏实测高度（px）= `currentWindowMetrics` 的 statusBars inset */
     @Volatile
@@ -181,6 +191,7 @@ object LiveReserve {
      * 实测只在「比基线高 2px 以上」才认，避免状态栏高度取整误差把胶囊多推一格。
      */
     fun px(context: Context): Int {
+        appCtx = context.applicationContext ?: context
         // 无障碍排在最先：它看的是全系统窗口表，别的进程建的 overlay 也在里面，
         // 而且能给出真实 bounds。它说没有卡片压下来，那就是真没有 —— 比宿主「按窗名猜」
         // 和「按通知条数兜底」都准。
@@ -269,7 +280,8 @@ object LiveReserve {
         else "${hostExtraPx}px 展开=${if (hostExpanded) "是" else "否"}（${hostSource}）"
         return "insets=${if (insetsPx < 0) "未取到" else "${insetsPx}px"} ｜ 基线=${base}px ｜ " +
             "采样=$at ｜ 采用=${lastPx}px（${lastSource}）\n实况弹窗：$host\n" +
-            "无障碍：${if (a11yReported) "${a11yExtraPx}px ｜ ${a11ySource} ｜ ${a11yDump}" else "未开启"}\n" +
+            "无障碍：${if (a11yReported) "${a11yExtraPx}px ｜ ${a11ySource} ｜ ${a11yDump}" else "未开启"}" +
+            " ｜ 消费者=${consumerCount()}\n" +
             A11yWindows.historyText() + "\n" +
             A11yWindows.contentText() + "\n" +
             "时间链（实况→让位→采用→落位）：\n" +
@@ -324,6 +336,18 @@ object LiveReserve {
 
     /** 位置设置变了（用户拖动 y 或改让位 dp）：只通知，不改条数 */
     fun notifyChanged() {
+        // 时间链：没有消费者就是「判了但没人动」——11:51 那次 236px 之后就断在这里
+        if (listeners.isEmpty()) {
+            val ctx = appCtx
+            val now = android.os.SystemClock.uptimeMillis()
+            if (ctx != null && now - lastOrphanAt > 3000L) {
+                lastOrphanAt = now
+                IslandTapDiag.recordEvent(
+                    ctx, "让位", "悬空", "LiveReserve",
+                    "值=${a11yExtraPx.coerceAtLeast(0)}px，但没有大胶囊窗订阅，没人消费"
+                )
+            }
+        }
         for (l in listeners) runCatching { l() }
     }
 
@@ -406,6 +430,7 @@ object LiveReserve {
 
     /** 按当前活动通知重算条数；条数变了才回调（避免每秒 notify 触发无意义重排） */
     fun refresh(context: Context, active: Array<StatusBarNotification>?) {
+        appCtx = context.applicationContext ?: context
         val list = active ?: return
         var n = 0
         // 诊断快照每次刷新都更新：条数没变但「谁在占」可能已经换人了

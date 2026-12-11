@@ -178,6 +178,9 @@ internal object HostBigMirror {
     }
 
     /** 状态变了：下一帧统一发一次（同一帧内多次调用只发一条） */
+    /** 有没有人绑过模型提供者（没有大胶囊窗时 poke 会发空快照，必须拦住） */
+    fun bound(): Boolean = provider != null
+
     fun poke(context: Context) {
         if (!active(context)) {
             // 关掉开关时要把宿主那扇窗收掉，否则它会一直停在屏上
