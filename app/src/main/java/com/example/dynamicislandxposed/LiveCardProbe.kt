@@ -35,6 +35,15 @@ internal object LiveCardProbe {
     private var setViewCalls = 0
 
     @Volatile
+    private var hookCount = 0
+
+    @Volatile
+    private var cropHits = 0
+
+    @Volatile
+    private var lastCropH = -1
+
+    @Volatile
     private var lastCls = ""
 
     @Volatile
@@ -59,11 +68,35 @@ internal object LiveCardProbe {
         }
         installed = true
         val n = Hooks.hookAll(hostCls, "setView") { p -> onSetView(p.args) }
+        hookCount = n
         // release 只记一笔，方便判断「这扇窗没了」和「只是收了」不是一回事
         Hooks.hookAll(hostCls, "release") {
             note("release")
         }
-        Hooks.log("卡片探针：hooks=$n")
+        // 第二入口：卡片如果不是 SurfaceControlViewHost（setView 一次都不来），
+        // 它改尺寸一定会在 Transaction#setWindowCrop 上留下一刀。
+        // 只记「够宽 + 高在 40~800」的裁剪，别把全屏图层的每帧都收进来。
+        val txCls = Hooks.findClass("android.view.SurfaceControl\$Transaction", cl)
+        if (txCls != null) {
+            hookCount += Hooks.hookAll(txCls, "setWindowCrop") { p -> onCrop(p.args) }
+        }
+        Hooks.log("卡片探针：hooks=$hookCount")
+    }
+
+    private fun onCrop(args: Array<Any?>?) {
+        val r = args?.getOrNull(1) as? android.graphics.Rect ?: return
+        val w = r.width()
+        val h = r.height()
+        if (w <= 0 || h <= 0) return
+        val screen = runCatching {
+            android.content.res.Resources.getSystem().displayMetrics.widthPixels
+        }.getOrDefault(0)
+        if (screen <= 0 || w < screen * 0.9f) return
+        if (h < 40 || h > 800) return
+        if (h == lastCropH) return
+        lastCropH = h
+        cropHits++
+        record("crop", w, h, "crop")
     }
 
     private fun onSetView(args: Array<Any?>?) {
@@ -111,7 +144,8 @@ internal object LiveCardProbe {
         val h = synchronized(hist) { hist.toList() }
         val tail = if (h.isEmpty()) "无记录" else h.takeLast(4).joinToString(" ； ")
         val now = if (lastAt > 0L) fmt.format(java.util.Date(lastAt)) else "未采"
-        return "卡片探针 setView=$setViewCalls 最新=$lastCls ${lastW}x$lastH @$now ｜ $tail"
+        return "卡片探针 hooks=$hookCount setView=$setViewCalls crop=$cropHits " +
+            "最新=$lastCls ${lastW}x$lastH @$now ｜ $tail"
     }
 
     /** 详情（诊断页展开用） */
