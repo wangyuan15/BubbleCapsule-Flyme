@@ -109,6 +109,10 @@ internal object LiveCardProbe {
     @Volatile
     private var cardBottomMeasured = 0
 
+    /** 候选「没有卡片」是从哪一刻开始连续的 */
+    @Volatile
+    private var zeroSince = 0L
+
     @Volatile
     private var lastSentBottom = Int.MIN_VALUE
 
@@ -277,10 +281,7 @@ internal object LiveCardProbe {
             if (prev0 != null && prev0[0] > 0) {
                 synchronized(tallOf) { tallOf[ty] = intArrayOf(0, 0) }
                 ev("高 ty$ty ${prev0[0]}→0")
-                if (ty == CARD_TY) {
-                    cardBottomMeasured = 0
-                    publish(0)
-                }
+                if (ty == CARD_TY) stage(0)
             }
             return
         }
@@ -295,8 +296,7 @@ internal object LiveCardProbe {
         ev("高 ty$ty ${prev?.get(0) ?: "?"}→$bestH $bestDesc@t$bestTop")
         if (ty == CARD_TY) {
             val b = if (bestH in 80..400 && bestTop in 20..320) bestTop + bestH else 0
-            cardBottomMeasured = b
-            publish(b)
+            stage(b)
         }
     }
 
@@ -366,6 +366,28 @@ internal object LiveCardProbe {
             )
             while (stateHist.size > 8) stateHist.removeAt(0)
         }
+    }
+
+    /**
+     * 上屏前的去抖。
+     *
+     * 16:56 实测：卡片展开的那几十毫秒里，这扇窗的通栏子视图会在 236 和 0 之间连翻八次
+     * （帧与帧之间候选时有时无），照原样推给 App 就是胶囊上下无限跳。
+     * 规则：有高度的值变化 ≥8px 才推；0 必须连续 150ms 才认（挡住动画中的瞬时 0）。
+     */
+    private fun stage(bottom: Int) {
+        val now = android.os.SystemClock.uptimeMillis()
+        if (bottom <= 0) {
+            if (zeroSince == 0L) zeroSince = now
+            if (now - zeroSince >= 150L && lastSentBottom != 0) {
+                cardBottomMeasured = 0
+                publish(0)
+            }
+            return
+        }
+        zeroSince = 0L
+        cardBottomMeasured = bottom
+        if (kotlin.math.abs(bottom - lastSentBottom) >= 8) publish(bottom)
     }
 
     /**
@@ -454,7 +476,7 @@ internal object LiveCardProbe {
         val st = synchronized(stateHist) {
             if (stateHist.isEmpty()) "无" else stateHist.joinToString(" ； ")
         }
-        return "卡片探针 v505 hooks=$hookCount vr=$rootCalls setView=$setViewCalls crop=$cropHits " +
+        return "卡片探针 v506 hooks=$hookCount vr=$rootCalls setView=$setViewCalls crop=$cropHits " +
             "底=$cardBottom 卡=ty$cardTy ${cardH}@${cardTop}($cardDesc) @$now ｜ 高窗:$tall ｜ " +
             "组=${lastOnH}@t${lastOnTop} 栏=$lastBarH ｜ 快照:$st ｜ 事件:$evs"
     }

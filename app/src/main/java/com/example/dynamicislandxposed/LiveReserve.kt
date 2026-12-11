@@ -223,25 +223,31 @@ object LiveReserve {
      *
      * 实测只在「比基线高 2px 以上」才认，避免状态栏高度取整误差把胶囊多推一格。
      */
+    /** 探针是否驱动让位。关着的时候只测量、不参与落位 */
+    private const val PROBE_DRIVES_RESERVE = false
+
+    private fun probeReserve(context: Context): Int {
+        if (!probeFresh()) return -1
+        val raw = probeExtraPx.coerceAtLeast(0)
+        val cap = (MAX_AVOID_DP * context.resources.displayMetrics.density).toInt()
+        val value = if (raw > cap) 0 else raw
+        if (value != lastPx) {
+            IslandTapDiag.recordEvent(context, "采用", "${value}px", "LiveReserve", "探针：卡底 ${probeBottomPx}px")
+        }
+        lastPx = value
+        lastSource = if (value > 0) "探针：卡片底边 ${probeBottomPx}px → 让位 ${value}px"
+        else "探针：没有展开的卡片（底=${probeBottomPx}px）"
+        return value
+    }
+
     fun px(context: Context): Int {
         appCtx = context.applicationContext ?: context
+        // 探针接管先关掉：16:56 实测卡片窗在展开瞬间会 236↔0 连翻，直接把让位推成跳。
+        // 探针继续量、继续进诊断，等去抖验证过再打开这一支。
+        if (PROBE_DRIVES_RESERVE) return probeReserve(context)
         // 探针优先：SystemUI 里每帧量出来的卡片底边，和卡片同帧；
         // 无障碍那条虽然判得准，但收起要等 Flyme 把窗高从 117 落回 84，白等 0.5 秒。
-        if (probeFresh()) {
-            val raw = probeExtraPx.coerceAtLeast(0)
-            val cap = (MAX_AVOID_DP * context.resources.displayMetrics.density).toInt()
-            val value = if (raw > cap) 0 else raw
-            if (value != lastPx) {
-                IslandTapDiag.recordEvent(context, "采用", "${value}px", "LiveReserve", "探针：卡底 ${probeBottomPx}px")
-            }
-            lastPx = value
-            lastSource = if (value > 0) {
-                "探针：卡片底边 ${probeBottomPx}px → 让位 ${value}px"
-            } else {
-                "探针：没有展开的卡片（底=${probeBottomPx}px）"
-            }
-            return value
-        }
+
         // 无障碍排在最先：它看的是全系统窗口表，别的进程建的 overlay 也在里面，
         // 而且能给出真实 bounds。它说没有卡片压下来，那就是真没有 —— 比宿主「按窗名猜」
         // 和「按通知条数兜底」都准。
