@@ -1184,6 +1184,10 @@ object StatusBarIsland {
                     WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL,
                 android.graphics.PixelFormat.TRANSLUCENT
             ).apply {
+                // 身份标记：无障碍窗口表靠 title 认自己。
+                // 12-11 10:09 实测花窗是 1080 通栏、236 高、贴顶，形状和实况卡片一样；
+                // 没打标就会被当成卡片，推着跑一轮 215→430→0。
+                title = "bubblecapsule_flower"
                 gravity = Gravity.TOP or Gravity.START
                 x = left
                 y = top
