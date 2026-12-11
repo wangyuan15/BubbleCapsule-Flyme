@@ -324,6 +324,9 @@ object A11yWindows {
         val tag = "ty${w.type}${if (act) "A" else ""}[${r.left},${r.top}][${r.right},${r.bottom}]" +
             if (tShort.isNotEmpty()) "«$tShort»" else ""
         val minExtra = (16 * dm.density).toInt()
+        // 「展开 vs 收起」的分界。收起态 = 78dp 那一行；展开态实测 156dp 以上。
+        // 中间取 100dp，两边都留出余量，不会被动画中间态（约 85~90dp）扫到。
+        val collapsedMax = (100 * dm.density).toInt()
         val wideMin = (dm.widthPixels * 0.5f).toInt()
         val topMax = base + (120 * dm.density).toInt()
         // 满屏装饰层（通知面板 NotificationShade、手势区 EdgeBackView、状态栏容器）也是
@@ -346,6 +349,11 @@ object A11yWindows {
             r.left > barLeftMax || r.right < barRightMin -> "不通栏"
             r.top > topMax -> "离顶远"
             extra < minExtra -> "没压基线"
+            // 收起态本来就是贴着状态栏的一行（78dp ≈ 215px，见 lw_code_04 的
+            // ty3[0,63][1080,299]）。它一直挂在窗口表里，把它当成"展开"就会让胶囊
+            // 长年顶着一行空卡——09:23 的让位史 215→406→430→516→0 就是这个假值
+            // 在收起/展开之间来回切造成的。展开态实测 430/516，这里用 100dp 卡一刀。
+            extra <= collapsedMax -> "收起"
             extra > maxExtra -> "太高"
             else -> null
         }
