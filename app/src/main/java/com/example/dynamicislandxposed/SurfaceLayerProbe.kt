@@ -152,6 +152,9 @@ internal object SurfaceLayerProbe {
      *
      * 刻意不塞 `setPosCalls` 这种一直变的计数：这段会被拼进 [LiveWindows] 回给 App 的 dump，
      * 而那条通道按「内容变了才推」去重，放个心跳数字进去会让它每 400ms 白推一次。
+     *
+     * 没有关键词命中时直接把全部名字摊开——09:05 实测 10 个图层一个都没带
+     * live/capsule/island，得靠肉眼看出来它们到底叫什么。
      */
     fun summary(): String {
         if (!installed) return "层探针未装"
@@ -160,8 +163,10 @@ internal object SurfaceLayerProbe {
             watchedCount.entries.sortedByDescending { it.value }.take(4)
                 .map { it.key }
         }
-        return if (top.isEmpty()) "层=${total}个（无关键词命中）"
-        else "层=${total}个 ｜ " + top.joinToString(" ")
+        if (top.isNotEmpty()) return "层=${total}个 ｜ " + top.joinToString(" ")
+        val names = synchronized(nameCount) { nameCount.keys.take(12) }
+        return if (names.isEmpty()) "层=0个（还没建过图层）"
+        else "层=${total}个·无命中：" + names.joinToString(" ")
     }
 
     /** 关注图层最近去过哪些坐标（诊断用，不参与推送去重） */

@@ -135,13 +135,14 @@ object A11yWindows {
     /**
      * 最近一次见到正值后，保持多久才认「已收起」。
      *
-     * 12-11 09:02 实测：实况卡片刷新文案（390 米 → 391 米）时，状态栏窗口会在
-     * 84px 和 2400px 之间来回跳，卡片窗口只在拉满的那一拍可见（215px），
-     * 收回那一拍就合成掉了（0px）。1Hz 抖动，600ms 根本盖不住，
-     * 让位史就是一串 215/0 交替。实测最长空窗接近 3 秒，取 2.6 秒兜住。
-     * 代价是卡片真收起后胶囊晚 2.6 秒回来——比原地抽动强得多。
+     * 12-11 09:05 实测：实况卡片刷文案时，状态栏窗口在 84px 和 2400px 之间来回跳，
+     * 卡片窗口只在拉满的那一拍可见（215px），收回那拍就合成掉了。
+     * 空窗实测最长 2.9 秒（09:05:50 → 09:05:52），2.6 秒刚好漏过去，所以取 3 秒。
+     *
+     * 这条只决定「多久没见到才算收起」。真正的收起有更硬的信号：
+     * 通知里没有实况了（见 [feed] 里的 rows 门控），那一刻立刻归零，不用等。
      */
-    private const val HOLD_MS = 2600L
+    private const val HOLD_MS = 3000L
 
     /** 中位数只取这段时间内的样本，滤掉很久以前的旧值 */
     private const val SAMPLE_KEEP_MS = 1500L
@@ -359,11 +360,18 @@ object A11yWindows {
             hitSampleAt.removeAt(0)
         }
         val fresh = lastHitAt > 0L && now - lastHitAt <= HOLD_MS
-        val settled: Int
+        var settled: Int
         if (fresh && hitSamples.isNotEmpty()) {
             val sorted = hitSamples.sorted()
             settled = sorted[sorted.size / 2]
         } else {
+            settled = 0
+            hitSamples.clear()
+            hitSampleAt.clear()
+        }
+        // 硬信号优先：通知里要是一条实况都没有了，卡片就是真没了。
+        // 窗口表那 3 秒保持是为了盖住刷新抖动，不能拿它拖着「导航已结束」的场景。
+        if (settled > 0 && LiveReserve.rows <= 0) {
             settled = 0
             hitSamples.clear()
             hitSampleAt.clear()
