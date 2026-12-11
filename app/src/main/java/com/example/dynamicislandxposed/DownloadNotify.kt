@@ -22,20 +22,37 @@ internal object DownloadNotify {
         "com.android.browser", "com.UCMobile", "com.tencent.mtt",
         "com.baidu.searchbox", "org.mozilla.firefox", "com.microsoft.emmx",
         "com.quark.browser", "com.qihoo.browser", "com.opera.browser",
-        "com.android.providers.downloads", "com.dv.adm"
+        "com.android.providers.downloads", "com.dv.adm",
+        // Flyme 自带浏览器（12 上是 com.meizu.flyme.browser，旧版是 com.meizu.browser）
+        "com.meizu.flyme.browser", "com.meizu.browser", "com.meizu.mzbrowser"
     )
 
     private val EXCLUDE_WORDS = listOf("上传", "备份", "同步")
+    /** 铁定完成：出现就是真完了 */
     private val COMPLETE_WORDS = listOf(
-        "下载完成", "安装完成", "已完成", "下载完毕", "已下载", "下载成功", "download complete"
+        "下载完成", "安装完成", "已完成", "下载完毕", "下载成功", "download complete"
     )
+    /**
+     * 「已下载」是弱信号：进度文案「已下载 553.94 MB，共 6.69 GB」里也有它。
+     * 只有后面不跟总量时才当完成（真的完了通常就是「已下载」一句）。
+     */
+    private val WEAK_COMPLETE_WORDS = listOf("已下载")
+    private val TOTAL_HINT = Regex("(?:共|/|of)\\s*[\\d.]", RegexOption.IGNORE_CASE)
     private val PERCENT = Regex("(\\d+(?:\\.\\d+)?)\\s*%")
-    private val BYTES_PAIR = Regex(
-        "(\\d+(?:\\.\\d+)?)\\s*(?:MB|KB|GB|B)?\\s*/\\s*(\\d+(?:\\.\\d+)?)\\s*(?:MB|KB|GB|B)",
-        RegexOption.IGNORE_CASE
+    /** 一个体积：数字 + 单位（单位必填，混着 MB/GB 才不会按整串猜错 1024 倍） */
+    private const val SIZE_PART = "(\\d+(?:\\.\\d+)?)\\s*(GB|MB|KB|B)"
+    /** 斜杠式：553.94MB/6.69GB */
+    private val BYTES_PAIR = Regex("$SIZE_PART\\s*/\\s*$SIZE_PART", RegexOption.IGNORE_CASE)
+    /** Flyme 浏览器式：已下载 553.94 MB，共 6.69 GB */
+    private val BYTES_PAIR_TOTAL = Regex(
+        "$SIZE_PART\\s*[，,、]?\\s*(?:共|/|of)\\s*$SIZE_PART", RegexOption.IGNORE_CASE
     )
     private val SPEED = Regex("(\\d+(?:\\.\\d+)?)\\s*(MB|KB|GB|B)/s", RegexOption.IGNORE_CASE)
-    private val ETA = Regex("(?:还剩|剩余|还有)\\s*(\\d+)\\s*秒")
+    /** 「还剩 6 分钟」「剩余 1 小时 2 分」「还有 43 秒」都收 */
+    private val ETA = Regex(
+        "(?:还剩|剩余|还有)\\s*(?:(\\d+)\\s*小时)?\\s*(?:(\\d+)\\s*分(?:钟)?)?\\s*(?:(\\d+)\\s*秒)?",
+        RegexOption.IGNORE_CASE
+    )
 
     fun isDownloader(pkg: String): Boolean = pkg in DOWNLOADER_PKGS
 
@@ -77,6 +94,15 @@ internal object DownloadNotify {
             val v = Math.round(textPct)
             if (v > best) best = v
         }
+        if (best < 0) {
+            // 没有百分比也没有进度条：用「已下载/总量」反算，Flyme 浏览器只给字节
+            val pair = bytesOf(n)
+            if (pair != null) {
+                val done = pair[0]
+                val total = pair[1]
+                if (total > 0 && done >= 0) best = ((done * 100) / total).toInt()
+            }
+        }
         if (best < 0) return -1
         return best.coerceIn(0, 100)
     }
@@ -113,15 +139,23 @@ internal object DownloadNotify {
         }
     }
 
-    /** 字节 / 总量（MB 为单位的文本 → 还原成字节；拿不到返回 null） */
+    /** 字节 / 总量；两种写法都认，两个数字各按自己的单位换算，拿不到返回 null */
     fun bytesOf(n: Notification): LongArray? {
         val x = text(n)
-        val m = BYTES_PAIR.find(x) ?: return null
+        val m = BYTES_PAIR.find(x) ?: BYTES_PAIR_TOTAL.find(x) ?: return null
         val a = m.groupValues[1].toDoubleOrNull() ?: return null
-        val b = m.groupValues[2].toDoubleOrNull() ?: return null
+        val au = sizeUnit(m.groupValues[2])
+        val b = m.groupValues[3].toDoubleOrNull() ?: return null
+        val bu = sizeUnit(m.groupValues[4])
         if (b <= 0) return null
-        val unitGuess = if (x.contains("GB", true)) 1024.0 * 1024 * 1024 else 1024.0 * 1024
-        return longArrayOf((a * unitGuess).toLong(), (b * unitGuess).toLong())
+        return longArrayOf((a * au).toLong(), (b * bu).toLong())
+    }
+
+    private fun sizeUnit(u: String): Double = when (u.uppercase()) {
+        "GB" -> 1024.0 * 1024 * 1024
+        "MB" -> 1024.0 * 1024
+        "KB" -> 1024.0
+        else -> 1.0
     }
 
     fun speedOf(n: Notification): Long {
@@ -138,12 +172,21 @@ internal object DownloadNotify {
 
     fun etaSec(n: Notification): Long {
         val m = ETA.find(text(n)) ?: return -1
-        return m.groupValues[1].toLongOrNull() ?: -1
+        val h = m.groupValues[1].toLongOrNull()
+        val mi = m.groupValues[2].toLongOrNull()
+        val se = m.groupValues[3].toLongOrNull()
+        if (h == null && mi == null && se == null) return -1
+        return (h ?: 0) * 3600 + (mi ?: 0) * 60 + (se ?: 0)
     }
 
     fun isComplete(n: Notification): Boolean {
         val body = "${title(n)} ${text(n)}".lowercase()
-        return COMPLETE_WORDS.any { body.contains(it.lowercase()) }
+        if (COMPLETE_WORDS.any { body.contains(it.lowercase()) }) return true
+        // 「已下载 553.94 MB，共 6.69 GB」是进度，不是完成
+        if (WEAK_COMPLETE_WORDS.any { body.contains(it) }) {
+            return !TOTAL_HINT.containsMatchIn("${title(n)} ${text(n)}")
+        }
+        return false
     }
 
     /** 双条件的「信号」一半；进度由调用方另外确认 */
@@ -213,9 +256,16 @@ internal object DownloadNotify {
                 append(" · ").append(formatBytes(bytes)).append('/').append(formatBytes(total))
             }
             if (speed >= 0) append(" · ").append(formatSpeed(speed))
-            if (etaSec >= 0) append(" · 还剩").append(etaSec).append("秒")
+            if (etaSec >= 0) append(" · 还剩").append(formatEta(etaSec))
         }
         return line1 to line2
+    }
+
+    /** 360 秒读起来该是「6分钟」，不是「360秒」 */
+    fun formatEta(sec: Long): String = when {
+        sec >= 3600 -> "${sec / 3600}小时${(sec % 3600) / 60}分"
+        sec >= 60 -> "${sec / 60}分${if (sec % 60 > 0) "${sec % 60}秒" else ""}"
+        else -> "${sec}秒"
     }
 
     fun formatBytes(bytes: Long): String = when {

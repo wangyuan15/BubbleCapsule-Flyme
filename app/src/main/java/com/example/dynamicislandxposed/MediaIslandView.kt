@@ -4998,8 +4998,17 @@ class MediaIslandView(private val context: Context) {
         // 材质刷新必须放在它们之后，否则首次构建时这三项还是 null，白底不会换深字，
         // 只有等下一次 ACTION_CONFIG 广播才会补——看起来就像「音乐行没修好」。
         refreshRowMaterials()
-        // 展开（点花 / 新消息 / 手动拉出）：把上次收起的下载行按留存内容挂回来
-        restoreDownloadIfPending()
+        // 下载行只在「用户自己把面板拉出来」时挂回（点花 / 手动展开）。
+        // 新消息、换歌这类自动弹出不算：以前这里无条件挂回，下载行收起来以后
+        // 随便来条消息就会把它一起带出来。
+        if (userExpanded) {
+            restoreDownloadIfPending()
+        } else if (downloadSuppressed && downloadContent != null) {
+            IslandTapDiag.recordEvent(
+                context, "HIDE", "下载行", "MediaIslandView",
+                "自动弹出，不挂回下载行（等用户手动展开）"
+            )
+        }
 
         // 不再等快照：真模糊是系统现算的，跟画面同步；兜底路径直接纯色，也没有可等的东西
         startEnterAnimation(container, p, inner, snapshot, onEntered)

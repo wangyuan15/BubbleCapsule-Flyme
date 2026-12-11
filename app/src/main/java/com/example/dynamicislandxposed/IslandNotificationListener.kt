@@ -1349,7 +1349,12 @@ class IslandNotificationListener : NotificationListenerService() {
             return false
         }
         if (key in dismissedDownloads) return true
-        if (key in completedDownloads) return true
+        if (key in completedDownloads) {
+            // 旧口径把「已下载 553.94 MB，共 6.69 GB」当成了完成，这条键被塞进 completedDownloads 后
+            // 之后每一次进度刷新都 return true 静默丢掉，胶囊盒里就永远点不出下载胶囊。
+            // 现在它明显还在进度中，清掉标记重新挂行。
+            if (!complete && pct in 0..99) completedDownloads.remove(key) else return true
+        }
         if (key != downloadKey) {
             stopDownloadTick()
             downloadKey = key
