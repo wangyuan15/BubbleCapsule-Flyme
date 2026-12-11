@@ -144,8 +144,14 @@ object A11yWindows {
      */
     private const val HOLD_MS = 3000L
 
-    /** 中位数只取这段时间内的样本，滤掉很久以前的旧值 */
-    private const val SAMPLE_KEEP_MS = 1500L
+    /**
+     * 中位数/最大值样本的保留时长。
+     *
+     * **必须 ≥ [HOLD_MS]**。12-11 09:18 的坑：把 HOLD_MS 提到 3 秒，这里却还是 1.5 秒，
+     * 结果 1.5 秒后样本被清空，`fresh && hitSamples.isNotEmpty()` 的前半段成立、
+     * 后半段失败，直接落到 else 归零——屏上就是 215→430→0 每 3 秒一轮的循环。
+     */
+    private const val SAMPLE_KEEP_MS = HOLD_MS + 500L
 
     private val fmt = java.text.SimpleDateFormat("HH:mm:ss", java.util.Locale.US)
 
@@ -237,13 +243,19 @@ object A11yWindows {
         val all = ArrayList<String>(list.size)
         var best = 0
         var bestName = ""
+        var bestTop = -1
         for (w in list) {
             val v = judge(w, base, dm)
             if (v.tag.isBlank()) continue
             all += if (v.why == null) "${v.tag}√" else "${v.tag}·${v.why}"
             if (v.why != null) continue
             hits += "${v.name} [${v.bounds}]"
-            if (v.extra > best) {
+            // 取**最贴顶**的那扇，不取 extra 最大的。
+            // 09:18 实测同一拍能命中两扇（215px 和 430px），取最大会把胶囊推到
+            // 430 的位置，比卡片实际底边低一大截。实况卡片一定紧贴状态栏，
+            // 别的浮层 top 更靠下，按 top 最小来选才认得住是它。
+            if (bestTop < 0 || v.top < bestTop) {
+                bestTop = v.top
                 best = v.extra
                 bestName = v.name
             }
@@ -295,13 +307,14 @@ object A11yWindows {
         val why: String?,
         val tag: String,
         val name: String,
-        val bounds: String
+        val bounds: String,
+        val top: Int
     )
 
     private fun judge(w: AccessibilityWindowInfo, base: Int, dm: DisplayMetrics): Verdict {
         val r = Rect()
         if (!runCatching { w.getBoundsInScreen(r) }.isSuccess) {
-            return Verdict(0, "取不到", "", "", "")
+            return Verdict(0, "取不到", "", "", "", 0)
         }
         // 活动标记只作诊断：无障碍窗口表没有「可见」这一个查询，能拿到的只有 isActive
         val act = runCatching { w.isActive() }.getOrDefault(false)
@@ -337,7 +350,7 @@ object A11yWindows {
             else -> null
         }
         val name = "ty${w.type}" + if (tShort.isNotEmpty()) "/$tShort" else ""
-        return Verdict(extra, why, tag, name, "${r.left},${r.top}][${r.right},${r.bottom}")
+        return Verdict(extra, why, tag, name, "${r.left},${r.top}][${r.right},${r.bottom}", r.top)
     }
 
     /**
