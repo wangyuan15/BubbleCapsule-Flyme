@@ -155,6 +155,9 @@ class DynamicIslandHook {
         hookStatusBarInject(cl)
         hookClockTap(cl)
         LiveWindows.install(cl, resolveContext(null))
+        // 只读图层探针：实况卡片是 SurfaceControlViewHost 画的，不走 WindowManagerGlobal，
+        // 想绕过无障碍直接定位它只能盯图层名。这里只记账，不改任何行为。
+        SurfaceLayerProbe.install(cl)
 
         installHostBootstrap(cl)
     }

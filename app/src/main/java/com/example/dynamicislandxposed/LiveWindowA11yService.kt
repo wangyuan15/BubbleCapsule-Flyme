@@ -8,7 +8,9 @@ import android.graphics.Rect
 import android.os.Handler
 import android.os.Looper
 import android.provider.Settings
+import android.util.DisplayMetrics
 import android.view.accessibility.AccessibilityEvent
+import android.view.accessibility.AccessibilityWindowInfo
 
 /**
  * 实况胶囊有没有展开 —— 用无障碍的窗口表来判断。
@@ -47,7 +49,13 @@ class LiveWindowA11yService : AccessibilityService() {
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
         // 事件当节拍用，真正的数据在 tick 里轮询（窗口尺寸变化不一定发事件），
         // 但事件内容本身也是线索：点开实况那一刻系统发了什么，历史里留得下。
-        if (event != null) A11yWindows.recordEvent(event)
+        if (event != null) {
+            A11yWindows.recordEvent(event)
+            // 事件带了 windowId 就直接单取那一扇：比全表快照稳，也不会被别的窗盖掉
+            val id = runCatching { event.windowId }.getOrDefault(-1)
+            val hint = runCatching { event.source?.window }.getOrNull()
+            A11yWindows.sampleWindow(id, hint)
+        }
         A11yWindows.kick()
     }
 
@@ -214,6 +222,85 @@ object A11yWindows {
         if (base <= 0) return
         lastTickAt = android.os.SystemClock.uptimeMillis()
         val dm = s.resources.displayMetrics
+
+        val list = runCatching { s.windows }.getOrNull().orEmpty()
+        val hits = ArrayList<String>(4)
+        val all = ArrayList<String>(list.size)
+        var best = 0
+        var bestName = ""
+        for (w in list) {
+            val v = judge(w, base, dm)
+            if (v.tag.isBlank()) continue
+            all += if (v.why == null) "${v.tag}√" else "${v.tag}·${v.why}"
+            if (v.why != null) continue
+            hits += "${v.name} [${v.bounds}]"
+            if (v.extra > best) {
+                best = v.extra
+                bestName = v.name
+            }
+        }
+        // 窗口表签名变了就留一笔：用户点开实况再收起，回来翻历史能看见展开那一刻的表
+        val sig = all.joinToString(" ")
+        if (sig != lastSig) {
+            lastSig = sig
+            val now = android.os.SystemClock.uptimeMillis()
+            winHist.add("${fmt.format(java.util.Date())} $sig")
+            winHistAt.add(now)
+            while (winHist.size > HIST_MAX) {
+                winHist.removeAt(0)
+                winHistAt.removeAt(0)
+            }
+        }
+        val dump = if (hits.isEmpty()) {
+            "窗=${list.size}，没有压过基线的：$sig"
+        } else {
+            "窗=${list.size} ｜ 命中 " + hits.joinToString(" ｜ ") + " ‖ $sig"
+        }
+        feed(best, bestName, dump)
+    }
+
+    /**
+     * 单窗精取：事件里带了 `windowId`，直接问系统「就是这扇，它现在在哪」。
+     *
+     * 全表 `getWindows()` 在实况卡片上是会漏的（08:47 实测同一秒内 0/215/359 乱跳），
+     * 而事件流本身一直在报这扇窗的变化。按 id 单取，拿的是系统刚刚通知过的那一扇，
+     * 不受全表快照抖动影响。
+     */
+    fun sampleWindow(id: Int, hint: AccessibilityWindowInfo?) {
+        val s = service ?: return
+        // 首选事件自己的 source 节点所属的窗：这是系统刚通知过的那一扇，最准
+        val w = hint
+            ?: runCatching { s.windows.firstOrNull { it.id == id } }.getOrNull()
+            ?: return
+        val base = LiveReserve.baseStatusBarPx(s)
+        if (base <= 0) return
+        val v = judge(w, base, s.resources.displayMetrics)
+        if (v.tag.isBlank()) return
+        val note = "事件窗${v.tag}·${v.why ?: "√"}"
+        feed(if (v.why == null) v.extra else 0, v.name, note)
+    }
+
+    /** 单扇窗的判据：返回它压过基线多少、以及不命中时的原因（诊断用） */
+    private class Verdict(
+        val extra: Int,
+        val why: String?,
+        val tag: String,
+        val name: String,
+        val bounds: String
+    )
+
+    private fun judge(w: AccessibilityWindowInfo, base: Int, dm: DisplayMetrics): Verdict {
+        val r = Rect()
+        if (!runCatching { w.getBoundsInScreen(r) }.isSuccess) {
+            return Verdict(0, "取不到", "", "", "")
+        }
+        // 活动标记只作诊断：无障碍窗口表没有「可见」这一个查询，能拿到的只有 isActive
+        val act = runCatching { w.isActive() }.getOrDefault(false)
+        // title 是窗口自报的名字（通常是对应的 View/Activity 类），认卡片身份靠它
+        val title = runCatching { w.title?.toString() }.getOrNull().orEmpty()
+        val tShort = title.substringAfterLast('.').take(24)
+        val tag = "ty${w.type}${if (act) "A" else ""}[${r.left},${r.top}][${r.right},${r.bottom}]" +
+            if (tShort.isNotEmpty()) "«$tShort»" else ""
         val minExtra = (16 * dm.density).toInt()
         val wideMin = (dm.widthPixels * 0.5f).toInt()
         val topMax = base + (120 * dm.density).toInt()
@@ -225,56 +312,38 @@ object A11yWindows {
         val maxExtra = (140 * dm.density).toInt()
         // 实况卡片是**通栏**的：08:21 唯一一次命中是 [0,63][1080,299]，左右各占满屏宽。
         // 而大胶囊自己是 880 宽居中（[100,…][980,…]），它也是 ty3、也贴顶、高度也过得了
-        // maxExtra（常态底边 320 → extra 236px）。不加这道通栏条件就会「自己顶自己」，
-        // 胶囊被自己判成实况，无限抖。
+        // maxExtra（常态底边 320 → extra 236px）。不加这道通栏条件就会「自己顶自己」。
         val barLeftMax = (dm.widthPixels * 0.04f).toInt()
         val barRightMin = (dm.widthPixels * 0.96f).toInt()
-
-        val list = runCatching { s.windows }.getOrNull().orEmpty()
-        val hits = ArrayList<String>(4)
-        val all = ArrayList<String>(list.size)
-        var best = 0
-        var bestName = ""
-        for (w in list) {
-            val r = Rect()
-            if (!runCatching { w.getBoundsInScreen(r) }.isSuccess) continue
-            // 活动标记只作诊断：无障碍窗口表没有「可见」这一个查询，能拿到的只有 isActive
-            val act = runCatching { w.isActive() }.getOrDefault(false)
-            // title 是窗口自报的名字（通常是对应的 View/Activity 类），认卡片身份靠它
-            val title = runCatching { w.title?.toString() }.getOrNull().orEmpty()
-            val tShort = title.substringAfterLast('.').take(24)
-            val tag = "ty${w.type}${if (act) "A" else ""}[${r.left},${r.top}][${r.right},${r.bottom}]" +
-                if (tShort.isNotEmpty()) "«$tShort»" else ""
-            // 全窗都记：下一轮要靠这份列表判断「实况展开时窗口表里到底多没多东西」
-            var why: String? = null
-            val extra = (r.bottom - base).coerceAtLeast(0)
-            when {
-                r.width() < wideMin || r.height() <= 0 -> why = "窄"
-                r.height() > fullWinH -> why = "满屏"
-                r.left > barLeftMax || r.right < barRightMin -> why = "不通栏"
-                r.top > topMax -> why = "离顶远"
-                extra < minExtra -> why = "没压基线"
-                extra > maxExtra -> why = "太高"
-            }
-            all += if (why == null) "$tag√" else "$tag·$why"
-            if (why != null) continue
-            val nm = "ty${w.type}" + if (tShort.isNotEmpty()) "/$tShort" else ""
-            hits += "$nm [${r.left},${r.top}][${r.right},${r.bottom}]"
-            if (extra > best) {
-                best = extra
-                bestName = nm
-            }
+        val extra = (r.bottom - base).coerceAtLeast(0)
+        val why = when {
+            r.width() < wideMin || r.height() <= 0 -> "窄"
+            r.height() > fullWinH -> "满屏"
+            r.left > barLeftMax || r.right < barRightMin -> "不通栏"
+            r.top > topMax -> "离顶远"
+            extra < minExtra -> "没压基线"
+            extra > maxExtra -> "太高"
+            else -> null
         }
-        // 稳定化：12-11 08:47 实测窗口表每 250ms 采样一次，结果在 0/215/216/217/359 之间
-        // 乱跳（同一秒四个不同值），实况卡片明明在屏上十来秒。直接跟着 raw 走，
-        // 胶囊会原地抽动。这里改成「见到就不轻易丢 + 取中位数」：
-        //   - 只要最近 600ms 内见过正值，就继续认为展开；
-        //   - 采用最近 1.5 秒内所有正样本的中位数，滤掉 359 这种单次异常；
-        //   - 连续 600ms 一次正值都没有，才归零（收起）。
+        val name = "ty${w.type}" + if (tShort.isNotEmpty()) "/$tShort" else ""
+        return Verdict(extra, why, tag, name, "${r.left},${r.top}][${r.right},${r.bottom}")
+    }
+
+    /**
+     * 稳定化 + 对外回调。全表轮询和单窗精取都走这一个出口。
+     *
+     * 12-11 08:47 实测窗口表每 250ms 采样一次，结果在 0/215/216/217/359 之间乱跳
+     * （同一秒四个不同值），实况卡片明明在屏上十来秒。直接跟着 raw 走，胶囊会原地抽动。
+     * 这里改成「见到就不轻易丢 + 取中位数」：
+     *   - 只要最近 600ms 内见过正值，就继续认为展开；
+     *   - 采用最近 1.5 秒内所有正样本的中位数，滤掉 359 这种单次异常；
+     *   - 连续 600ms 一次正值都没有，才归零（收起）。
+     */
+    private fun feed(raw: Int, name: String, dump: String) {
         val now = android.os.SystemClock.uptimeMillis()
-        if (best > 0) {
+        if (raw > 0) {
             lastHitAt = now
-            hitSamples += best
+            hitSamples += raw
             hitSampleAt += now
         }
         while (hitSampleAt.isNotEmpty() && now - hitSampleAt.first() > SAMPLE_KEEP_MS) {
@@ -297,7 +366,7 @@ object A11yWindows {
             lastHitExtra = settled
             hitHist.add(
                 "${fmt.format(java.util.Date())} ${settled}px" +
-                    if (settled > 0) "（${bestName}）" else "（无）"
+                    if (settled > 0) "（$name）" else "（无）"
             )
             hitHistAt.add(now)
             while (hitHist.size > HIT_MAX) {
@@ -309,26 +378,11 @@ object A11yWindows {
                 hitHistAt.removeAt(0)
             }
         }
-        lastDump = if (hits.isEmpty()) {
-            "窗=${list.size}，没有压过基线的：${all.joinToString(" ")}"
-        } else {
-            "窗=${list.size} ｜ 命中 " + hits.joinToString(" ｜ ") + " ‖ " + all.joinToString(" ")
-        }
-        // 窗口表签名变了就留一笔：用户点开实况再收起，回来翻历史能看见展开那一刻的表
-        if (all.joinToString(" ") != lastSig) {
-            lastSig = all.joinToString(" ")
-            val now = android.os.SystemClock.uptimeMillis()
-            winHist.add("${fmt.format(java.util.Date())} $lastSig")
-            winHistAt.add(now)
-            while (winHist.size > HIST_MAX) {
-                winHist.removeAt(0)
-                winHistAt.removeAt(0)
-            }
-        }
+        lastDump = dump
         LiveReserve.onA11yState(
             settled,
-            if (settled > 0) bestName else "无障碍：没有展开的实况卡片",
-            lastDump + if (best != settled) " ｜稳=${settled}px(原${best})" else ""
+            if (settled > 0) name else "无障碍：没有展开的实况卡片",
+            dump + if (raw != settled) " ｜稳=${settled}px(原$raw)" else ""
         )
     }
 

@@ -380,7 +380,8 @@ object LiveWindows {
         val treeHistText = if (treeHist.isEmpty()) "无" else treeHist.joinToString(" ； ")
         push(
             c, bestExtra, bestName,
-            "$overKey ‖ 超基线历史：$histText ‖ 栏树：$treeNow ‖ 栏树历史：$treeHistText ‖ " + dump
+            "$overKey ‖ 超基线历史：$histText ‖ 栏树：$treeNow ‖ 栏树历史：$treeHistText ‖ " + dump +
+                " ‖ 层：" + SurfaceLayerProbe.summary()
         )
     }
 
