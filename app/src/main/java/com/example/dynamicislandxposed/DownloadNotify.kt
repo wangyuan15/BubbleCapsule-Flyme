@@ -15,6 +15,12 @@ internal object DownloadNotify {
 
     private const val TAG = "IslandDownload"
 
+    /** 判定档位：照 flymebobo 的三级信号（结构化 / RemoteViews / 文案成组） */
+    const val NO = 0
+    const val PROGRESS = 1
+    const val PAUSED = 2
+    const val DONE = 3
+
     private val DOWNLOADER_PKGS = setOf(
         "com.meizu.mstore", "com.xiaomi.market", "com.huawei.appmarket",
         "com.oppo.market", "com.vivo.appstore", "com.bbk.appstore",
@@ -83,7 +89,8 @@ internal object DownloadNotify {
         if (ex != null) {
             val max = ex.getInt(Notification.EXTRA_PROGRESS_MAX, 0)
             val prog = ex.getInt(Notification.EXTRA_PROGRESS, 0)
-            if (max > 0 && prog >= 0) best = (prog * 100) / max
+            // 字节级进度（max 可能是 6.69GB=6.7e9），int 乘法会溢出成负数，必须走 Long
+            if (max > 0 && prog >= 0) best = ((prog.toLong() * 100L) / max).toInt()
         }
         remoteViewsPct(n)?.let { if (it > best) best = it }
         val t = title(n)
@@ -139,9 +146,22 @@ internal object DownloadNotify {
         }
     }
 
-    /** 字节 / 总量；两种写法都认，两个数字各按自己的单位换算，拿不到返回 null */
+    /**
+     * 字节 / 总量。取数顺序：extras 的字节级进度（progressMax>100 就是字节数，
+     * 最精确）→ 文案里的「X/Y」→ 文案里的「已下载 X，共 Y」。
+     */
     fun bytesOf(n: Notification): LongArray? {
-        val x = text(n)
+        val ex = n.extras
+        if (ex != null) {
+            val max = ex.getInt(Notification.EXTRA_PROGRESS_MAX, 0)
+            val cur = ex.getInt(Notification.EXTRA_PROGRESS, 0)
+            if (max > 100 && cur >= 0) return longArrayOf(cur.toLong(), max.toLong())
+        }
+        return parsePair(text(n))
+    }
+
+    /** 文案里的字节对；两种写法都认，两个数字各按自己的单位换算 */
+    private fun parsePair(x: String): LongArray? {
         val m = BYTES_PAIR.find(x) ?: BYTES_PAIR_TOTAL.find(x) ?: return null
         val a = m.groupValues[1].toDoubleOrNull() ?: return null
         val au = sizeUnit(m.groupValues[2])
@@ -179,14 +199,80 @@ internal object DownloadNotify {
         return (h ?: 0) * 3600 + (mi ?: 0) * 60 + (se ?: 0)
     }
 
-    fun isComplete(n: Notification): Boolean {
+    /**
+     * 完成 = 完成词命中 **且** 进度守卫放行（读不到进度，或已经 100%）。
+     *
+     * 照 flymebobo v986 的口径：「已下载 73.92M，共 318.35M」这种进行中文案也带
+     * 「已下载」，光看词会误判完成；而「下载完成」这种带完成词的，进度往往读不到，
+     * 守卫必须放行。比上一版「看后面有没有 共」的特例更周全。
+     */
+    fun isComplete(n: Notification, pct: Int): Boolean {
         val body = "${title(n)} ${text(n)}".lowercase()
-        if (COMPLETE_WORDS.any { body.contains(it.lowercase()) }) return true
-        // 「已下载 553.94 MB，共 6.69 GB」是进度，不是完成
-        if (WEAK_COMPLETE_WORDS.any { body.contains(it) }) {
-            return !TOTAL_HINT.containsMatchIn("${title(n)} ${text(n)}")
+        val hit = COMPLETE_WORDS.any { body.contains(it.lowercase()) } ||
+            WEAK_COMPLETE_WORDS.any { body.contains(it) }
+        if (!hit) return false
+        return pct < 0 || pct >= 100
+    }
+
+    // ================= 三级信号判定（借 flymebobo DownloadSignal） =================
+
+    /** 一级：extras 里的结构化进度。2=有真进度值；1=只有不确定进度；0=没有 */
+    fun structuredLevel(n: Notification): Int {
+        val cat = runCatching { n.category }.getOrNull()
+        val ex = n.extras
+        if (cat == Notification.CATEGORY_PROGRESS) return 2
+        if (ex == null) return 0
+        val max = ex.getInt(Notification.EXTRA_PROGRESS_MAX, 0)
+        if (max > 0) return 2
+        return if (ex.getBoolean(Notification.EXTRA_PROGRESS_INDETERMINATE, false)) 1 else 0
+    }
+
+    /** 二级：RemoteViews 里画出来的进度（商店/浏览器常把进度只画在自定义布局里） */
+    fun remoteViewsPctOf(n: Notification): Int = remoteViewsPct(n) ?: -1
+
+    /**
+     * 三级：文案信号命中计数。大小对自带「已下载/总量」两个量，计 2；
+     * 百分号、速度、剩余时间各计 1。单独一个「下载」二字不算信号。
+     */
+    fun textHits(n: Notification): Int {
+        val t = title(n)
+        val x = text(n)
+        var hits = 0
+        if (parsePair(t) != null || parsePair(x) != null) hits += 2
+        if (PERCENT.containsMatchIn(t) || PERCENT.containsMatchIn(x)) hits += 1
+        if (SPEED.containsMatchIn(t) || SPEED.containsMatchIn(x)) hits += 1
+        if (etaSec(n) >= 0) hits += 1
+        return hits
+    }
+
+    /** 下载语境：文案有「下载」/ 渠道名含 download / 包名在名单或含 download。只提供语境，不单独成立 */
+    fun hasContext(pkg: String, channelId: String?, n: Notification): Boolean {
+        val t = title(n)
+        val x = text(n)
+        if (t.contains("下载") || x.contains("下载")) return true
+        if (channelId != null && channelId.lowercase().contains("download")) return true
+        if (pkg.lowercase().contains("download")) return true
+        return pkg in DOWNLOADER_PKGS
+    }
+
+    /**
+     * 统一判定。口径：否决词 → 完成（带进度守卫）→ 一级/二级信号 → 三级文案成组+语境。
+     * 文案单独命中不再成立（以前「含下载二字」就算，浏览器一条普通通知也能冒充下载）。
+     */
+    fun judge(n: Notification, pkg: String, channelId: String?): Int {
+        val t = title(n)
+        val x = text(n)
+        if (EXCLUDE_WORDS.any { t.contains(it) || x.contains(it) }) return NO
+        val ctx = hasContext(pkg, channelId, n)
+        val level = structuredLevel(n)
+        val rv = remoteViewsPctOf(n) >= 0
+        val pct = pctOf(n)
+        if (isComplete(n, pct) && (ctx || level > 0 || rv)) return DONE
+        if (isInstallSignal(pkg, n)) return if (isPaused(n)) PAUSED else PROGRESS
+        if (level >= 2 || rv || (level == 1 && ctx) || (textHits(n) >= 2 && ctx)) {
+            return if (isPaused(n)) PAUSED else PROGRESS
         }
-        return false
+        return NO
     }
 
     /** 双条件的「信号」一半；进度由调用方另外确认 */

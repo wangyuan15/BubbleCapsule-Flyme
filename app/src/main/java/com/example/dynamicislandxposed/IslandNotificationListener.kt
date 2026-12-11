@@ -238,6 +238,9 @@ class IslandNotificationListener : NotificationListenerService() {
     private var downloadGoneTicks = 0
     /** 上一帧的两行文案 + 百分比签名：百分比没变但速度/剩余时间变了也要刷新 */
     private var downloadLineSig = ""
+    // 文案防倒退：新文案只是旧文案的前缀（变短）时不覆盖，免得标题闪成空
+    private var downloadLine1Last = ""
+    private var downloadLine2Last = ""
 
     /** 用户自己横滑取消掉的那条下载：同 key 不再弹回来，直到它变成完成/消失 */
     private val dismissedDownloads = HashSet<String>()
@@ -1335,17 +1338,18 @@ class IslandNotificationListener : NotificationListenerService() {
         if (!IslandPrefs.downloadIslandEnabled(this)) return false
         val pkg = sbn.packageName ?: return false
         val key = "$pkg|${sbn.key}"
+        // 三级信号判定（借 flymebobo DownloadSignal）：结构化进度 / RemoteViews 进度 /
+        // 文案成组（≥2 类 + 下载语境）。文案里光有「下载」二字不再算数。
+        val verdict = DownloadNotify.judge(n, pkg, n.channelId)
         val pct = DownloadNotify.pctOf(n)
-        val complete = DownloadNotify.isComplete(n)
-        val signal = DownloadNotify.hasSignal(pkg, n.channelId, n)
-        val installOnly = DownloadNotify.isInstallSignal(pkg, n)
-        // 双条件：有进度（或已完成） + 有下载信号；商店「正在安装」允许没有百分比
-        if (!signal) {
-            if (pct >= 0 || complete) record("$pkg 有进度但不是下载信号（pct=$pct 完成=$complete），忽略")
-            return false
-        }
-        if (pct < 0 && !complete && !installOnly) {
-            record("$pkg 像下载但读不到进度（pct=-1），先忽略；真机日志可补解析")
+        val complete = verdict == DownloadNotify.DONE
+        val paused = verdict == DownloadNotify.PAUSED
+        if (verdict == DownloadNotify.NO) {
+            record(
+                "$pkg 不是下载（pct=$pct 一级=${DownloadNotify.structuredLevel(n)}" +
+                    " 二级=${DownloadNotify.remoteViewsPctOf(n)} 文案=${DownloadNotify.textHits(n)}" +
+                    " 语境=${DownloadNotify.hasContext(pkg, n.channelId, n)}）"
+            )
             return false
         }
         if (key in dismissedDownloads) return true
@@ -1364,15 +1368,30 @@ class IslandNotificationListener : NotificationListenerService() {
             downloadSpeed = -1L
             downloadGoneTicks = 0
             downloadLineSig = ""
+            downloadLine1Last = ""
+            downloadLine2Last = ""
             record("$pkg 下载行开始：pct=$pct 完成=$complete")
             startDownloadTick()
         }
-        pushDownloadRow(sbn, if (complete) 100 else pct, complete)
+        pushDownloadRow(sbn, if (complete) 100 else pct, complete, paused)
         return true
     }
 
+    /** 新文案比旧的短、且是旧文案的前缀 → 保留旧的（flymebobo lightDlTextGuard 口径） */
+    private fun guardLine(old: String, new: String): String {
+        if (new.isEmpty()) return old
+        if (old.isEmpty()) return new
+        if (new.length < old.length && old.startsWith(new)) return old
+        return new
+    }
+
     /** 把当前进度刷到那一行；行没建过就是首弹，已有就原地更新 */
-    private fun pushDownloadRow(sbn: StatusBarNotification, pct: Int, complete: Boolean) {
+    private fun pushDownloadRow(
+        sbn: StatusBarNotification,
+        pct: Int,
+        complete: Boolean,
+        paused: Boolean = false
+    ) {
         val n = sbn.notification ?: return
         val key = downloadKey ?: return
         val pkg = sbn.packageName ?: downloadPkg
@@ -1407,11 +1426,17 @@ class IslandNotificationListener : NotificationListenerService() {
             DownloadNotify.title(n), DownloadNotify.text(n), pct, b, total, sp, eta,
             DownloadNotify.isPaused(n)
         )
-        val sig = lines.first + "|" + lines.second + "|" + pct
+        // 防倒退：进度文案时有时无，新文案若只是旧文案的前缀（更短），保留旧的那份
+        val line1 = guardLine(downloadLine1Last, lines.first)
+        val line2 = guardLine(downloadLine2Last, lines.second)
+        downloadLine1Last = line1
+        downloadLine2Last = line2
+        val sig = line1 + "|" + line2 + "|" + pct + "|" + paused
         if (sig == downloadLineSig && island.isDownloadShowing()) return
         downloadLineSig = sig
         val shown = island.showDownload(
-            key = key, pkg = pkg, line1 = lines.first, line2 = lines.second, pct = pct,
+            key = key, pkg = pkg, line1 = line1, line2 = line2, pct = pct,
+            paused = paused,
             onOpen = onOpen,
             onCancel = { dismissedDownloads.add(key); stopDownloadTick(); downloadKey = null }
         )
@@ -1492,12 +1517,13 @@ class IslandNotificationListener : NotificationListenerService() {
         }
         downloadGoneTicks = 0
         val pct = DownloadNotify.pctOf(n)
-        val complete = DownloadNotify.isComplete(n)
+        val complete = DownloadNotify.isComplete(n, pct)
         if (complete || pct >= 100) {
             pushDownloadRow(sbn, 100, true)
             stopDownloadTick()
             return
         }
+        val paused = DownloadNotify.isPaused(n)
         if (pct < 0) {
             // 进度暂时读不到（通知刷新慢、布局没拆开）：下载完成前不删行，
             // 继续挂着等下一轮 tick，不在这里自动收起
@@ -1505,7 +1531,7 @@ class IslandNotificationListener : NotificationListenerService() {
         }
         // 不再只比百分比：字节 / 速度 / 剩余时间也可能变（flymebobo v241 同一个坑）
         downloadPct = pct
-        pushDownloadRow(sbn, pct, false)
+        pushDownloadRow(sbn, pct, false, paused)
     }
 
     private fun isProgressNotification(notification: Notification): Boolean {

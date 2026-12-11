@@ -1140,6 +1140,7 @@ class MediaIslandView(private val context: Context) {
         val line1: String,
         val line2: String,
         val pct: Int,
+        val paused: Boolean,
         val onOpen: (() -> Unit)?,
         val onCancel: (() -> Unit)?
     )
@@ -3457,6 +3458,7 @@ class MediaIslandView(private val context: Context) {
         line1: String,
         line2: String,
         pct: Int,
+        paused: Boolean = false,
         onOpen: (() -> Unit)?,
         snapshot: IslandPrefs.Snapshot = IslandPrefs.load(context),
         onCancel: (() -> Unit)? = null,
@@ -3465,7 +3467,7 @@ class MediaIslandView(private val context: Context) {
         HostBigMirror.arrive()
         lastSnapshot = snapshot
         val prev = downloadContent
-        downloadContent = DownloadContent(key, pkg, line1, line2, pct, onOpen, onCancel)
+        downloadContent = DownloadContent(key, pkg, line1, line2, pct, paused, onOpen, onCancel)
         // 换成了「另一个应用」的下载才算新事件，允许重新冒头；
         // 同一个应用从下载切到安装只是 key 变了，收起后不该再弹一次
         if (prev != null && prev.key != key && prev.pkg != pkg) downloadSuppressed = false
@@ -3503,7 +3505,11 @@ class MediaIslandView(private val context: Context) {
         // 下载行单独弹出时按「大胶囊停留」收一次（内容留存，展开还能挂回）；
         // 进度刷新（fresh=false）不重启计时，否则 500ms 一次的刷新会把计时一直顶回去。
         // 以前这里错调了 scheduleAutoCollapse()（那是给音乐行排的），下载行实际从没有自己的回收计时。
-        if (fresh) armDownloadTimer()
+        // 暂停中不排回收：暂停本就没有进度刷新，等着用户点继续，收走就再也回不来
+        //（flymebobo v814 口径：暂停的卡跳过退休）。
+        if (fresh) {
+            if (paused) disarmDownloadTimer() else armDownloadTimer()
+        }
         DockBus.downloadExpanded = true
         // 记下落位现场：真机再出现「弹太高」时，能一眼看出是横屏口径还是设置值没生效
         IslandTapDiag.recordEvent(
@@ -3573,7 +3579,7 @@ class MediaIslandView(private val context: Context) {
             "展开后挂回下载行 key=${c.key} pct=${c.pct} 高=${stackHeightDp()}dp"
         )
         afterExtraRowChanged()
-        armDownloadTimer()
+        if (c.paused) disarmDownloadTimer() else armDownloadTimer()
     }
 
     /**
