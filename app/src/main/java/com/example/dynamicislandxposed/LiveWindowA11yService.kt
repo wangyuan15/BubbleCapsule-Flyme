@@ -496,12 +496,24 @@ object A11yWindows {
         return BarState(false, "没找到状态栏窗")
     }
 
-    /** 是不是「只有展开态才会出现」的文字：排掉时钟、系统提示、短词 */
+    /**
+     * 是不是「只有展开态才会出现」的文字。
+     *
+     * 11:00 实测收集到的状态栏文案：
+     *   收起：10:59 / 导航中 / 系统界面通知： / KB/S / 振铃器振动。 / 中国移动，信号满格。
+     *   展开：沿凌兆路 / 向东出发
+     * 前一组是状态栏图标自己挂的无障碍描述，始终都在（而且"中国移动，信号满格。"有 10 个字，
+     * 光看长度会把收起判成展开），所以必须逐类排掉，只留下真正的卡片正文。
+     */
     private fun isCardText(s: String, clock: Regex): Boolean {
         val t = s.trim()
-        if (t.length < 4) return false
+        if (t.length < 4 || t.length > 24) return false
         if (clock.matches(t)) return false
+        if (t.endsWith("。") || t.endsWith("：")) return false
         if (t.contains("系统界面通知")) return false
+        if (t.contains("信号") || t.contains("振动") || t.contains("充电") ||
+            t.contains("蓝牙") || t.contains("导航中") || t.contains("KB/S", true)
+        ) return false
         if (t.none { it.isLetter() }) return false
         return true
     }
