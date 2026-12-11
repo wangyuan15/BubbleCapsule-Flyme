@@ -500,6 +500,13 @@ object A11yWindows {
         // 卡片展开时状态栏窗会被它顶掉（11:59:46.880 那次出现过），所以「栏窗连续消失
         // ≥300ms」本身就是展开的强信号 —— 单拍（160ms）不够，两拍才认。
         if (!bar.found) {
+            // 「栏窗还在、只是这一拍读不到字」不能算消失。
+            // 15:26 的诊断里 4 秒内 236↔0 跳了六轮，全是这条：切应用/开面板时
+            // 状态栏根节点会短暂读不到文字，被当成「栏窗消失」→ 判展开 → 白下移 236px。
+            if (bar.barPresent) {
+                lastDump = dump + " ｜展开=读不到字（保持上一拍）"
+                return
+            }
             missedTicks++
             val fixedMiss = (86 * dm.density).toInt()
             if (missedTicks >= 2) {
@@ -599,7 +606,9 @@ object A11yWindows {
         val h: Int = 0,
         val card: String? = null,
         val found: Boolean = true,
-        val extra: Int = 0
+        val extra: Int = 0,
+        /** 状态栏窗本身在不在（和「读不读得到字」是两件事） */
+        val barPresent: Boolean = false
     )
 
     /** 自家行数据的文字前缀（music，/ message，…）：用来把自己的承载窗摘出去 */
@@ -632,6 +641,7 @@ object A11yWindows {
         val maxCardExtra = (220 * dm.density).toInt()
         val growGate = (8 * dm.density).toInt()
         var foundAny = false
+        var barSeen = false
         var hit: BarState? = null
         var idle: BarState? = null
         for (w in list) {
@@ -642,6 +652,7 @@ object A11yWindows {
             if (r.right < (dm.widthPixels * 0.96f).toInt()) continue
             if (r.height() <= 0 || r.height() > (dm.heightPixels * 0.4f)) continue
             val isBar = r.top == 0 && r.height() in 50..maxBarH
+            if (isBar) barSeen = true
             val maybeCard = !isBar && r.top <= (base * 2 / 3) &&
                 r.bottom in (base + minCardExtra)..(base + maxCardExtra)
             if (!isBar && !maybeCard) continue
@@ -672,7 +683,8 @@ object A11yWindows {
             }
         }
         if (!foundAny) return BarState(false, "没找到栏窗/卡片窗", found = false)
-        return hit ?: idle ?: BarState(false, "找到窗但没文字", found = false)
+        return hit ?: idle
+            ?: BarState(false, "栏窗在但读不到字", found = false, barPresent = barSeen)
     }
 
     /**
