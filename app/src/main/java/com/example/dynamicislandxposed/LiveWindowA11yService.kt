@@ -132,8 +132,16 @@ object A11yWindows {
     private val hitSampleAt = ArrayList<Long>(8)
     private var lastHitAt = 0L
 
-    /** 最近一次见到正值后，保持多久才认「已收起」 */
-    private const val HOLD_MS = 600L
+    /**
+     * 最近一次见到正值后，保持多久才认「已收起」。
+     *
+     * 12-11 09:02 实测：实况卡片刷新文案（390 米 → 391 米）时，状态栏窗口会在
+     * 84px 和 2400px 之间来回跳，卡片窗口只在拉满的那一拍可见（215px），
+     * 收回那一拍就合成掉了（0px）。1Hz 抖动，600ms 根本盖不住，
+     * 让位史就是一串 215/0 交替。实测最长空窗接近 3 秒，取 2.6 秒兜住。
+     * 代价是卡片真收起后胶囊晚 2.6 秒回来——比原地抽动强得多。
+     */
+    private const val HOLD_MS = 2600L
 
     /** 中位数只取这段时间内的样本，滤掉很久以前的旧值 */
     private const val SAMPLE_KEEP_MS = 1500L

@@ -380,8 +380,9 @@ object LiveWindows {
         val treeHistText = if (treeHist.isEmpty()) "无" else treeHist.joinToString(" ； ")
         push(
             c, bestExtra, bestName,
-            "$overKey ‖ 超基线历史：$histText ‖ 栏树：$treeNow ‖ 栏树历史：$treeHistText ‖ " + dump +
-                " ‖ 层：" + SurfaceLayerProbe.summary()
+            // 层探针放最前面：诊断文本后面几段会被长度限制截掉，这条不能丢
+            "层：" + SurfaceLayerProbe.summary() +
+                " ‖ $overKey ‖ 超基线历史：$histText ‖ 栏树：$treeNow ‖ 栏树历史：$treeHistText ‖ " + dump
         )
     }
 
