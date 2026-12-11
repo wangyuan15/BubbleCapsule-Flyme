@@ -192,12 +192,38 @@ internal class HostRowWindow(private val context: Context) {
         this.key = key
         if (!attached) {
             root.alpha = 1f
-            params.width = context.resources.displayMetrics.widthPixels
+            // 窗宽只跟胶囊一样宽，不再铺满屏宽：铺满时整条横带都吃触摸，
+            // 横屏（2400 宽 vs 880 胶囊）两侧各有七百多像素点不动下面的游戏按钮。
+            // 行飞入/右出会被窗边裁一刀，观感和 App 自绘那条路一致（从胶囊边缘滑进来/出去）。
+            params.width = if (capsuleWidth > 0) capsuleWidth else context.resources.displayMetrics.widthPixels
             params.height = WindowManager.LayoutParams.WRAP_CONTENT
             // addView 成功就算挂上：isAttachedToWindow 要等第一帧遍历后才为 true，
             // 用它当标志会让紧接着的回执判定成「没有窗在屏」，App 就一直等不到回执。
             attached = runCatching { wm.addView(root, params) }.isSuccess
             watchRegions()
+        } else if (capsuleWidth > 0 && params.width != capsuleWidth) {
+            // 胶囊宽度跟着设置变（横竖屏切换 / 改宽度）：窗一起改，别让旧窗宽继续吃触摸
+            params.width = capsuleWidth
+            relayout()
+            syncRegions(force = true)
+        }
+    }
+
+    /**
+     * 胶囊宽度变了（改设置 / 横竖屏切换）：窗宽跟着改。
+     * 窗现在只有胶囊那么宽，宽度不跟就会「胶囊变宽被窗裁掉」或者「窗比胶囊宽、两侧又吃触摸」。
+     */
+    fun setCapsuleWidth(width: Int) {
+        if (width <= 0) return
+        val clp = column.layoutParams as? FrameLayout.LayoutParams
+        if (clp != null && clp.width != width) {
+            clp.width = width
+            column.layoutParams = clp
+        }
+        if (attached && params.width != width) {
+            params.width = width
+            relayout()
+            syncRegions(force = true)
         }
     }
 
@@ -349,7 +375,8 @@ internal class HostRowWindow(private val context: Context) {
     fun exitRight(delayMs: Long, onEnd: () -> Unit) {
         val v = row ?: return
         exitAnimator?.cancel()
-        val toX = (context.resources.displayMetrics.widthPixels + dp(16)).toFloat()
+        // 窗只有胶囊宽：右出到窗右沿外就够，按屏宽算等于立刻被裁掉、看不出滑动
+        val toX = (params.width + dp(16)).toFloat()
         beginLive("右出")
         syncRegions(force = true)
         exitAnimator = CapsuleAnimator.rowSwipeOut(v, toX, onEnd = { endLive(); onEnd() })
@@ -584,7 +611,7 @@ internal class HostRowWindow(private val context: Context) {
     fun geo(): String {
         val v = row
         val rise = dp(RISE_DP)
-        return "$key 窗y=${params.y} 窗高=${params.height}(实=${root.height})" +
+        return "$key 窗y=${params.y} 窗宽=${params.width}(实=${root.width}) 窗高=${params.height}(实=${root.height})" +
             " 行顶=${rowTop()} 行高=${rowHeight()}(实=${v?.height ?: -1})" +
             " 上浮=${rise}px(${RISE_DP}dp) 行宽=${v?.width ?: -1} 列高=${column.height}"
     }

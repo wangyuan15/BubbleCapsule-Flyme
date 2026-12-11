@@ -255,6 +255,8 @@ internal object HostBigCapsule {
         val orderedWin = ArrayList<HostRowWindow>(order.size)
         order.forEachIndexed { i, key ->
             val w = windows[key] ?: HostRowWindow(appCtx)
+            // 先同步宽度再挂行：横竖屏切换后同一行 View 会被复用，attach 不会重跑
+            w.setCapsuleWidth(capsuleWidth)
             if (w.row !== views[i]) w.attach(views[i], key, capsuleWidth)
             orderedWin += w
         }
