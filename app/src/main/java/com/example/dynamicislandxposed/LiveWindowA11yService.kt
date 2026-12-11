@@ -76,7 +76,7 @@ class LiveWindowA11yService : AccessibilityService() {
 /** 无障碍窗口表的采样器：700ms 一轮，变化才回调重排 */
 object A11yWindows {
 
-    private const val POLL_MS = 250L
+    private const val POLL_MS = 150L
 
     /** 事件触发采样的最小间隔：实况展开动画期间窗口事件会连发，不节流会狂扫窗口表 */
     private const val MIN_GAP_MS = 50L
@@ -492,7 +492,7 @@ object A11yWindows {
         }
         // 这一拍什么都没探到：单拍是「不知道」，连续两拍就不是了。
         // 卡片展开时状态栏窗会被它顶掉（11:59:46.880 那次出现过），所以「栏窗连续消失
-        // ≥500ms」本身就是展开的强信号 —— 单拍（160ms）不够，两拍才认。
+        // ≥300ms」本身就是展开的强信号 —— 单拍（160ms）不够，两拍才认。
         if (!bar.found) {
             missedTicks++
             val fixedMiss = (86 * dm.density).toInt()
@@ -520,7 +520,12 @@ object A11yWindows {
                 pendingExpanded = bar.expanded
                 pendingSince = now3
             }
-            if (now3 - pendingSince >= 500L) confirmedExpanded = bar.expanded
+            // 两个方向的门槛不一样：
+            // - 认「展开」要 500ms，因为卡片动画期间栏高会假长一下；
+            // - 认「收起」只要 300ms，因为收起时用户盯着胶囊，多等就是「慢半拍」。
+            //   300ms = 两拍（150ms 轮询），仍能跨过单拍抖动。
+            val gate = if (bar.expanded) 500L else 300L
+            if (now3 - pendingSince >= gate) confirmedExpanded = bar.expanded
         } else {
             pendingExpanded = bar.expanded
             pendingSince = now3
