@@ -97,6 +97,9 @@ internal object LiveCardProbe {
     @Volatile
     private var scanAt = 0L
 
+    @Volatile
+    private var lastBarH = -1
+
     /** 屏幕宽，用来判断「这扇是不是通栏的卡片」 */
     @Volatile
     private var screenW = 0
@@ -207,9 +210,9 @@ internal object LiveCardProbe {
 
         // 收 3 个候选：卡片容器、卡片里最大的一行、以及它们的父级都可能命中，
         // 只留最高的一个会漏掉「容器从 top=0 起、高 322」这种真正要的形状。
-        val candH = intArrayOf(-1, -1, -1)
-        val candTop = intArrayOf(-1, -1, -1)
-        val candDesc = arrayOf("", "", "")
+        val candH = intArrayOf(-1, -1, -1, -1)
+        val candTop = intArrayOf(-1, -1, -1, -1)
+        val candDesc = arrayOf("", "", "", "")
         var candN = 0
         val stack = ArrayList<View>(48)
         stack.add(root)
@@ -220,18 +223,18 @@ internal object LiveCardProbe {
             if (v.visibility != View.VISIBLE) continue
             val w = v.width
             val h = v.height
-            if (w >= need && h in 100..900) {
+            if (w >= need && h in 20..900) {
                 val loc = IntArray(2)
                 v.getLocationOnScreen(loc)
                 val top = loc[1]
                 if (top in -40..600) {
                     // 插到按高度降序的位置
                     var at = -1
-                    for (i in 0 until 3) {
+                    for (i in 0 until 4) {
                         if (candH[i] < h) { at = i; break }
                     }
-                    if (at >= 0 && at < 3) {
-                        var k = 2
+                    if (at >= 0 && at < 4) {
+                        var k = 3
                         while (k > at) {
                             candH[k] = candH[k - 1]
                             candTop[k] = candTop[k - 1]
@@ -241,7 +244,7 @@ internal object LiveCardProbe {
                         candH[at] = h
                         candTop[at] = top
                         candDesc[at] = describe(v)
-                        candN = minOf(3, candN + 1)
+                        candN = minOf(4, candN + 1)
                     }
                 }
             }
@@ -252,6 +255,16 @@ internal object LiveCardProbe {
         }
         val bestH = if (candN > 0) candH[0] else -1
         val bestTop = if (candN > 0) candTop[0] else -1
+
+        // 状态栏窗 84↔117 的那一下，就是卡片展开/收起的时刻：抓一手整棵树
+        if (ty == 2000) {
+            val bh = root.height
+            if (bh != lastBarH) {
+                val old = lastBarH
+                lastBarH = bh
+                dumpTree(root, ty, bh, old)
+            }
+        }
 
         val prev = lastOf[root]
         if (bestH < 0) {
@@ -277,6 +290,35 @@ internal object LiveCardProbe {
                 .append(' ').append(candDesc[i])
         }
         pushEvent("卡片", root.javaClass.simpleName, ty, sb.toString())
+    }
+
+    /** 抓一棵紧凑的树：通栏节点 + 有文字的节点，一次最多 44 条 */
+    private fun dumpTree(root: View, ty: Int, barH: Int, oldBarH: Int) {
+        val need = screenW * 0.6f
+        val sb = StringBuilder()
+        var n = 0
+        fun walk(v: View, depth: Int) {
+            if (n >= 44 || depth > 14) return
+            val w = v.width
+            val h = v.height
+            val txt = (v as? android.widget.TextView)?.text?.toString()?.trim()?.replace('\n', ' ').orEmpty()
+            if ((w >= need && h >= 16) || txt.isNotEmpty()) {
+                n++
+                val loc = IntArray(2)
+                runCatching { v.getLocationOnScreen(loc) }
+                sb.append(v.javaClass.simpleName).append(' ').append(w).append('x').append(h)
+                    .append(" @t").append(loc[1])
+                if (txt.isNotEmpty()) sb.append(" \"").append(txt.take(16)).append('"')
+                sb.append(" / ")
+            }
+            if (v is ViewGroup) {
+                val c = v.childCount
+                for (i in 0 until c) walk(v.getChildAt(i), depth + 1)
+            }
+        }
+        runCatching { walk(root, 0) }
+        cardAt = System.currentTimeMillis()
+        note("树 ty$ty 栏$oldBarH→$barH $sb")
     }
 
     private fun describe(v: View): String {
@@ -326,7 +368,7 @@ internal object LiveCardProbe {
         val winTxt = synchronized(winList) {
             if (winList.isEmpty()) "无" else winList.entries.joinToString(",") { "${it.key} ${it.value}" }
         }
-        return "卡片探针 v498 hooks=$hookCount vr=$rootCalls setView=$setViewCalls crop=$cropHits " +
+        return "卡片探针 v499 hooks=$hookCount vr=$rootCalls setView=$setViewCalls crop=$cropHits " +
             "卡=h$cardH top=$cardTop ty$cardTy @$now($cardDesc) ｜ 窗:$winTxt ｜ $tail"
     }
 
