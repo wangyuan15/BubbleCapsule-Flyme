@@ -159,6 +159,24 @@ class CapsuleClockProvider : ContentProvider() {
                 main.post { DockBus.panelGroupRelease?.invoke() }
                 return Bundle().apply { putBoolean("ok", true) }
             }
+            METHOD_PROBE_STATE -> {
+                val ctx = context ?: return Bundle.EMPTY
+                val uid = android.os.Binder.getCallingUid()
+                val mine = android.os.Process.myUid()
+                val pkgs = runCatching { ctx.packageManager.getPackagesForUid(uid) }
+                    .getOrNull().orEmpty()
+                val allowed = uid == mine || uid == 0 || uid == 1000 ||
+                    pkgs.any { it == "com.android.systemui" || it == "android" }
+                if (!allowed) return Bundle.EMPTY
+                val bottom = extras?.getInt(EXTRA_PROBE_BOTTOM, 0) ?: 0
+                val base = LiveReserve.baseStatusBarPx(ctx)
+                val margin = (8 * ctx.resources.displayMetrics.density).toInt()
+                val extra = if (bottom <= 0) 0
+                else ((bottom - base + margin).coerceAtLeast(0))
+                // 探针在 binder 线程：让位订阅者里有 View 操作，统一扔回主线程
+                main.post { LiveReserve.onProbeState(extra, bottom, "SystemUI 探针") }
+                return Bundle().apply { putInt("extra", extra) }
+            }
             METHOD_LIVE_STATE -> {
                 val extra = extras?.getInt(EXTRA_LIVE_EXTRA, 0) ?: 0
                 val source = extras?.getString(EXTRA_LIVE_SOURCE).orEmpty()
@@ -206,6 +224,10 @@ class CapsuleClockProvider : ContentProvider() {
         const val PATH = "event"
         const val METHOD_EVENT = "event"
         const val METHOD_LIVE_STATE = "live_state"
+
+        /** 宿主探针 → App：实况卡片底边（0 = 没有展开的卡片）。binder 直连，同帧到。 */
+        const val METHOD_PROBE_STATE = "probe_state"
+        const val EXTRA_PROBE_BOTTOM = "bottom"
         const val EXTRA_LIVE_EXTRA = "live_extra"
         const val EXTRA_LIVE_SOURCE = "live_source"
         const val EXTRA_LIVE_DUMP = "live_dump"

@@ -106,6 +106,31 @@ internal object LiveCardProbe {
     @Volatile
     private var cardBottom = -1
 
+    @Volatile
+    private var cardBottomMeasured = 0
+
+    @Volatile
+    private var lastSentBottom = Int.MIN_VALUE
+
+    @Volatile
+    private var lastSentAt = 0L
+
+    /** 状态栏基线（px），用来算「没有卡片」时的底 */
+    private val basePx: Int by lazy {
+        runCatching {
+            val id = android.content.res.Resources.getSystem()
+                .getIdentifier("status_bar_height", "dimen", "android")
+            if (id > 0) android.content.res.Resources.getSystem().getDimensionPixelSize(id) else 84
+        }.getOrDefault(84)
+    }
+
+    private val sender = java.util.concurrent.Executors.newSingleThreadExecutor { r ->
+        Thread(r, "live-card-probe").apply { isDaemon = true }
+    }
+
+    /** Flyme 实况卡片所在的窗类型 */
+    private const val CARD_TY = 2038
+
     fun install(cl: ClassLoader) {
         if (installed) return
         val hostCls = Hooks.findClass("android.view.SurfaceControlViewHost", cl)
@@ -193,6 +218,8 @@ internal object LiveCardProbe {
         if (ty == 2000) {
             watchBar(root)
             measureBottom(root)
+            // 心跳放在状态栏窗上：这扇窗一直在，卡片窗被销毁也不会让 App 掉回旧口径
+            if (now - lastSentAt >= 500) publish(cardBottomMeasured)
             if (now - lastStateAt > 3000) {
                 lastStateAt = now
                 snapshot()
@@ -243,7 +270,20 @@ internal object LiveCardProbe {
             }
         }
 
-        if (bestH < 0) return
+        // 卡片收起时这扇窗里就没通栏子 View 了：必须把旧值清掉，
+        // 否则「236@63」会一直留着，看起来永远在展开。
+        if (bestH < 0) {
+            val prev0 = synchronized(tallOf) { tallOf[ty] }
+            if (prev0 != null && prev0[0] > 0) {
+                synchronized(tallOf) { tallOf[ty] = intArrayOf(0, 0) }
+                ev("高 ty$ty ${prev0[0]}→0")
+                if (ty == CARD_TY) {
+                    cardBottomMeasured = 0
+                    publish(0)
+                }
+            }
+            return
+        }
         val prev = synchronized(tallOf) { tallOf[ty] }
         if (prev != null && kotlin.math.abs(prev[0] - bestH) < 6) return
         synchronized(tallOf) { tallOf[ty] = intArrayOf(bestH, bestTop) }
@@ -253,6 +293,11 @@ internal object LiveCardProbe {
         cardDesc = bestDesc
         cardAt = System.currentTimeMillis()
         ev("高 ty$ty ${prev?.get(0) ?: "?"}→$bestH $bestDesc@t$bestTop")
+        if (ty == CARD_TY) {
+            val b = if (bestH in 80..400 && bestTop in 20..320) bestTop + bestH else 0
+            cardBottomMeasured = b
+            publish(b)
+        }
     }
 
     /**
@@ -323,6 +368,29 @@ internal object LiveCardProbe {
         }
     }
 
+    /**
+     * 把卡底推给 App：走 `CapsuleClockProvider` 的 binder 直连（不是广播），
+     * 展开/收起的那一帧就能到，App 的让位跟着这一帧走。
+     * 另外每 500ms 打一次心跳，免得 App 那边超时退回无障碍的旧口径。
+     */
+    private fun publish(bottom: Int) {
+        val now = android.os.SystemClock.uptimeMillis()
+        if (bottom == lastSentBottom && now - lastSentAt < 500) return
+        lastSentBottom = bottom
+        lastSentAt = now
+        cardBottom = if (bottom > 0) bottom else basePx
+        val ctx = Hooks.currentApplication() ?: return
+        // binder 调用不能压在 SystemUI 的绘制线程上：扔给一条专用线程发，丢一两次也无所谓（有 500ms 心跳）
+        runCatching {
+            sender.execute {
+                runCatching {
+                    val b = android.os.Bundle().apply { putInt("bottom", bottom) }
+                    ctx.contentResolver.call(CapsuleClockProvider.URI, "probe_state", null, b)
+                }
+            }
+        }
+    }
+
     private fun watchBar(root: View) {
         val h = root.height
         if (h == lastBarH) return
@@ -386,7 +454,7 @@ internal object LiveCardProbe {
         val st = synchronized(stateHist) {
             if (stateHist.isEmpty()) "无" else stateHist.joinToString(" ； ")
         }
-        return "卡片探针 v503 hooks=$hookCount vr=$rootCalls setView=$setViewCalls crop=$cropHits " +
+        return "卡片探针 v504 hooks=$hookCount vr=$rootCalls setView=$setViewCalls crop=$cropHits " +
             "底=$cardBottom 卡=ty$cardTy ${cardH}@${cardTop}($cardDesc) @$now ｜ 高窗:$tall ｜ " +
             "组=${lastOnH}@t${lastOnTop} 栏=$lastBarH ｜ 快照:$st ｜ 事件:$evs"
     }

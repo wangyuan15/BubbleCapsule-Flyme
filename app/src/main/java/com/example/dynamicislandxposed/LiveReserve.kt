@@ -121,6 +121,39 @@ object LiveReserve {
     var a11yDump: String = "还没跑"
         private set
 
+    /** 探针报上来的让位（SystemUI 进程每帧量卡片底边，binder 直连过来的） */
+    @Volatile
+    var probeExtraPx: Int = -1
+        private set
+
+    @Volatile
+    var probeBottomPx: Int = -1
+        private set
+
+    @Volatile
+    private var probeAt: Long = 0L
+
+    /**
+     * 探针采样回调：只在卡片底边真的变了（>4px）或心跳时进来。
+     * 它是整条链路里唯一「和卡片同一帧」的信号，所以优先级最高；
+     * 1.5 秒没心跳就认为探针不在了，退回无障碍。
+     */
+    fun onProbeState(extraPx: Int, bottomPx: Int, source: String) {
+        probeBottomPx = bottomPx
+        probeAt = android.os.SystemClock.elapsedRealtime()
+        val next = extraPx.coerceAtLeast(0)
+        if (next != probeExtraPx) {
+            probeExtraPx = next
+            notifyChanged()
+        } else {
+            probeExtraPx = next
+        }
+    }
+
+    /** 探针是否还活着（1.5 秒内有心跳） */
+    fun probeFresh(): Boolean =
+        probeAt > 0L && android.os.SystemClock.elapsedRealtime() - probeAt < 1500L
+
     /** 无障碍采样回调：它是全窗口视角，比宿主那份「只认名字」的窗表可信 */
     fun onA11yState(extraPx: Int, source: String, dump: String) {
         a11yReported = true
@@ -192,6 +225,23 @@ object LiveReserve {
      */
     fun px(context: Context): Int {
         appCtx = context.applicationContext ?: context
+        // 探针优先：SystemUI 里每帧量出来的卡片底边，和卡片同帧；
+        // 无障碍那条虽然判得准，但收起要等 Flyme 把窗高从 117 落回 84，白等 0.5 秒。
+        if (probeFresh()) {
+            val raw = probeExtraPx.coerceAtLeast(0)
+            val cap = (MAX_AVOID_DP * context.resources.displayMetrics.density).toInt()
+            val value = if (raw > cap) 0 else raw
+            if (value != lastPx) {
+                IslandTapDiag.recordEvent(context, "采用", "${value}px", "LiveReserve", "探针：卡底 ${probeBottomPx}px")
+            }
+            lastPx = value
+            lastSource = if (value > 0) {
+                "探针：卡片底边 ${probeBottomPx}px → 让位 ${value}px"
+            } else {
+                "探针：没有展开的卡片（底=${probeBottomPx}px）"
+            }
+            return value
+        }
         // 无障碍排在最先：它看的是全系统窗口表，别的进程建的 overlay 也在里面，
         // 而且能给出真实 bounds。它说没有卡片压下来，那就是真没有 —— 比宿主「按窗名猜」
         // 和「按通知条数兜底」都准。
