@@ -477,7 +477,7 @@ internal object LiveCardProbe {
             if (prev0 != null && prev0[0] > 0) {
                 synchronized(tallOf) { tallOf.remove(root) }
                 ev("高 ty$ty ${prev0[0]}→0")
-                if (ty == CARD_TY) stage(0)
+                if (ty == CARD_TY || cardDesc.contains("Ongoing")) stage(0)
             }
             return
         }
@@ -490,8 +490,11 @@ internal object LiveCardProbe {
         cardDesc = bestDesc
         cardAt = System.currentTimeMillis()
         ev("高 ty$ty ${prev?.get(0) ?: "?"}→$bestH $bestDesc@t$bestTop")
-        if (ty == CARD_TY) {
-            val b = if (bestH in 80..400 && bestTop in 20..320) bestTop + bestH else 0
+        // 卡片不一定在 ty2038：08:11 的锁屏诊断里，实况那一组是
+        // ty2040 的 FlymeOngoingFilterGroup，220 高、贴在 t0。按名字认，别只认窗型。
+        val isCard = ty == CARD_TY || bestDesc.contains("Ongoing")
+        if (isCard) {
+            val b = if (bestH in 60..400 && bestTop in -8..400) bestTop + bestH else 0
             stage(b)
         }
     }
@@ -674,7 +677,7 @@ internal object LiveCardProbe {
         val st = synchronized(stateHist) {
             if (stateHist.isEmpty()) "无" else stateHist.joinToString(" ； ")
         }
-        return "卡片探针 v521 hooks=$hookCount vr=$rootCalls setView=$setViewCalls crop=$cropHits " +
+        return "卡片探针 v522 hooks=$hookCount vr=$rootCalls setView=$setViewCalls crop=$cropHits " +
             "底=$cardBottom 卡=ty$cardTy ${cardH}@${cardTop}($cardDesc) @$now ｜ " +
             "setView最近=$lastSetView 卡host=$cardHostCount 栏脉冲=${barBottomPx} ｜ " +
             "栏帧=$barFrameH 卡帧=$frameCardBottom@${if (frameCardAt > 0) fmt.format(java.util.Date(frameCardAt)) else "未采"} ｜ 高窗:$tall ｜ " +
