@@ -240,7 +240,7 @@ class IslandNotificationListener : NotificationListenerService() {
     private var downloadLineSig = ""
     // 文案防倒退：新文案只是旧文案的前缀（变短）时不覆盖，免得标题闪成空
     private var downloadLine1Last = ""
-    /** 速率类状态通知的上次弹出时刻（key -> elapsedRealtime） */
+    /** 纯速率状态通知的上次弹出时刻（pkg -> elapsedRealtime） */
     private val telemetryAt = HashMap<String, Long>()
     private val RATE_HITS = Regex("\\d+(?:\\.\\d+)?\\s*[KMGT]?B/s", RegexOption.IGNORE_CASE)
     private var downloadLine2Last = ""
@@ -1055,14 +1055,21 @@ class IslandNotificationListener : NotificationListenerService() {
         // 每秒刷一次，但不是新消息。同一条通知 15 秒内再来就不重复弹，
         // 否则胶囊会被它一秒顶一次。
         val rateHits = RATE_HITS.findAll(cleanText).count()
+        if (rateHits >= 1 && rateOnly(cleanText)) {
+            // 纯速率状态通知（VPN / 代理：正文只剩「0 B/s↑ 7.44 KB/s↓」）：
+            // 不是消息，一条都不接管。它在状态栏原生位置照样看得见，
+            // 进胶囊只会每秒顶一次（21:41 那条 v2vpn 就是这样被收了 ×10）。
+            record("$pkg 纯速率状态通知，不接管")
+            return
+        }
         if (rateHits >= 2) {
             val nowT = SystemClock.elapsedRealtime()
-            val seen = telemetryAt[sbn.key]
-            if (seen != null && nowT - seen < 15_000L) {
-                record("$pkg 速率类状态通知（${rateHits} 处速率），不重复弹")
+            val seen = telemetryAt[pkg]
+            if (seen != null && nowT - seen < 60_000L) {
+                record("$pkg 速率类状态通知（${rateHits} 处速率），60 秒内不重复弹")
                 return
             }
-            telemetryAt[sbn.key] = nowT
+            telemetryAt[pkg] = nowT
             if (telemetryAt.size > 64) telemetryAt.clear()
         }
 
@@ -1320,6 +1327,17 @@ class IslandNotificationListener : NotificationListenerService() {
     )
 
     /** 验证码 / 取件码：命中关键词后再抓 4~8 位连续数字 */
+    /**
+     * 正文除了速率什么都没有：去掉「x B/s」、数字和箭头/分隔符后剩不下字。
+     * 「正在下载 1.2MB/s」这种带动词的不会被误判（下载那条早在更前面就接走了）。
+     */
+    private fun rateOnly(text: String): Boolean {
+        if (text.isEmpty() || !RATE_HITS.containsMatchIn(text)) return false
+        val rest = RATE_HITS.replace(text, "")
+            .replace(Regex("[0-9\\s↑↓·•\\-—/|:：,，.。%()（）\\[\\]]"), "")
+        return rest.length <= 4
+    }
+
     /** extras 里有没有真进度（常驻行豁免用；文案猜测留给后面的进度判定） */
     private fun hasStructuredProgress(notification: Notification): Boolean {
         val ex = notification.extras ?: return false

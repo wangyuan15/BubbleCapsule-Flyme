@@ -2911,7 +2911,9 @@ class MediaIslandView(private val context: Context) {
                     pkg = m?.pkg.orEmpty(),
                     title = m?.title.orEmpty(),
                     subtitle = m?.text.orEmpty(),
-                    count = lastMsgCount
+                    // 不再把合并条数送到宿主：行尾的「×N」看着像未读数，用户不要。
+                    // 这里直接送 0，宿主那版代码没更新也不会画出来。
+                    count = 0
                 )
             )
         }
