@@ -338,6 +338,13 @@ object A11yWindows {
         val tag = "ty${w.type}${if (act) "A" else ""}[${r.left},${r.top}][${r.right},${r.bottom}]" +
             if (tShort.isNotEmpty()) "«$tShort»" else ""
         val minExtra = (16 * dm.density).toInt()
+        // 「隐形占位」与「真卡片」的分界。
+        // 12-11 10:17 用户确认：没点状态栏实况药丸时屏幕上根本没有卡片，
+        // 但窗口表里一直挂着一扇 ty3[0,63][1080,299]（78dp）——那是实况胶囊的占位窗，
+        // 看不见却一直存在，把它当卡片就会让胶囊长年顶着一块空地。
+        // 点击药丸后真正弹出的卡片实测 391(142dp)/430(156dp)/545(188dp)。
+        // 取 120dp 卡在 78dp 和 142dp 中间，两边都留 40dp 以上余量。
+        val placeholderMax = (120 * dm.density).toInt()
         val wideMin = (dm.widthPixels * 0.5f).toInt()
         val topMax = base + (120 * dm.density).toInt()
         // 满屏装饰层（通知面板 NotificationShade、手势区 EdgeBackView、状态栏容器）也是
@@ -360,6 +367,7 @@ object A11yWindows {
             r.left > barLeftMax || r.right < barRightMin -> "不通栏"
             r.top > topMax -> "离顶远"
             extra < minExtra -> "没压基线"
+            extra <= placeholderMax -> "占位"
             extra > maxExtra -> "太高"
             else -> null
         }
