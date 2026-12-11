@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- 无障碍设置页里显示的说明：讲清楚只读窗口位置，不读内容 -->
+    <string name="a11y_live_desc">用于判断状态栏实况胶囊是否展开：只读取各窗口的位置和大小，不读取任何界面文字，也不上传任何数据。关闭后胶囊会退回按通知条数估算让位。</string>
+</resources>

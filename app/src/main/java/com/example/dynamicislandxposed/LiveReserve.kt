@@ -86,6 +86,36 @@ object LiveReserve {
     var hostDump: String = "还没回"
         private set
 
+    /** 无障碍窗口表有没有在工作（服务没勾上时一直 false） */
+    @Volatile
+    var a11yReported: Boolean = false
+        private set
+
+    /** 无障碍量到的「实况卡片压下来多少 px」：0 = 没有这个卡片 */
+    @Volatile
+    var a11yExtraPx: Int = 0
+        private set
+
+    @Volatile
+    var a11ySource: String = "还没跑"
+        private set
+
+    @Volatile
+    var a11yDump: String = "还没跑"
+        private set
+
+    /** 无障碍采样回调：它是全窗口视角，比宿主那份「只认名字」的窗表可信 */
+    fun onA11yState(extraPx: Int, source: String, dump: String) {
+        a11yReported = true
+        a11ySource = source.ifBlank { "无障碍" }
+        a11yDump = dump
+        val next = extraPx.coerceAtLeast(0)
+        if (next != a11yExtraPx) {
+            a11yExtraPx = next
+            notifyChanged()
+        }
+    }
+
     /** 宿主回告：实况弹窗展开/收起了多少像素（毫秒级轮询，变了才通知重排） */
     fun onHostLiveState(extraPx: Int, source: String, dump: String) {
         hostReported = true
@@ -144,6 +174,19 @@ object LiveReserve {
      * 实测只在「比基线高 2px 以上」才认，避免状态栏高度取整误差把胶囊多推一格。
      */
     fun px(context: Context): Int {
+        // 无障碍排在最先：它看的是全系统窗口表，别的进程建的 overlay 也在里面，
+        // 而且能给出真实 bounds。它说没有卡片压下来，那就是真没有 —— 比宿主「按窗名猜」
+        // 和「按通知条数兜底」都准。
+        if (a11yReported) {
+            val m = a11yExtraPx.coerceAtLeast(0)
+            lastPx = m
+            lastSource = if (m > 0) {
+                "无障碍实测：实况卡片压下来 ${m}px（${a11ySource}）"
+            } else {
+                "无障碍：没有展开的实况卡片，不让位（${a11yDump}）"
+            }
+            return m
+        }
         // 宿主实测排在最前面：它已经在 SystemUI 里看到实况窗了，
         // 不能因为 App 这边读不到活动通知（rows=0）就判「无实况」把让位抹成 0。
         // 12-10 之前 rows 短路在前，宿主明明报了展开，胶囊还是压着实况不动。
@@ -204,7 +247,9 @@ object LiveReserve {
         val host = if (!hostReported) "还没回"
         else "${hostExtraPx}px 展开=${if (hostExpanded) "是" else "否"}（${hostSource}）"
         return "insets=${if (insetsPx < 0) "未取到" else "${insetsPx}px"} ｜ 基线=${base}px ｜ " +
-            "采样=$at ｜ 采用=${lastPx}px（${lastSource}）\n实况弹窗：$host\n实况窗候选：$hostDump"
+            "采样=$at ｜ 采用=${lastPx}px（${lastSource}）\n实况弹窗：$host\n" +
+            "无障碍：${if (a11yReported) "${a11yExtraPx}px ｜ ${a11ySource} ｜ ${a11yDump}" else "未开启"}\n" +
+            "实况窗候选：$hostDump"
     }
 
     /**

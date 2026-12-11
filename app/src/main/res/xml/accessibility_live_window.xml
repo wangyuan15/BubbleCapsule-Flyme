@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  实况窗探测专用无障碍服务。
+
+  只取窗口的 bounds（getWindows），不读任何节点内容：
+  canRetrieveWindowContent 打开只是为了让 getWindows 返回交互窗列表，
+  代码里从不调用 getRoot()，所以看不到任何 App 里的文字。
+
+  flagRetrieveInteractiveWindows 是 getWindows() 能用的前提。
+-->
+<accessibility-service xmlns:android="http://schemas.android.com/apk/res/android"
+    android:accessibilityEventTypes="typeWindowStateChanged|typeWindowsChanged"
+    android:accessibilityFeedbackType="feedbackGeneric"
+    android:accessibilityFlags="flagRetrieveInteractiveWindows"
+    android:canRetrieveWindowContent="true"
+    android:notificationTimeout="80"
+    android:description="@string/a11y_live_desc" />

@@ -212,9 +212,9 @@ class CapsuleTestActivity : AppCompatActivity() {
         // 实况展开那段窗口时间线：点完立刻去点开实况，40 秒后回诊断页看
         root.addView(buttonRow(
             listOf(
+                "开实况检测" to "a11y_open",
                 "抓窗40秒" to "window_watch",
                 "复制抓窗" to "window_watch_copy",
-                "清抓窗记录" to "window_watch_clear",
                 "root自检" to "root_check"
             )
         ), rowParams(extraTop = dp(10)))
@@ -253,7 +253,16 @@ class CapsuleTestActivity : AppCompatActivity() {
     }
 
     private fun fire(kind: String, label: String) {
-        // 实况展开不在 SystemUI 的窗表/视图树里，只能趁那几秒用 root 抓窗口时间线
+        // 实况展开只能靠无障碍窗口表看全：dumpsys 在 Flyme 上没有 mFrame
+        if (kind == "a11y_open") {
+            if (A11yWindows.isEnabled(this)) {
+                toast("实况检测已开启（${if (A11yWindows.isRunning()) "服务在跑" else "服务未运行，重进一次"}）")
+            } else {
+                toast("在「已下载的应用」里勾选「气泡胶囊·实况检测」")
+                A11yWindows.openSettings(this)
+            }
+            return
+        }
         if (kind == "window_watch") {
             startWindowWatch()
             return
