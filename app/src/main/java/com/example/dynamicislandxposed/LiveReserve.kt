@@ -196,6 +196,10 @@ object LiveReserve {
                 Log.w(TAG, "A11Y 让位异常 $raw px > $cap px，已丢弃：${a11yDump}")
                 return 0
             }
+            // 时间链：真正喂给布局的那个数变了才记（判决 → 采用）
+            if (raw != lastPx) {
+                IslandTapDiag.recordEvent(context, "采用", "${raw}px", "LiveReserve", a11ySource)
+            }
             lastPx = raw
             lastSource = if (raw > 0) {
                 "无障碍实测：实况卡片压下来 ${raw}px（${a11ySource}）"
@@ -268,6 +272,8 @@ object LiveReserve {
             "无障碍：${if (a11yReported) "${a11yExtraPx}px ｜ ${a11ySource} ｜ ${a11yDump}" else "未开启"}\n" +
             A11yWindows.historyText() + "\n" +
             A11yWindows.contentText() + "\n" +
+            "时间链（实况→让位→采用→落位）：\n" +
+            IslandTapDiag.formatCompact(context, 14) + "\n" +
             "实况窗候选：$hostDump"
     }
 

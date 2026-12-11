@@ -160,6 +160,9 @@ object A11yWindows {
     private val probeHistAt = ArrayList<Long>(8)
     private var lastProbeSig = ""
 
+    /** 时间链：上一次记录的「展开/收起」状态签名，只有变了才写一条 */
+    private var lastBarKey = ""
+
     /**
      * 最近一次见到正值后，保持多久才认「已收起」。
      *
@@ -450,6 +453,20 @@ object A11yWindows {
         // 新判据：**栏高比基线高 8dp 以上，并且树里出现了非时钟、非胶囊文案的文字**。
         // 两个条件同时成立才算展开，避免「状态栏临时长高」误判。
         val bar = detectStatusBar(list, dm, base)
+        // 时间链（dev-484）：探测这一侧的每一次「展开 / 收起」转向。
+        // 只在 (展开?, 栏高, 认到的正文) 三者变化时记一条——250ms 轮询不会刷屏，
+        // 又能把「什么都没变但判错了」和「根本没判」区分开。
+        val barKey = "${bar.expanded}|${bar.h}|${bar.card}"
+        if (barKey != lastBarKey) {
+            lastBarKey = barKey
+            IslandTapDiag.recordEvent(
+                s,
+                "实况",
+                if (bar.expanded) "展开" else "收起",
+                "无障碍",
+                bar.desc
+            )
+        }
         // 11:03 两图实测：卡片底边 300，胶囊第一行顶只有 285 —— 让 78dp 还差 15~20px。
         // 78dp 是卡片自身高度，但胶囊内容相对窗顶有个上浮（RISE），
         // 所以让位要按「卡片高 + 上浮」算：78 + 8 = 86dp。
@@ -458,7 +475,12 @@ object A11yWindows {
     }
 
     /** 状态栏窗的展开判定结果 */
-    private class BarState(val expanded: Boolean, val desc: String)
+    private class BarState(
+        val expanded: Boolean,
+        val desc: String,
+        val h: Int = 0,
+        val card: String? = null
+    )
 
     /**
      * 只看状态栏那扇窗（type=SYSTEM、贴 0 贴左、通栏、高 50~基线+120dp）。
@@ -494,7 +516,7 @@ object A11yWindows {
             val expanded = grow >= (8 * dm.density).toInt() && cardText != null
             val desc = "栏高${r.height()}(+${grow})字=" + texts.joinToString("/") +
                 if (expanded) "→展开" else "→收起"
-            return BarState(expanded, desc)
+            return BarState(expanded, desc, r.height(), cardText)
         }
         return BarState(false, "没找到状态栏窗")
     }
@@ -672,6 +694,15 @@ object A11yWindows {
         // 让位值一变就记一行：用户点开实况再收起，回来能看见「展开那一下让了多少」
         if (settled != lastHitExtra) {
             lastHitExtra = settled
+            // 时间链：让位值本身变了才记一条（探测 → 判决）
+            IslandTapDiag.recordEvent(
+                service,
+                "让位",
+                "${settled}px",
+                "无障碍",
+                if (settled > 0) "raw=$raw 样本=${hitSamples.size} $name"
+                else "连续 ${HOLD_MS}ms 没有新样本，归零"
+            )
             hitHist.add(
                 "${fmt.format(java.util.Date())} ${settled}px" +
                     if (settled > 0) "（$name）" else "（无）"
