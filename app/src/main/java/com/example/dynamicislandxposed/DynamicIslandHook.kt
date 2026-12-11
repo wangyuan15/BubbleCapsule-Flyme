@@ -158,6 +158,9 @@ class DynamicIslandHook {
         // 只读图层探针：实况卡片是 SurfaceControlViewHost 画的，不走 WindowManagerGlobal，
         // 想绕过无障碍直接定位它只能盯图层名。这里只记账，不改任何行为。
         SurfaceLayerProbe.install(cl)
+        // 实况卡片直测探针（只读）：卡片是 SurfaceControlViewHost 托管的 View，
+        // 挂 setView + OnLayoutChangeListener 就能在同一帧拿到它的真实高度。
+        LiveCardProbe.install(cl)
 
         installHostBootstrap(cl)
     }

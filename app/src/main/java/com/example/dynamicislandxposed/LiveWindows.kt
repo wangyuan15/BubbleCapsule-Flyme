@@ -382,6 +382,7 @@ object LiveWindows {
             c, bestExtra, bestName,
             // 层探针放最前面：诊断文本后面几段会被长度限制截掉，这条不能丢
             "层：" + SurfaceLayerProbe.summary() +
+                " ‖ " + LiveCardProbe.summary() +
                 " ‖ $overKey ‖ 超基线历史：$histText ‖ 栏树：$treeNow ‖ 栏树历史：$treeHistText ‖ " + dump
         )
     }
