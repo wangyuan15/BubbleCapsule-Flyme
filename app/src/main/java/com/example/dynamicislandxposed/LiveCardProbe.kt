@@ -119,6 +119,25 @@ internal object LiveCardProbe {
     @Volatile
     private var cardBottomMeasured = 0
 
+    /**
+     * 状态栏窗自己长高的那一下（无障碍同一条判据）：
+     * 收起 84、展开 117（+33），底边按「基线 + 78dp 一条」折算。
+     */
+    @Volatile
+    private var barBottomPx = 0
+    @Volatile
+    private var barBottomAt = 0L
+
+    /** SurfaceControlViewHost 建的「通栏卡片」宿主：卡就在状态栏窗里，不是独立窗 */
+    private val cardHosts: MutableSet<Any> =
+        java.util.Collections.newSetFromMap(java.util.WeakHashMap<Any, Boolean>())
+    @Volatile
+    private var cardHostCount = 0
+    @Volatile
+    private var lastSetView = "无"
+    @Volatile
+    private var cardSeenAt = 0L
+
     /** 候选「没有卡片」是从哪一刻开始连续的 */
     @Volatile
     private var zeroSince = 0L
@@ -137,6 +156,10 @@ internal object LiveCardProbe {
             if (id > 0) android.content.res.Resources.getSystem().getDimensionPixelSize(id) else 84
         }.getOrDefault(84)
     }
+
+    /** 缓存下来的 Application（publish 用，见 publish 里的注释） */
+    @Volatile
+    private var appCtx: android.content.Context? = null
 
     private val sender = java.util.concurrent.Executors.newSingleThreadExecutor { r ->
         Thread(r, "live-card-probe").apply { isDaemon = true }
@@ -158,8 +181,8 @@ internal object LiveCardProbe {
             return
         }
         installed = true
-        hookCount = Hooks.hookAll(hostCls, "setView") { p -> onSetView(p.args) }
-        Hooks.hookAll(hostCls, "release") { note("release") }
+        hookCount = Hooks.hookAll(hostCls, "setView") { p -> onSetView(p) }
+        Hooks.hookAll(hostCls, "release") { p -> onRelease(p) }
         val txCls = Hooks.findClass("android.view.SurfaceControl\$Transaction", cl)
         if (txCls != null) {
             hookCount += Hooks.hookAll(txCls, "setWindowCrop") { p -> onCrop(p.args) }
@@ -187,15 +210,45 @@ internal object LiveCardProbe {
         note("crop ${w}x$h")
     }
 
-    private fun onSetView(args: Array<Any?>?) {
+    /**
+     * `SurfaceControlViewHost#setView`：Flyme 的实况卡就是从这里建的。
+     *
+     * 无障碍那条早就说过：卡片和状态栏在同一个窗口里（栏高 84→117 + 树里出现正文），
+     * 不是另开一扇 ty2038。它确实没有独立窗 —— 是嵌在状态栏窗里的子 surface。
+     * 探针以前只 hook 这个方法记个计数，从来没量过它，所以永远看不到卡。
+     *
+     * 判据：宽度通栏（≥90% 屏宽）、高度 60..400 的 setView 就是卡片。
+     * 卡在 = 按「基线 + 78dp 一条」发布卡底；宿主 release / 视图摘下 = 卡走。
+     */
+    private fun onSetView(p: HookParam) {
         setViewCalls++
+        val args = p.args
         val v = args?.getOrNull(0) as? View ?: return
         val w = (args.getOrNull(1) as? Int) ?: 0
         val h = (args.getOrNull(2) as? Int) ?: 0
-        if (screenW <= 0) {
-            screenW = runCatching { v.resources.displayMetrics.widthPixels }.getOrDefault(0)
+        val dm = v.resources.displayMetrics
+        if (screenW <= 0) screenW = dm.widthPixels
+        val name = "${v.javaClass.simpleName} ${w}x$h"
+        lastSetView = name
+        note("setView $name")
+        if (w >= screenW * 0.9f && h in 60..400) {
+            // 通栏、一条实况的高度：认成卡片
+            val host = p.thisObject
+            cardSeenAt = System.currentTimeMillis()
+            if (host != null && cardHosts.add(host)) cardHostCount++
+            stage(basePx + (78 * dm.density).toInt())
+            runCatching {
+                v.addOnAttachStateChangeListener(object : View.OnAttachStateChangeListener {
+                    override fun onViewAttachedToWindow(v: View) {}
+                    override fun onViewDetachedFromWindow(v: View) {
+                        if (host != null && cardHosts.remove(host)) {
+                            cardHostCount = (cardHostCount - 1).coerceAtLeast(0)
+                            if (cardHostCount == 0) stage(0)
+                        }
+                    }
+                })
+            }
         }
-        note("setView ${v.javaClass.simpleName} ${w}x$h")
         if (!watched.add(v)) return
         runCatching {
             v.addOnLayoutChangeListener { view, l, t, r, b, ol, ot, or, ob ->
@@ -204,6 +257,16 @@ internal object LiveCardProbe {
                 if (nw == or - ol && nh == ob - ot) return@addOnLayoutChangeListener
                 note("layout ${view.javaClass.simpleName} ${nw}x$nh")
             }
+        }
+    }
+
+    /** SurfaceControlViewHost 释放：卡片关掉的那一下，比等栏高回落快 */
+    private fun onRelease(p: HookParam) {
+        note("release")
+        val host = p.thisObject ?: return
+        if (cardHosts.remove(host)) {
+            cardHostCount = (cardHostCount - 1).coerceAtLeast(0)
+            if (cardHostCount == 0) stage(0)
         }
     }
 
@@ -247,6 +310,24 @@ internal object LiveCardProbe {
         if (ty == 2000) {
             watchBar(root)
             measureBottom(root)
+            // 无障碍同一条判据：状态栏窗自己长高 8dp 以上就是实况展开（84→117）。
+            // 卡片落定后栏高会缩回 84，所以这里只当「起手」；卡还在不在由 SurfaceControlViewHost 的宿主计数管。
+            val dm = root.resources.displayMetrics
+            val h = root.height
+            val growMin = (8 * dm.density).toInt()
+            val growMax = (120 * dm.density).toInt()
+            if (h in (basePx + growMin)..(basePx + growMax)) {
+                barBottomPx = basePx + (78 * dm.density).toInt()
+                barBottomAt = now
+                stage(barBottomPx)
+            } else if (h <= basePx + growMin) {
+                // 栏回基线：宿主还在就不收；宿主没认出来时给 800ms 余量，防动画中途闪断
+                if (cardHostCount <= 0 && barBottomPx > 0 && now - barBottomAt > 800L) {
+                    barBottomPx = 0
+                    stage(0)
+                }
+            }
+            // 栏张满屏（2400）是通知中心/拦截层：既不确认也不清零，保持上一拍
             // 心跳放在状态栏窗上：这扇窗一直在，卡片窗被销毁也不会让 App 掉回旧口径
             if (now - lastSentAt >= 500) publish(cardBottomMeasured)
             if (now - lastStateAt > 3000) {
@@ -429,7 +510,9 @@ internal object LiveCardProbe {
         lastSentBottom = bottom
         lastSentAt = now
         cardBottom = if (bottom > 0) bottom else basePx
-        val ctx = Hooks.currentApplication() ?: return
+        // 缓存住 Application：currentApplication 偶尔会返回 null，导致心跳整段静默失败、
+        // App 端判「探针不新鲜」后掉回条数兜底（07:14 那次 77dp 就是这么来的）
+        val ctx = appCtx ?: Hooks.currentApplication()?.also { appCtx = it } ?: return
         // binder 调用不能压在 SystemUI 的绘制线程上：扔给一条专用线程发，丢一两次也无所谓（有 500ms 心跳）
         runCatching {
             sender.execute {
@@ -504,8 +587,9 @@ internal object LiveCardProbe {
         val st = synchronized(stateHist) {
             if (stateHist.isEmpty()) "无" else stateHist.joinToString(" ； ")
         }
-        return "卡片探针 v518 hooks=$hookCount vr=$rootCalls setView=$setViewCalls crop=$cropHits " +
-            "底=$cardBottom 卡=ty$cardTy ${cardH}@${cardTop}($cardDesc) @$now ｜ 高窗:$tall ｜ " +
+        return "卡片探针 v520 hooks=$hookCount vr=$rootCalls setView=$setViewCalls crop=$cropHits " +
+            "底=$cardBottom 卡=ty$cardTy ${cardH}@${cardTop}($cardDesc) @$now ｜ " +
+            "setView最近=$lastSetView 卡host=$cardHostCount 栏脉冲=${barBottomPx} ｜ 高窗:$tall ｜ " +
             "组=${lastOnH}@t${lastOnTop} 栏=$lastBarH ｜ 快照:$st ｜ 事件:$evs"
     }
 
