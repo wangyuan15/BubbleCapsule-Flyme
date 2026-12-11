@@ -179,8 +179,13 @@ object A11yWindows {
      * 自己的文字和高度（dev-481），信号连续、250ms 内就到，12 秒保持只会让胶囊
      * 「赖着不动」。10:50 的展开实测里，栏高在 84 / 117 之间抖过几下，2.5 秒
      * 足够跨过这些抖动，收起后也只需要 2.5 秒就回位。
+     *
+     * 12-11 12:05 再修正（dev-486）：2.5 秒在 11:59 的链条里就是「卡片 46.9 秒就收了，
+     * 胶囊 49.3 才回来」的那 2.4 秒空等。用户要的是跟着走。降到 1.2 秒：
+     * 250ms 的轮询在 1.2 秒内有 4~5 拍，跨得过单拍抖动；收起后 1.2 秒回位。
+     * 「没找到窗」这类未知态不再喂 0（见 tick），所以不需要靠长保持兜底。
      */
-    private const val HOLD_MS = 2500L
+    private const val HOLD_MS = 1200L
 
     /**
      * 中位数/最大值样本的保留时长。
@@ -452,73 +457,124 @@ object A11yWindows {
         // 那扇 236 高的假窗，就是因为没看这扇「状态栏窗本身」。
         // 新判据：**栏高比基线高 8dp 以上，并且树里出现了非时钟、非胶囊文案的文字**。
         // 两个条件同时成立才算展开，避免「状态栏临时长高」误判。
-        val bar = detectStatusBar(list, dm, base)
-        // 时间链（dev-484）：探测这一侧的每一次「展开 / 收起」转向。
-        // 只在 (展开?, 栏高, 认到的正文) 三者变化时记一条——250ms 轮询不会刷屏，
+        val bar = detectCard(list, dm, base)
+        // 时间链（dev-484）：探测这一侧的每一次「展开 / 收起 / 未知」转向。
+        // 只在 (找到窗?, 展开?, 栏高, 认到的正文) 变化时记一条——250ms 轮询不会刷屏，
         // 又能把「什么都没变但判错了」和「根本没判」区分开。
-        val barKey = "${bar.expanded}|${bar.h}|${bar.card}"
+        val barKey = "${bar.found}|${bar.expanded}|${bar.h}|${bar.card}"
         if (barKey != lastBarKey) {
             lastBarKey = barKey
             IslandTapDiag.recordEvent(
                 s,
                 "实况",
-                if (bar.expanded) "展开" else "收起",
+                when {
+                    !bar.found -> "未知"
+                    bar.expanded -> "展开"
+                    else -> "收起"
+                },
                 "无障碍",
                 bar.desc
             )
         }
+        // 这一拍什么都没探到：不是「收起」，是「不知道」。
+        // 11:59:46.880 就出现过 160ms 的「没找到状态栏窗」，直接喂 0 会让让位提前归零。
+        // 未知的一拍保持上一拍的判断，等下一拍（250ms 后）再说。
+        if (!bar.found) {
+            lastDump = dump + " ｜展开=未知（${bar.desc}）"
+            return
+        }
         // 11:03 两图实测：卡片底边 300，胶囊第一行顶只有 285 —— 让 78dp 还差 15~20px。
         // 78dp 是卡片自身高度，但胶囊内容相对窗顶有个上浮（RISE），
         // 所以让位要按「卡片高 + 上浮」算：78 + 8 = 86dp。
-        val yieldPx = if (bar.expanded) (86 * dm.density).toInt() else 0
-        feed(yieldPx, if (bar.expanded) "状态栏展开" else "", dump + " ｜展开=" + bar.desc)
+        // 让位值：卡片窗量到底边就按「底边 + 上浮 8dp」算，这是实测；量不到才用 86dp 常量。
+        // 86dp = 卡片自身 78dp + 胶囊内容相对窗顶的上浮 8dp。两条取大，宁多不少。
+        val fixed = (86 * dm.density).toInt()
+        val measured = if (bar.extra > 0) bar.extra + (8 * dm.density).toInt() else 0
+        val yieldPx = if (bar.expanded) maxOf(fixed, measured) else 0
+        feed(yieldPx, if (bar.expanded) "实况展开(${bar.desc.take(12)})" else "", dump + " ｜展开=" + bar.desc)
     }
 
-    /** 状态栏窗的展开判定结果 */
+    /** 状态栏窗 / 卡片窗的展开判定结果 */
     private class BarState(
         val expanded: Boolean,
         val desc: String,
         val h: Int = 0,
-        val card: String? = null
+        val card: String? = null,
+        val found: Boolean = true,
+        val extra: Int = 0
     )
 
+    /** 自家行数据的文字前缀（music，/ message，…）：用来把自己的承载窗摘出去 */
+    private val ownRowText = Regex("^(music|message|call|download)[，,]")
+
+    private fun isOwnRowText(s: String): Boolean = ownRowText.containsMatchIn(s.trim())
+
     /**
-     * 只看状态栏那扇窗（type=SYSTEM、贴 0 贴左、通栏、高 50~基线+120dp）。
+     * 判「实况卡片在展开」。**两条信号，取到哪条算哪条**：
      *
-     * 判「展开」要两条同时成立：
-     * 1) 栏高比基线高出 8dp 以上（收起 84、展开 117）；
-     * 2) 节点树里有一条不是时钟、不是「系统界面通知」、长度 ≥4 的文字
-     *    （收起只有 10:50 / 导航中 / 系统界面通知：，展开才有「沿凌兆路」这种）。
+     * A. 状态栏窗自己长高（84 → 117）并且树里出现卡片正文。
+     *    11:59 实测这条只在展开动画那 0.4~0.6 秒里成立，卡片落定后栏高自己缩回 84、
+     *    文字也换回时钟/导航中 —— 所以它只能当「起手」，不能当「还在」。
+     *
+     * B. 屏幕顶部出现一扇通栏、贴顶、底边在 基线+40dp ~ 基线+220dp 的窗，
+     *    而且里面的字不是我们的行数据。卡片是 `SurfaceControlViewHost` 画的，
+     *    落定后真正留在窗口表里的是这一扇 —— 之前所有版本都没给它单独一条判据，
+     *    一直拿自家那扇 236 高的承接窗当它，于是「自己推自己」。
+     *
+     * 两条都只认非自家窗：title 里有 bubblecapsule，或文字是 music，/ message， 开头的，直接跳过。
      */
-    private fun detectStatusBar(
+    private fun detectCard(
         list: List<AccessibilityWindowInfo>,
         dm: DisplayMetrics,
         base: Int
     ): BarState {
         val clock = Regex("^\\d{1,2}[:：]\\d{2}$")
-        val maxH = base + (120 * dm.density).toInt()
+        val maxBarH = base + (120 * dm.density).toInt()
+        val minCardExtra = (40 * dm.density).toInt()
+        val maxCardExtra = (220 * dm.density).toInt()
+        val growGate = (8 * dm.density).toInt()
+        var foundAny = false
+        var hit: BarState? = null
+        var idle: BarState? = null
         for (w in list) {
             val r = Rect()
             if (!runCatching { w.getBoundsInScreen(r) }.isSuccess) continue
             if (w.type != AccessibilityWindowInfo.TYPE_SYSTEM) continue
-            if (r.top != 0 || r.left != 0) continue
+            if (r.left > (dm.widthPixels * 0.04f).toInt()) continue
             if (r.right < (dm.widthPixels * 0.96f).toInt()) continue
-            if (r.height() !in 50..maxH) continue
-            val root = runCatching { w.root }.getOrNull() ?: return BarState(false, "状态栏根节点取不到")
+            if (r.height() <= 0 || r.height() > (dm.heightPixels * 0.4f)) continue
+            val isBar = r.top == 0 && r.height() in 50..maxBarH
+            val maybeCard = !isBar && r.top <= (base * 2 / 3) &&
+                r.bottom in (base + minCardExtra)..(base + maxCardExtra)
+            if (!isBar && !maybeCard) continue
+            foundAny = true
+            val root = runCatching { w.root }.getOrNull() ?: continue
             val texts = ArrayList<String>(6)
             try {
                 collectTexts(root, texts, 0, intArrayOf(80))
             } finally {
                 runCatching { root.recycle() }
             }
-            val grow = r.height() - base
+            val title = runCatching { w.title?.toString() }.getOrNull().orEmpty()
+            if (title.contains("bubblecapsule", true) || texts.any { isOwnRowText(it) }) continue
             val cardText = texts.firstOrNull { isCardText(it, clock) }
-            val expanded = grow >= (8 * dm.density).toInt() && cardText != null
-            val desc = "栏高${r.height()}(+${grow})字=" + texts.joinToString("/") +
-                if (expanded) "→展开" else "→收起"
-            return BarState(expanded, desc, r.height(), cardText)
+            val grow = r.height() - base
+            val hitA = isBar && grow >= growGate && cardText != null
+            val hitB = maybeCard && cardText != null
+            val desc = (if (isBar) "栏" else "卡") +
+                "[${r.left},${r.top}][${r.right},${r.bottom}]字=" +
+                texts.joinToString("/").take(60) + if (hitA || hitB) "→展开" else "→收起"
+            if (hitA || hitB) {
+                val extra = (r.bottom - base).coerceIn(0, maxCardExtra)
+                if (hit == null || extra > hit!!.extra) {
+                    hit = BarState(true, desc, r.height(), cardText, true, extra)
+                }
+            } else if (idle == null) {
+                idle = BarState(false, desc, r.height(), cardText, true, 0)
+            }
         }
-        return BarState(false, "没找到状态栏窗")
+        if (!foundAny) return BarState(false, "没找到栏窗/卡片窗", found = false)
+        return hit ?: idle ?: BarState(false, "找到窗但没文字", found = false)
     }
 
     /**
@@ -574,7 +630,7 @@ object A11yWindows {
     fun sampleWindow(id: Int, hint: AccessibilityWindowInfo?) {
         // dev-481：这里**不再直接喂让位值**。
         // 12-11 全天实测已证明几何判据会锁到那扇 236 高的假窗，事件驱动喂值只会
-        // 让它更快地把胶囊推走再弹回。让位统一由 tick() 里 detectStatusBar() 判定。
+        // 让它更快地把胶囊推走再弹回。让位统一由 tick() 里 detectCard() 判定。
         // 事件本身仍由 recordEvent() 记进事件史，诊断照旧。
     }
 
