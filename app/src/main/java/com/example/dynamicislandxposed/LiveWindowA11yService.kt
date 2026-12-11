@@ -450,7 +450,10 @@ object A11yWindows {
         // 新判据：**栏高比基线高 8dp 以上，并且树里出现了非时钟、非胶囊文案的文字**。
         // 两个条件同时成立才算展开，避免「状态栏临时长高」误判。
         val bar = detectStatusBar(list, dm, base)
-        val yieldPx = if (bar.expanded) (78 * dm.density).toInt() else 0
+        // 11:03 两图实测：卡片底边 300，胶囊第一行顶只有 285 —— 让 78dp 还差 15~20px。
+        // 78dp 是卡片自身高度，但胶囊内容相对窗顶有个上浮（RISE），
+        // 所以让位要按「卡片高 + 上浮」算：78 + 8 = 86dp。
+        val yieldPx = if (bar.expanded) (86 * dm.density).toInt() else 0
         feed(yieldPx, if (bar.expanded) "状态栏展开" else "", dump + " ｜展开=" + bar.desc)
     }
 
