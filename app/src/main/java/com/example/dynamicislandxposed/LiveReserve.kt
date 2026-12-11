@@ -78,6 +78,33 @@ object LiveReserve {
     var lastPx: Int = 0
         private set
 
+    /**
+     * 最近一次让位值**变化**的时刻（墙钟）。
+     *
+     * 卡片经常只亮一两秒，等用户腾出手去抓诊断，值早就归零了，只能看到「采用=0px」。
+     * 记下最后一次变化的时间，事后抓也能对账：卡片那几秒到底让了没有。
+     */
+    @Volatile
+    var lastPxAt: Long = 0L
+        private set
+
+    /** 所有改让位值的唯一入口：只有真的变了才盖时间戳 */
+    private fun assignPx(value: Int): Int {
+        if (value != lastPx) {
+            lastPx = value
+            lastPxAt = System.currentTimeMillis()
+        }
+        return value
+    }
+
+    /** 诊断：最近一次让位变化「值@时刻」，从没变过就写无记录 */
+    fun lastChangeText(): String {
+        if (lastPxAt <= 0L) return "无记录"
+        val t = java.text.SimpleDateFormat("HH:mm:ss", java.util.Locale.US)
+            .format(java.util.Date(lastPxAt))
+        return "${lastPx}px@$t"
+    }
+
     /** 宿主要不要按「实况弹窗」量（SystemUI 里的 LiveWindows 回过话就是 true） */
     @Volatile
     var hostReported: Boolean = false
@@ -276,7 +303,7 @@ object LiveReserve {
         if (value != lastPx) {
             IslandTapDiag.recordEvent(context, "采用", "${value}px", "LiveReserve", "探针：卡底 ${probeBottomPx}px")
         }
-        lastPx = value
+        assignPx(value)
         lastSource = if (value > 0) "探针：卡片底边 ${probeBottomPx}px → 让位 ${value}px"
         else "探针：没有展开的卡片（底=${probeBottomPx}px）"
         return value
@@ -288,7 +315,7 @@ object LiveReserve {
         // 我们不躲就会被盖住。别的 ROM（Honor/鸿蒙/AOSP）没有这套实况，
         // 让位只会白把胶囊推下去，所以直接不启用。
         if (!RomCompat.isFlyme) {
-            lastPx = 0
+            assignPx(0)
             lastSource = "非 Flyme 系统（${RomCompat.flymeVersion ?: Build.DISPLAY}），不启用实况让位"
             return 0
         }
@@ -312,7 +339,7 @@ object LiveReserve {
             // 实况卡片是贴在状态栏下面的一条，再高也过不了这个上限。
             val cap = (MAX_AVOID_DP * context.resources.displayMetrics.density).toInt()
             if (raw > cap) {
-                lastPx = 0
+                assignPx(0)
                 lastSource = "无障碍报了 ${raw}px > 上限 ${cap}px，判为满屏装饰层，不让位（${a11yDump}）"
                 Log.w(TAG, "A11Y 让位异常 $raw px > $cap px，已丢弃：${a11yDump}")
                 return 0
@@ -321,7 +348,7 @@ object LiveReserve {
             if (raw != lastPx) {
                 IslandTapDiag.recordEvent(context, "采用", "${raw}px", "LiveReserve", a11ySource)
             }
-            lastPx = raw
+            assignPx(raw)
             lastSource = if (raw > 0) {
                 "无障碍实测：实况卡片压下来 ${raw}px（${a11ySource}）"
             } else {
@@ -341,13 +368,13 @@ object LiveReserve {
         // 所以只有宿主真的量到高度才认它；报 0 继续往下走条数兜底。
         if (hostReported && hostExtraPx > 0) {
             val measured = hostExtraPx
-            lastPx = measured
+            assignPx(measured)
             lastSource = "宿主实测：实况弹窗压下来 ${measured}px（${hostSource}）"
             return measured
         }
         val n = rows
         if (n <= 0) {
-            lastPx = 0
+            assignPx(0)
             lastSource = if (hostReported) {
                 "无实况（宿主没认出实况窗：${hostSource}）"
             } else {
@@ -359,18 +386,18 @@ object LiveReserve {
         val base = baseStatusBarPx(context)
         val ins = insetsPx
         if (base > 0 && ins > base + 2) {
-            lastPx = ins - base
+            assignPx(ins - base)
             lastSource = "实测 insets ${ins}px − 基线 ${base}px"
             return lastPx
         }
         val perDp = IslandPrefs.liveAvoidDp(context)
         if (perDp <= 0) {
-            lastPx = 0
+            assignPx(0)
             lastSource = "按条数 ${n}×${perDp}dp（设置 0 = 不让位）"
             return 0
         }
         val px = (perDp * n * context.resources.displayMetrics.density).toInt()
-        lastPx = px
+        assignPx(px)
         lastSource = if (hostReported) {
             "按条数 ${n}×${perDp}dp（宿主没认出实况窗）"
         } else {
