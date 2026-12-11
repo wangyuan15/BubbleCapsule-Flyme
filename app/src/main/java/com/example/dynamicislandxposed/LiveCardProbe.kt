@@ -100,6 +100,16 @@ internal object LiveCardProbe {
     @Volatile
     private var lastBarH = -1
 
+    /** 实况组（Flyme 的常驻/实况容器），找到就缓存，每帧读它的高和顶 */
+    @Volatile
+    private var ongoing: View? = null
+
+    @Volatile
+    private var lastOnH = -1
+
+    @Volatile
+    private var lastOnTop = -1
+
     /** 屏幕宽，用来判断「这扇是不是通栏的卡片」 */
     @Volatile
     private var screenW = 0
@@ -256,6 +266,18 @@ internal object LiveCardProbe {
         val bestH = if (candN > 0) candH[0] else -1
         val bestTop = if (candN > 0) candTop[0] else -1
 
+        // 实况组：Flyme 把实况卡片挂在通知栏树的 FlymeOngoingFilterGroup 里。
+        // 每帧读它的高度，涨落就是卡片展开/收起，和绘制同一帧，没有无障碍那层延迟。
+        if (ty == 2040) {
+            var g = ongoing
+            if (g == null || !g.isAttachedToWindow) {
+                g = findOngoing(root)
+                ongoing = g
+                if (g != null) note("实况组 已找到 ${g.javaClass.simpleName}")
+            }
+            if (g != null && g.isAttachedToWindow) watchOngoing(g)
+        }
+
         // 状态栏窗 84↔117 的那一下，就是卡片展开/收起的时刻：抓一手整棵树
         if (ty == 2000) {
             val bh = root.height
@@ -290,6 +312,39 @@ internal object LiveCardProbe {
                 .append(' ').append(candDesc[i])
         }
         pushEvent("卡片", root.javaClass.simpleName, ty, sb.toString())
+    }
+
+    private fun findOngoing(root: View): View? {
+        val stack = ArrayList<View>(64)
+        stack.add(root)
+        var n = 0
+        while (stack.isNotEmpty() && n < 400) {
+            val v = stack.removeAt(stack.size - 1)
+            n++
+            if (v.javaClass.simpleName.contains("Ongoing")) return v
+            if (v is ViewGroup) {
+                val c = v.childCount
+                for (i in 0 until c) stack.add(v.getChildAt(i))
+            }
+        }
+        return null
+    }
+
+    private fun watchOngoing(g: View) {
+        val h = g.height
+        val loc = IntArray(2)
+        g.getLocationOnScreen(loc)
+        val top = loc[1]
+        if (h == lastOnH && kotlin.math.abs(top - lastOnTop) < 4) return
+        val oh = lastOnH
+        lastOnH = h
+        lastOnTop = top
+        cardAt = System.currentTimeMillis()
+        cardH = h
+        cardTop = top
+        cardTy = 2040
+        cardDesc = g.javaClass.simpleName
+        note("实况组 h=$oh→$h t=$top")
     }
 
     /** 抓一棵紧凑的树：通栏节点 + 有文字的节点，一次最多 44 条 */
@@ -368,8 +423,9 @@ internal object LiveCardProbe {
         val winTxt = synchronized(winList) {
             if (winList.isEmpty()) "无" else winList.entries.joinToString(",") { "${it.key} ${it.value}" }
         }
-        return "卡片探针 v499 hooks=$hookCount vr=$rootCalls setView=$setViewCalls crop=$cropHits " +
-            "卡=h$cardH top=$cardTop ty$cardTy @$now($cardDesc) ｜ 窗:$winTxt ｜ $tail"
+        return "卡片探针 v500 hooks=$hookCount vr=$rootCalls setView=$setViewCalls crop=$cropHits " +
+            "卡=h$cardH top=$cardTop ty$cardTy @$now($cardDesc) ｜ 实况组=$lastOnH@t$lastOnTop " +
+            "栏=$lastBarH ｜ 窗:$winTxt ｜ $tail"
     }
 
     /** 详情（诊断页展开用） */
