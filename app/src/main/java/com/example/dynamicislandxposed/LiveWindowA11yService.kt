@@ -164,6 +164,18 @@ object A11yWindows {
     private var lastBarKey = ""
 
     /**
+     * 判定去抖：一次命中不算，要连续两拍（250ms×2 = 500ms）都这么说才认。
+     *
+     * 12-11 12:04 用户实测：**收起**实况时胶囊马上让位、展开时反而不动 —— 因为
+     * 状态栏从 84 长到 117 只是卡片动画期间的一瞬，展开时那一瞬被卡片盖住看不见，
+     * 收起时同样的一瞬就变成了「展开」，于是让位反着来。500ms 能滤掉这种单次动画。
+     */
+    private var missedTicks = 0
+    private var confirmedExpanded = false
+    private var pendingExpanded = false
+    private var pendingSince = 0L
+
+    /**
      * 最近一次见到正值后，保持多久才认「已收起」。
      *
      * 12-11 09:05 实测：实况卡片刷文案时，状态栏窗口在 84px 和 2400px 之间来回跳，
@@ -475,23 +487,74 @@ object A11yWindows {
                 "无障碍",
                 bar.desc
             )
+            // 同一刻把完整窗口表记一笔：卡片窗到底长什么样、被哪条筛掉，全靠这一行
+            IslandTapDiag.recordEvent(s, "窗表", "${list.size}扇", "无障碍", windowListText(list))
         }
-        // 这一拍什么都没探到：不是「收起」，是「不知道」。
-        // 11:59:46.880 就出现过 160ms 的「没找到状态栏窗」，直接喂 0 会让让位提前归零。
-        // 未知的一拍保持上一拍的判断，等下一拍（250ms 后）再说。
+        // 这一拍什么都没探到：单拍是「不知道」，连续两拍就不是了。
+        // 卡片展开时状态栏窗会被它顶掉（11:59:46.880 那次出现过），所以「栏窗连续消失
+        // ≥500ms」本身就是展开的强信号 —— 单拍（160ms）不够，两拍才认。
         if (!bar.found) {
-            lastDump = dump + " ｜展开=未知（${bar.desc}）"
+            missedTicks++
+            val fixedMiss = (86 * dm.density).toInt()
+            if (missedTicks >= 2) {
+                confirmedExpanded = true
+                pendingExpanded = true
+                pendingSince = android.os.SystemClock.uptimeMillis()
+            }
+            lastDump = dump + " ｜展开=未知${missedTicks}拍（${bar.desc}）"
+            if (confirmedExpanded) {
+                feed(fixedMiss, "实况展开(栏窗消失${missedTicks}拍)", lastDump, hard = false)
+            } else {
+                feed(0, "", lastDump, hard = true)
+            }
             return
         }
+        missedTicks = 0
         // 11:03 两图实测：卡片底边 300，胶囊第一行顶只有 285 —— 让 78dp 还差 15~20px。
         // 78dp 是卡片自身高度，但胶囊内容相对窗顶有个上浮（RISE），
         // 所以让位要按「卡片高 + 上浮」算：78 + 8 = 86dp。
+        // ── 去抖：连续两拍（500ms）都这么判才改状态 ────────────────────
+        val now3 = android.os.SystemClock.uptimeMillis()
+        if (bar.expanded != confirmedExpanded) {
+            if (bar.expanded != pendingExpanded) {
+                pendingExpanded = bar.expanded
+                pendingSince = now3
+            }
+            if (now3 - pendingSince >= 500L) confirmedExpanded = bar.expanded
+        } else {
+            pendingExpanded = bar.expanded
+            pendingSince = now3
+        }
         // 让位值：卡片窗量到底边就按「底边 + 上浮 8dp」算，这是实测；量不到才用 86dp 常量。
-        // 86dp = 卡片自身 78dp + 胶囊内容相对窗顶的上浮 8dp。两条取大，宁多不少。
         val fixed = (86 * dm.density).toInt()
         val measured = if (bar.extra > 0) bar.extra + (8 * dm.density).toInt() else 0
-        val yieldPx = if (bar.expanded) maxOf(fixed, measured) else 0
-        feed(yieldPx, if (bar.expanded) "实况展开(${bar.desc.take(12)})" else "", dump + " ｜展开=" + bar.desc)
+        val yieldPx = if (confirmedExpanded) maxOf(fixed, measured) else 0
+        feed(
+            yieldPx,
+            if (confirmedExpanded) "实况展开(${bar.desc.take(12)})" else "",
+            dump + " ｜展开=" + bar.desc +
+                (if (bar.expanded != confirmedExpanded) "（待确认）" else ""),
+            // 确认收起就直接归零，不再等 1.2 秒保持：用户要的是「跟着走」
+            hard = !confirmedExpanded
+        )
+    }
+
+    /** 诊断：一次把窗口表摊开（type + bounds），最多 8 扇 + 总数 */
+    private fun windowListText(list: List<AccessibilityWindowInfo>): String {
+        if (list.isEmpty()) return "空表"
+        val sb = StringBuilder()
+        var n = 0
+        for (w in list) {
+            if (n >= 8) break
+            val r = Rect()
+            if (!runCatching { w.getBoundsInScreen(r) }.isSuccess) continue
+            if (n > 0) sb.append(' ')
+            sb.append("ty").append(w.type)
+                .append('[').append(r.left).append(',').append(r.top).append(']')
+                .append('[').append(r.right).append(',').append(r.bottom).append(']')
+            n++
+        }
+        return sb.toString()
     }
 
     /** 状态栏窗 / 卡片窗的展开判定结果 */
@@ -720,8 +783,13 @@ object A11yWindows {
      *   - 采用最近 1.5 秒内所有正样本的中位数，滤掉 359 这种单次异常；
      *   - 连续 600ms 一次正值都没有，才归零（收起）。
      */
-    private fun feed(raw: Int, name: String, dump: String) {
+    private fun feed(raw: Int, name: String, dump: String, hard: Boolean = false) {
         val now = android.os.SystemClock.uptimeMillis()
+        // hard = 这一拍是「确认收起」：清空样本，立刻归零，不等保持窗口
+        if (hard) {
+            hitSamples.clear()
+            hitSampleAt.clear()
+        }
         if (raw > 0) {
             lastHitAt = now
             hitSamples += raw
