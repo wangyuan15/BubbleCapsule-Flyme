@@ -476,6 +476,7 @@ object A11yWindows {
         // 新判据：**栏高比基线高 8dp 以上，并且树里出现了非时钟、非胶囊文案的文字**。
         // 两个条件同时成立才算展开，避免「状态栏临时长高」误判。
         val bar = detectCard(list, dm, base)
+        if (bar.found || bar.barPresent) lastBarSeenAt = android.os.SystemClock.uptimeMillis()
         // 时间链（dev-484）：探测这一侧的每一次「展开 / 收起 / 未知」转向。
         // 只在 (找到窗?, 展开?, 栏高, 认到的正文) 变化时记一条——250ms 轮询不会刷屏，
         // 又能把「什么都没变但判错了」和「根本没判」区分开。
@@ -505,6 +506,21 @@ object A11yWindows {
             // 状态栏根节点会短暂读不到文字，被当成「栏窗消失」→ 判展开 → 白下移 236px。
             if (bar.barPresent) {
                 lastDump = dump + " ｜展开=读不到字（保持上一拍）"
+                return
+            }
+            // 横屏 / 沉浸：状态栏整条不存在，不是被卡片顶掉。
+            // 20:46 现场：insets=0、窗表只剩 ty-1[0,0][2400,1080]，栏窗消失连着 138 拍，
+            // 让位卡在 236px 一路不落。判据只认「刚刚还在、现在没了」。
+            val goneFor = android.os.SystemClock.uptimeMillis() - lastBarSeenAt
+            if (lastBarSeenAt == 0L || goneFor > 1500L || missedTicks > 20) {
+                missedTicks = 0
+                if (confirmedExpanded) {
+                    confirmedExpanded = false
+                    expandedViaMissing = false
+                    pendingExpanded = false
+                }
+                lastDump = dump + " ｜展开=无状态栏（横屏/沉浸，${goneFor}ms 没见到栏窗）"
+                feed(0, "", lastDump, hard = true)
                 return
             }
             // 两条否决：把「打开自己/面板时状态栏被盖掉」和「卡片真展开」分开。
@@ -604,7 +620,7 @@ object A11yWindows {
             if (w.type != AccessibilityWindowInfo.TYPE_APPLICATION) continue
             val r = Rect()
             if (!runCatching { w.getBoundsInScreen(r) }.isSuccess) continue
-            if (r.width() < dm.widthPixels * 0.9f || r.height() < dm.heightPixels * 0.6f) continue
+            if (r.width() < dm.widthPixels * 0.4f || r.height() < dm.heightPixels * 0.4f) continue
             val root = runCatching { w.root }.getOrNull() ?: continue
             val pkg = runCatching { root.packageName?.toString() }.getOrNull().orEmpty()
             runCatching { root.recycle() }
@@ -618,6 +634,10 @@ object A11yWindows {
         }
         return null
     }
+
+    /** 最后一次看到状态栏窗（含只在、读不到字）的时刻；0 = 开机后还没见过 */
+    @Volatile
+    private var lastBarSeenAt = 0L
 
     /** 诊断：一次把窗口表摊开（type + bounds），最多 8 扇 + 总数 */
     private fun windowListText(list: List<AccessibilityWindowInfo>): String {
