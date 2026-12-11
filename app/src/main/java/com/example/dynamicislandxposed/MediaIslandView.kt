@@ -2830,8 +2830,12 @@ class MediaIslandView(private val context: Context) {
         val snapNow = runCatching { IslandPrefs.load(context) }.getOrNull() ?: lastSnapshot
         val ySource: String
         val y = when {
-            fOk != null -> { ySource = "实测窗"; fOk.y }
+            // 我们自己设的 y 比实测帧稳：隐身窗的 carrierFrame 会带 ±1~2px 浮动，
+            // 宿主拿它当落位值就会每秒心跳后重排一次，屏上一直微微上下抖（12-11 09:09）。
+            // p.y 是我们写进 WindowManager.LayoutParams 的目标值，只在 >0 时采信，
+            // 建窗那一拍自然是 0，会落到下面的分支。
             pOk != null -> { ySource = "窗参数"; pOk.y }
+            fOk != null -> { ySource = "实测窗"; fOk.y }
             else -> {
                 ySource = "配置直算"
                 dp(IslandLayout.capsuleYDp(context, snapNow.yDp)) + LiveReserve.px(context)
@@ -6335,18 +6339,14 @@ class MediaIslandView(private val context: Context) {
             p = p,
             fromY = from,
             toY = target,
-            onFrame = {
-                runCatching { relayout(v, p) }
-                // 宿主注入时这扇 App 窗是隐身的，屏上是 SystemUI 那扇。
-                // 12-11 08:34 实测：让位算出了 215px，App 窗自己挪了，宿主纹丝不动，
-                // 用户看到的就是「胶囊没有让位」。每帧把新几何推过去，宿主才跟着走。
-                if (mirrorMode) runCatching { mirrorTick() }
-            }
+            // 这里刻意不每帧 mirrorTick。12-11 09:09 实测：每帧推一次，宿主跟着
+            // carrierFrame 的 ±1~2px 浮动反复重排，屏上就是胶囊一直上下抖。
+            // 只在动画跑完推一次，宿主一次性落到目标位。
+            onFrame = { runCatching { relayout(v, p) } }
         )
         reflowAnimator?.start()
-        // 收尾再推一发：动画最后一帧的 frame 可能还没刷新到 carrierFrame，
-        // 单靠 onFrame 里的那几次，宿主有概率停在倒数第二帧的位置。
-        if (mirrorMode) handler.postDelayed({ runCatching { mirrorTick() } }, 240L)
+        // 动画跑完再推：这一拍的 p.y 已经是目标值，model 读它，宿主不会拿到中间态
+        if (mirrorMode) handler.postDelayed({ runCatching { mirrorTick() } }, 230L)
         IslandTapDiag.record(
             context,
             "实况让位 y=$from → $target（实况 ${LiveReserve.rows} 位）"
