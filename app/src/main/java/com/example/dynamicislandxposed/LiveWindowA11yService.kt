@@ -395,6 +395,8 @@ object A11yWindows {
 
     private fun tick() {
         val s = service ?: return
+        // 实况判据整套只服务 Flyme 的实况胶囊；换 ROM 直接不跑，省电也免得误让位
+        if (!RomCompat.isFlyme) return
         val base = LiveReserve.baseStatusBarPx(s)
         if (base <= 0) return
         lastTickAt = android.os.SystemClock.uptimeMillis()

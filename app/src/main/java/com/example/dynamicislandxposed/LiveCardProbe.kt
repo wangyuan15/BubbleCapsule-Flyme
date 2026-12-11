@@ -137,6 +137,11 @@ internal object LiveCardProbe {
 
     fun install(cl: ClassLoader) {
         if (installed) return
+        // 只用得上 Flyme：实况卡片是 Flyme 的窗（ty2038）。别的 ROM 上挂了也是空转。
+        if (!RomCompat.isFlyme) {
+            Hooks.log("卡片探针：非 Flyme，跳过")
+            return
+        }
         val hostCls = Hooks.findClass("android.view.SurfaceControlViewHost", cl)
         if (hostCls == null) {
             Hooks.log("卡片探针：找不到 SurfaceControlViewHost")
@@ -479,7 +484,7 @@ internal object LiveCardProbe {
         val st = synchronized(stateHist) {
             if (stateHist.isEmpty()) "无" else stateHist.joinToString(" ； ")
         }
-        return "卡片探针 v508 hooks=$hookCount vr=$rootCalls setView=$setViewCalls crop=$cropHits " +
+        return "卡片探针 v509 hooks=$hookCount vr=$rootCalls setView=$setViewCalls crop=$cropHits " +
             "底=$cardBottom 卡=ty$cardTy ${cardH}@${cardTop}($cardDesc) @$now ｜ 高窗:$tall ｜ " +
             "组=${lastOnH}@t${lastOnTop} 栏=$lastBarH ｜ 快照:$st ｜ 事件:$evs"
     }

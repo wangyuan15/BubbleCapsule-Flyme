@@ -1293,7 +1293,8 @@ class MainActivity : AppCompatActivity() {
                 )
             )
             addView(divider())
-            addView(avoidRow)
+            // 实况让位只在 Flyme 上有意义：别的系统没有这套实况胶囊
+            if (RomCompat.isFlyme) addView(avoidRow)
             addView(divider())
             addView(
                 settingRow(
