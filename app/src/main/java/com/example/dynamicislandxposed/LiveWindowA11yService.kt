@@ -317,8 +317,10 @@ object A11yWindows {
         // 「贴顶 + 够宽 + 底边远在基线之下」。08:10 实测：无障碍报了 ty3 [0,0][1080,2400]，
         // 2316px 让位把胶囊推到屏幕中间。实况卡片是贴在状态栏下面的一条，不可能占满屏。
         val fullWinH = (dm.heightPixels * 0.4f).toInt()
-        // 实况卡片再高也就百来 dp，超过这个数一律不是它
-        val maxExtra = (140 * dm.density).toInt()
+        // 实况卡片再高也就两三百 dp。09:14:58 抓到过 [0,239][1080,475]（extra 391px = 142dp），
+        // 之前卡在 140dp 会把这种更高的展开态判成"太高"漏掉，放到 220dp。
+        // 更主要的防呆在"通栏"那条：自己的大胶囊是 880 宽居中，过不了通栏。
+        val maxExtra = (220 * dm.density).toInt()
         // 实况卡片是**通栏**的：08:21 唯一一次命中是 [0,63][1080,299]，左右各占满屏宽。
         // 而大胶囊自己是 880 宽居中（[100,…][980,…]），它也是 ty3、也贴顶、高度也过得了
         // maxExtra（常态底边 320 → extra 236px）。不加这道通栏条件就会「自己顶自己」。
@@ -362,20 +364,18 @@ object A11yWindows {
         val fresh = lastHitAt > 0L && now - lastHitAt <= HOLD_MS
         var settled: Int
         if (fresh && hitSamples.isNotEmpty()) {
-            val sorted = hitSamples.sorted()
-            settled = sorted[sorted.size / 2]
+            // 取最大值而不是中位数：实况卡片展开有动画，同一秒能抓到 215/234/272 三个高度
+            // （09:14:58 实测）。中位数会在动画中途给出偏小的值，胶囊让位不够、被卡片压住。
+            // 宁多不少——多让一点顶多多留一点缝，少让就是直接盖上去。
+            settled = hitSamples.max()
         } else {
             settled = 0
             hitSamples.clear()
             hitSampleAt.clear()
         }
-        // 硬信号优先：通知里要是一条实况都没有了，卡片就是真没了。
-        // 窗口表那 3 秒保持是为了盖住刷新抖动，不能拿它拖着「导航已结束」的场景。
-        if (settled > 0 && LiveReserve.rows <= 0) {
-            settled = 0
-            hitSamples.clear()
-            hitSampleAt.clear()
-        }
+        // 注意：这里刻意不再用「通知里没有实况」当硬门控。
+        // 09:14:28 实测通知会在一秒内连报 两次「有实况 / 无实况」，
+        // 拿它当立刻归零的依据，等于把 3 秒保持整个绕过，让位史又变成 215/0 交替。
         lastExtra = settled
         // 让位值一变就记一行：用户点开实况再收起，回来能看见「展开那一下让了多少」
         if (settled != lastHitExtra) {
