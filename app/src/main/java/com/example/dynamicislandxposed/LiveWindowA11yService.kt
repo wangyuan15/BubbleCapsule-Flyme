@@ -35,13 +35,19 @@ class LiveWindowA11yService : AccessibilityService() {
                     AccessibilityEvent.TYPE_WINDOWS_CHANGED
                 feedbackType = AccessibilityServiceInfo.FEEDBACK_GENERIC
                 notificationTimeout = 80
+                // 关键：没有这个 flag，getWindows() 只给有限的几扇（当前焦点链），
+                // 别的进程建的浮层一律看不到。XML 里也写了，这里再显式补一道，
+                // 防止 apply 改写 serviceInfo 时把它冲掉。
+                flags = flags or AccessibilityServiceInfo.FLAG_RETRIEVE_INTERACTIVE_WINDOWS
             }
         }
         A11yWindows.attach(this)
     }
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
-        // 事件当节拍用，真正的数据在 tick 里轮询（窗口尺寸变化不一定发事件）
+        // 事件当节拍用，真正的数据在 tick 里轮询（窗口尺寸变化不一定发事件），
+        // 但事件内容本身也是线索：点开实况那一刻系统发了什么，历史里留得下。
+        if (event != null) A11yWindows.recordEvent(event)
         A11yWindows.kick()
     }
 
@@ -79,6 +85,63 @@ object A11yWindows {
     var lastExtra: Int = -1
         private set
 
+    /** 窗口表签名（可见性 + 尺寸），变了记一条历史：展开那几秒的窗口表靠它留下 */
+    private var lastSig = ""
+
+    private const val HIST_MAX = 8
+    private const val HIST_KEEP_MS = 120_000L
+    private val winHist = ArrayList<String>(HIST_MAX)
+    private val winHistAt = ArrayList<Long>(HIST_MAX)
+
+    /** 事件流历史：点开实况那一刻系统发了什么事件 */
+    private const val EV_MAX = 10
+    private val evHist = ArrayList<String>(EV_MAX)
+    private var lastEvKey = ""
+
+    private val fmt = java.text.SimpleDateFormat("HH:mm:ss", java.util.Locale.US)
+
+    /**
+     * 记一条无障碍事件。
+     *
+     * 实况卡片如果不在窗口表里，那它展开时一定还是会发 `TYPE_WINDOW_STATE_CHANGED`
+     * （或者 `TYPE_WINDOWS_CHANGED`）。把「谁发的、什么类、多大」记下来，
+     * 下次点开实况再回来后翻历史，就知道该盯哪个类了。
+     */
+    fun recordEvent(e: AccessibilityEvent) {
+        val pkg = e.packageName?.toString().orEmpty()
+        val cls = e.className?.toString().orEmpty()
+        val key = "$pkg|$cls|${e.eventType}"
+        if (key == lastEvKey) return
+        lastEvKey = key
+        val r = Rect()
+        // AccessibilityEvent 自己不带 bounds，得问它的 source 节点
+        runCatching { e.source?.getBoundsInScreen(r) }
+        val ty = when (e.eventType) {
+            AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED -> "WSC"
+            AccessibilityEvent.TYPE_WINDOWS_CHANGED -> "WC"
+            AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED -> "WCC"
+            else -> "ty${e.eventType}"
+        }
+        val short = cls.substringAfterLast('.')
+        evHist.add(
+            "${fmt.format(java.util.Date())} $ty ${pkg.substringAfterLast('.')}/$short" +
+                " [${r.left},${r.top}][${r.right},${r.bottom}]"
+        )
+        while (evHist.size > EV_MAX) evHist.removeAt(0)
+    }
+
+    /** 诊断：窗口表变化历史 + 事件流，展开那几秒的样子留在这里 */
+    fun historyText(): String {
+        val now = android.os.SystemClock.uptimeMillis()
+        while (winHistAt.isNotEmpty() && now - winHistAt.first() > HIST_KEEP_MS) {
+            winHist.removeAt(0)
+            winHistAt.removeAt(0)
+        }
+        val w = if (winHist.isEmpty()) "无" else winHist.joinToString(" ； ")
+        val e = if (evHist.isEmpty()) "无" else evHist.joinToString(" ； ")
+        return "窗史：$w\n事件史：$e"
+    }
+
     fun attach(s: AccessibilityService) {
         service = s
         schedule(0L)
@@ -111,19 +174,36 @@ object A11yWindows {
         val minExtra = (16 * dm.density).toInt()
         val wideMin = (dm.widthPixels * 0.5f).toInt()
         val topMax = base + (120 * dm.density).toInt()
+        // 满屏装饰层（通知面板 NotificationShade、手势区 EdgeBackView、状态栏容器）也是
+        // 「贴顶 + 够宽 + 底边远在基线之下」。08:10 实测：无障碍报了 ty3 [0,0][1080,2400]，
+        // 2316px 让位把胶囊推到屏幕中间。实况卡片是贴在状态栏下面的一条，不可能占满屏。
+        val fullWinH = (dm.heightPixels * 0.4f).toInt()
+        // 实况卡片再高也就百来 dp，超过这个数一律不是它
+        val maxExtra = (140 * dm.density).toInt()
 
         val list = runCatching { s.windows }.getOrNull().orEmpty()
         val hits = ArrayList<String>(4)
+        val all = ArrayList<String>(list.size)
         var best = 0
         var bestName = ""
         for (w in list) {
             val r = Rect()
             if (!runCatching { w.getBoundsInScreen(r) }.isSuccess) continue
-            if (r.width() < wideMin || r.height() <= 0) continue
-            // 只认贴顶的：底部导航栏、键盘的底边也在屏底，不设这个条件会被它们顶满
-            if (r.top > topMax) continue
+            // 活动标记只作诊断：无障碍窗口表没有「可见」这一个查询，能拿到的只有 isActive
+            val act = runCatching { w.isActive() }.getOrDefault(false)
+            val tag = "ty${w.type}${if (act) "A" else ""}[${r.left},${r.top}][${r.right},${r.bottom}]"
+            // 全窗都记：下一轮要靠这份列表判断「实况展开时窗口表里到底多没多东西」
+            var why: String? = null
             val extra = (r.bottom - base).coerceAtLeast(0)
-            if (extra < minExtra) continue
+            when {
+                r.width() < wideMin || r.height() <= 0 -> why = "窄"
+                r.height() > fullWinH -> why = "满屏"
+                r.top > topMax -> why = "离顶远"
+                extra < minExtra -> why = "没压基线"
+                extra > maxExtra -> why = "太高"
+            }
+            all += if (why == null) "$tag√" else "$tag·$why"
+            if (why != null) continue
             val nm = "ty${w.type}"
             hits += "$nm [${r.left},${r.top}][${r.right},${r.bottom}]"
             if (extra > best) {
@@ -133,9 +213,20 @@ object A11yWindows {
         }
         lastExtra = best
         lastDump = if (hits.isEmpty()) {
-            "窗=${list.size}，没有压过基线的"
+            "窗=${list.size}，没有压过基线的：${all.joinToString(" ")}"
         } else {
-            "窗=${list.size} ｜ " + hits.joinToString(" ｜ ")
+            "窗=${list.size} ｜ 命中 " + hits.joinToString(" ｜ ") + " ‖ " + all.joinToString(" ")
+        }
+        // 窗口表签名变了就留一笔：用户点开实况再收起，回来翻历史能看见展开那一刻的表
+        if (all.joinToString(" ") != lastSig) {
+            lastSig = all.joinToString(" ")
+            val now = android.os.SystemClock.uptimeMillis()
+            winHist.add("${fmt.format(java.util.Date())} $lastSig")
+            winHistAt.add(now)
+            while (winHist.size > HIST_MAX) {
+                winHist.removeAt(0)
+                winHistAt.removeAt(0)
+            }
         }
         LiveReserve.onA11yState(
             best,

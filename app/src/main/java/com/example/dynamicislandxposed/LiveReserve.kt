@@ -27,6 +27,13 @@ object LiveReserve {
 
     private const val TAG = "DynamicIsland"
 
+    /**
+     * 让位高度硬上限（dp）。实况卡片是贴在状态栏下面的一条，实测约 78dp 一行，
+     * 展开态撑死两三行。超过这个数说明量到的不是卡片而是满屏装饰层（通知面板、手势区），
+     * 必须拦下来——08:10 那次 2316px 的误判把胶囊推到了屏幕中间。
+     */
+    private const val MAX_AVOID_DP = 220
+
     /** 当前实况条数（0 = 没有实况，按用户设置的原位落） */
     @Volatile
     var rows: Int = 0
@@ -178,14 +185,24 @@ object LiveReserve {
         // 而且能给出真实 bounds。它说没有卡片压下来，那就是真没有 —— 比宿主「按窗名猜」
         // 和「按通知条数兜底」都准。
         if (a11yReported) {
-            val m = a11yExtraPx.coerceAtLeast(0)
-            lastPx = m
-            lastSource = if (m > 0) {
-                "无障碍实测：实况卡片压下来 ${m}px（${a11ySource}）"
+            val raw = a11yExtraPx.coerceAtLeast(0)
+            // 熔断：满屏装饰层（通知面板 / 手势区）会被「贴顶 + 够宽」误命中。
+            // 08:10 现场就报了 ty3 [0,0][1080,2400] → 2316px，胶囊被推下 842dp。
+            // 实况卡片是贴在状态栏下面的一条，再高也过不了这个上限。
+            val cap = (MAX_AVOID_DP * context.resources.displayMetrics.density).toInt()
+            if (raw > cap) {
+                lastPx = 0
+                lastSource = "无障碍报了 ${raw}px > 上限 ${cap}px，判为满屏装饰层，不让位（${a11yDump}）"
+                Log.w(TAG, "A11Y 让位异常 $raw px > $cap px，已丢弃：${a11yDump}")
+                return 0
+            }
+            lastPx = raw
+            lastSource = if (raw > 0) {
+                "无障碍实测：实况卡片压下来 ${raw}px（${a11ySource}）"
             } else {
                 "无障碍：没有展开的实况卡片，不让位（${a11yDump}）"
             }
-            return m
+            return raw
         }
         // 宿主实测排在最前面：它已经在 SystemUI 里看到实况窗了，
         // 不能因为 App 这边读不到活动通知（rows=0）就判「无实况」把让位抹成 0。
@@ -249,6 +266,7 @@ object LiveReserve {
         return "insets=${if (insetsPx < 0) "未取到" else "${insetsPx}px"} ｜ 基线=${base}px ｜ " +
             "采样=$at ｜ 采用=${lastPx}px（${lastSource}）\n实况弹窗：$host\n" +
             "无障碍：${if (a11yReported) "${a11yExtraPx}px ｜ ${a11ySource} ｜ ${a11yDump}" else "未开启"}\n" +
+            "无障碍${A11yWindows.historyText()}\n" +
             "实况窗候选：$hostDump"
     }
 
