@@ -267,6 +267,7 @@ object LiveReserve {
             "采样=$at ｜ 采用=${lastPx}px（${lastSource}）\n实况弹窗：$host\n" +
             "无障碍：${if (a11yReported) "${a11yExtraPx}px ｜ ${a11ySource} ｜ ${a11yDump}" else "未开启"}\n" +
             A11yWindows.historyText() + "\n" +
+            A11yWindows.contentText() + "\n" +
             "实况窗候选：$hostDump"
     }
 

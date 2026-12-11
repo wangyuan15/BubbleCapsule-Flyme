@@ -10,6 +10,7 @@ import android.os.Looper
 import android.provider.Settings
 import android.util.DisplayMetrics
 import android.view.accessibility.AccessibilityEvent
+import android.view.accessibility.AccessibilityNodeInfo
 import android.view.accessibility.AccessibilityWindowInfo
 
 /**
@@ -134,6 +135,26 @@ object A11yWindows {
     private val hitSampleAt = ArrayList<Long>(8)
     private var lastHitAt = 0L
 
+    /* ── dev-479 探针：只观测，不动判据 ──────────────────────────────────
+     * 12-11 10:31 / 10:37 两轮实测暴露的问题：让位史里的 215 / 282 / 286 / 292
+     * 全部来自**同一扇 236 高的窗**，差异只是它的 y（63 / 130 / 134 / 300）。
+     * 判据量的是「底边减基线」，所以窗一往下滑，算出来的让位就变大 ——
+     * 量到的其实是位移，不是卡片大小。要定案必须先回答两个问题：
+     *   1) 到底有没有出现过比 236 更高的宽窗？（真展开的卡片一定更高）
+     *   2) 那扇窗的节点树里有没有卡片标题？（有字 = 真卡片；空 = 装饰窗）
+     * 下面三组字段就是为这两个问题准备的。
+     */
+    private var maxWinH = 0
+    private var maxWinDesc = ""
+    private var maxWinAt = 0L
+    private var tallCount = 0
+    private var tallDesc = ""
+    private var tallAt = 0L
+    private var lastTallSig = ""
+    /** 贴顶宽窗的根节点快照（每 700ms 刷一次，节点树遍历开销大） */
+    private var lastProbe = "还没探"
+    private var probeAt = 0L
+
     /**
      * 最近一次见到正值后，保持多久才认「已收起」。
      *
@@ -206,6 +227,84 @@ object A11yWindows {
         val w = if (winHist.isEmpty()) "无" else winHist.joinToString(" ； ")
         val e = if (evHist.isEmpty()) "无" else evHist.joinToString(" ； ")
         return "让位史：$h\n窗史：$w\n事件史：$e"
+    }
+
+    /** 记「宽度够、又不满屏」的窗，看历史最高到过多少（dev-479 探针） */
+    private fun noteHeight(r: Rect, type: Int) {
+        val dm = service?.resources?.displayMetrics ?: return
+        if (r.width() < (dm.widthPixels * 0.5f).toInt()) return
+        if (r.height() <= 0 || r.height() > (dm.heightPixels * 0.4f).toInt()) return
+        val now = android.os.SystemClock.uptimeMillis()
+        if (r.height() > maxWinH) {
+            maxWinH = r.height()
+            maxWinDesc = "ty$type[${r.left},${r.top}][${r.right},${r.bottom}]"
+            maxWinAt = now
+        }
+        if (r.height() >= 300) {
+            val sig = "ty$type[${r.left},${r.top}][${r.right},${r.bottom}] h=${r.height()}"
+            if (sig != lastTallSig) {
+                lastTallSig = sig
+                tallCount++
+                tallDesc = sig
+            }
+            tallAt = now
+        }
+    }
+
+    /**
+     * 读一扇窗的根节点：bounds + 头三条文字（dev-479 探针）。
+     *
+     * 实况卡片如果真展开，它的节点树里会有卡片标题（「您已偏离路线」这类）；
+     * 如果只是一层装饰用的空窗，root 会取不到或者没有文字。
+     * 单次最多走 200 个节点、深度 8，避免通知面板那种大树把主线程拖住。
+     */
+    private fun probeRoot(w: AccessibilityWindowInfo): String {
+        val root = runCatching { w.root }.getOrNull() ?: return "根=取不到"
+        return try {
+            val rr = Rect()
+            val ok = runCatching { root.getBoundsInScreen(rr) }.isSuccess
+            val texts = ArrayList<String>(3)
+            collectTexts(root, texts, 0, intArrayOf(200))
+            val body = if (texts.isEmpty()) "·无字" else "·字=" + texts.joinToString("/")
+            (if (ok) "根=[${rr.left},${rr.top}][${rr.right},${rr.bottom}]" else "根=无bounds") + body
+        } catch (t: Throwable) {
+            "根=异常"
+        } finally {
+            runCatching { root.recycle() }
+        }
+    }
+
+    private fun collectTexts(
+        node: AccessibilityNodeInfo,
+        out: MutableList<String>,
+        depth: Int,
+        budget: IntArray
+    ) {
+        if (out.size >= 3 || depth > 8 || budget[0] <= 0) return
+        budget[0]--
+        val t = runCatching { node.text?.toString() }.getOrNull()?.trim().orEmpty()
+        val d = runCatching { node.contentDescription?.toString() }.getOrNull()?.trim().orEmpty()
+        val s = if (t.isNotEmpty()) t else d
+        if (s.isNotEmpty() && !out.contains(s)) out.add(s.take(18))
+        val n = runCatching { node.childCount }.getOrDefault(0)
+        for (i in 0 until n) {
+            if (out.size >= 3 || budget[0] <= 0) break
+            val c = runCatching { node.getChild(i) }.getOrNull() ?: continue
+            collectTexts(c, out, depth + 1, budget)
+            runCatching { c.recycle() }
+        }
+    }
+
+    /** 诊断：窗内容 + 高度统计（dev-479 新增的一行） */
+    fun contentText(): String {
+        val at = if (maxWinAt > 0L) fmt.format(java.util.Date(maxWinAt)) else "未采"
+        val tall = if (tallCount == 0) {
+            "0 次"
+        } else {
+            val whenAt = if (tallAt > 0L) " @" + fmt.format(java.util.Date(tallAt)) else ""
+            "$tallCount 次（最后 $tallDesc$whenAt）"
+        }
+        return "窗内容：$lastProbe\n最高宽窗：${maxWinH}px（${maxWinDesc.ifEmpty { "无" }} @$at）｜≥300px 高的宽窗：$tall"
     }
 
     fun attach(s: AccessibilityService) {
@@ -283,6 +382,23 @@ object A11yWindows {
         } else {
             "窗=${list.size} ｜ 命中 " + hits.joinToString(" ｜ ") + " ‖ $sig"
         }
+        // dev-479 探针：每 700ms 读一次「贴顶宽窗」的根节点。
+        // 只探够宽、不满屏、贴顶的那几扇；通知面板那种全屏大树不探，免得拖慢 250ms 采样。
+        val nowMs = android.os.SystemClock.uptimeMillis()
+        if (nowMs - probeAt >= 700L) {
+            probeAt = nowMs
+            val parts = ArrayList<String>(2)
+            for (w in list) {
+                if (parts.size >= 2) break
+                val rr = Rect()
+                if (!runCatching { w.getBoundsInScreen(rr) }.isSuccess) continue
+                if (rr.width() < dm.widthPixels * 0.5f) continue
+                if (rr.height() <= 0 || rr.height() > (dm.heightPixels * 0.4f)) continue
+                if (rr.top > base + (200 * dm.density).toInt()) continue
+                parts += "ty${w.type}[${rr.left},${rr.top}][${rr.right},${rr.bottom}] " + probeRoot(w)
+            }
+            lastProbe = if (parts.isEmpty()) "无可探的窗" else parts.joinToString(" ｜ ")
+        }
         feed(best, bestName, dump)
     }
 
@@ -355,6 +471,8 @@ object A11yWindows {
         // 「贴顶 + 够宽 + 底边远在基线之下」。08:10 实测：无障碍报了 ty3 [0,0][1080,2400]，
         // 2316px 让位把胶囊推到屏幕中间。实况卡片是贴在状态栏下面的一条，不可能占满屏。
         val fullWinH = (dm.heightPixels * 0.4f).toInt()
+        // dev-479 探针：顺手记一笔「这扇窗多高」，判据本身不看它
+        noteHeight(r, w.type)
         // 实况卡片再高也就两三百 dp。09:14:58 抓到过 [0,239][1080,475]（extra 391px = 142dp），
         // 之前卡在 140dp 会把这种更高的展开态判成"太高"漏掉，放到 220dp。
         // 更主要的防呆在"通栏"那条：自己的大胶囊是 880 宽居中，过不了通栏。
