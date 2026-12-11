@@ -98,6 +98,12 @@ object A11yWindows {
     private val evHist = ArrayList<String>(EV_MAX)
     private var lastEvKey = ""
 
+    /** 让位值历史：展开那一下到底让了多少 */
+    private const val HIT_MAX = 12
+    private val hitHist = ArrayList<String>(HIT_MAX)
+    private val hitHistAt = ArrayList<Long>(HIT_MAX)
+    private var lastHitExtra = -1
+
     private val fmt = java.text.SimpleDateFormat("HH:mm:ss", java.util.Locale.US)
 
     /**
@@ -137,9 +143,14 @@ object A11yWindows {
             winHist.removeAt(0)
             winHistAt.removeAt(0)
         }
+        while (hitHistAt.isNotEmpty() && now - hitHistAt.first() > HIST_KEEP_MS) {
+            hitHist.removeAt(0)
+            hitHistAt.removeAt(0)
+        }
+        val h = if (hitHist.isEmpty()) "无" else hitHist.joinToString(" ； ")
         val w = if (winHist.isEmpty()) "无" else winHist.joinToString(" ； ")
         val e = if (evHist.isEmpty()) "无" else evHist.joinToString(" ； ")
-        return "窗史：$w\n事件史：$e"
+        return "让位史：$h\n窗史：$w\n事件史：$e"
     }
 
     fun attach(s: AccessibilityService) {
@@ -180,6 +191,12 @@ object A11yWindows {
         val fullWinH = (dm.heightPixels * 0.4f).toInt()
         // 实况卡片再高也就百来 dp，超过这个数一律不是它
         val maxExtra = (140 * dm.density).toInt()
+        // 实况卡片是**通栏**的：08:21 唯一一次命中是 [0,63][1080,299]，左右各占满屏宽。
+        // 而大胶囊自己是 880 宽居中（[100,…][980,…]），它也是 ty3、也贴顶、高度也过得了
+        // maxExtra（常态底边 320 → extra 236px）。不加这道通栏条件就会「自己顶自己」，
+        // 胶囊被自己判成实况，无限抖。
+        val barLeftMax = (dm.widthPixels * 0.04f).toInt()
+        val barRightMin = (dm.widthPixels * 0.96f).toInt()
 
         val list = runCatching { s.windows }.getOrNull().orEmpty()
         val hits = ArrayList<String>(4)
@@ -191,20 +208,25 @@ object A11yWindows {
             if (!runCatching { w.getBoundsInScreen(r) }.isSuccess) continue
             // 活动标记只作诊断：无障碍窗口表没有「可见」这一个查询，能拿到的只有 isActive
             val act = runCatching { w.isActive() }.getOrDefault(false)
-            val tag = "ty${w.type}${if (act) "A" else ""}[${r.left},${r.top}][${r.right},${r.bottom}]"
+            // title 是窗口自报的名字（通常是对应的 View/Activity 类），认卡片身份靠它
+            val title = runCatching { w.title?.toString() }.getOrNull().orEmpty()
+            val tShort = title.substringAfterLast('.').take(24)
+            val tag = "ty${w.type}${if (act) "A" else ""}[${r.left},${r.top}][${r.right},${r.bottom}]" +
+                if (tShort.isNotEmpty()) "«$tShort»" else ""
             // 全窗都记：下一轮要靠这份列表判断「实况展开时窗口表里到底多没多东西」
             var why: String? = null
             val extra = (r.bottom - base).coerceAtLeast(0)
             when {
                 r.width() < wideMin || r.height() <= 0 -> why = "窄"
                 r.height() > fullWinH -> why = "满屏"
+                r.left > barLeftMax || r.right < barRightMin -> why = "不通栏"
                 r.top > topMax -> why = "离顶远"
                 extra < minExtra -> why = "没压基线"
                 extra > maxExtra -> why = "太高"
             }
             all += if (why == null) "$tag√" else "$tag·$why"
             if (why != null) continue
-            val nm = "ty${w.type}"
+            val nm = "ty${w.type}" + if (tShort.isNotEmpty()) "/$tShort" else ""
             hits += "$nm [${r.left},${r.top}][${r.right},${r.bottom}]"
             if (extra > best) {
                 best = extra
@@ -212,6 +234,25 @@ object A11yWindows {
             }
         }
         lastExtra = best
+        lastExtra = best
+        // 让位值一变就记一行：用户点开实况再收起，回来能看见「展开那一下让了多少」
+        if (best != lastHitExtra) {
+            lastHitExtra = best
+            val now = android.os.SystemClock.uptimeMillis()
+            hitHist.add(
+                "${fmt.format(java.util.Date())} ${best}px" +
+                    if (best > 0) "（${bestName}）" else "（无）"
+            )
+            hitHistAt.add(now)
+            while (hitHist.size > HIT_MAX) {
+                hitHist.removeAt(0)
+                hitHistAt.removeAt(0)
+            }
+            while (hitHistAt.isNotEmpty() && now - hitHistAt.first() > HIST_KEEP_MS) {
+                hitHist.removeAt(0)
+                hitHistAt.removeAt(0)
+            }
+        }
         lastDump = if (hits.isEmpty()) {
             "窗=${list.size}，没有压过基线的：${all.joinToString(" ")}"
         } else {

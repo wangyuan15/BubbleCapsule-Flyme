@@ -266,7 +266,7 @@ object LiveReserve {
         return "insets=${if (insetsPx < 0) "未取到" else "${insetsPx}px"} ｜ 基线=${base}px ｜ " +
             "采样=$at ｜ 采用=${lastPx}px（${lastSource}）\n实况弹窗：$host\n" +
             "无障碍：${if (a11yReported) "${a11yExtraPx}px ｜ ${a11ySource} ｜ ${a11yDump}" else "未开启"}\n" +
-            "无障碍${A11yWindows.historyText()}\n" +
+            A11yWindows.historyText() + "\n" +
             "实况窗候选：$hostDump"
     }
 
