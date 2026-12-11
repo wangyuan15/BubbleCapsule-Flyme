@@ -128,6 +128,25 @@ internal object LiveCardProbe {
     @Volatile
     private var barBottomAt = 0L
 
+    /** root View → 窗类型；窗框回调里反查用 */
+    private val tyOf = java.util.WeakHashMap<View, Int>()
+
+    /** 自家窗（title=bubblecapsule），窗框回调一律不看 */
+    private val ownViews: MutableSet<View> =
+        java.util.Collections.newSetFromMap(java.util.WeakHashMap<View, Boolean>())
+
+    /** 状态栏窗的真实窗框高度（不是 root.height）：收起 84、展开 117、通知中心 2400 */
+    @Volatile
+    private var barFrameH = -1
+
+    /** 非状态栏窗的卡片框：底边（屏幕坐标）与最后一次见到的时间 */
+    @Volatile
+    private var frameCardBottom = 0
+    @Volatile
+    private var frameCardAt = 0L
+    @Volatile
+    private var frameCardRoot: java.lang.ref.WeakReference<View>? = null
+
     /** SurfaceControlViewHost 建的「通栏卡片」宿主：卡就在状态栏窗里，不是独立窗 */
     private val cardHosts: MutableSet<Any> =
         java.util.Collections.newSetFromMap(java.util.WeakHashMap<Any, Boolean>())
@@ -190,6 +209,9 @@ internal object LiveCardProbe {
         val vri = Hooks.findClass("android.view.ViewRootImpl", cl)
         if (vri != null) {
             hookCount += Hooks.hookAll(vri, "setView") { p -> onRootSet(p.args) }
+            // 无障碍看到的是「窗口 bounds」（展开时 84→117），我们的 root.height 一直是 84：
+            // 窗框长高、视图没长。只能从 ViewRootImpl#setFrame 拿真实窗框。
+            hookCount += Hooks.hookAll(vri, "setFrame") { p -> onFrame(p) }
         }
         Hooks.log("卡片探针：hooks=$hookCount（ViewRootImpl=${vri != null}）")
     }
@@ -270,6 +292,70 @@ internal object LiveCardProbe {
         }
     }
 
+    /**
+     * `ViewRootImpl#setFrame`：窗口的真实框。
+     *
+     * 无障碍量到的「状态栏窗 84→117」就是这里，root.height 不会变。
+     * 同一条回调也能看到卡片窗自己的框（贴在顶上、通栏、底边在基线+40dp..+220dp）——
+     * 不管它 ty 是 2038、2040 还是 -1，只要有窗框就能量。
+     */
+    private fun onFrame(p: HookParam) {
+        val args = p.args ?: return
+        if (args.size < 4) return
+        val l = args[0] as? Int ?: return
+        val t = args[1] as? Int ?: return
+        val r = args[2] as? Int ?: return
+        val b = args[3] as? Int ?: return
+        val w = r - l
+        val h = b - t
+        if (w <= 0 || h <= 0) return
+        val root = runCatching {
+            p.thisObject?.javaClass?.getMethod("getView")?.invoke(p.thisObject) as? View
+        }.getOrNull() ?: return
+        if (ownViews.contains(root)) return
+        val ty = tyOf[root] ?: return
+        val screen = screenW
+        if (screen <= 0) return
+        if (w < screen * 0.9f) return
+        val dm = root.resources.displayMetrics
+        val base = basePx
+        val now = android.os.SystemClock.uptimeMillis()
+        if (ty == 2000) {
+            barFrameH = h
+            val growMin = (8 * dm.density).toInt()
+            val growMax = (120 * dm.density).toInt()
+            if (h in (base + growMin)..(base + growMax)) {
+                barBottomPx = base + (78 * dm.density).toInt()
+                barBottomAt = now
+                stage(barBottomPx)
+            }
+            return
+        }
+        // 卡片窗：贴顶、通栏、高度一两条实况、底边压过基线 40dp 以上
+        val topMax = base + (120 * dm.density).toInt()
+        val bottomMin = base + (40 * dm.density).toInt()
+        val bottomMax = base + (220 * dm.density).toInt()
+        if (t in 0..topMax && h in 60..400 && b in bottomMin..bottomMax) {
+            frameCardBottom = b
+            frameCardAt = now
+            frameCardRoot = java.lang.ref.WeakReference(root)
+            stage(b)
+        }
+    }
+
+    /** 没有任何卡片信号（SCVH 宿主 / 卡窗框 / 栏高脉冲）连续 800ms，才认收起 */
+    private fun maybeZero(now: Long) {
+        val cr = frameCardRoot?.get()
+        val cardAlive = cr != null && cr.isAttachedToWindow && cr.isShown && frameCardBottom > 0
+        if (cardAlive) {
+            frameCardAt = now
+            return
+        }
+        val cardFresh = frameCardAt > 0 && now - frameCardAt < 800L
+        val barFresh = barBottomAt > 0 && now - barBottomAt < 800L
+        if (cardHostCount <= 0 && !cardFresh && !barFresh) stage(0)
+    }
+
     // ── 窗口根视图 ─────────────────────────────────────────────────────────
 
     private fun onRootSet(args: Array<Any?>?) {
@@ -287,9 +373,11 @@ internal object LiveCardProbe {
         // 无障碍那条早就靠 title 排除了自家窗（LiveWindowA11yService），探针这边漏了。
         val winTitle = runCatching { lp?.title?.toString().orEmpty() }.getOrDefault("")
         if (winTitle.contains("bubblecapsule", ignoreCase = true)) {
+            ownViews.add(root)
             if (ownRoots.add(winTitle)) note("自家窗跳过 $winTitle ty=$ty")
             return
         }
+        tyOf[root] = ty
         if (!roots.add(root)) return
         runCatching {
             root.viewTreeObserver.addOnPreDrawListener(object : ViewTreeObserver.OnPreDrawListener {
@@ -313,21 +401,20 @@ internal object LiveCardProbe {
             // 无障碍同一条判据：状态栏窗自己长高 8dp 以上就是实况展开（84→117）。
             // 卡片落定后栏高会缩回 84，所以这里只当「起手」；卡还在不在由 SurfaceControlViewHost 的宿主计数管。
             val dm = root.resources.displayMetrics
-            val h = root.height
+            if (barFrameH < 0) barFrameH = root.height
+            val h = barFrameH
             val growMin = (8 * dm.density).toInt()
             val growMax = (120 * dm.density).toInt()
             if (h in (basePx + growMin)..(basePx + growMax)) {
+                // 窗框还长着 = 还展开着，刷新存活时间（setFrame 之后不一定再有布局）
                 barBottomPx = basePx + (78 * dm.density).toInt()
                 barBottomAt = now
                 stage(barBottomPx)
             } else if (h <= basePx + growMin) {
-                // 栏回基线：宿主还在就不收；宿主没认出来时给 800ms 余量，防动画中途闪断
-                if (cardHostCount <= 0 && barBottomPx > 0 && now - barBottomAt > 800L) {
-                    barBottomPx = 0
-                    stage(0)
-                }
+                barBottomPx = 0
+                maybeZero(now)
             }
-            // 栏张满屏（2400）是通知中心/拦截层：既不确认也不清零，保持上一拍
+            // 栏张满屏（2400/通知中心）是拦截层：既不确认也不清零，保持上一拍
             // 心跳放在状态栏窗上：这扇窗一直在，卡片窗被销毁也不会让 App 掉回旧口径
             if (now - lastSentAt >= 500) publish(cardBottomMeasured)
             if (now - lastStateAt > 3000) {
@@ -587,9 +674,10 @@ internal object LiveCardProbe {
         val st = synchronized(stateHist) {
             if (stateHist.isEmpty()) "无" else stateHist.joinToString(" ； ")
         }
-        return "卡片探针 v520 hooks=$hookCount vr=$rootCalls setView=$setViewCalls crop=$cropHits " +
+        return "卡片探针 v521 hooks=$hookCount vr=$rootCalls setView=$setViewCalls crop=$cropHits " +
             "底=$cardBottom 卡=ty$cardTy ${cardH}@${cardTop}($cardDesc) @$now ｜ " +
-            "setView最近=$lastSetView 卡host=$cardHostCount 栏脉冲=${barBottomPx} ｜ 高窗:$tall ｜ " +
+            "setView最近=$lastSetView 卡host=$cardHostCount 栏脉冲=${barBottomPx} ｜ " +
+            "栏帧=$barFrameH 卡帧=$frameCardBottom@${if (frameCardAt > 0) fmt.format(java.util.Date(frameCardAt)) else "未采"} ｜ 高窗:$tall ｜ " +
             "组=${lastOnH}@t${lastOnTop} 栏=$lastBarH ｜ 快照:$st ｜ 事件:$evs"
     }
 
