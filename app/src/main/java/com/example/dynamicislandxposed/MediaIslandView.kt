@@ -6335,9 +6335,18 @@ class MediaIslandView(private val context: Context) {
             p = p,
             fromY = from,
             toY = target,
-            onFrame = { runCatching { relayout(v, p) } }
+            onFrame = {
+                runCatching { relayout(v, p) }
+                // 宿主注入时这扇 App 窗是隐身的，屏上是 SystemUI 那扇。
+                // 12-11 08:34 实测：让位算出了 215px，App 窗自己挪了，宿主纹丝不动，
+                // 用户看到的就是「胶囊没有让位」。每帧把新几何推过去，宿主才跟着走。
+                if (mirrorMode) runCatching { mirrorTick() }
+            }
         )
         reflowAnimator?.start()
+        // 收尾再推一发：动画最后一帧的 frame 可能还没刷新到 carrierFrame，
+        // 单靠 onFrame 里的那几次，宿主有概率停在倒数第二帧的位置。
+        if (mirrorMode) handler.postDelayed({ runCatching { mirrorTick() } }, 240L)
         IslandTapDiag.record(
             context,
             "实况让位 y=$from → $target（实况 ${LiveReserve.rows} 位）"
