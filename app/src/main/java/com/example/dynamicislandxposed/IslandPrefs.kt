@@ -176,6 +176,8 @@ object IslandPrefs {
     /** 电话 / 微信语音视频通话走独立通话胶囊（接听、挂断直接发原通知 Action） */
     const val KEY_CALL_ISLAND = "call_island"
     const val KEY_DOWNLOAD_ISLAND = "download_island"
+    /** 识别到验证码时自动复制到剪贴板（取件码不复制）。默认开 */
+    const val KEY_AUTO_COPY_CODE = "auto_copy_code"
     const val KEY_NAV_ISLAND = "nav_island"
 
     /** 状态栏有实况胶囊时，自绘胶囊整体下移多少 dp（按条数乘） */
@@ -390,6 +392,10 @@ object IslandPrefs {
     fun callIslandEnabled(context: Context): Boolean =
         context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
             .getBoolean(KEY_CALL_ISLAND, true)
+
+    fun autoCopyCode(context: Context): Boolean =
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .getBoolean(KEY_AUTO_COPY_CODE, true)
 
     fun downloadIslandEnabled(context: Context): Boolean =
         context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)

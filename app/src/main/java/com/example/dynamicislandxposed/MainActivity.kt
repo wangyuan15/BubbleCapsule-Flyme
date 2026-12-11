@@ -841,11 +841,26 @@ class MainActivity : AppCompatActivity() {
                 sp.edit().putBoolean(IslandPrefs.KEY_CALL_ISLAND, checked).apply()
             }
         }
+        val codeCopySwitch = Switch(this@MainActivity).apply {
+            isChecked = IslandPrefs.autoCopyCode(this@MainActivity)
+            setOnCheckedChangeListener { _, checked ->
+                sp.edit().putBoolean(IslandPrefs.KEY_AUTO_COPY_CODE, checked).apply()
+            }
+        }
         addView(sectionTitle("大胶囊里的行"))
         addView(card {
             addView(settingRow("⬇", "下载任务胶囊", null, downloadSwitch, null))
             addView(divider())
             addView(settingRow("📞", "通话胶囊", null, callSwitch, null))
+            addView(divider())
+            addView(
+                settingRow(
+                    "🔑", "验证码自动复制",
+                    "识别到验证码时直接放进剪贴板，取件码不复制。验证码/取件码一律钉住，" +
+                        "不会被后来的消息挤掉",
+                    codeCopySwitch, null
+                )
+            )
         })
         addView(sectionTitle("通知处理"))
         val dwellSec = sp.getInt(IslandPrefs.KEY_MESSAGE_DWELL_S, IslandPrefs.DEFAULT_MESSAGE_DWELL_S)

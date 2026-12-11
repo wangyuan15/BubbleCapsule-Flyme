@@ -1083,8 +1083,16 @@ class IslandNotificationListener : NotificationListenerService() {
                 return
             }
         }
-        val code = detectCode(title, cleanText)
-        if (code != null) record("$pkg 识别到验证码/取件码：$code（已钉住）")
+        // 验证码 / 取件码：识别 → 验证码自动复制 → 正文换成「验证码 123456（已复制）」
+        // 钉住沿用 IslandMessage.pinned（码非空即钉），这条不会被新消息挤掉
+        val codeHit = CodeNotify.detect(title, cleanText)
+        val codeCopied = codeHit != null && !codeHit.isPickup && IslandPrefs.autoCopyCode(this)
+        if (codeHit != null) {
+            if (codeCopied) CodeNotify.copy(this, codeHit.code)
+            record("$pkg 识别到${codeHit.label()}：${codeHit.code}${if (codeCopied) "（已复制）" else ""}")
+        }
+        val code = codeHit?.code
+        val displayText = codeHit?.let { CodeNotify.display(it, codeCopied) } ?: cleanText
         if (pkg in PUSH_AGGREGATORS) record("推送extras：${dumpExtras(extras)}")
 
         // 会话头像：聊天类通知里常带 Person/会话图标，取到就给联系人胶囊用
@@ -1106,7 +1114,7 @@ class IslandNotificationListener : NotificationListenerService() {
             putExtra(IslandOverlayService.EXTRA_PUSH, ownerPkg != pkg)
             putExtra(IslandOverlayService.EXTRA_NOTIF_KEY, sbn.key.orEmpty())
             putExtra(IslandOverlayService.EXTRA_TITLE, title.ifBlank { ticker })
-            putExtra(IslandOverlayService.EXTRA_TEXT, cleanText)
+            putExtra(IslandOverlayService.EXTRA_TEXT, displayText)
             putExtra(IslandOverlayService.EXTRA_PKG, ownerPkg)
             putExtra(IslandOverlayService.EXTRA_PENDING_INTENT, bestPi)
             putExtra(IslandOverlayService.EXTRA_Y_DP, snapshot.yDp)
@@ -1132,16 +1140,25 @@ class IslandNotificationListener : NotificationListenerService() {
     private val pkgLike = Regex("^[A-Za-z][A-Za-z0-9_]*(\\.[A-Za-z0-9_]+)+$")
 
     private val PUSH_AGGREGATORS = setOf(
-        "com.meizu.cloud",                 // 魅族推送服务
-        "com.meizu.cloud.pushservice",
-        "com.xiaomi.xmsf",                 // MIUI 推送服务
-        "com.huawei.android.pushagent",
-        "com.hihonor.push",
-        "com.coloros.mcs", "com.coloros.mcsservice",
-        "com.heytap.mcs", "com.heytap.msp",
-        "com.vivo.pushservice", "com.vivo.push",
-        "com.meizu.push", "com.meizu.flyme.push", "com.meizu.cloud.pushsdk",
-        "com.samsung.android.push", "com.oplus.push"
+        "com.meizu.cloud", "com.meizu.cloud.pushservice", "com.meizu.push",
+        "com.meizu.flyme.push", "com.meizu.cloud.pushsdk", "com.xiaomi.xmsf",
+        "com.xiaomi.push", "com.xiaomi.mipush", "com.xiaomi.xmpush",
+        "com.huawei.android.pushagent", "com.huawei.hms", "com.huawei.android.push",
+        "com.hihonor.push", "com.honor.push", "com.hihonor.android.pushagent",
+        "com.honor.android.pushagent", "com.coloros.mcs", "com.coloros.mcsservice",
+        "com.heytap.mcs", "com.heytap.msp", "com.oppo.push",
+        "com.coloros.push", "com.heytap.push", "com.oneplus.push",
+        "com.oneplus.mcs", "com.realme.push", "com.realme.mcs",
+        "com.vivo.pushservice", "com.vivo.push", "com.vivo.push.sdk",
+        "com.samsung.android.push", "com.samsung.android.mobileservice", "com.sec.android.push",
+        "com.samsung.push", "com.google.android.gms", "com.google.android.gsf",
+        "com.zte.push", "com.nubia.push", "com.lenovo.push",
+        "com.motorola.push", "com.sony.nfx", "com.sonymobile.push",
+        "com.lge.push", "com.htc.push", "com.asus.push",
+        "com.sharp.push", "com.tcl.push", "com.hmdglobal.push",
+        "com.baidu.push", "com.baidu.android.pushservice", "com.qihoo.push",
+        "com.meitu.push", "com.gionee.push", "com.coolpad.push",
+        "com.smartisan.push", "com.android.push",
     )
 
     private fun installed(pkg: String): Boolean =
@@ -1285,17 +1302,6 @@ class IslandNotificationListener : NotificationListenerService() {
     )
 
     /** 验证码 / 取件码：命中关键词后再抓 4~8 位连续数字 */
-    private fun detectCode(title: String, text: String): String? {
-        val body = "$title $text"
-        val keywords = listOf(
-            "验证码", "校验码", "动态码", "动态密码", "确认码", "激活码",
-            "取件码", "取货码", "提货码", "取餐码", "取票码", "口令"
-        )
-        if (keywords.none { body.contains(it) }) return null
-        val match = Regex("(?<!\\d)(\\d{4,8})(?!\\d)").find(body) ?: return null
-        return match.groupValues[1]
-    }
-
     /** extras 里有没有真进度（常驻行豁免用；文案猜测留给后面的进度判定） */
     private fun hasStructuredProgress(notification: Notification): Boolean {
         val ex = notification.extras ?: return false
