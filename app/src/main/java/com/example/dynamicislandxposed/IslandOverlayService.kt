@@ -486,6 +486,8 @@ class IslandOverlayService : Service() {
             return
         }
         lastPanelOpenAt = now
+        // 用户自己点的：允许把收起的下载行挂回来（新消息自动弹不算）
+        DockBus.userOpenAt = android.os.SystemClock.uptimeMillis()
         // 同进程给大胶囊退场用：面板是这次点花之后才开的，别让正在退场的那一次收起把它带走
         DockBus.lastPanelOpenAt = android.os.SystemClock.uptimeMillis()
         // 和宿主用同一个点花时间戳：面板/消息胶囊和音乐岛都排到同一截止时间
@@ -530,6 +532,8 @@ class IslandOverlayService : Service() {
                 }
                 // 没有大胶囊这一步就是空的：立刻跳下一步，别给面板凭空加 300ms
                 bigEntered = mediaShown
+                // 用户主动点的：下载行如果被收起了，这一步挂回来（窗已存在时也走这条）
+                runCatching { BigCapsulePanelHost.peek()?.restoreDownloadForUser() }
                 mediaShown
             },
             CapsuleEntry.Step("小面板逐行左入", CapsuleEntry.ENTER_MS) {

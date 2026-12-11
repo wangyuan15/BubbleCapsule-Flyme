@@ -45,6 +45,12 @@ object DockBus {
     /** 遗留字段：仍有人在写，但点击已不看它们（只作为「音乐是否停靠在花里」的状态位） */
     var messageTap: (() -> Unit)? = null
     var mediaTap: (() -> Unit)? = null
+
+    /**
+     * 用户最后一次「自己动手把胶囊拉出来」的时刻（点花 / 点胶囊盒）。
+     * 用来区分「用户要看」和「新消息自动弹」：前者才把收起的下载行挂回去。
+     */
+    var userOpenAt = 0L
     var onMediaTapFallback: (() -> Unit)? = null
 
     /** 播放胶囊是否展开在屏幕上：消息胶囊要往下让一个位置 */

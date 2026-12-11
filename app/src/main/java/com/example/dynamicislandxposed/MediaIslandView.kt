@@ -3561,6 +3561,11 @@ class MediaIslandView(private val context: Context) {
         if (mirrorMode) HostBigMirror.poke(context)
     }
 
+    /** 用户点花 / 胶囊盒：把收起的下载行直接挂回来（窗已经存在时也要生效） */
+    fun restoreDownloadForUser() {
+        restoreDownloadIfPending()
+    }
+
     /** 面板重新展开时，把「收起时留存」的下载行挂回去（不重新发通知、不等下一次 tick） */
     private fun restoreDownloadIfPending() {
         if (!downloadSuppressed) return
@@ -5009,7 +5014,13 @@ class MediaIslandView(private val context: Context) {
         // 下载行只在「用户自己把面板拉出来」时挂回（点花 / 手动展开）。
         // 新消息、换歌这类自动弹出不算：以前这里无条件挂回，下载行收起来以后
         // 随便来条消息就会把它一起带出来。
-        if (userExpanded) {
+        // 用户点花 / 点胶囊盒（2.5 秒内）也算用户展开：这条路上的展开不经过 undock，
+        // userExpanded 不一定是 true，以前就出现「收起下载行后点胶囊盒，下载行不回来」。
+        val userOpen = userExpanded || (
+            DockBus.userOpenAt > 0L &&
+                android.os.SystemClock.uptimeMillis() - DockBus.userOpenAt < 2500L
+            )
+        if (userOpen) {
             restoreDownloadIfPending()
         } else if (downloadSuppressed && downloadContent != null) {
             IslandTapDiag.recordEvent(
