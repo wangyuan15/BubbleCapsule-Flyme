@@ -716,7 +716,9 @@ object A11yWindows {
             if (r.height() <= 0 || r.height() > (dm.heightPixels * 0.4f)) continue
             val isBar = r.top == 0 && r.height() in 50..maxBarH
             if (isBar) barSeen = true
-            val maybeCard = !isBar && r.top <= (base * 2 / 3) &&
+            // 「贴顶」放宽到 基线+40dp：Flyme 12 的实况卡窗顶边在 122px（基线 84 + 38），
+            // 原来卡在 base*2/3=56 会把它整扇漏掉。底边仍卡在基线+40dp..+220dp 里。
+            val maybeCard = !isBar && r.top <= base + (40 * dm.density).toInt() &&
                 r.bottom in (base + minCardExtra)..(base + maxCardExtra)
             if (!isBar && !maybeCard) continue
             foundAny = true
