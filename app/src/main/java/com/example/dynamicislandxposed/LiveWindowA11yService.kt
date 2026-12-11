@@ -171,10 +171,13 @@ object A11yWindows {
      * 每十到二十秒才冒一次，每次只停 3~4 秒（让位史 10:25:38/10:26:01/10:26:04/10:26:17
      * 都是 215 → 三四秒后 0）。3 秒保持追不上这个节奏，屏上就是「让位→弹回→再让位」。
      * 提到 12 秒：只要卡片还在，两次冒泡之间的间隔基本都在 12 秒内，让位能连起来。
-     * 代价是卡片真收起后，胶囊最多要等 12 秒才弹回原位——先保证不压住卡片，
-     * 这个收尾延迟后面再单独调。
+     *
+     * 12-11 10:50 再修正：那套「冒泡」其实是假窗，已经换掉。新判据读的是状态栏窗
+     * 自己的文字和高度（dev-481），信号连续、250ms 内就到，12 秒保持只会让胶囊
+     * 「赖着不动」。10:50 的展开实测里，栏高在 84 / 117 之间抖过几下，2.5 秒
+     * 足够跨过这些抖动，收起后也只需要 2.5 秒就回位。
      */
-    private const val HOLD_MS = 12000L
+    private const val HOLD_MS = 2500L
 
     /**
      * 中位数/最大值样本的保留时长。
@@ -438,7 +441,90 @@ object A11yWindows {
                 }
             }
         }
-        feed(best, bestName, dump)
+        // ── dev-481：让位只认「状态栏窗长出来的那截」 ───────────────────
+        // 10:50 实测（展开实况第二次）：
+        //   收起  ty3[0,0][1080,84]  树里字=10:50 / 导航中 / 系统界面通知：
+        //   展开  ty3[0,0][1080,117] 树里字=沿凌兆路 / 向东出发
+        // 两处同时变：栏高 84→117（+33），文字换成导航详情。几何判据一直锁到
+        // 那扇 236 高的假窗，就是因为没看这扇「状态栏窗本身」。
+        // 新判据：**栏高比基线高 8dp 以上，并且树里出现了非时钟、非胶囊文案的文字**。
+        // 两个条件同时成立才算展开，避免「状态栏临时长高」误判。
+        val bar = detectStatusBar(list, dm, base)
+        val yieldPx = if (bar.expanded) (78 * dm.density).toInt() else 0
+        feed(yieldPx, if (bar.expanded) "状态栏展开" else "", dump + " ｜展开=" + bar.desc)
+    }
+
+    /** 状态栏窗的展开判定结果 */
+    private class BarState(val expanded: Boolean, val desc: String)
+
+    /**
+     * 只看状态栏那扇窗（type=SYSTEM、贴 0 贴左、通栏、高 50~基线+120dp）。
+     *
+     * 判「展开」要两条同时成立：
+     * 1) 栏高比基线高出 8dp 以上（收起 84、展开 117）；
+     * 2) 节点树里有一条不是时钟、不是「系统界面通知」、长度 ≥4 的文字
+     *    （收起只有 10:50 / 导航中 / 系统界面通知：，展开才有「沿凌兆路」这种）。
+     */
+    private fun detectStatusBar(
+        list: List<AccessibilityWindowInfo>,
+        dm: DisplayMetrics,
+        base: Int
+    ): BarState {
+        val clock = Regex("^\\d{1,2}[:：]\\d{2}$")
+        val maxH = base + (120 * dm.density).toInt()
+        for (w in list) {
+            val r = Rect()
+            if (!runCatching { w.getBoundsInScreen(r) }.isSuccess) continue
+            if (w.type != AccessibilityWindowInfo.TYPE_SYSTEM) continue
+            if (r.top != 0 || r.left != 0) continue
+            if (r.right < (dm.widthPixels * 0.96f).toInt()) continue
+            if (r.height() !in 50..maxH) continue
+            val root = runCatching { w.root }.getOrNull() ?: return BarState(false, "状态栏根节点取不到")
+            val texts = ArrayList<String>(6)
+            try {
+                collectTexts(root, texts, 0, intArrayOf(80))
+            } finally {
+                runCatching { root.recycle() }
+            }
+            val grow = r.height() - base
+            val cardText = texts.firstOrNull { isCardText(it, clock) }
+            val expanded = grow >= (8 * dm.density).toInt() && cardText != null
+            val desc = "栏高${r.height()}(+${grow})字=" + texts.joinToString("/") +
+                if (expanded) "→展开" else "→收起"
+            return BarState(expanded, desc)
+        }
+        return BarState(false, "没找到状态栏窗")
+    }
+
+    /** 是不是「只有展开态才会出现」的文字：排掉时钟、系统提示、短词 */
+    private fun isCardText(s: String, clock: Regex): Boolean {
+        val t = s.trim()
+        if (t.length < 4) return false
+        if (clock.matches(t)) return false
+        if (t.contains("系统界面通知")) return false
+        if (t.none { it.isLetter() }) return false
+        return true
+    }
+
+    private fun collectTexts(
+        node: AccessibilityNodeInfo,
+        out: MutableList<String>,
+        depth: Int,
+        budget: IntArray
+    ) {
+        if (depth > 8 || budget[0] <= 0 || out.size >= 6) return
+        budget[0]--
+        val t = runCatching { node.text?.toString() }.getOrNull()?.trim().orEmpty()
+        val d = runCatching { node.contentDescription?.toString() }.getOrNull()?.trim().orEmpty()
+        val s = if (t.isNotEmpty()) t else d
+        if (s.isNotEmpty() && !out.contains(s)) out.add(s.take(18))
+        val n = runCatching { node.childCount }.getOrDefault(0)
+        for (i in 0 until n) {
+            if (budget[0] <= 0 || out.size >= 6) break
+            val c = runCatching { node.getChild(i) }.getOrNull() ?: continue
+            collectTexts(c, out, depth + 1, budget)
+            runCatching { c.recycle() }
+        }
     }
 
     /**
@@ -449,17 +535,10 @@ object A11yWindows {
      * 不受全表快照抖动影响。
      */
     fun sampleWindow(id: Int, hint: AccessibilityWindowInfo?) {
-        val s = service ?: return
-        // 首选事件自己的 source 节点所属的窗：这是系统刚通知过的那一扇，最准
-        val w = hint
-            ?: runCatching { s.windows.firstOrNull { it.id == id } }.getOrNull()
-            ?: return
-        val base = LiveReserve.baseStatusBarPx(s)
-        if (base <= 0) return
-        val v = judge(w, base, s.resources.displayMetrics)
-        if (v.tag.isBlank()) return
-        val note = "事件窗${v.tag}·${v.why ?: "√"}"
-        feed(if (v.why == null) v.extra else 0, v.name, note)
+        // dev-481：这里**不再直接喂让位值**。
+        // 12-11 全天实测已证明几何判据会锁到那扇 236 高的假窗，事件驱动喂值只会
+        // 让它更快地把胶囊推走再弹回。让位统一由 tick() 里 detectStatusBar() 判定。
+        // 事件本身仍由 recordEvent() 记进事件史，诊断照旧。
     }
 
     /** 单扇窗的判据：返回它压过基线多少、以及不命中时的原因（诊断用） */
