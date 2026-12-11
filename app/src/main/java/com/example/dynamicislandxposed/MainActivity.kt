@@ -1348,6 +1348,23 @@ class MainActivity : AppCompatActivity() {
                     hostSwitch, null
                 )
             )
+            val ongoingSwitch = Switch(this@MainActivity).apply {
+                isChecked = IslandPrefs.handleOngoing(this@MainActivity)
+                setOnCheckedChangeListener { _, checked ->
+                    sp.edit().putBoolean(IslandPrefs.KEY_HANDLE_ONGOING, checked).apply()
+                    // 宿主进程读不到 App 的 prefs，得随配置一起同步过去
+                    runCatching { syncPackagesToSystemServer(savedSet) }
+                }
+            }
+            addView(divider())
+            addView(
+                settingRow(
+                    "📌", "接管常驻通知",
+                    "VPN / 代理 / 前台服务这类不会消失的通知。默认不接管：它们不是消息，" +
+                        "进胶囊会一直占一行、点掉又回来。音乐、下载、通话、带进度的不受影响",
+                    ongoingSwitch, null
+                )
+            )
         })
         addView(sectionTitle("胶囊承载"))
         val modeChecks = arrayOfNulls<TextView>(4)

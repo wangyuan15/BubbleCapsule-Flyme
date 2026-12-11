@@ -406,11 +406,16 @@ object IslandPrefs {
     }
 
     /**
-     * 常驻通知（前台服务 / ongoing / no-clear）一律接管。
-     * 这个开关原本可关，但关掉后音乐、下载、通话这类常驻通知全被丢掉，没有关的意义，
-     * 所以选项已删除、固定为开；KEY_HANDLE_ONGOING 保留只为兼容旧配置。
+     * 是否接管常驻通知（前台服务 / ongoing / no-clear），默认关。
+     *
+     * 以前固定为开（当时关掉会把音乐/下载/通话一起丢掉），结果是 VPN、代理、手表连接、
+     * 电池守护这类常驻通知全进了大胶囊，一行永远挂着、点掉又回来。
+     * 现在音乐/下载/通话/带进度的通知都在判定链前面单独接走，不受这个开关影响，
+     * 所以可以按 flymebobo 的口径默认丢弃：常驻 + 无进度 + 非音乐/下载 → 不接管。
      */
-    fun handleOngoing(context: Context): Boolean = true
+    fun handleOngoing(context: Context): Boolean =
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .getBoolean(KEY_HANDLE_ONGOING, false)
 
     /** 黑名单：这些应用的通知一律不接管 */
     fun blockedPackages(context: Context): Set<String> =

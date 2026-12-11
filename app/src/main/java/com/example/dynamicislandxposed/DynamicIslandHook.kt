@@ -78,7 +78,7 @@ class DynamicIslandHook {
 
     /** 是否接管常驻通知（前台服务 / ongoing / no-clear） */
     @Volatile
-    private var handleOngoing = true
+    private var handleOngoing = false
 
     /** 位置与尺寸配置，由 App 广播下发 */
     @Volatile

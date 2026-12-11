@@ -984,9 +984,12 @@ class IslandNotificationListener : NotificationListenerService() {
             return
         }
 
+        // 常驻通知（VPN / 代理 / 前台服务 / 电池守护）默认不接管：
+        // 这类通知不会消失、也不是「一条消息」，进胶囊就是一行永远挂着。
+        // 带真进度的常驻（传输、安装）照旧放行，后面 isProgressNotification 再判。
         val handleOngoing = IslandPrefs.handleOngoing(this)
-        if (!handleOngoing && isPersistent(notification)) {
-            record("$pkg 是常驻通知，未勾选接管")
+        if (!handleOngoing && isPersistent(notification) && !hasStructuredProgress(notification)) {
+            record("$pkg 是常驻通知（前台服务/ongoing），按设置不接管")
             return
         }
         // 下载/安装/传输这类进度通知：百分比和速度每秒刷新一次，
@@ -1291,6 +1294,14 @@ class IslandNotificationListener : NotificationListenerService() {
         if (keywords.none { body.contains(it) }) return null
         val match = Regex("(?<!\\d)(\\d{4,8})(?!\\d)").find(body) ?: return null
         return match.groupValues[1]
+    }
+
+    /** extras 里有没有真进度（常驻行豁免用；文案猜测留给后面的进度判定） */
+    private fun hasStructuredProgress(notification: Notification): Boolean {
+        val ex = notification.extras ?: return false
+        val max = ex.getInt(Notification.EXTRA_PROGRESS_MAX, 0)
+        if (max > 0) return true
+        return ex.getBoolean(Notification.EXTRA_PROGRESS_INDETERMINATE, false)
     }
 
     private fun isPersistent(notification: Notification): Boolean {
