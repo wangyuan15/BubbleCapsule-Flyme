@@ -240,6 +240,9 @@ class IslandNotificationListener : NotificationListenerService() {
     private var downloadLineSig = ""
     // 文案防倒退：新文案只是旧文案的前缀（变短）时不覆盖，免得标题闪成空
     private var downloadLine1Last = ""
+    /** 速率类状态通知的上次弹出时刻（key -> elapsedRealtime） */
+    private val telemetryAt = HashMap<String, Long>()
+    private val RATE_HITS = Regex("\\d+(?:\\.\\d+)?\\s*[KMGT]?B/s", RegexOption.IGNORE_CASE)
     private var downloadLine2Last = ""
 
     /** 用户自己横滑取消掉的那条下载：同 key 不再弹回来，直到它变成完成/消失 */
@@ -1048,6 +1051,21 @@ class IslandNotificationListener : NotificationListenerService() {
         lastKey = key
         lastKeyAt = now
 
+        // 速率类状态通知（VPN / 代理 / 加速器）：正文里两处以上「x KB/s」这种速率，
+        // 每秒刷一次，但不是新消息。同一条通知 15 秒内再来就不重复弹，
+        // 否则胶囊会被它一秒顶一次。
+        val rateHits = RATE_HITS.findAll(cleanText).count()
+        if (rateHits >= 2) {
+            val nowT = SystemClock.elapsedRealtime()
+            val seen = telemetryAt[sbn.key]
+            if (seen != null && nowT - seen < 15_000L) {
+                record("$pkg 速率类状态通知（${rateHits} 处速率），不重复弹")
+                return
+            }
+            telemetryAt[sbn.key] = nowT
+            if (telemetryAt.size > 64) telemetryAt.clear()
+        }
+
         val notificationKey = sbn.key.orEmpty()
         val bodyKey = "\u0001$title\u0001$text"
         if (notificationKey.isNotEmpty()) {
@@ -1314,6 +1332,9 @@ class IslandNotificationListener : NotificationListenerService() {
         val flags = notification.flags
         if (flags and Notification.FLAG_ONGOING_EVENT != 0) return true
         if (flags and Notification.FLAG_NO_CLEAR != 0) return true
+        // VPN / 代理 / 加速器这类常常只标 CATEGORY_SERVICE，不设 ongoing 标志，
+        // 光看 flags 会漏；服务类通知本来也不是「一条消息」
+        if (runCatching { notification.category }.getOrNull() == Notification.CATEGORY_SERVICE) return true
         val extras = notification.extras
         return extras != null && extras.getBoolean("android.foregroundService", false)
     }

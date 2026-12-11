@@ -218,7 +218,9 @@ internal class HostBigMessageRow(
         content.setContent(
             title = state.title.ifBlank { state.pkg },
             subtitle = state.subtitle,
-            trailing = if (state.count > 1) "×${state.count}" else state.trailing
+            // 大胶囊行尾不再显示「×N」：同一会话合并了几条是内部记账，
+            // 摆在行尾看着像消息数量角标，用户不需要
+            trailing = state.trailing
         )
         setOnClickListener { onEvent(state.key, "tap") }
     }
