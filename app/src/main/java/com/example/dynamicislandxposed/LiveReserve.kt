@@ -280,9 +280,11 @@ object LiveReserve {
         else "${hostExtraPx}px 展开=${if (hostExpanded) "是" else "否"}（${hostSource}）"
         // 卡片探针那一段放在最前面：诊断文本很长，复制时常被从尾巴截掉，
         // 而这段是现在唯一能定位「卡片 View 叫什么、多高」的东西，不能被截。
-        val probe = hostDump.split("‖").map { it.trim() }
-            .firstOrNull { it.startsWith("卡片探针") } ?: "未上报（探针要重启作用域才装得上）"
-        return "卡片探针：$probe\n" +
+        val segs = hostDump.split("‖").map { it.trim() }
+        val probe = segs.firstOrNull { it.startsWith("卡片探针") }
+            ?: "未上报（探针要重启作用域才装得上）"
+        val layer = segs.firstOrNull { it.startsWith("层：") } ?: "无（宿主 dump 还是旧格式）"
+        return "卡片探针：$probe\n层探针：$layer\n" +
             "insets=${if (insetsPx < 0) "未取到" else "${insetsPx}px"} ｜ 基线=${base}px ｜ " +
             "采样=$at ｜ 采用=${lastPx}px（${lastSource}）\n实况弹窗：$host\n" +
             "无障碍：${if (a11yReported) "${a11yExtraPx}px ｜ ${a11ySource} ｜ ${a11yDump}" else "未开启"}" +
