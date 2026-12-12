@@ -557,7 +557,17 @@ internal object LiveCardProbe {
         // 而屏幕上卡片实际是 110..330 —— 少了整整一截，让位自然压不住。
         // 所以候选每次扫描都重新取一次位置，位置变了就重发。
         if (!isCardNow && prev != null && kotlin.math.abs(prev[0] - bestH) < 6) return
-        if (isCardNow && prev != null && prev[0] == bestH && prev[1] == bestTop) return
+        // 卡片几何没变也不能直接 return：stage() 里「稳定 150ms 才下发」要靠每帧都喂一次，
+        // 一旦这里提前退出，待定值永远等不到第二拍（09:07:59 量到 b330 却始终没采用就是这么来的）。
+        if (isCardNow && prev != null && prev[0] == bestH && prev[1] == bestTop) {
+            val topFloor0 = (40 * root.resources.displayMetrics.density).toInt()
+            val top0 = if (bestTop < 40) topFloor0 else bestTop
+            if (bestH in 60..400) {
+                cardSeenAt = android.os.SystemClock.uptimeMillis()
+                stage((top0 + bestH).coerceAtMost(800))
+            }
+            return
+        }
         synchronized(tallOf) { tallOf[root] = intArrayOf(bestH, bestTop, ty) }
         synchronized(tallName) { tallName[root] = bestDesc }
         cardH = bestH
