@@ -75,7 +75,7 @@ object FlymeLiveCapsule {
         val live = Bundle().apply {
             putBoolean("is_live", true)
             putInt("notification.live.operation", 0)
-            putInt("notification.live.type", 2)
+            putInt("notification.live.type", 10)
             putBundle("notification.live.capsule", capsule)
         }
 
@@ -100,6 +100,7 @@ object FlymeLiveCapsule {
             .setContentIntent(contentIntent)
             .setShowWhen(true)
             .setAutoCancel(false)
+            .setOngoing(true)
             .setVisibility(Notification.VISIBILITY_PUBLIC)
             .addExtras(live)
             .build()

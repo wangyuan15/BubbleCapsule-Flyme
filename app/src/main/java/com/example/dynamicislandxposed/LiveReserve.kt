@@ -294,7 +294,9 @@ object LiveReserve {
 
     fun onCardWinState(extraPx: Int, bottomPx: Int = 0, tallPx: Int = 0) {
         cardWinBottom = bottomPx
-        if (tallPx >= 300) cardTallUp = tallPx
+        // 高窗降到 84 就代表卡片真的收起来了，必须当场清掉：
+        // 只认「有值才写」的话，收起后这个数会一直停在 495，让位就永远不回来。
+        cardTallUp = if (tallPx >= 300) tallPx else 0
         val next = extraPx.coerceAtLeast(0)
         if (next > 0) cardWinKnown = true
         cardWinAt = android.os.SystemClock.elapsedRealtime()
@@ -520,8 +522,17 @@ object LiveReserve {
      */
     private const val TALL_TO_VISUAL = 157
 
-    /** 现在有没有实况卡在占位（有就一直挂，不存在「收起态」） */
-    fun hasLive(): Boolean = rows > 0 && lastLive.isNotEmpty()
+    /**
+     * 现在该不该让位：通知在占位 **而且** 卡片真的画在屏上（高窗 495）。
+     *
+     * 2026-12-12 之前只认通知，结果「通知还在、卡片已经收了」时也让位，胶囊赖在下面回不来。
+     * 高窗 84↔495 与卡片同帧（16:45:00.438 84 → 16:45:01.453 495），拿它当在屏判据。
+     */
+    fun hasLive(): Boolean =
+        rows > 0 && lastLive.isNotEmpty() && cardTallUp >= 300
+
+    /** 卡片此刻在不在屏（诊断用，不受通知占位影响） */
+    fun cardOnScreen(): Boolean = cardTallUp >= 300
 
     /**
      * 卡片可视底。三个来源按可信度排：
@@ -530,10 +541,15 @@ object LiveReserve {
      * 3. 都没有就用截图量的 338。
      */
     fun cardBottomPx(): Int {
+        // 取最大：两行卡时卡窗会更高（底边更靠下），任一来源量出更低的底就按它走，
+        // 宁可多让一点也不压住。16:45 实测高窗在卡片窗口消失后仍是 495 —— 它是
+        // 「有实况就预留」的固定高度，只回答有没有，不回答几行，所以不能只认它。
+        var bottom = CARD_BOTTOM_PX
         val tall = cardTallUp
-        if (tall >= 300) return (tall - TALL_TO_VISUAL).coerceAtLeast(84)
+        if (tall >= 300) bottom = maxOf(bottom, tall - TALL_TO_VISUAL)
         val raw = cardWinBottom
-        return if (raw > CARD_WIN_TO_VISUAL) raw - CARD_WIN_TO_VISUAL else CARD_BOTTOM_PX
+        if (raw > CARD_WIN_TO_VISUAL) bottom = maxOf(bottom, raw - CARD_WIN_TO_VISUAL)
+        return bottom
     }
 
     /**
@@ -549,7 +565,10 @@ object LiveReserve {
         val target = cardBottomPx() + (8 * dm.density).toInt()
         val gap = target - baseY
         if (gap <= 0) return 0
-        return gap.coerceAtMost(LIVE_SHIFT_PX)
+        // 上限按「一张卡最高 120dp + 8dp」放，不能用 182 卡死：
+        // 两行卡卡底会到 550 左右，让位需要 390，卡在 182 就压住了。
+        val maxGap = (128 * dm.density).toInt()
+        return gap.coerceAtMost(maxGap)
     }
 
     /**
@@ -684,7 +703,8 @@ object LiveReserve {
             // 缺口补足口径：目标位 = 卡片可视底 338 + 8dp = 360，减去面板静止顶 178 仍是 182；
             // 胶囊本身已经低到目标位以下时这里是 0，不再往下推。「够低就不让」。
             val target = cardBottomPx() + margin
-            val value0 = (target - REST_TOP_PX).coerceIn(0, LIVE_SHIFT_PX)
+            val maxGap = (128 * dm.density).toInt()
+            val value0 = (target - REST_TOP_PX).coerceIn(0, maxGap)
             if (value0 != lastPx) {
                 IslandTapDiag.recordEvent(
                     context, "采用", "${value0}px", "LiveReserve",

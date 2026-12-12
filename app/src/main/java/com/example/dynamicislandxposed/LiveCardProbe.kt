@@ -340,6 +340,9 @@ internal object LiveCardProbe {
             tallLog.add(fmt.format(java.util.Date()) + " 高窗=$h")
             while (tallLog.size > 6) tallLog.removeAt(0)
         }
+        // 高窗 84↔495 就是卡片在不在屏，必须当场回传：等窗表签名变才推会晚一整拍，
+        // 让位就跟着卡片慢半秒，收起时胶囊还赖在下面。
+        runCatching { pushCardWin() }
     }
 
     fun tallText(): String = synchronized(tallLog) {
