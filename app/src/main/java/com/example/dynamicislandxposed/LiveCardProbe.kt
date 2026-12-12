@@ -181,6 +181,14 @@ internal object LiveCardProbe {
     @Volatile
     private var pollTicks = 0
 
+    /** 卡片宿主 SurfaceView（2040 里 636/730 高那层）：卡片在屏时它一直在，收起后就没有了 */
+    @Volatile
+    private var hostH = -1
+    @Volatile
+    private var hostTop = -1
+    @Volatile
+    private var hostSeenAt = 0L
+
     private val mainHandler by lazy { android.os.Handler(android.os.Looper.getMainLooper()) }
 
     private val poller = object : Runnable {
@@ -544,6 +552,8 @@ internal object LiveCardProbe {
         var onH = -1
         var onTop = -1
         var onDesc = ""
+        var hh = -1
+        var ht = -1
         val stack = ArrayList<View>(48)
         stack.add(root)
         var visited = 0
@@ -570,6 +580,11 @@ internal object LiveCardProbe {
                     onTop = top
                     onDesc = name
                 }
+                // 卡片宿主：整幅宽的 SurfaceView（实测 636 / 730 高），只在卡片在屏时存在。
+                // Ongoing 组只在开/收那 150ms 冒头，稳定挂着时全靠这一层判断「卡还在不在」。
+                if (name == "SurfaceView") {
+                    if (h > hh) { hh = h; ht = top }
+                }
             }
             if (v is ViewGroup) {
                 val c = v.childCount
@@ -578,10 +593,14 @@ internal object LiveCardProbe {
         }
 
         if (ty == 2040) {
+            hostH = hh
+            hostTop = ht
+            if (hh in 150..900) hostSeenAt = now
             bestH = onH
             bestTop = onTop
             bestDesc = if (onH > 0) onDesc else ""
             if (onH > 0) {
+                hostSeenAt = now
                 if (!cardOn) {
                     cardOn = true
                     burstMaxH = onH
@@ -595,6 +614,15 @@ internal object LiveCardProbe {
         // 卡片收起时这扇窗里就没通栏子 View 了：必须把旧值清掉，
         // 否则「236@63」会一直留着，看起来永远在展开。
         if (bestH < 0) {
+            // 卡收掉时整扇浮层可能连动画都不演（切去设置 / 回桌面就直接没了），
+            // 这时 Ongoing 组永远不会再来一簇。用宿主 SurfaceView 的在场当「卡还在」，
+            // 1.5 秒没见到它就收位，不然会一直挂在下移状态。
+            if (cardLatched && now - hostSeenAt > 1500L) {
+                cardLatched = false
+                stageForce(0)
+                ev("宿主卡消失 ${now - hostSeenAt}ms → 收起")
+                mainHandler.removeCallbacks(poller)
+            }
             val prev0 = synchronized(tallOf) { tallOf[root] }
             if (prev0 != null && prev0[0] > 0) {
                 synchronized(tallOf) { tallOf.remove(root) }
@@ -785,10 +813,12 @@ internal object LiveCardProbe {
         val maxH = burstMaxH
         burstMaxH = 0
         cardSeenAt = 0L
+        cardOn = false
         val now = android.os.SystemClock.uptimeMillis()
         if (maxH >= 200) {
             cardLatched = true
             cardOpenAt = now
+            hostSeenAt = now
             mainHandler.removeCallbacks(poller)
             mainHandler.postDelayed(poller, 70L)
             stageForce(basePx + 246)
@@ -961,7 +991,7 @@ internal object LiveCardProbe {
             "底=$cardBottom 卡=ty$cardTy ${cardH}@${cardTop}($cardDesc) @$now ｜ " +
             "setView最近=$lastSetView 卡host=$cardHostCount 栏脉冲=${barBottomPx} ｜ " +
             "栏帧=$barFrameH 卡帧=$frameCardBottom@${if (frameCardAt > 0) fmt.format(java.util.Date(frameCardAt)) else "未采"} ｜ 高窗:$tall ｜ " +
-            "组=${lastOnH}@t${lastOnTop} 栏=$lastBarH ｜ 锁存=${if (cardLatched) "开" else "关"} 轮询=${pollTicks} 簇=$burstMaxH ｜ 卡采样:${cardSamplesText()} ｜ 2040树:${shadeTreeText()} ｜ 快照:$st ｜ 事件:$evs ｜ 备注:$notes"
+            "组=${lastOnH}@t${lastOnTop} 栏=$lastBarH ｜ 锁存=${if (cardLatched) "开" else "关"} 轮询=${pollTicks} 簇=$burstMaxH 宿主=${hostH}@${hostTop}${if (hostSeenAt > 0) "·${(android.os.SystemClock.uptimeMillis() - hostSeenAt)}ms前" else ""} ｜ 卡采样:${cardSamplesText()} ｜ 2040树:${shadeTreeText()} ｜ 快照:$st ｜ 事件:$evs ｜ 备注:$notes"
     }
 
     fun historyText(): String = synchronized(stateHist) {
