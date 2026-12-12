@@ -529,10 +529,27 @@ object LiveReserve {
      * 高窗 84↔495 与卡片同帧（16:45:00.438 84 → 16:45:01.453 495），拿它当在屏判据。
      */
     fun hasLive(): Boolean =
-        rows > 0 && lastLive.isNotEmpty() && cardTallUp >= 300
+        if (simTall > 0) true
+        else rows > 0 && lastLive.isNotEmpty() && cardTallUp >= 300
 
     /** 卡片此刻在不在屏（诊断用，不受通知占位影响） */
-    fun cardOnScreen(): Boolean = cardTallUp >= 300
+    fun cardOnScreen(): Boolean = effectiveTall() >= 300
+
+    /**
+     * 测试台「模拟卡片 N 行」：直接喂一个高窗高度，整条链路（卡底 → 让位 → 落位）照跑。
+     * 真实的第二行只在外卖 / 打车时出现，平时造不出来；而 Flyme 只把 Aicy 的通知画成实况卡，
+     * 我们自己发的只能进通知中心，所以只能这样验落位。0 = 取消模拟。
+     */
+    @Volatile private var simTall = 0
+
+    fun simulateCardTall(tall: Int) {
+        simTall = tall.coerceAtLeast(0)
+        notifyChanged()
+    }
+
+    fun simulating(): Boolean = simTall > 0
+
+    private fun effectiveTall(): Int = if (simTall > 0) simTall else cardTallUp
 
     /**
      * 卡片可视底。三个来源按可信度排：
