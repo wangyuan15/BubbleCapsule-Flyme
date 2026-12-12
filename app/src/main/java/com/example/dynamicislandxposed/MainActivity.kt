@@ -1500,6 +1500,8 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun showTools() = openPage("诊断与工具") {
+        // 作用域请求在飞的时候两个开关都锁住：连点只会让 LSPosed 把前一条顶掉
+        var scopeBusy = false
         hostStateView = TextView(this@MainActivity).apply {
             textSize = 13f
             setTextColor(0xFF8A8F9C.toInt())
@@ -1535,28 +1537,42 @@ class MainActivity : AppCompatActivity() {
                 isChecked = false
                 isEnabled = false
             }
+            // 程序回填状态不能走「用户点击」那条路：以前 refreshScopeRow 里直接 isChecked = true，
+            // Switch 照样触发监听器，于是「刷新显示」变成「再发一条 requestScope」，
+            // 一帧里连发两条就把前一条顶掉，弹「Superseded by a newer scope request」。
+            var scopeSyncing = false
+            fun setScopeChecked(v: Boolean) {
+                if (scopeSyncing || scopeSwitch.isChecked == v) return
+                scopeSyncing = true
+                scopeSwitch.isChecked = v
+                scopeSyncing = false
+            }
             fun refreshScopeRow() {
                 val inScope = ScopeBridge.frameworkInScope()
-                scopeSwitch.isEnabled = ScopeBridge.available()
+                scopeSwitch.isEnabled = ScopeBridge.available() && !scopeBusy
                 when (inScope) {
                     true -> {
-                        scopeSwitch.isChecked = true
+                        setScopeChecked(true)
                         scopeState.text = "系统框架：已勾选 — WmFrameProbe 会随作用域重启装载"
                     }
                     false -> {
-                        scopeSwitch.isChecked = false
+                        setScopeChecked(false)
                         scopeState.text = "系统框架：未勾选 — 点开关让 LSPosed 弹确认（量实况卡需要它）"
                     }
                     null -> {
-                        scopeSwitch.isChecked = false
+                        setScopeChecked(false)
                         scopeState.text = ScopeBridge.stateText()
                     }
                 }
             }
             scopeSwitch.setOnCheckedChangeListener { _, checked ->
+                if (scopeSyncing || scopeBusy) return@setOnCheckedChangeListener
                 if (checked) {
+                    scopeBusy = true
+                    scopeSwitch.isEnabled = false
                     ScopeBridge.requestFramework { ok, msg ->
                         runOnUiThread {
+                            scopeBusy = false
                             android.widget.Toast.makeText(this@MainActivity, msg, android.widget.Toast.LENGTH_LONG).show()
                             refreshScopeRow()
                             if (ok) {
@@ -1598,28 +1614,40 @@ class MainActivity : AppCompatActivity() {
                 isChecked = false
                 isEnabled = false
             }
+            // 同系统框架那行：回填状态不许触发请求
+            var aicySyncing = false
+            fun setAicyChecked(v: Boolean) {
+                if (aicySyncing || aicySwitch.isChecked == v) return
+                aicySyncing = true
+                aicySwitch.isChecked = v
+                aicySyncing = false
+            }
             fun refreshAicyRow() {
                 val inScope = ScopeBridge.aicyInScope()
-                aicySwitch.isEnabled = ScopeBridge.available()
+                aicySwitch.isEnabled = ScopeBridge.available() && !scopeBusy
                 when (inScope) {
                     true -> {
-                        aicySwitch.isChecked = true
+                        setAicyChecked(true)
                         aicyState.text = "Aicy 建议：已勾选 — 卡片开/合与高度由它自己上报"
                     }
                     false -> {
-                        aicySwitch.isChecked = false
+                        setAicyChecked(false)
                         aicyState.text = "Aicy 建议：未勾选 — 勾上才能直接看到卡片的展开与高度"
                     }
                     null -> {
-                        aicySwitch.isChecked = false
+                        setAicyChecked(false)
                         aicyState.text = ScopeBridge.stateText()
                     }
                 }
             }
             aicySwitch.setOnCheckedChangeListener { _, checked ->
+                if (aicySyncing || scopeBusy) return@setOnCheckedChangeListener
                 if (checked) {
+                    scopeBusy = true
+                    aicySwitch.isEnabled = false
                     ScopeBridge.requestPkg(ScopeBridge.AICY) { ok, msg ->
                         runOnUiThread {
+                            scopeBusy = false
                             android.widget.Toast.makeText(this@MainActivity, msg, android.widget.Toast.LENGTH_LONG).show()
                             refreshAicyRow()
                             if (ok) {
