@@ -1506,6 +1506,74 @@ class MainActivity : AppCompatActivity() {
                 )
             })
         })
+        addView(sectionTitle("作用域"))
+        addView(card {
+            val scopeState = TextView(this@MainActivity).apply {
+                textSize = 12f
+                setTextColor(TEXT_HINT)
+                setPadding(dp(14), 0, dp(14), dp(8))
+                text = "读不到 LSPosed 服务"
+            }
+            val scopeSwitch = Switch(this@MainActivity).apply {
+                isChecked = false
+                isEnabled = false
+            }
+            fun refreshScopeRow() {
+                val inScope = ScopeBridge.frameworkInScope()
+                scopeSwitch.isEnabled = ScopeBridge.available()
+                when (inScope) {
+                    true -> {
+                        scopeSwitch.isChecked = true
+                        scopeState.text = "系统框架：已勾选 — WmFrameProbe 会随作用域重启装载"
+                    }
+                    false -> {
+                        scopeSwitch.isChecked = false
+                        scopeState.text = "系统框架：未勾选 — 点开关让 LSPosed 弹确认（量实况卡需要它）"
+                    }
+                    null -> {
+                        scopeSwitch.isChecked = false
+                        scopeState.text = ScopeBridge.stateText()
+                    }
+                }
+            }
+            scopeSwitch.setOnCheckedChangeListener { _, checked ->
+                if (checked) {
+                    ScopeBridge.requestFramework { ok, msg ->
+                        runOnUiThread {
+                            android.widget.Toast.makeText(this@MainActivity, msg, android.widget.Toast.LENGTH_LONG).show()
+                            refreshScopeRow()
+                            if (ok) {
+                                androidx.appcompat.app.AlertDialog.Builder(this@MainActivity)
+                                    .setTitle("需要重启作用域")
+                                    .setMessage("作用域已加上，但 system_server 还跑着旧代码。\n\n点「重启 Zygote」生效（会软重启一次），或去「让改动生效」里手动重启。")
+                                    .setPositiveButton("重启 Zygote") { _, _ -> confirmRestartZygote() }
+                                    .setNegativeButton("稍后", null)
+                                    .show()
+                            }
+                        }
+                    }
+                } else {
+                    ScopeBridge.removeFramework { ok ->
+                        runOnUiThread {
+                            android.widget.Toast.makeText(
+                                this@MainActivity,
+                                if (ok) "已移除系统框架作用域" else "移除失败，去 LSPosed 里手动取消",
+                                android.widget.Toast.LENGTH_SHORT
+                            ).show()
+                            refreshScopeRow()
+                        }
+                    }
+                }
+            }
+            addView(settingRow("🧩", "系统框架（实况卡量高）", null, scopeSwitch, null))
+            addView(scopeState)
+            addView(divider())
+            addView(settingRow("🔄", "刷新作用域状态", null, chevron()) {
+                refreshScopeRow()
+                android.widget.Toast.makeText(this@MainActivity, ScopeBridge.stateText(), android.widget.Toast.LENGTH_SHORT).show()
+            })
+            pageContent.post { refreshScopeRow() }
+        })
         addView(sectionTitle("工具"))
         addView(card {
             addView(settingRow("🧪", "胶囊测试台", "六种胶囊各来一发，外加 4 大 + 4 小同拍", chevron()) {
@@ -1879,6 +1947,7 @@ class MainActivity : AppCompatActivity() {
                     " ｜ 大胶囊注入=" + if (IslandPrefs.load(this@MainActivity).hostBigInject) "开" else "关"
             )
             appendLine("监听器连接：${if (IslandNotificationListener.connected) "已连接" else "未连接（去系统设置把通知使用权关掉再打开）"}")
+            appendLine("作用域：系统框架 " + ScopeBridge.stateText())
             appendLine("root：${if (RootShell.suAvailable()) "可用（可用「重启作用域 / 重启 Zygote」换代码）" else "未检测到 su"}")
             appendLine("最近一条：${IslandNotificationListener.debugInfo()}")
             appendLine("── 队列与胶囊 ──")
