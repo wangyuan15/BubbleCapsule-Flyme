@@ -169,6 +169,11 @@ internal object LiveCardProbe {
     @Volatile
     private var burstMaxH = 0
 
+    /** 卡片已判定展开并保持中（拦住 maybeZero 的每帧归零） */
+    @Volatile
+    private var cardLatched = false
+    private var cardOpenAt = 0L
+
     @Volatile
     private var cardSeenAt = 0L
 
@@ -754,8 +759,23 @@ internal object LiveCardProbe {
         val maxH = burstMaxH
         burstMaxH = 0
         cardSeenAt = 0L
-        if (maxH >= 200) stageForce(basePx + 246) else stageForce(0)
-        ev("卡簇 maxH=$maxH → ${if (maxH >= 200) "展开 底=${basePx + 246}" else "收起"}")
+        val now = android.os.SystemClock.uptimeMillis()
+        if (maxH >= 200) {
+            cardLatched = true
+            cardOpenAt = now
+            stageForce(basePx + 246)
+            ev("卡簇 maxH=$maxH → 展开 底=${basePx + 246}")
+            return
+        }
+        // 刚展开 1.2 秒内的小簇不当作收起：卡片刚出来时会再闪几帧小高度，
+        // 之前就是这些闪烁把刚落下的让位立刻清成了 0（09:27:12 那次）。
+        if (cardLatched && now - cardOpenAt < 1200L) {
+            ev("卡簇 maxH=$maxH 忽略（刚展开 ${now - cardOpenAt}ms）")
+            return
+        }
+        cardLatched = false
+        stageForce(0)
+        ev("卡簇 maxH=$maxH → 收起")
     }
 
     /** 不受「稳 150ms」约束的一次性下发：只在开/收的判定上用 */
@@ -772,6 +792,11 @@ internal object LiveCardProbe {
 
     private fun stage(bottom: Int) {
         val now = android.os.SystemClock.uptimeMillis()
+        // 卡片已经判定为展开、还挂着的时候，任何归零都不认：
+        // 状态栏窗一直是 84，maybeZero() 每帧都在旁边喊「没卡，归零」，
+        // 330 刚下发就被它清掉（这就是之前「量到了却始终 0px」的根源）。
+        // 真正的收起走 endCardBurst() → stageForce(0)，不吃这条限制。
+        if (bottom <= 0 && cardLatched) return
         // 状态栏窗（ty2000）每帧都会按自己的高度兜底一次（84/242），
         // 卡片刚报 330 的下一毫秒就被这条更小的值盖回去（08:53:40.680 底 330→84 就是这么来的）。
         // 卡片刚出现 600ms 内，不许更小的非零值把它压掉；0 仍然放行（收卡要能立刻归零）。
