@@ -453,6 +453,13 @@ object LiveReserve {
             lastSource = "系统框架：通知栏窗（ty2040）在屏 → 让位 ${value}px"
             return value
         }
+        // 没有实况占位就没有卡可压：不管探针上一拍看到过什么，这里一律归零。
+        // 13:02 实测导航结束后 probe 还留着 268，胶囊一直悬在下面。
+        if (rows <= 0 && lastLive.isEmpty()) {
+            assignPx(0)
+            lastSource = "没有实况占位，不让位"
+            return 0
+        }
         // 兜底方案（设置里默认开）：只要有导航类实况在占位，就始终把胶囊放在卡片下方。
         // Flyme 的实况卡在稳定展开态没有任何可用的视图/窗口状态（组 INVISIBLE、遮罩自己跳显隐），
         // 与其猜动画帧，不如按「导航实况存在即下移」来保证不被压住。

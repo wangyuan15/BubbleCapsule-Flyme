@@ -989,14 +989,13 @@ internal object LiveCardProbe {
         cardOn = false
         val now = android.os.SystemClock.uptimeMillis()
         if (maxH >= 200) {
-            cardLatched = true
-            cardOpenAt = now
+            // 簇只记账，不再驱动让位。
+            // 13:01 实测：没有实况卡的时候，通知栏每次动画都会冒一簇 220，
+            // 于是「开 → 800ms 后宿主不在 → 关」一轮一轮地翻，让位史成了 268/0 抖动。
+            // 开合只认真正画卡片那一侧（Aicy 的 SCVH setView/release，或可见的宿主 SurfaceView）。
             lastGroupVisibleAt = now
-            mainHandler.removeCallbacks(poller)
-            mainHandler.postDelayed(poller, 70L)
-            stageForce(basePx + 246)
-            noteLatch("${maxH}开")
-            ev("卡簇 maxH=$maxH → 展开 底=${basePx + 246}")
+            noteLatch("${maxH}簇")
+            ev("卡簇 maxH=$maxH（只记录，不驱动让位）")
             return
         }
         // 刚展开 1.2 秒内的小簇不当作收起：卡片刚出来时会再闪几帧小高度，
