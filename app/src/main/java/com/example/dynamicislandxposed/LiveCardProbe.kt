@@ -357,7 +357,9 @@ internal object LiveCardProbe {
     }.getOrDefault(0)
 
     private fun watchCardSpan() {
-        val h = barWinHeight()
+        // 起点不能盯窗口高度：那扇窗一直是 84，495 在它里面（ty2000 的一个 495 高子 View）。
+        // 直接认「状态栏窗里有个够高的子 View」当卡片在屏。
+        val h = if (cardTy == 2000 && cardH >= 300) cardH else 84
         if (h == cardUpH) return
         val old = cardUpH
         cardUpH = h
@@ -365,10 +367,10 @@ internal object LiveCardProbe {
         val wasUp = old in 200..1200
         if (up && !wasUp) {
             cardUpAt = System.currentTimeMillis()
-            noteSpan("卡片起 栏窗=$old→$h")
+            noteSpan("卡片起 高窗=$old→$h top=$cardTop")
         } else if (!up && wasUp && cardUpAt > 0) {
             val ms = System.currentTimeMillis() - cardUpAt
-            noteSpan("卡片止 栏窗=$old→$h 共 ${ms}ms")
+            noteSpan("卡片止 高窗=$old→$h 共 ${ms}ms")
             cardUpAt = 0L
         }
     }
