@@ -815,6 +815,8 @@ internal object LiveCardProbe {
                     cardOpenAt = now
                     stageForce(basePx + 246)
                     noteLatch("宿主开")
+                    // 开卡这一拍把触摸层的属性留档：人点开卡就收，诊断抓不到现场，只能自己记
+                    noteTouch("开卡瞬间 触层=" + touchStateText())
                     ev("宿主 SurfaceView 在场 ${hw}x${hh} → 展开")
                 }
             } else {
@@ -823,6 +825,7 @@ internal object LiveCardProbe {
                     cardLatched = false
                     stageForce(0)
                     noteLatch("宿主关")
+                    noteTouch("收卡瞬间 触层=" + touchStateText())
                     ev("宿主 SurfaceView 不在 → 收起")
                 }
             }
