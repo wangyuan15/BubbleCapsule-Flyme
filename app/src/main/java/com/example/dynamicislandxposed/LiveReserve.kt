@@ -97,7 +97,15 @@ object LiveReserve {
     }
 
     /** 所有改让位值的唯一入口：只有真的变了才盖时间戳 */
-    private fun assignPx(value: Int): Int {
+    private fun assignPx(rawValue: Int): Int {
+        // 最后一道闸：实况卡最高也就 330px，超过 220dp 的让位一定是量错了
+        // （13:10 实测冒出过 1325px，胶囊直接被推到屏幕中间）。
+        val d = appCtx?.resources?.displayMetrics?.density ?: 2.75f
+        val cap = (MAX_AVOID_DP * d).toInt()
+        val value = if (rawValue > cap) {
+            lastSource = "量到 ${rawValue}px 超过上限 ${cap}px，判为满屏/误测，不让位"
+            0
+        } else rawValue.coerceAtLeast(0)
         if (value != lastPx) {
             lastPx = value
             lastPxAt = System.currentTimeMillis()
