@@ -209,6 +209,7 @@ object LiveReserve {
     private val wmHist = ArrayDeque<String>(8)
 
     fun onWmNote(note: String) {
+        wmProbeAlive = true
         wmNote = note
         wmNoteAt = android.os.SystemClock.elapsedRealtime()
         if (wmHist.firstOrNull()?.substringAfter(' ') == note) return

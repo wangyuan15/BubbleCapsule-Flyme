@@ -746,8 +746,14 @@ internal object LiveCardProbe {
      * 把 ty2040（通知栏）整棵树抓一份：类名 + 像素框 + 可见性 + 透明度。
      * 卡片是点开才出现的，人点不到诊断，所以在「卡片刚出现」那一刻由探针自己抓。
      */
+    /** 开卡那一刻的宽层清单：和收起态对比，才知道哪一层是「只有卡片在屏时才有」的 */
+    @Volatile
+    private var shadeWide = "还没采"
+
     private fun dumpShade(root: View) {
         val sb = StringBuilder()
+        val wb = StringBuilder()
+        val needW = screenW * 0.9f
         var n = 0
         fun walk(v: View, d: Int) {
             if (n >= 90 || sb.length > 2600) return
@@ -761,6 +767,13 @@ internal object LiveCardProbe {
                 .append(if (v.visibility == View.VISIBLE) " 显" else " 隐")
             if (v.alpha < 0.99f) sb.append(" a=").append("%.2f".format(v.alpha))
             sb.append('\n')
+            if (needW > 0 && v.width >= needW && v.height >= 40 && wb.length < 420) {
+                if (wb.isNotEmpty()) wb.append(" / ")
+                wb.append(v.javaClass.simpleName).append(' ').append(v.width).append('x').append(v.height)
+                    .append('@').append(loc[0]).append(',').append(loc[1])
+                    .append(if (v.visibility == View.VISIBLE) "显" else "隐")
+                if (v.alpha < 0.99f) wb.append("a=").append("%.2f".format(v.alpha))
+            }
             if (v is ViewGroup) {
                 val c = v.childCount
                 for (i in 0 until c) walk(v.getChildAt(i), d + 1)
@@ -768,6 +781,7 @@ internal object LiveCardProbe {
         }
         walk(root, 0)
         shadeTree = sb.toString().trim()
+        shadeWide = if (wb.isEmpty()) "无" else wb.toString()
     }
 
     fun shadeTreeText(): String = shadeTree.replace("\n", " ‖ ")
@@ -1097,7 +1111,7 @@ internal object LiveCardProbe {
             "底=$cardBottom 卡=ty$cardTy ${cardH}@${cardTop}($cardDesc) @$now ｜ " +
             "setView最近=$lastSetView 卡host=$cardHostCount 栏脉冲=${barBottomPx} ｜ " +
             "栏帧=$barFrameH 卡帧=$frameCardBottom@${if (frameCardAt > 0) fmt.format(java.util.Date(frameCardAt)) else "未采"} ｜ 高窗:$tall ｜ " +
-            "组=${lastOnH}@t${lastOnTop} 栏=$lastBarH ｜ 锁存=${if (cardLatched) "开" else "关"} 组态=${if (groupVisible) "显" else "隐"}${groupH} 轮询=${pollTicks} 簇=$burstMaxH 宿主=${hostH}@${hostTop}${if (hostSeenAt > 0) "·${(android.os.SystemClock.uptimeMillis() - hostSeenAt)}ms前" else ""} 簇记:${latchText()} ｜ 宽层:${wideTextOut()} ｜ 卡采样:${cardSamplesText()} ｜ 2040树:${shadeTreeText()} ｜ 快照:$st ｜ 事件:$evs ｜ 备注:$notes"
+            "组=${lastOnH}@t${lastOnTop} 栏=$lastBarH ｜ 锁存=${if (cardLatched) "开" else "关"} 组态=${if (groupVisible) "显" else "隐"}${groupH} 轮询=${pollTicks} 簇=$burstMaxH 宿主=${hostH}@${hostTop}${if (hostSeenAt > 0) "·${(android.os.SystemClock.uptimeMillis() - hostSeenAt)}ms前" else ""} 簇记:${latchText()} ｜ 宽层:${wideTextOut()} ｜ 卡采样:${cardSamplesText()} ｜ 开时宽层:$shadeWide ｜ 2040树:${shadeTreeText()} ｜ 快照:$st ｜ 事件:$evs ｜ 备注:$notes"
     }
 
     fun historyText(): String = synchronized(stateHist) {
