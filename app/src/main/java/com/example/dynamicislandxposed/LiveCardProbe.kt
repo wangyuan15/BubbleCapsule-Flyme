@@ -607,8 +607,11 @@ internal object LiveCardProbe {
         val w0 = screenW
         if (w0 <= 0) return
         val need = w0 * 0.9f
-        var bottom = root.height
-        if (root.height > 1000) {
+        // 张满屏（卡片展开时的「点外面收起」拦截层）时，root.height 是 2400，
+        // 绝不能拿它当卡底——那会把胶囊直接推到屏幕中间。没量到就保持上一拍。
+        val expanded = root.height > 1000
+        var bottom = if (expanded) 0 else root.height
+        if (expanded) {
             val stack = ArrayList<View>(48)
             stack.add(root)
             var n = 0
@@ -635,7 +638,7 @@ internal object LiveCardProbe {
                     for (i in 0 until c) stack.add(v.getChildAt(i))
                 }
             }
-            if (best > 0) bottom = best
+            if (best > 0) bottom = best else return
         }
         if (kotlin.math.abs(bottom - cardBottom) < 4) return
         val old = cardBottom
@@ -673,6 +676,10 @@ internal object LiveCardProbe {
      * （帧与帧之间候选时有时无），照原样推给 App 就是胶囊上下无限跳。
      * 规则：有高度的值变化 ≥8px 才推；0 必须连续 150ms 才认（挡住动画中的瞬时 0）。
      */
+    /** 待确认的卡底与它第一次出现的时间（稳定 150ms 才认） */
+    private var pendingBottom = Int.MIN_VALUE
+    private var pendingSince = 0L
+
     private fun stage(bottom: Int) {
         val now = android.os.SystemClock.uptimeMillis()
         // 状态栏窗（ty2000）每帧都会按自己的高度兜底一次（84/242），
@@ -690,6 +697,21 @@ internal object LiveCardProbe {
             return
         }
         zeroSince = 0L
+        if (kotlin.math.abs(bottom - cardBottomMeasured) < 8) {
+            // 和当前值基本一致：这就是稳态，清掉待定值
+            pendingBottom = Int.MIN_VALUE
+            return
+        }
+        // 收卡动画会让同一个 Ongoing 组从 220 一路缩到 171、105、0（每档只活 60~80ms），
+        // 以前一帧一变就推，胶囊就跟着抽。现在值必须「稳住 150ms」才认，
+        // 动画中间态过不了这一关，稳态和真正的开/收才过得去。
+        if (bottom != pendingBottom) {
+            pendingBottom = bottom
+            pendingSince = now
+            return
+        }
+        if (now - pendingSince < 150L) return
+        pendingBottom = Int.MIN_VALUE
         cardBottomMeasured = bottom
         if (kotlin.math.abs(bottom - lastSentBottom) >= 8) publish(bottom)
     }
