@@ -83,6 +83,10 @@ object WmFrameProbe {
 
     // ---------------------------------------------------------------- 钩子
 
+    /** 通知栏窗的 WindowState：只认一次，之后每拍直接问它，避免 entries 增删导致「没见/显/隐」乱跳 */
+    @Volatile
+    private var shadeWs: java.lang.ref.WeakReference<Any>? = null
+
     private fun onTouched(p: HookParam, setter: Boolean) {
       try {
         val ws = p.thisObject ?: return
@@ -199,10 +203,8 @@ object WmFrameProbe {
                 val (ws, e) = it.next()
                 // 通知栏窗（ty2040）就是实况卡那层浮层：卡片展开时它在屏，收起后不可见。
                 // 必须在「不可见就删」之前取，否则收起态永远看不到这一条。
-                if (e.type == 2040) {
-                    shadeSeen = true
-                    shadeVis = visible(ws)
-                    shadeFrame = "${e.r - e.l}x${e.b - e.t}@${e.t}"
+                if (e.type == 2040 && shadeWs?.get() == null) {
+                    shadeWs = java.lang.ref.WeakReference(ws)
                 }
                 if (e.b <= 0 || !visible(ws)) {
                     it.remove()
@@ -226,6 +228,16 @@ object WmFrameProbe {
                     .append(h).append('@').append(e.t).append('|')
                 if (e.b > best) best = e.b
             }
+        }
+        val sw = shadeWs?.get()
+        if (sw != null) {
+            shadeSeen = true
+            shadeVis = visible(sw)
+            shadeFrame = runCatching {
+                val r = Hooks.getObjectField(sw, "mWindowFrames")
+                val fr = Hooks.getObjectField(r ?: sw, "mFrame") as? android.graphics.Rect ?: return@runCatching ""
+                "${fr.width()}x${fr.height()}@${fr.top}"
+            }.getOrDefault("")
         }
         val note = "hooks=$hookCount 候选=$seen 卡底=$best 卡窗=[$sb] 大窗=[$bigs] 遮罩=" +
             (if (!shadeSeen) "没见" else (if (shadeVis) "显" else "隐")) + " " + shadeFrame
