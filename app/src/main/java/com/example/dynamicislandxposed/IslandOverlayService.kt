@@ -755,7 +755,19 @@ class IslandOverlayService : Service() {
      */
     private val liveReserveHook: () -> Unit = {
         runCatching {
+            // 诊断：让位值变了，到底有没有人去搬面板。15:47 那次 182px 已经算出来，
+            // 但链路上一条 GEOM 都没有，说明要么面板没开着，要么根本没进消费端。
+            val pxNow = LiveReserve.px(this)
+            IslandTapDiag.recordEvent(
+                this, "让位", "消费", "LiveReserve",
+                "值=${pxNow}px 面板=${if (hostPanelActive) "开" else "关"} y=${if (hostPanelActive) hostPanelY() else -1}"
+            )
             if (hostPanelActive) syncHostPanelGeometry()
+            // 面板刚起来那几十毫秒里 updateGeometry 会被入场动画吃掉，补两次
+            if (hostPanelActive) {
+                handler.postDelayed({ runCatching { if (hostPanelActive) syncHostPanelGeometry() } }, 130L)
+                handler.postDelayed({ runCatching { if (hostPanelActive) syncHostPanelGeometry() } }, 420L)
+            }
             // 关键：宿主大胶囊的位置是拿 App 这扇（隐身）窗的 p.y 发的。
             // 只 poke 不重排，p.y 还是建窗时那个不含实况让位的旧值，
             // 宿主就一直按旧位画 —— 表现就是「卡片开了，胶囊不动」。
