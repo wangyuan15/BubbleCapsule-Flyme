@@ -549,7 +549,13 @@ internal object LiveCardProbe {
         // 卡片不一定在 ty2038：08:11 的锁屏诊断里，实况那一组是
         // ty2040 的 FlymeOngoingFilterGroup，220 高、贴在 t0。按名字认，别只认窗型。
         if (isCardNow) {
-            val b = if (bestH in 60..400 && bestTop in -8..400) bestTop + bestH else 0
+            // 卡片刚加进来那一帧 getLocationOnScreen 还是 0（布局没走完），但高度已经是 220。
+            // 按 08:11 截图实测，卡片真正占 122..330（2 行卡，高 208~220），
+            // 也就是这组 View 的顶边在 110 左右，而不是 0。所以顶边量到 0 时按 40dp 兜底，
+            // 不然会让少 110px，胶囊下移后照样被压住。
+            val topFloor = (40 * root.resources.displayMetrics.density).toInt()
+            val top = if (bestTop < 40) topFloor else bestTop
+            val b = if (bestH in 60..400) (top + bestH).coerceAtMost(800) else 0
             noteCardSample(bestTop, bestH, b, bestDesc)
             stage(b)
         }
