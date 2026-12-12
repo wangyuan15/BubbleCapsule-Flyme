@@ -685,7 +685,7 @@ internal object LiveCardProbe {
             val hostNow = hh >= 100 && hVisNow
             if (hostNow) {
                 hostStreak++
-                if (!cardLatched && hostStreak >= 2) {
+                if (!cardLatched) {
                     cardLatched = true
                     cardOpenAt = now
                     stageForce(basePx + 246)
@@ -694,7 +694,7 @@ internal object LiveCardProbe {
                 }
             } else {
                 hostStreak = 0
-                if (cardLatched && hostSeenAt > 0 && now - hostSeenAt > 800) {
+                if (cardLatched && hostSeenAt > 0 && now - hostSeenAt > 2000) {
                     cardLatched = false
                     stageForce(0)
                     noteLatch("宿主关")
