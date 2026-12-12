@@ -478,6 +478,12 @@ class DynamicIslandHook {
 
     // ---------------------------------------------------------------- system_server 附加路径
 
+    /** libxposed API 的 system_server 专用入口（onPackageLoaded 在 system_server 里不保证回调） */
+    fun onSystemServerStarting(cl: ClassLoader) {
+        runCatching { hookSystemServer(cl) }
+            .onFailure { log("system_server hook failed: ${it.message}") }
+    }
+
     private fun hookSystemServer(cl: ClassLoader) {
         hookSystemReady(cl)
         // 窗框探针：system_server 手里有所有进程每一扇窗的真实像素框，

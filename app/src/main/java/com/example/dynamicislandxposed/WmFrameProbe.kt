@@ -44,10 +44,18 @@ object WmFrameProbe {
         var at: Long
     )
 
+    /** 装载自检：失败也要把原因发回 App，否则诊断里只有一句「没装载」，分不清是哪一步断的 */
+    @Volatile
+    private var state = "未尝试"
+
     fun install(cl: ClassLoader) {
+        state = "开始装载"
         context = systemContext()
+        if (context == null) state = "拿不到 systemContext"
         val cls = Hooks.findClass("com.android.server.wm.WindowState", cl) ?: run {
+            state = "找不到 WindowState（cl=${cl.javaClass.simpleName}）"
             Hooks.log("wm: 找不到 WindowState")
+            sendHello()
             return
         }
         var n = 0
@@ -67,6 +75,7 @@ object WmFrameProbe {
             }
         }
         hookCount = n
+        state = "hooks=$n"
         sendHello()
         startBeat()
         Hooks.log("wm: WindowState hooks=$n")
@@ -234,7 +243,10 @@ object WmFrameProbe {
                 CapsuleClockProvider.URI,
                 "probe_state",
                 null,
-                Bundle().apply { putString("role", "wm_hello") }
+                Bundle().apply {
+                    putString("role", "wm_hello")
+                    putString("note", state)
+                }
             )
         }
     }

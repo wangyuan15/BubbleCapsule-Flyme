@@ -33,6 +33,13 @@ class IslandXposedEntry : XposedModule() {
         Hooks.log("module loaded, api=$apiVersion framework=$frameworkName")
     }
 
+    override fun onSystemServerStarting(param: XposedModuleInterface.SystemServerStartingParam) {
+        // 3.x 起 LSPosed 对 system_server 走这个专用回调；只靠 onPackageLoaded("android") 收不到。
+        // 我们勾了「系统框架」却一直「没装载」，就是因为缺这一条。
+        Hooks.log("system_server starting, cl=${param.classLoader.javaClass.simpleName}")
+        DynamicIslandHook().onSystemServerStarting(param.classLoader)
+    }
+
     override fun onPackageLoaded(param: XposedModuleInterface.PackageLoadedParam) {
         DynamicIslandHook().onPackageLoaded(param.packageName, param.defaultClassLoader)
     }
