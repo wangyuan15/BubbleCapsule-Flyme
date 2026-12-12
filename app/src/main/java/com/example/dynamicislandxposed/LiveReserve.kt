@@ -504,6 +504,7 @@ object LiveReserve {
             "卡片进程探针：${if (cardAt > 0L) "${cardExtraPx}px 底=${cardBottomPx} ${cardSource} 新鲜=${cardFresh()}"
             else if (cardProbeAlive) "已装载，但一次都没量到卡片窗"
             else "没装载（作用域里没勾「Aicy 建议」或模块没重启作用域）"}\n" +
+            InputWinProbe.diagLine() + "\n" +
             "无障碍：${if (a11yReported) "${a11yExtraPx}px ｜ ${a11ySource} ｜ ${a11yDump}"
             else "未开启（探针只看得见 SystemUI 自己的窗，桌面实况卡在别的进程，量不到）"}" +
             " ｜ 消费者=${consumerCount()}\n" +
@@ -671,6 +672,10 @@ object LiveReserve {
         }
         lastLive = occupants
         recordOp(occupants)
+        // 有实况就开 root 窗表轮询（1.2 秒一次），实况没了就停：
+        // 桌面那张卡不在 SystemUI 任何一扇窗里，只能从外面看窗框。
+        if (n > 0) InputWinProbe.startLoop(context.applicationContext ?: context)
+        else InputWinProbe.stopLoop()
         if (n == rows) return
         Log.d(TAG, "live reserve rows: $rows -> $n")
         rows = n

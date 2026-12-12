@@ -418,7 +418,8 @@ class CapsuleTestActivity : AppCompatActivity() {
         val namePart = raw.substringAfter("===NAME===", "").substringBefore("===FRAME===")
         val framePart = raw.substringAfter("===FRAME===", "").substringBefore("===RAW===")
         if (!framePart.contains("Frame")) return ""
-        val nameRe = Regex("u0\\s+([^}]+)}")
+        // ICU 正则里单个 `}` 会直接抛 PatternSyntaxException（08:11:44 那次崩溃就是它），必须转义
+        val nameRe = Regex("u0\\s+([^}]+)\\}")
         val names = namePart.lineSequence()
             .filter { it.contains("Window #") }
             .map { line ->

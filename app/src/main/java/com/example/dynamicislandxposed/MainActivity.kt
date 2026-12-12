@@ -1852,6 +1852,8 @@ class MainActivity : AppCompatActivity() {
                 }
             }
         }.start()
+        // root 读 input 窗表：不依赖作用域、不依赖无障碍，能看见所有进程的窗框
+        runCatching { InputWinProbe.sampleOnce(this) }
         android.os.Handler(android.os.Looper.getMainLooper())
             .postDelayed({ showNotificationDiagNow() }, 2400L)
     }

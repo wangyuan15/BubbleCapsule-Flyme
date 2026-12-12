@@ -183,9 +183,13 @@ class CapsuleClockProvider : ContentProvider() {
                 val extra = if (bottom <= 0) 0
                 else ((bottom - base + margin).coerceAtLeast(0))
                 // 探针在 binder 线程：让位订阅者里有 View 操作，统一扔回主线程
-                val src = if (role == "card") "Aicy 探针" else "SystemUI 探针"
+                val src = when (role) {
+                    "card" -> "Aicy 探针"
+                    "wm" -> "input 表探针"
+                    else -> "SystemUI 探针"
+                }
                 main.post {
-                    if (role == "card") LiveReserve.onCardProbeState(extra, bottom, src)
+                    if (role == "card" || role == "wm") LiveReserve.onCardProbeState(extra, bottom, src)
                     else LiveReserve.onProbeState(extra, bottom, src)
                 }
                 return Bundle().apply { putInt("extra", extra) }
