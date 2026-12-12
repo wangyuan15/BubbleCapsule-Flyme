@@ -88,11 +88,23 @@ object LiveReserve {
     var lastPxAt: Long = 0L
         private set
 
+    /** 让位变化史：每次真的变了记一条「HH:mm:ss 值 来源」，收起时能回看展开那几秒到底给了多少 */
+    private val pxHist = ArrayList<String>(10)
+    private val pxFmt = java.text.SimpleDateFormat("HH:mm:ss", java.util.Locale.US)
+
+    fun changeHistoryText(): String = synchronized(pxHist) {
+        if (pxHist.isEmpty()) "无" else pxHist.joinToString(" ； ")
+    }
+
     /** 所有改让位值的唯一入口：只有真的变了才盖时间戳 */
     private fun assignPx(value: Int): Int {
         if (value != lastPx) {
             lastPx = value
             lastPxAt = System.currentTimeMillis()
+            synchronized(pxHist) {
+                pxHist.add("${pxFmt.format(java.util.Date(lastPxAt))} ${value}px")
+                while (pxHist.size > 8) pxHist.removeAt(0)
+            }
         }
         return value
     }
@@ -594,7 +606,7 @@ object LiveReserve {
         val layer = segs.firstOrNull { it.startsWith("层：") } ?: "无（宿主 dump 还是旧格式）"
         return "卡片探针：$probe\n层探针：$layer\n" +
             "insets=${if (insetsPx < 0) "未取到" else "${insetsPx}px"} ｜ 基线=${base}px ｜ " +
-            "采样=$at ｜ 采用=${lastPx}px（${lastSource}）｜ 最近让位=${lastChangeText()}\n实况弹窗：$host\n" +
+            "采样=$at ｜ 采用=${lastPx}px（${lastSource}）｜ 最近让位=${lastChangeText()} ｜ 让位史=${changeHistoryText()}\n实况弹窗：$host\n" +
             "卡片进程探针：${if (cardAt > 0L) "${cardExtraPx}px 底=${cardBottomPx} ${cardSource} 新鲜=${cardFresh()}"
             else if (cardProbeAlive) "已装载，但一次都没量到卡片窗"
             else "没装载（作用域里没勾「Aicy 建议 / 系统界面工具」或模块没重启作用域）"}\n" +

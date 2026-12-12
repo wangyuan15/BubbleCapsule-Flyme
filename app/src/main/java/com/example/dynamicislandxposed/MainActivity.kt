@@ -2033,6 +2033,7 @@ class MainActivity : AppCompatActivity() {
                 "实况让位：状态栏实况 ${LiveReserve.rows} 位 ｜ 每条 ${IslandPrefs.liveAvoidDp(this@MainActivity)}dp" +
                     " ｜ 胶囊下移 ${(LiveReserve.px(this@MainActivity) / resources.displayMetrics.density).toInt()}dp" +
                     " ｜ 最近让位=${LiveReserve.lastChangeText()}" +
+                    " ｜ 让位史=${LiveReserve.changeHistoryText()}" +
                     " ｜ 花不吃让位"
             )
             appendLine("实况占用：${IslandNotificationListener.liveDiagText(this@MainActivity)}")
