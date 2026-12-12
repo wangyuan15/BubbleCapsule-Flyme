@@ -444,7 +444,11 @@ internal object LiveCardProbe {
         val consumed = (p.result as? Boolean) == true
         touchLastEvent = "$act 消费=$consumed " + fmt.format(java.util.Date())
         if (act == "UP") noteTouch("点击 消费=$consumed")
-        if (act == "DOWN" && cardUpH in 200..1200 && cardUpAt > 0) {
+        // 700ms 静默期：点开卡片那一下的 DOWN 常常晚于窗口出现几十上百毫秒，
+        // 16:13:32.202 起、32.537 就 DOWN，335ms —— 那是点开它自己，不是收起。
+        if (act == "DOWN" && cardUpH >= 300 && cardUpAt > 0 &&
+            System.currentTimeMillis() - cardUpAt > 700L
+        ) {
             val ms = System.currentTimeMillis() - cardUpAt
             noteSpan("触摸层收到 DOWN 收起 共 ${ms}ms 消费=$consumed")
         }
