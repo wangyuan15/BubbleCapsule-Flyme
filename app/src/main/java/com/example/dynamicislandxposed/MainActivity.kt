@@ -55,6 +55,8 @@ class MainActivity : AppCompatActivity() {
     private lateinit var searchBox: EditText
     private var inSubPage = false
     private var switching = false
+    /** 诊断面板的正文，input 窗表抓完后要就地改一行 */
+    private var diagViewRef: TextView? = null
     private val BG_COLOR = 0xFFF4F5F9.toInt()
     private val ROW_PRESSED = 0xFFE4E7EE.toInt()
     private val APP_ICON = "@app"
@@ -1839,23 +1841,20 @@ class MainActivity : AppCompatActivity() {
     private fun showNotificationDiag() {
         // 只让宿主回自检，不再顺带扫窗口树；顶部结构由「抓一帧顶部结构」按需抓取
         runCatching { IslandBridge.pingHost(this) }
-        // 并行抓一份窗口列表：View 树里找不到胶囊时，窗口名能直接说明它是哪个进程画的。
-        // 抓原文没用——一条窗五行 attrs，40 条就是六千字，诊断里根本放不下（上次就被截在 1500 字）。
-        // 这里在 App 侧直接压成「窗口名 ⇒ 包名」一行一条，40 条也就两千字。
-        Thread {
-            runCatching {
-                val r = RootShell.run("dumpsys window windows 2>/dev/null", 8000L)
-                if (r.output.isNotBlank()) {
-                    getSharedPreferences(IslandPrefs.PREFS_NAME, MODE_PRIVATE).edit()
-                        .putString(IslandPrefs.KEY_WINDOW_DUMP, compactWindowList(r.output))
-                        .apply()
-                }
-            }
-        }.start()
-        // root 读 input 窗表：不依赖作用域、不依赖无障碍，能看见所有进程的窗框
-        runCatching { InputWinProbe.sampleOnce(this) }
-        android.os.Handler(android.os.Looper.getMainLooper())
-            .postDelayed({ showNotificationDiagNow() }, 2400L)
+        // 面板立刻开：以前这里等 2.4 秒抓窗表、测试台还有 40 秒抓窗，点一下要等半天。
+        // 现在先把已有的数据摆出来，input 窗表抓完再就地补那一行。
+        showNotificationDiagNow()
+        InputWinProbe.sampleOnce(this) { if (!isFinishing) refreshDiagInputLine() }
+    }
+
+    /** input 窗表抓完后，只替换诊断里的那一行，不重开面板 */
+    private fun refreshDiagInputLine() {
+        val tv = diagViewRef ?: return
+        val line = InputWinProbe.diagLine()
+        val lines = tv.text.toString().split('\n').toMutableList()
+        val idx = lines.indexOfFirst { it.startsWith("input 窗表：") }
+        if (idx >= 0) lines[idx] = line else lines.add(line)
+        tv.text = lines.joinToString("\n")
     }
 
     /** 把 dumpsys 的窗表压成「窗口名 ⇒ 包名」，一行一扇，诊断才放得下 */
@@ -2038,9 +2037,10 @@ class MainActivity : AppCompatActivity() {
                 appendLine("窗口列表（root，窗口名 ⇒ 包名）：")
                 winDump.lineSequence().take(40).forEach { appendLine("  " + it.trim().take(90)) }
             }
+            // 40 秒抓窗已被 input 窗表取代，这里只留旧记录、不再提示去点它
             val winHist = getSharedPreferences(IslandPrefs.PREFS_NAME, MODE_PRIVATE)
                 .getString(IslandPrefs.KEY_WINDOW_HIST, null)
-            appendLine("实况窗抓取（40 秒时间线）：${winHist ?: "还没抓（测试台点「抓窗40秒」，然后去点开实况）"}")
+            if (!winHist.isNullOrBlank()) appendLine("旧窗史（40 秒抓，可忽略）：${winHist.take(600)}")
             appendLine("── 系统通知 ──")
             appendLine("当前系统通知数：${list.size}")
             if (list.isEmpty()) {
@@ -2060,30 +2060,34 @@ class MainActivity : AppCompatActivity() {
             setTextColor(0xFF202124.toInt())
         }
         val diagScroll = ScrollView(this).apply { addView(diagView) }
-        val copyBody = buildString {
+        diagViewRef = diagView
+        // 复制时按面板当前正文拼：input 窗表可能刚补进来，不能拿开面板那刻的旧串
+        fun copyBodyNow(): String = buildString {
             appendLine("气泡胶囊诊断 ｜ ${BuildConfig.VERSION_NAME}（vc${BuildConfig.VERSION_CODE}）" +
                 " ｜ ${java.text.SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.getDefault()).format(java.util.Date())}")
             appendLine("Device: ${RomCompat.platformLabel}")
-            append(diagText)
+            append(diagViewRef?.text ?: diagText)
         }
         androidx.appcompat.app.AlertDialog.Builder(this)
             .setTitle("通知诊断")
             .setView(diagScroll)
             .setNegativeButton("复制") { _, _ ->
+                val body = copyBodyNow()
                 val ok = runCatching {
                     val cm = getSystemService(android.content.ClipboardManager::class.java)
                     cm.setPrimaryClip(
-                        android.content.ClipData.newPlainText("气泡胶囊诊断", copyBody)
+                        android.content.ClipData.newPlainText("气泡胶囊诊断", body)
                     )
                 }.isSuccess
                 Toast.makeText(
                     this@MainActivity,
-                    if (ok) "诊断已复制（${copyBody.length} 字）" else "复制被系统拦，请长按正文选择",
+                    if (ok) "诊断已复制（${body.length} 字）" else "复制被系统拦，请长按正文选择",
                     Toast.LENGTH_LONG
                 ).show()
             }
             .setNeutralButton("时间链路") { _, _ -> showTimelineDialog() }
             .setPositiveButton("知道了", null)
+            .setOnDismissListener { diagViewRef = null }
             .show()
     }
 

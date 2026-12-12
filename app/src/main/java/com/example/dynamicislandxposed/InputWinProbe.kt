@@ -20,7 +20,8 @@ import java.util.Locale
  * 那份表是给输入路由用的，通常还带 `frame=[l,t][r,b]` + 窗口名。它不依赖作用域，
  * 只要有 root 就能读到所有进程的窗框。
  *
- * 只读：解析出「通栏 + 贴顶 + 高 60..400」的那扇，按「底 − 基线 + 8dp」推给 App。
+ * 只在点诊断时抓一次，不常驻轮询：dumpsys input 是重命令，1.2 秒一次会把 su 和
+ * system_server 拖住（上一版就是它把别的 root 命令堵到几十秒）。
  */
 object InputWinProbe {
 
@@ -33,65 +34,36 @@ object InputWinProbe {
     private var lastAt = 0L
 
     @Volatile
-    private var running = false
+    private var sampling = false
 
-    @Volatile
-    private var lastBottom = 0
-
+    private val main = Handler(Looper.getMainLooper())
     private val fmt = SimpleDateFormat("HH:mm:ss", Locale.US)
-    private val ui = Handler(Looper.getMainLooper())
-    private var loop: Runnable? = null
 
     fun text(): String {
-        if (lastAt <= 0L) return "还没跑"
+        if (lastAt <= 0L) return if (sampling) "抓取中…" else "还没跑"
         return "$lastText（${fmt.format(Date(lastAt))}）"
     }
 
-    /** 打开诊断时抓一次，顺便（如果真量到卡）推给 App */
-    fun sampleOnce(context: Context) {
+    /** 抓一次；onDone 回主线程，方便就地刷新诊断里的那一行 */
+    fun sampleOnce(context: Context, onDone: (() -> Unit)? = null) {
+        if (sampling) return
+        sampling = true
         val app = context.applicationContext ?: context
         Thread {
-            val (text, bottom) = runOnce()
-            lastText = text
-            lastAt = System.currentTimeMillis()
-            if (bottom > 0) push(app, bottom)
-        }.start()
-    }
-
-    /** 有实况通知时持续跟：1.2 秒一次，rows 归零就停 */
-    fun startLoop(context: Context) {
-        val app = context.applicationContext ?: context
-        if (loop != null) return
-        val r = object : Runnable {
-            override fun run() {
-                if (LiveReserve.rows <= 0) {
-                    loop = null
-                    return
-                }
-                if (!running) {
-                    running = true
-                    Thread {
-                        try {
-                            val (text, bottom) = runOnce()
-                            lastText = text
-                            lastAt = System.currentTimeMillis()
-                            lastBottom = bottom
-                            if (bottom > 0) push(app, bottom)
-                        } finally {
-                            running = false
-                        }
-                    }.start()
-                }
-                ui.postDelayed(this, 1200L)
+            var bottom = 0
+            var text = "抓取失败"
+            try {
+                val pair = runOnce()
+                text = pair.first
+                bottom = pair.second
+            } finally {
+                lastText = text
+                lastAt = System.currentTimeMillis()
+                if (bottom > 0) push(app, bottom)
+                sampling = false
+                main.post { onDone?.invoke() }
             }
-        }
-        loop = r
-        ui.post(r)
-    }
-
-    fun stopLoop() {
-        loop?.let { ui.removeCallbacks(it) }
-        loop = null
+        }.start()
     }
 
     private fun push(context: Context, bottom: Int) {

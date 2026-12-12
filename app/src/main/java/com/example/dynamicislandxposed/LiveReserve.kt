@@ -672,10 +672,6 @@ object LiveReserve {
         }
         lastLive = occupants
         recordOp(occupants)
-        // 有实况就开 root 窗表轮询（1.2 秒一次），实况没了就停：
-        // 桌面那张卡不在 SystemUI 任何一扇窗里，只能从外面看窗框。
-        if (n > 0) InputWinProbe.startLoop(context.applicationContext ?: context)
-        else InputWinProbe.stopLoop()
         if (n == rows) return
         Log.d(TAG, "live reserve rows: $rows -> $n")
         rows = n
