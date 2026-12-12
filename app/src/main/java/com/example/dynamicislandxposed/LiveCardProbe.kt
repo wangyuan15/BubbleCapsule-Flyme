@@ -189,6 +189,14 @@ internal object LiveCardProbe {
     @Volatile
     private var hostSeenAt = 0L
 
+    /** Ongoing 组的实时状态：收起后它还在树上，只是 INVISIBLE + alpha 0 */
+    @Volatile
+    private var groupH = -1
+    @Volatile
+    private var groupVisible = false
+    @Volatile
+    private var lastGroupVisibleAt = 0L
+
     /** 展开/收起判定的紧凑时间线：诊断里一行看全，不用再翻被截断的事件段 */
     private val latchLog = ArrayList<String>()
     private fun noteLatch(s: String) {
@@ -230,7 +238,7 @@ internal object LiveCardProbe {
             }
             // 展开期间一直轮询：收起动画只有 150ms，只靠 preDraw 会整段漏掉，
             // 漏掉就锁死在「展开」上不动（09:30 之后一直让位就是这么来的）。
-            if (cardLatched || cardOn) mainHandler.postDelayed(this, 70L)
+            if (cardLatched) mainHandler.postDelayed(this, 100L)
         }
     }
 
@@ -583,6 +591,9 @@ internal object LiveCardProbe {
         var onDesc = ""
         var hh = -1
         var ht = -1
+        var gH = -1
+        var gTop = -1
+        var gVis = false
         // 广度优先：以前用栈是深搜，2040 第三层那个 SurfaceView 是「靠前的兄弟」，
         // 深搜会先扎进最后一个子树的几百个节点里，260 个额度用光都轮不到它（宿主=-1 就是这么来的）。
         val stack = java.util.ArrayDeque<View>(64)
@@ -591,8 +602,19 @@ internal object LiveCardProbe {
         while (stack.isNotEmpty() && visited < SCAN_NODES) {
             val v = stack.removeFirst()
             visited++
+            val name0 = v.javaClass.simpleName
+            // 收起后这组不是消失，而是「还在树上、变成 INVISIBLE / alpha=0」（宽层实采：
+            // FlymeOngoingFilterGroup 1080x171@0,0 隐 a=0.00）。所以必须在可见性过滤之前先记账，
+            // 它的可见性就是我们一直缺的「卡片开/关」状态量。
+            if (ty == 2040 && name0 == "FlymeOngoingFilterGroup") {
+                gH = v.height
+                val gl = IntArray(2)
+                runCatching { v.getLocationOnScreen(gl) }
+                gTop = gl[1]
+                gVis = v.visibility == View.VISIBLE && v.alpha > 0.5f
+            }
             if (v.visibility != View.VISIBLE) continue
-            val name = v.javaClass.simpleName
+            val name = name0
             // QS 面板 / 通知头的小动画和卡片无关，整枝跳过，别把噪声当卡片
             if (name.contains("QS") || name.contains("QuickSettings") || name.contains("StatusBarHeader")) continue
             val w = v.width
@@ -630,6 +652,15 @@ internal object LiveCardProbe {
             bestH = onH
             bestTop = onTop
             bestDesc = if (onH > 0) onDesc else ""
+            groupH = gH
+            groupVisible = gVis && gH >= 180
+            if (groupVisible) lastGroupVisibleAt = now
+            if (cardLatched && now - lastGroupVisibleAt > 400L) {
+                cardLatched = false
+                stageForce(0)
+                noteLatch("组隐收")
+                mainHandler.removeCallbacks(poller)
+            }
             if (onH > 0) {
                 hostSeenAt = now
                 if (!cardOn) {
@@ -648,13 +679,6 @@ internal object LiveCardProbe {
             // 卡收掉时整扇浮层可能连动画都不演（切去设置 / 回桌面就直接没了），
             // 这时 Ongoing 组永远不会再来一簇。用宿主 SurfaceView 的在场当「卡还在」，
             // 1.5 秒没见到它就收位，不然会一直挂在下移状态。
-            if (cardLatched && now - hostSeenAt > 1500L) {
-                cardLatched = false
-                stageForce(0)
-                noteLatch("宿主收")
-                ev("宿主卡消失 ${now - hostSeenAt}ms → 收起")
-                mainHandler.removeCallbacks(poller)
-            }
             val prev0 = synchronized(tallOf) { tallOf[root] }
             if (prev0 != null && prev0[0] > 0) {
                 synchronized(tallOf) { tallOf.remove(root) }
@@ -897,7 +921,7 @@ internal object LiveCardProbe {
         if (maxH >= 200) {
             cardLatched = true
             cardOpenAt = now
-            hostSeenAt = now
+            lastGroupVisibleAt = now
             mainHandler.removeCallbacks(poller)
             mainHandler.postDelayed(poller, 70L)
             stageForce(basePx + 246)
@@ -1073,7 +1097,7 @@ internal object LiveCardProbe {
             "底=$cardBottom 卡=ty$cardTy ${cardH}@${cardTop}($cardDesc) @$now ｜ " +
             "setView最近=$lastSetView 卡host=$cardHostCount 栏脉冲=${barBottomPx} ｜ " +
             "栏帧=$barFrameH 卡帧=$frameCardBottom@${if (frameCardAt > 0) fmt.format(java.util.Date(frameCardAt)) else "未采"} ｜ 高窗:$tall ｜ " +
-            "组=${lastOnH}@t${lastOnTop} 栏=$lastBarH ｜ 锁存=${if (cardLatched) "开" else "关"} 轮询=${pollTicks} 簇=$burstMaxH 宿主=${hostH}@${hostTop}${if (hostSeenAt > 0) "·${(android.os.SystemClock.uptimeMillis() - hostSeenAt)}ms前" else ""} 簇记:${latchText()} ｜ 宽层:${wideTextOut()} ｜ 卡采样:${cardSamplesText()} ｜ 2040树:${shadeTreeText()} ｜ 快照:$st ｜ 事件:$evs ｜ 备注:$notes"
+            "组=${lastOnH}@t${lastOnTop} 栏=$lastBarH ｜ 锁存=${if (cardLatched) "开" else "关"} 组态=${if (groupVisible) "显" else "隐"}${groupH} 轮询=${pollTicks} 簇=$burstMaxH 宿主=${hostH}@${hostTop}${if (hostSeenAt > 0) "·${(android.os.SystemClock.uptimeMillis() - hostSeenAt)}ms前" else ""} 簇记:${latchText()} ｜ 宽层:${wideTextOut()} ｜ 卡采样:${cardSamplesText()} ｜ 2040树:${shadeTreeText()} ｜ 快照:$st ｜ 事件:$evs ｜ 备注:$notes"
     }
 
     fun historyText(): String = synchronized(stateHist) {
