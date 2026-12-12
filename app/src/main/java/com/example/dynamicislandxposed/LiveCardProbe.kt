@@ -165,6 +165,10 @@ internal object LiveCardProbe {
     @Volatile
     private var cardOn = false
 
+    /** 这一簇里出现过的最大高度：≥200 判为展开，<200 判为收起 */
+    @Volatile
+    private var burstMaxH = 0
+
     @Volatile
     private var cardSeenAt = 0L
 
@@ -466,10 +470,7 @@ internal object LiveCardProbe {
             // 卡片内容画在这层里的 SurfaceView 上（2040 树实测：SurfaceView 1080x730@0,0，
             // 没有子 View），视图树里量不到卡片内框，所以这里按实测固定值走：
             // 卡片占 110..330，卡底 330 → 让位 = 330 − 84 + 8dp(22) = 268px。
-            if (h >= 1000) {
-                cardSeenAt = now
-                stage(basePx + 246)
-            } else if (h in (basePx + growMin)..(basePx + growMax)) {
+            if (h in (basePx + growMin)..(basePx + growMax)) {
                 // 窗框还长着 = 还展开着，刷新存活时间（setFrame 之后不一定再有布局）
                 barBottomPx = basePx + (78 * dm.density).toInt()
                 barBottomAt = now
@@ -549,11 +550,14 @@ internal object LiveCardProbe {
             bestH = onH
             bestTop = onTop
             bestDesc = if (onH > 0) onDesc else ""
-            if (onH > 0 && !cardOn) {
-                cardOn = true
-                dumpShade(root)
-            } else if (onH <= 0 && cardOn) {
-                cardOn = false
+            if (onH > 0) {
+                if (!cardOn) {
+                    cardOn = true
+                    burstMaxH = onH
+                    dumpShade(root)
+                } else if (onH > burstMaxH) {
+                    burstMaxH = onH
+                }
             }
         }
 
@@ -564,10 +568,7 @@ internal object LiveCardProbe {
             if (prev0 != null && prev0[0] > 0) {
                 synchronized(tallOf) { tallOf.remove(root) }
                 ev("高 ty$ty ${prev0[0]}→0")
-                if (ty == CARD_TY || cardDesc.contains("Ongoing")) {
-                    cardSeenAt = 0L
-                    stage(0)
-                }
+                if (ty == CARD_TY || cardDesc.contains("Ongoing")) endCardBurst()
             }
             return
         }
@@ -740,6 +741,34 @@ internal object LiveCardProbe {
     /** 待确认的卡底与它第一次出现的时间（稳定 150ms 才认） */
     private var pendingBottom = Int.MIN_VALUE
     private var pendingSince = 0L
+
+    /**
+     * 卡片的一「簇」结束了（Ongoing 组消失）。
+     *
+     * 实测这张卡只在两种时刻冒出这组 View：点开（升到 220 收尾）和点收（171→105→0）。
+     * 稳定挂着的时候组是不存在的（2040 树里卡片画在 SurfaceView 上，没有子 View）。
+     * 所以不能用「组一直在」当展开信号，改成：一簇里最高 ≥200 就算展开，否则算收起。
+     * 展开后一直保持，直到下一簇把它判成收起——这样中间不再有任何插值可以抖。
+     */
+    private fun endCardBurst() {
+        val maxH = burstMaxH
+        burstMaxH = 0
+        cardSeenAt = 0L
+        if (maxH >= 200) stageForce(basePx + 246) else stageForce(0)
+        ev("卡簇 maxH=$maxH → ${if (maxH >= 200) "展开 底=${basePx + 246}" else "收起"}")
+    }
+
+    /** 不受「稳 150ms」约束的一次性下发：只在开/收的判定上用 */
+    private fun stageForce(bottom: Int) {
+        pendingBottom = Int.MIN_VALUE
+        if (bottom <= 0) {
+            cardBottomMeasured = 0
+            if (lastSentBottom != 0) publish(0)
+            return
+        }
+        cardBottomMeasured = bottom
+        if (kotlin.math.abs(bottom - lastSentBottom) >= 8) publish(bottom)
+    }
 
     private fun stage(bottom: Int) {
         val now = android.os.SystemClock.uptimeMillis()
