@@ -323,6 +323,9 @@ internal object LiveCardProbe {
     }
 
     // ── 实况时段：起点认状态栏窗 ty2000 长高（84→495），终点认触摸层收到的那一下点击 ──
+    /** 点击候选：只有「之后卡片真的降回去」才算收起时刻 */
+    @Volatile private var pendingDownAt = 0L
+    @Volatile private var pendingDownMs = 0L
     private val spanLog = ArrayList<String>()
     @Volatile private var cardUpAt = 0L
     @Volatile private var cardUpH = 0
@@ -367,11 +370,26 @@ internal object LiveCardProbe {
         val wasUp = old in 200..1200
         if (up && !wasUp) {
             cardUpAt = System.currentTimeMillis()
+            pendingDownAt = 0L
+            pendingDownMs = 0L
             noteSpan("卡片起 高窗=$old→$h top=$cardTop")
         } else if (!up && wasUp && cardUpAt > 0) {
-            val ms = System.currentTimeMillis() - cardUpAt
-            noteSpan("卡片止 高窗=$old→$h 共 ${ms}ms")
+            // 终点只认「卡片真的降回去」这一下，点击只是候选：
+            // 16:24:41 那次 733ms 的 DOWN 后面根本没有收起（卡片一直活到 16:25:49），
+            // 光凭 DOWN 会把时长砍成 0.7 秒。反过来 16:16 那对是 DOWN 后 428ms 真的收，
+            // 那时要回报 DOWN 的时刻（用户点的就是它）。
+            val now = System.currentTimeMillis()
+            val pin = pendingDownAt
+            if (pin > 0 && now - pin in 0..1500L) {
+                val ms = pin - cardUpAt
+                noteSpan("卡片止 高窗=$old→$h 共 ${ms}ms（点击确认 +${now - pin}ms）")
+            } else {
+                val ms = now - cardUpAt
+                noteSpan("卡片止 高窗=$old→$h 共 ${ms}ms（无点击确认）")
+            }
             cardUpAt = 0L
+            pendingDownAt = 0L
+            pendingDownMs = 0L
         }
     }
 
@@ -444,13 +462,15 @@ internal object LiveCardProbe {
         val consumed = (p.result as? Boolean) == true
         touchLastEvent = "$act 消费=$consumed " + fmt.format(java.util.Date())
         if (act == "UP") noteTouch("点击 消费=$consumed")
-        // 700ms 静默期：点开卡片那一下的 DOWN 常常晚于窗口出现几十上百毫秒，
-        // 16:13:32.202 起、32.537 就 DOWN，335ms —— 那是点开它自己，不是收起。
-        if (act == "DOWN" && cardUpH >= 300 && cardUpAt > 0 &&
-            System.currentTimeMillis() - cardUpAt > 700L
-        ) {
-            val ms = System.currentTimeMillis() - cardUpAt
-            noteSpan("触摸层收到 DOWN 收起 共 ${ms}ms 消费=$consumed")
+        // 只记候选，不直接判终点：点开卡片那一下的 DOWN 会晚于窗口出现（16:13 是 335ms、
+        // 16:24 是 733ms），而卡片其实一直在。真正算数的是「DOWN 之后 1.5 秒内卡片降回 84」，
+        // 那个收敛在 watchCardSpan 里核对，这里只留时间戳。
+        if (act == "DOWN" && cardUpH >= 300 && cardUpAt > 0) {
+            val now = System.currentTimeMillis()
+            if (now - cardUpAt > 250L) {
+                pendingDownAt = now
+                pendingDownMs = now - cardUpAt
+            }
         }
     }
 
