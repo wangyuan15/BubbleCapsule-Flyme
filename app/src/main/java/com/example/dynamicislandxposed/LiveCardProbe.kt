@@ -462,7 +462,14 @@ internal object LiveCardProbe {
             val h = barFrameH
             val growMin = (8 * dm.density).toInt()
             val growMax = (120 * dm.density).toInt()
-            if (h in (basePx + growMin)..(basePx + growMax)) {
+            // 卡片展开时状态栏窗会张成满屏（2400）当「点外面收起」的拦截层。
+            // 卡片内容画在这层里的 SurfaceView 上（2040 树实测：SurfaceView 1080x730@0,0，
+            // 没有子 View），视图树里量不到卡片内框，所以这里按实测固定值走：
+            // 卡片占 110..330，卡底 330 → 让位 = 330 − 84 + 8dp(22) = 268px。
+            if (h >= 1000) {
+                cardSeenAt = now
+                stage(basePx + 246)
+            } else if (h in (basePx + growMin)..(basePx + growMax)) {
                 // 窗框还长着 = 还展开着，刷新存活时间（setFrame 之后不一定再有布局）
                 barBottomPx = basePx + (78 * dm.density).toInt()
                 barBottomAt = now
