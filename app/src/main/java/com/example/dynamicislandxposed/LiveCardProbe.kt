@@ -28,7 +28,9 @@ internal object LiveCardProbe {
 
     private const val EV_MAX = 14
 
-    private const val SCAN_NODES = 900
+    private const val SCAN_NODES = 4000
+    /** 单次遍历时间预算：树有几千个节点，走完要几十毫秒，够用但不许卡住主线程 */
+    private const val SCAN_MS = 45L
 
     private const val SCAN_GAP_MS = 40L
 
@@ -188,6 +190,14 @@ internal object LiveCardProbe {
     private var hostTop = -1
     @Volatile
     private var hostSeenAt = 0L
+    /** 宿主那层自己是不是 VISIBLE：Flyme 的 SurfaceView 常挂在 INVISIBLE 父容器下，画面照画 */
+    @Volatile
+    private var hostVis = false
+    /** 本拍遍历实数 / 是否被节点上限或时间预算截断 */
+    @Volatile
+    private var scanVisited = 0
+    @Volatile
+    private var scanCut = ""
 
     /** Ongoing 组的实时状态：收起后它还在树上，只是 INVISIBLE + alpha 0 */
     @Volatile
@@ -594,12 +604,17 @@ internal object LiveCardProbe {
         var gH = -1
         var gTop = -1
         var gVis = false
+        var hVisNow = false
         // 广度优先：以前用栈是深搜，2040 第三层那个 SurfaceView 是「靠前的兄弟」，
         // 深搜会先扎进最后一个子树的几百个节点里，260 个额度用光都轮不到它（宿主=-1 就是这么来的）。
         val stack = java.util.ArrayDeque<View>(64)
         stack.addLast(root)
         var visited = 0
-        while (stack.isNotEmpty() && visited < SCAN_NODES) {
+        val t0 = android.os.SystemClock.uptimeMillis()
+        var cut = ""
+        while (stack.isNotEmpty()) {
+            if (visited >= SCAN_NODES) { cut = "节点"; break }
+            if ((visited and 63) == 0 && android.os.SystemClock.uptimeMillis() - t0 > SCAN_MS) { cut = "超时"; break }
             val v = stack.removeFirst()
             visited++
             val name0 = v.javaClass.simpleName
@@ -613,13 +628,22 @@ internal object LiveCardProbe {
                 gTop = gl[1]
                 gVis = v.visibility == View.VISIBLE && v.alpha > 0.5f
             }
-            if (v.visibility != View.VISIBLE) continue
+            val selfVis = v.visibility == View.VISIBLE && v.alpha > 0.02f
             val name = name0
             // QS 面板 / 通知头的小动画和卡片无关，整枝跳过，别把噪声当卡片
             if (name.contains("QS") || name.contains("QuickSettings") || name.contains("StatusBarHeader")) continue
+            // 关键：以前这里按「不可见就 continue」剪枝，把整棵子树一起丢了。
+            // Flyme 的卡片就是「父容器 INVISIBLE、SurfaceView 照画」——像素由另一个进程
+            // 直接合成到 SurfaceView 的 buffer 上，父 View 隐不隐跟画面没关系。
+            // 所以遍历一律往下走，可见性只用来记账和排序。
             val w = v.width
             val h = v.height
-            if (w >= need && h in 60..900) {
+            if (name == "SurfaceView" && h in 60..900 && w >= need) {
+                val loc0 = IntArray(2)
+                runCatching { v.getLocationOnScreen(loc0) }
+                if (h > hh) { hh = h; ht = loc0[1]; hVisNow = selfVis }
+            }
+            if (selfVis && w >= need && h in 60..900) {
                 val loc = IntArray(2)
                 runCatching { v.getLocationOnScreen(loc) }
                 val top = loc[1]
@@ -635,9 +659,6 @@ internal object LiveCardProbe {
                 }
                 // 卡片宿主：整幅宽的 SurfaceView（实测 636 / 730 高），只在卡片在屏时存在。
                 // Ongoing 组只在开/收那 150ms 冒头，稳定挂着时全靠这一层判断「卡还在不在」。
-                if (name == "SurfaceView") {
-                    if (h > hh) { hh = h; ht = top }
-                }
             }
             if (v is ViewGroup) {
                 val c = v.childCount
@@ -648,6 +669,9 @@ internal object LiveCardProbe {
         if (ty == 2040) {
             hostH = hh
             hostTop = ht
+            hostVis = hVisNow
+            scanVisited = visited
+            scanCut = cut
             if (hh in 150..900) hostSeenAt = now
             bestH = onH
             bestTop = onTop
@@ -1107,7 +1131,7 @@ internal object LiveCardProbe {
             "底=$cardBottom 卡=ty$cardTy ${cardH}@${cardTop}($cardDesc) @$now ｜ " +
             "setView最近=$lastSetView 卡host=$cardHostCount 栏脉冲=${barBottomPx} ｜ " +
             "栏帧=$barFrameH 卡帧=$frameCardBottom@${if (frameCardAt > 0) fmt.format(java.util.Date(frameCardAt)) else "未采"} ｜ 高窗:$tall ｜ " +
-            "组=${lastOnH}@t${lastOnTop} 栏=$lastBarH ｜ 锁存=${if (cardLatched) "开" else "关"} 组态=${if (groupVisible) "显" else "隐"}${groupH} 轮询=${pollTicks} 簇=$burstMaxH 宿主=${hostH}@${hostTop}${if (hostSeenAt > 0) "·${(android.os.SystemClock.uptimeMillis() - hostSeenAt)}ms前" else ""} 簇记:${latchText()} ｜ 宽层:${wideTextOut()} ｜ 卡采样:${cardSamplesText()} ｜ 开时宽层:$shadeWide ｜ 2040树:${shadeTreeText()} ｜ 快照:$st ｜ 事件:$evs ｜ 备注:$notes"
+            "组=${lastOnH}@t${lastOnTop} 栏=$lastBarH ｜ 锁存=${if (cardLatched) "开" else "关"} 组态=${if (groupVisible) "显" else "隐"}${groupH} 轮询=${pollTicks} 簇=$burstMaxH 走=$scanVisited${if (scanCut.isNotEmpty()) "截=$scanCut" else ""} 宿主=${hostH}@${hostTop}${if (hostH > 0 && !hostVis) "隐" else ""}${if (hostSeenAt > 0) "·${(android.os.SystemClock.uptimeMillis() - hostSeenAt)}ms前" else ""} 簇记:${latchText()} ｜ 宽层:${wideTextOut()} ｜ 卡采样:${cardSamplesText()} ｜ 开时宽层:$shadeWide ｜ 2040树:${shadeTreeText()} ｜ 快照:$st ｜ 事件:$evs ｜ 备注:$notes"
     }
 
     fun historyText(): String = synchronized(stateHist) {
