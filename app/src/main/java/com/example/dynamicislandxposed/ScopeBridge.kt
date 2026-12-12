@@ -92,6 +92,13 @@ object ScopeBridge {
         return if (list.contains(FRAMEWORK)) "已勾选（${list.size} 项）" else "未勾选（${list.size} 项）"
     }
 
+    /** 诊断：把作用域里的包名列出来。只给「4 项」看不出 Aicy 到底在不在里面 */
+    fun listText(): String {
+        init()
+        val list = scope() ?: return "读不到"
+        return if (list.isEmpty()) "空" else list.joinToString("、")
+    }
+
     /** 请求把「系统框架」加进作用域 */
     fun requestFramework(onDone: (Boolean, String) -> Unit) {
         enqueue(listOf(FRAMEWORK), onDone)

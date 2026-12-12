@@ -96,8 +96,8 @@ object LiveReserve {
         if (pxHist.isEmpty()) "无" else pxHist.joinToString(" ； ")
     }
 
-    /** 所有改让位值的唯一入口：只有真的变了才盖时间戳 */
-    private fun assignPx(rawValue: Int): Int {
+    /** 所有改让位值的唯一入口：只有真的变了才盖时间戳；tag 是「谁算出来的」，让位史里带出来 */
+    private fun assignPx(rawValue: Int, tag: String = ""): Int {
         // 最后一道闸：实况卡最高也就 330px，超过 220dp 的让位一定是量错了
         // （13:10 实测冒出过 1325px，胶囊直接被推到屏幕中间）。
         val d = appCtx?.resources?.displayMetrics?.density ?: 2.75f
@@ -110,7 +110,8 @@ object LiveReserve {
             lastPx = value
             lastPxAt = System.currentTimeMillis()
             synchronized(pxHist) {
-                pxHist.add("${pxFmt.format(java.util.Date(lastPxAt))} ${value}px")
+                val who = if (rawValue > cap) "超上限" else tag
+                pxHist.add("${pxFmt.format(java.util.Date(lastPxAt))} ${value}px${if (who.isBlank()) "" else " $who"}")
                 while (pxHist.size > 8) pxHist.removeAt(0)
             }
         }
@@ -457,14 +458,14 @@ object LiveReserve {
             if (value != lastPx) {
                 IslandTapDiag.recordEvent(context, "采用", "${value}px", "LiveReserve", "系统框架：通知栏窗在屏 → 让位 ${value}px")
             }
-            assignPx(value)
+            assignPx(value, "遮罩")
             lastSource = "系统框架：通知栏窗（ty2040）在屏 → 让位 ${value}px"
             return value
         }
         // 没有实况占位就没有卡可压：不管探针上一拍看到过什么，这里一律归零。
         // 13:02 实测导航结束后 probe 还留着 268，胶囊一直悬在下面。
         if (rows <= 0 && lastLive.isEmpty()) {
-            assignPx(0)
+            assignPx(0, "探针无占位")
             lastSource = "没有实况占位，不让位"
             return 0
         }
@@ -479,7 +480,7 @@ object LiveReserve {
             if (value != lastPx) {
                 IslandTapDiag.recordEvent(context, "采用", "${value}px", "LiveReserve", "导航实况常驻让位（设置开启）")
             }
-            assignPx(value)
+            assignPx(value, "探针常驻")
             lastSource = "导航实况常驻让位：${value}px（设置开启，不依赖卡片展开）"
             return value
         }
@@ -495,7 +496,7 @@ object LiveReserve {
         if (value != lastPx) {
             IslandTapDiag.recordEvent(context, "采用", "${value}px", "LiveReserve", "$from：卡底 ${bottom}px")
         }
-        assignPx(value)
+        assignPx(value, "探针卡底")
         lastSource = if (value > 0) "$from：卡片底边 ${bottom}px → 让位 ${value}px"
         else "$from：没有展开的卡片（底=${bottom}px）"
         return value
@@ -507,67 +508,64 @@ object LiveReserve {
         // 我们不躲就会被盖住。别的 ROM（Honor/鸿蒙/AOSP）没有这套实况，
         // 让位只会白把胶囊推下去，所以直接不启用。
         if (!RomCompat.isFlyme) {
-            assignPx(0)
+            assignPx(0, "非Flyme")
             lastSource = "非 Flyme 系统（${RomCompat.flymeVersion ?: Build.DISPLAY}），不启用实况让位"
             return 0
         }
-        // 「有实况就让」这一支现在是默认口径（设置里可关）：
-        // 导航在就固定 268，导航没了立刻 0，中间不猜状态、不抖。
+        val dm = context.resources.displayMetrics
+        val base = baseStatusBarPx(context)
+        val margin = (8 * dm.density).toInt()
+        // 实况卡本身最高 120dp（330px）。任何一路量出比它还高的数，量的都不是卡片：
+        // 13:40 那串 528 / 253 就是「压根没有实况通知」时，宿主窗树扫到动画中的组算出来的。
+        val cardCap = (120f * dm.density).toInt()
+
+        // 存在性只认一条：还有没有实况在占位（refresh() 里按包锁存，通知还在就算在）。
+        // 没有就直接 0 —— 探针、宿主、insets 一律不许翻案，这是「收起立刻回位」的唯一出口。
+        if (rows <= 0 || lastLive.isEmpty()) {
+            assignPx(0, "无占位")
+            lastSource = "没有实况占位，不让位"
+            return 0
+        }
+
+        // 「有实况就让」：导航在就固定 268，导航没了上面那条已经回了 0，中间不猜状态、不抖。
         if (IslandPrefs.liveReserveAlways(context)) {
-            if (rows <= 0 && lastLive.isEmpty()) {
-                assignPx(0)
-                lastSource = "没有实况占位，不让位"
-                return 0
-            }
-            val dm0 = context.resources.displayMetrics
-            val base0 = baseStatusBarPx(context)
-            val margin0 = (8 * dm0.density).toInt()
-            val value0 = ((120f * dm0.density).toInt() - base0 + margin0).coerceAtLeast(0)
+            val value0 = (cardCap - base + margin).coerceAtLeast(0)
             if (value0 != lastPx) {
                 IslandTapDiag.recordEvent(
                     context, "采用", "${value0}px", "LiveReserve", "实况在占位 → 固定让位 ${value0}px"
                 )
             }
-            assignPx(value0)
-            lastSource = "实况在占位：固定让位 ${value0}px（设置开启，不猜展开）"
+            assignPx(value0, "常驻")
+            lastSource = "实况在占位：固定让位 ${value0}px（常驻口径，不猜展开）"
             return value0
         }
+
         // 探针接管先关掉：16:56 实测卡片窗在展开瞬间会 236↔0 连翻，直接把让位推成跳。
         // 探针继续量、继续进诊断，等去抖验证过再打开这一支。
         if (PROBE_DRIVES_RESERVE) {
             val probePx = probeReserve(context)
             // 探针量到高度：直接采用，它和卡片同一帧。
             if (probePx > 0) return probePx
-            // 探针不新鲜（-1）：继续往下走无障碍/宿主/条数。
-            // 探针说 0：**不再一票否决无障碍**。探针只挂得到 SystemUI 自己的窗，
-            // 桌面那张实况卡是别的进程画的（12-12 07:41 截图：980×208 @(50,122)，
-            // SystemUI 25 扇窗里一扇都看不到），结构上就量不到；无障碍的窗口表是跨进程的。
-            // 只有无障碍也说没有（或没开）才认 0。
+            // 探针说 0 且无障碍也没开：认 0
             if (probePx == 0 && !a11yReported) return 0
         }
-        // 探针优先：SystemUI 里每帧量出来的卡片底边，和卡片同帧；
-        // 无障碍那条虽然判得准，但收起要等 Flyme 把窗高从 117 落回 84，白等 0.5 秒。
 
         // 无障碍排在最先：它看的是全系统窗口表，别的进程建的 overlay 也在里面，
-        // 而且能给出真实 bounds。它说没有卡片压下来，那就是真没有 —— 比宿主「按窗名猜」
-        // 和「按通知条数兜底」都准。
+        // 而且能给出真实 bounds。它说没有卡片压下来，那就是真没有。
         if (a11yReported) {
             val raw = a11yExtraPx.coerceAtLeast(0)
             // 熔断：满屏装饰层（通知面板 / 手势区）会被「贴顶 + 够宽」误命中。
-            // 08:10 现场就报了 ty3 [0,0][1080,2400] → 2316px，胶囊被推下 842dp。
-            // 实况卡片是贴在状态栏下面的一条，再高也过不了这个上限。
-            val cap = (MAX_AVOID_DP * context.resources.displayMetrics.density).toInt()
+            val cap = (MAX_AVOID_DP * dm.density).toInt()
             if (raw > cap) {
-                assignPx(0)
+                assignPx(0, "无障碍超限")
                 lastSource = "无障碍报了 ${raw}px > 上限 ${cap}px，判为满屏装饰层，不让位（${a11yDump}）"
                 Log.w(TAG, "A11Y 让位异常 $raw px > $cap px，已丢弃：${a11yDump}")
                 return 0
             }
-            // 时间链：真正喂给布局的那个数变了才记（判决 → 采用）
             if (raw != lastPx) {
                 IslandTapDiag.recordEvent(context, "采用", "${raw}px", "LiveReserve", a11ySource)
             }
-            assignPx(raw)
+            assignPx(raw, "无障碍")
             lastSource = if (raw > 0) {
                 "无障碍实测：实况卡片压下来 ${raw}px（${a11ySource}）"
             } else {
@@ -575,48 +573,39 @@ object LiveReserve {
             }
             return raw
         }
-        // 宿主实测排在最前面：它已经在 SystemUI 里看到实况窗了，
-        // 不能因为 App 这边读不到活动通知（rows=0）就判「无实况」把让位抹成 0。
-        // 12-10 之前 rows 短路在前，宿主明明报了展开，胶囊还是压着实况不动。
-        //
-        // 但「宿主说了算」不等于「宿主独占」：LiveWindows 靠 WindowManager 窗表找实况窗，
-        // Flyme 16 把实况画在状态栏那一层里，宿主一扇都认不出来，恒报 0（06:38 dev-443 dump：
-        // 登记 14 窗，最高的是 StatusBarWindowView h=84）。那时候通知里明明有
-        // capsuleStatus=1 的卡片在占位（06:33「卫星信号弱」就压在胶囊行头上），
-        // 宿主的 0 却把条数兜底整段短路掉了，胶囊一路画到实况底下。
-        // 所以只有宿主真的量到高度才认它；报 0 继续往下走条数兜底。
+
+        // 宿主实测：只有「量到了，而且不超过一张卡」才认。
+        // 它靠窗名扫子树，没有实况时也会扫到正在做动画的那一层，报出 528 这种数。
         if (hostReported && hostExtraPx > 0) {
             val measured = hostExtraPx
-            assignPx(measured)
-            lastSource = "宿主实测：实况弹窗压下来 ${measured}px（${hostSource}）"
-            return measured
-        }
-        val n = rows
-        if (n <= 0) {
-            assignPx(0)
-            lastSource = if (hostReported) {
-                "无实况（宿主没认出实况窗：${hostSource}）"
-            } else {
-                "无实况"
+            if (measured <= cardCap) {
+                assignPx(measured, "宿主")
+                lastSource = "宿主实测：实况弹窗压下来 ${measured}px（${hostSource}）"
+                return measured
             }
-            return 0
+            lastSource = "宿主报了 ${measured}px > 一张卡 ${cardCap}px，判为动画中的组，忽略"
         }
-        // 宿主没回（模块没进 SystemUI / 旧内核）：退回实测 insets，再不行才按条数 × dp
-        val base = baseStatusBarPx(context)
+
+        val n = rows
+        // 宿主没回（模块没进 SystemUI / 旧内核）：退回实测 insets，同样不许超一张卡
         val ins = insetsPx
         if (base > 0 && ins > base + 2) {
-            assignPx(ins - base)
-            lastSource = "实测 insets ${ins}px − 基线 ${base}px"
-            return lastPx
+            val raw = ins - base
+            if (raw <= cardCap) {
+                assignPx(raw, "insets")
+                lastSource = "实测 insets ${ins}px − 基线 ${base}px"
+                return lastPx
+            }
+            lastSource = "insets ${ins}px 超出卡高 ${cardCap}px，判为状态栏抖动，忽略"
         }
         val perDp = IslandPrefs.liveAvoidDp(context)
         if (perDp <= 0) {
-            assignPx(0)
+            assignPx(0, "条数=0")
             lastSource = "按条数 ${n}×${perDp}dp（设置 0 = 不让位）"
             return 0
         }
-        val px = (perDp * n * context.resources.displayMetrics.density).toInt()
-        assignPx(px)
+        val px = (perDp * n * dm.density).toInt()
+        assignPx(px, "条数")
         lastSource = if (hostReported) {
             "按条数 ${n}×${perDp}dp（宿主没认出实况窗）"
         } else {
@@ -756,6 +745,17 @@ object LiveReserve {
     private var lastLive: List<String> = emptyList()
 
     /**
+     * 见过的实况包 → 最后一次「确实带实况字段」的时刻。
+     *
+     * Flyme 的导航通知每秒重发一次，其中一部分更新不带 `notification.live.capsuleStatus`；
+     * 按「这一拍带没带字段」算条数，会让 rows 1↔0 每秒翻（13:36 让位史里 214/0 交替就是这么来的）。
+     * 改成按包锁存：见过一次就记下，只要这个包还有活动通知就一直算占位；
+     * 通知真被撤了（导航结束）包从活动列表里消失，立刻释放 —— 这也是「收起马上回位」的唯一依据。
+     */
+    private val latchedPkg = HashMap<String, Long>()
+    private val latchedWhy = HashMap<String, String>()
+
+    /**
      * 实况操作态的时间线。
      *
      * 用户没法在展开时看诊断——一点 App 实况就收。所以 `op` / `capsuleStatus` 一变就记一条，
@@ -801,22 +801,33 @@ object LiveReserve {
     fun refresh(context: Context, active: Array<StatusBarNotification>?) {
         appCtx = context.applicationContext ?: context
         val list = active ?: return
-        var n = 0
-        // 诊断快照每次刷新都更新：条数没变但「谁在占」可能已经换人了
-        val occupants = ArrayList<String>(4)
+        val now = System.currentTimeMillis()
+        val activePkgs = HashSet<String>()
         for (sbn in list) {
+            val pkg = sbn.packageName ?: continue
+            activePkgs.add(pkg)
             val live = isLiveCapsule(sbn.notification)
             val fallback = !live && fallbackLive(sbn)
             if (!live && !fallback) continue
-            val w = weight(sbn.packageName)
+            // 一见到就锁存：中间态不带字段也不会被当成「收起」
+            latchedPkg[pkg] = now
+            latchedWhy[pkg] = if (live) liveLabel(sbn.notification) else "常驻在途卡片"
+        }
+        // 包没有活动通知了（导航结束 / 卡片被撤）立刻释放
+        latchedPkg.keys.retainAll(activePkgs)
+        latchedWhy.keys.retainAll(latchedPkg.keys)
+
+        var n = 0
+        val occupants = ArrayList<String>(4)
+        for (pkg in latchedPkg.keys) {
+            val w = weight(pkg)
             n += w
-            val why = if (live) liveLabel(sbn.notification) else "常驻在途卡片"
-            occupants.add("${sbn.packageName}（$why）×$w")
+            occupants.add("$pkg（${latchedWhy[pkg] ?: "实况"}）×$w")
         }
         lastLive = occupants
         recordOp(occupants)
         if (n == rows) return
-        Log.d(TAG, "live reserve rows: $rows -> $n")
+        Log.d(TAG, "live reserve rows: $rows -> $n（锁存 ${latchedPkg.size} 包）")
         rows = n
         notifyChanged()
     }

@@ -183,8 +183,15 @@ object IslandPrefs {
     /** 状态栏有实况胶囊时，自绘胶囊整体下移多少 dp（按条数乘） */
     const val KEY_LIVE_AVOID_DP = "live_avoid_dp"
 
-    /** 导航实况在的时候始终把胶囊压在卡片下面，不依赖「卡片是否展开」的判定 */
-    const val KEY_LIVE_RESERVE_ALWAYS = "live_reserve_always"
+    /**
+     * 导航实况在的时候始终把胶囊压在卡片下面，不依赖「卡片是否展开」的判定。
+     *
+     * dev-567 换了键名（原 `live_reserve_always`）：13:36 的诊断里出现
+     * 「按条数 1×78dp = 214px」，只有这个开关存成 false 才会走到那条分支 ——
+     * 是之前测「只在展开时让」时关掉的旧值。换键等于把这个口径重新落回默认开，
+     * 用户之后在设置里关掉仍然有效。
+     */
+    const val KEY_LIVE_RESERVE_ALWAYS = "live_reserve_always_v567"
 
     fun liveReserveAlways(context: Context): Boolean =
         context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)

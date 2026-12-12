@@ -2059,7 +2059,7 @@ class MainActivity : AppCompatActivity() {
                     " ｜ 大胶囊注入=" + if (IslandPrefs.load(this@MainActivity).hostBigInject) "开" else "关"
             )
             appendLine("监听器连接：${if (IslandNotificationListener.connected) "已连接" else "未连接（去系统设置把通知使用权关掉再打开）"}")
-            appendLine("作用域：系统框架 " + ScopeBridge.stateText())
+            appendLine("作用域：系统框架 " + ScopeBridge.stateText() + " ｜ 明细=" + ScopeBridge.listText())
             appendLine("root：${if (RootShell.suAvailable()) "可用（可用「重启作用域 / 重启 Zygote」换代码）" else "未检测到 su"}")
             appendLine("最近一条：${IslandNotificationListener.debugInfo()}")
             appendLine("── 队列与胶囊 ──")
@@ -2125,7 +2125,8 @@ class MainActivity : AppCompatActivity() {
             appendLine("高德导航快照：${AmapLinkNav.snapshotText()}")
             appendLine("高德转向图标探测：${AmapIconProbe.diagText(this@MainActivity)}")
             appendLine(
-                "实况让位：状态栏实况 ${LiveReserve.rows} 位 ｜ 每条 ${IslandPrefs.liveAvoidDp(this@MainActivity)}dp" +
+                "实况让位：状态栏实况 ${LiveReserve.rows} 位 ｜ 常驻让位=${if (IslandPrefs.liveReserveAlways(this@MainActivity)) "开" else "关"}" +
+                    " ｜ 每条 ${IslandPrefs.liveAvoidDp(this@MainActivity)}dp" +
                     " ｜ 胶囊下移 ${(LiveReserve.px(this@MainActivity) / resources.displayMetrics.density).toInt()}dp" +
                     " ｜ 最近让位=${LiveReserve.lastChangeText()}" +
                     " ｜ 让位史=${LiveReserve.changeHistoryText()}" +
