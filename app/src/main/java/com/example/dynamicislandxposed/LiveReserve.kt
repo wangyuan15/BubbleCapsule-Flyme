@@ -166,6 +166,15 @@ object LiveReserve {
     fun cardFresh(): Boolean =
         cardAt > 0L && android.os.SystemClock.elapsedRealtime() - cardAt < 1500L
 
+    /** Aicy 进程里的探针装上了没有（装载时发一次回执） */
+    @Volatile
+    var cardProbeAlive: Boolean = false
+        private set
+
+    fun onCardProbeHello() {
+        cardProbeAlive = true
+    }
+
     fun onCardProbeState(extraPx: Int, bottomPx: Int, source: String) {
         cardBottomPx = bottomPx
         cardAt = android.os.SystemClock.elapsedRealtime()
@@ -492,7 +501,9 @@ object LiveReserve {
         return "卡片探针：$probe\n层探针：$layer\n" +
             "insets=${if (insetsPx < 0) "未取到" else "${insetsPx}px"} ｜ 基线=${base}px ｜ " +
             "采样=$at ｜ 采用=${lastPx}px（${lastSource}）｜ 最近让位=${lastChangeText()}\n实况弹窗：$host\n" +
-            "卡片进程探针：${if (cardAt > 0L) "${cardExtraPx}px 底=${cardBottomPx} ${cardSource} 新鲜=${cardFresh()}" else "还没回（Aicy 进程没装上或没在作用域里）"}\n" +
+            "卡片进程探针：${if (cardAt > 0L) "${cardExtraPx}px 底=${cardBottomPx} ${cardSource} 新鲜=${cardFresh()}"
+            else if (cardProbeAlive) "已装载，但一次都没量到卡片窗"
+            else "没装载（作用域里没勾「Aicy 建议」或模块没重启作用域）"}\n" +
             "无障碍：${if (a11yReported) "${a11yExtraPx}px ｜ ${a11ySource} ｜ ${a11yDump}"
             else "未开启（探针只看得见 SystemUI 自己的窗，桌面实况卡在别的进程，量不到）"}" +
             " ｜ 消费者=${consumerCount()}\n" +

@@ -172,8 +172,12 @@ class CapsuleClockProvider : ContentProvider() {
                             it == "com.meizu.suggestion"
                     }
                 if (!allowed) return Bundle.EMPTY
-                val bottom = extras?.getInt(EXTRA_PROBE_BOTTOM, 0) ?: 0
                 val role = extras?.getString(EXTRA_PROBE_ROLE).orEmpty()
+                if (role == "card_hello") {
+                    main.post { LiveReserve.onCardProbeHello() }
+                    return Bundle().apply { putBoolean("ok", true) }
+                }
+                val bottom = extras?.getInt(EXTRA_PROBE_BOTTOM, 0) ?: 0
                 val base = LiveReserve.baseStatusBarPx(ctx)
                 val margin = (8 * ctx.resources.displayMetrics.density).toInt()
                 val extra = if (bottom <= 0) 0

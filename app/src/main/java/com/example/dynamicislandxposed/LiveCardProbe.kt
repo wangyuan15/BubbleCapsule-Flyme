@@ -50,6 +50,9 @@ internal object LiveCardProbe {
      */
     private val tallOf = java.util.WeakHashMap<View, IntArray>()
 
+    /** 每扇窗那个「最高通栏子视图」的类名：诊断里要能看出它到底叫什么 */
+    private val tallName = java.util.WeakHashMap<View, String>()
+
     /** 已识别并跳过的自家窗 title（只记一次，避免每帧刷日志） */
     private val ownRoots = HashSet<String>()
 
@@ -218,7 +221,27 @@ internal object LiveCardProbe {
             hookCount += Hooks.hookAll(vri, "setFrame") { p -> onFrame(p) }
         }
         Hooks.log("卡片探针：hooks=$hookCount（ViewRootImpl=${vri != null}）")
-        if (role == "card") startCardHeartbeat()
+        if (role == "card") {
+            startCardHeartbeat()
+            sendHello()
+        }
+    }
+
+    /**
+     * 装载回执：诊断里要能分清「Aicy 进程压根没装」和「装上了但没找到卡」。
+     * 以前两种情况都显示「还没回」，等于白跑一轮。
+     */
+    private fun sendHello() {
+        val ctx = appCtx ?: Hooks.currentApplication()?.also { appCtx = it } ?: return
+        sender.execute {
+            runCatching {
+                val b = android.os.Bundle().apply {
+                    putInt("bottom", -1)
+                    putString("role", "card_hello")
+                }
+                ctx.contentResolver.call(CapsuleClockProvider.URI, "probe_state", null, b)
+            }
+        }
     }
 
     /**
@@ -457,9 +480,9 @@ internal object LiveCardProbe {
             if (g != null && g.isAttachedToWindow) watchOngoing(g)
         }
 
-        // 只伺候三扇有意义的窗：状态栏、卡片、通知栏。其余窗（音量条、角标、手势层）
-        // 每帧遍历纯属浪费——实测 SystemUI 里已经建过 149 扇窗。
-        if (ty != 2000 && ty != 2038 && ty != 2040) return
+        // 所有窗型都记账（诊断用）：卡片到底在哪扇窗是这个项目一直没答上的问题。
+        // 以前只扫 2000/2038/2040，别的窗型里有 208 高、贴顶的通栏子视图也看不见；
+        // 现在不设门，扫到什么都写进「高窗」，但**只有认得出的卡片才 stage**，不影响让位。
         val w0 = screenW
         if (w0 <= 0) return
         if (root.width < w0 * 0.9f && root.height < 1000) return
@@ -510,6 +533,7 @@ internal object LiveCardProbe {
         val prev = synchronized(tallOf) { tallOf[root] }
         if (prev != null && kotlin.math.abs(prev[0] - bestH) < 6) return
         synchronized(tallOf) { tallOf[root] = intArrayOf(bestH, bestTop, ty) }
+        synchronized(tallName) { tallName[root] = bestDesc }
         cardH = bestH
         cardTop = bestTop
         cardTy = ty
@@ -583,7 +607,7 @@ internal object LiveCardProbe {
         }
         val kids = (g as? ViewGroup)?.childCount ?: 0
         val tall = synchronized(tallOf) {
-            tallOf.values.joinToString(" ") { "ty${it[2]}=${it[0]}@${it[1]}" }
+            tallOf.values.take(6).joinToString(" ") { "ty${it[2]}=${it[0]}@${it[1]}" }
         }
         synchronized(stateHist) {
             stateHist.add(
@@ -697,7 +721,10 @@ internal object LiveCardProbe {
         if (!installed) return "卡片探针未装"
         val tall = synchronized(tallOf) {
             if (tallOf.isEmpty()) "无"
-            else tallOf.values.joinToString(" ") { "ty${it[2]}=${it[0]}@${it[1]}" }
+            else tallOf.entries.take(6).joinToString(" ") { e ->
+                val n = synchronized(tallName) { tallName[e.key] ?: "" }
+                "ty${e.value[2]}=${e.value[0]}@${e.value[1]}${if (n.isBlank()) "" else "($n)"}"
+            }
         }
         val evs = synchronized(evHist) {
             if (evHist.isEmpty()) "无" else evHist.joinToString(" ； ")
@@ -706,11 +733,14 @@ internal object LiveCardProbe {
         val st = synchronized(stateHist) {
             if (stateHist.isEmpty()) "无" else stateHist.joinToString(" ； ")
         }
-        return "卡片探针 v522 hooks=$hookCount vr=$rootCalls setView=$setViewCalls crop=$cropHits " +
+        val notes = synchronized(hist) {
+            if (hist.isEmpty()) "无" else hist.takeLast(6).joinToString(" ； ")
+        }
+        return "卡片探针 v526 hooks=$hookCount vr=$rootCalls setView=$setViewCalls crop=$cropHits " +
             "底=$cardBottom 卡=ty$cardTy ${cardH}@${cardTop}($cardDesc) @$now ｜ " +
             "setView最近=$lastSetView 卡host=$cardHostCount 栏脉冲=${barBottomPx} ｜ " +
             "栏帧=$barFrameH 卡帧=$frameCardBottom@${if (frameCardAt > 0) fmt.format(java.util.Date(frameCardAt)) else "未采"} ｜ 高窗:$tall ｜ " +
-            "组=${lastOnH}@t${lastOnTop} 栏=$lastBarH ｜ 快照:$st ｜ 事件:$evs"
+            "组=${lastOnH}@t${lastOnTop} 栏=$lastBarH ｜ 快照:$st ｜ 事件:$evs ｜ 备注:$notes"
     }
 
     fun historyText(): String = synchronized(stateHist) {
