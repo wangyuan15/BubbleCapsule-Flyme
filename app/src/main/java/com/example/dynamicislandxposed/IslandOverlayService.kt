@@ -668,11 +668,18 @@ class IslandOverlayService : Service() {
      */
     private fun hostPanelY(): Int {
         val y = computeHostPanelY()
-        val live = LiveReserve.px(this)
-        if (live <= 0) return y
-        // computeHostPanelY() 里已经含让位了（它按大胶囊底边算，而大胶囊底边本身已经让过）。
-        // 16:16 实测：基=360（=178+182），这里再加 182 就成了 542，让位被加两遍。
-        return y
+        // 「够低就不让」（用户 2026-12-12 定）：面板自己算出来的位置已经在「卡片底 + 8dp」之下，
+        // 就原地不动，绝不叠加让位。16:16 那次 542 = 基 360 又加 182，就是叠了两遍。
+        if (!LiveReserve.hasLive()) return y
+        val target = LiveReserve.cardBottomPx() + dp(8)
+        val out = maxOf(y, target)
+        if (out != y) {
+            IslandTapDiag.recordEvent(
+                this, "抬位", "y=$y→$out", "LiveReserve",
+                "面板在卡片下方就抬到 ${target}px"
+            )
+        }
+        return out
     }
 
     /** 宿主面板的几何：宿主读不到 App 的 prefs，位置和宽度只能 App 算好带过去 */

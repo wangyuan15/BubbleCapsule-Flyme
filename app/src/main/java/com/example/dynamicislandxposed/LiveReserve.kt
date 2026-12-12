@@ -495,8 +495,43 @@ object LiveReserve {
     /** 无占位要持续这么久才认，短暂断档维持上一拍（Aicy 每秒撤一次通知，立刻归零就是全屏跳） */
     private const val NO_LIVE_HOLD_MS = 900L
 
-    /** 实况在时面板该下移的量（叠在面板静止顶上；本机实测 338 + 22 − 178） */
+    /**
+     * 实况在时面板该下移的量上限（叠在面板静止顶上；本机实测 338 + 22 − 178）。
+     * 2026-12-12 起它只是「缺口算不出来时的兜底」，正常走 [reserveForBase] 按实际缺口补。
+     */
     private const val LIVE_SHIFT_PX = 182
+
+    /** 面板静止顶：卡片没来时面板停在这里（与 CapsuleClockProvider.PANEL_REST_TOP_PX 同一个数） */
+    private const val REST_TOP_PX = 178
+
+    /** 实况卡的可视底边：15:36 截图量得 338；卡窗量到真值时按「窗底 − 37」换算 */
+    private const val CARD_BOTTOM_PX = 338
+    private const val CARD_WIN_TO_VISUAL = 37
+
+    /** 现在有没有实况卡在占位（有就一直挂，不存在「收起态」） */
+    fun hasLive(): Boolean = rows > 0 && lastLive.isNotEmpty()
+
+    /** 卡片可视底：卡窗量到过就用实测，否则用截图量出来的常量 */
+    fun cardBottomPx(): Int {
+        val raw = cardWinBottom
+        return if (raw > CARD_WIN_TO_VISUAL) raw - CARD_WIN_TO_VISUAL else CARD_BOTTOM_PX
+    }
+
+    /**
+     * 让位 = 缺口补足，不叠固定值（用户 2026-12-12 定）。
+     *
+     * 目标位 = 卡片可视底 + 8dp，减去「胶囊自己的静止位」；已经比目标位低（缺口 ≤ 0）就返回 0，
+     * 不再往下推。基准必须是静止位，不能是「已经让过之后的位置」——否则让一下发现自己够低了、
+     * 归零、又被压住、再让，来回抖。
+     */
+    fun reserveForBase(context: Context, baseY: Int): Int {
+        if (!hasLive()) return 0
+        val dm = context.resources.displayMetrics
+        val target = cardBottomPx() + (8 * dm.density).toInt()
+        val gap = target - baseY
+        if (gap <= 0) return 0
+        return gap.coerceAtMost(LIVE_SHIFT_PX)
+    }
 
     /**
      * 探针让位的独立上限（dp）。
@@ -627,16 +662,18 @@ object LiveReserve {
         // 以用户实际看到为准：导航一开，卡片就一直挂在面板上方，不存在「收起态」。
         // 所以有实况就固定让 182，不再看开关、不再猜窗口。
         if (true) {
-            // 让位是叠在面板静止顶（178）上的：卡片可见底 338 + 22 − 178 = 182。
-            // 旧的 268 是按状态栏基线 84 算的，口径不一样，不能混用。
-            val value0 = LIVE_SHIFT_PX
+            // 缺口补足口径：目标位 = 卡片可视底 338 + 8dp = 360，减去面板静止顶 178 仍是 182；
+            // 胶囊本身已经低到目标位以下时这里是 0，不再往下推。「够低就不让」。
+            val target = cardBottomPx() + margin
+            val value0 = (target - REST_TOP_PX).coerceIn(0, LIVE_SHIFT_PX)
             if (value0 != lastPx) {
                 IslandTapDiag.recordEvent(
-                    context, "采用", "${value0}px", "LiveReserve", "实况在占位 → 固定让位 ${value0}px"
+                    context, "采用", "${value0}px", "LiveReserve",
+                    "实况在占位 → 缺口让位 ${value0}px（目标 ${target} − 静止 ${REST_TOP_PX}）"
                 )
             }
-            assignPx(value0, "常驻")
-            lastSource = "实况在占位：固定让位 ${value0}px（卡片常驻在面板上方）"
+            assignPx(value0, "缺口")
+            lastSource = "实况在占位：缺口让位 ${value0}px（目标位 ${target}px，静止位 ${REST_TOP_PX}px）"
             return value0
         }
 
