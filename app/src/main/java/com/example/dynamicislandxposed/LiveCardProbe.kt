@@ -174,6 +174,31 @@ internal object LiveCardProbe {
     private var cardLatched = false
     private var cardOpenAt = 0L
 
+    /** ty2040 的根：收起那 150ms 动画不一定再有 preDraw，得靠定时轮询去抓 */
+    @Volatile
+    private var last2040: java.lang.ref.WeakReference<View>? = null
+
+    @Volatile
+    private var pollTicks = 0
+
+    private val mainHandler by lazy { android.os.Handler(android.os.Looper.getMainLooper()) }
+
+    private val poller = object : Runnable {
+        override fun run() {
+            val r = last2040?.get()
+            if (r != null && r.isAttachedToWindow) {
+                runCatching {
+                    pollTicks++
+                    scanOf.remove(r)
+                    scan(r, 2040)
+                }
+            }
+            // 展开期间一直轮询：收起动画只有 150ms，只靠 preDraw 会整段漏掉，
+            // 漏掉就锁死在「展开」上不动（09:30 之后一直让位就是这么来的）。
+            if (cardLatched || cardOn) mainHandler.postDelayed(this, 70L)
+        }
+    }
+
     @Volatile
     private var cardSeenAt = 0L
 
@@ -493,6 +518,7 @@ internal object LiveCardProbe {
             }
         }
         if (ty == 2040) {
+            last2040 = java.lang.ref.WeakReference(root)
             var g = ongoing
             if (g == null || !g.isAttachedToWindow) {
                 g = findOngoing(root)
@@ -763,6 +789,8 @@ internal object LiveCardProbe {
         if (maxH >= 200) {
             cardLatched = true
             cardOpenAt = now
+            mainHandler.removeCallbacks(poller)
+            mainHandler.postDelayed(poller, 70L)
             stageForce(basePx + 246)
             ev("卡簇 maxH=$maxH → 展开 底=${basePx + 246}")
             return
@@ -776,6 +804,7 @@ internal object LiveCardProbe {
         cardLatched = false
         stageForce(0)
         ev("卡簇 maxH=$maxH → 收起")
+        mainHandler.removeCallbacks(poller)
     }
 
     /** 不受「稳 150ms」约束的一次性下发：只在开/收的判定上用 */
@@ -796,7 +825,7 @@ internal object LiveCardProbe {
         // 状态栏窗一直是 84，maybeZero() 每帧都在旁边喊「没卡，归零」，
         // 330 刚下发就被它清掉（这就是之前「量到了却始终 0px」的根源）。
         // 真正的收起走 endCardBurst() → stageForce(0)，不吃这条限制。
-        if (bottom <= 0 && cardLatched) return
+        if (cardLatched) return
         // 状态栏窗（ty2000）每帧都会按自己的高度兜底一次（84/242），
         // 卡片刚报 330 的下一毫秒就被这条更小的值盖回去（08:53:40.680 底 330→84 就是这么来的）。
         // 卡片刚出现 600ms 内，不许更小的非零值把它压掉；0 仍然放行（收卡要能立刻归零）。
@@ -932,7 +961,7 @@ internal object LiveCardProbe {
             "底=$cardBottom 卡=ty$cardTy ${cardH}@${cardTop}($cardDesc) @$now ｜ " +
             "setView最近=$lastSetView 卡host=$cardHostCount 栏脉冲=${barBottomPx} ｜ " +
             "栏帧=$barFrameH 卡帧=$frameCardBottom@${if (frameCardAt > 0) fmt.format(java.util.Date(frameCardAt)) else "未采"} ｜ 高窗:$tall ｜ " +
-            "组=${lastOnH}@t${lastOnTop} 栏=$lastBarH ｜ 卡采样:${cardSamplesText()} ｜ 2040树:${shadeTreeText()} ｜ 快照:$st ｜ 事件:$evs ｜ 备注:$notes"
+            "组=${lastOnH}@t${lastOnTop} 栏=$lastBarH ｜ 锁存=${if (cardLatched) "开" else "关"} 轮询=${pollTicks} 簇=$burstMaxH ｜ 卡采样:${cardSamplesText()} ｜ 2040树:${shadeTreeText()} ｜ 快照:$st ｜ 事件:$evs ｜ 备注:$notes"
     }
 
     fun historyText(): String = synchronized(stateHist) {
