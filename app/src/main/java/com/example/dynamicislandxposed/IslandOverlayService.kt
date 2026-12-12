@@ -666,6 +666,9 @@ class IslandOverlayService : Service() {
      * 只有「大胶囊整块收着、卡片却展开」这种时候，面板才会被卡片压住 —— 11:51 那次
      * 面板在 y=140、卡片占到 300，就是这条路。
      */
+    /** 上一次记录过的抬位目标，防每帧刷屏 */
+    private var lastRaiseLogged = -1
+
     private fun hostPanelY(): Int {
         val y = computeHostPanelY()
         // 「够低就不让」（用户 2026-12-12 定）：面板自己算出来的位置已经在「卡片底 + 8dp」之下，
@@ -673,7 +676,10 @@ class IslandOverlayService : Service() {
         if (!LiveReserve.hasLive()) return y
         val target = LiveReserve.cardBottomPx() + dp(8)
         val out = maxOf(y, target)
-        if (out != y) {
+        // 只在「抬到哪儿」变了的时候记一条：computeHostPanelY 每帧都回 231，
+        // 每帧都抬到 360 会把诊断刷成 ×9 的重复行（16:37 那次）。
+        if (out != y && out != lastRaiseLogged) {
+            lastRaiseLogged = out
             IslandTapDiag.recordEvent(
                 this, "抬位", "y=$y→$out", "LiveReserve",
                 "面板在卡片下方就抬到 ${target}px"
