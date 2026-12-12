@@ -184,6 +184,7 @@ class CapsuleClockProvider : ContentProvider() {
                     return Bundle().apply { putBoolean("ok", true) }
                 }
                 extras?.getString("note")?.let { n -> main.post { LiveReserve.onWmNote(n) } }
+                extras?.getBoolean("shade", false)?.let { sv -> main.post { LiveReserve.onWmShade(sv) } }
                 val bottom = extras?.getInt(EXTRA_PROBE_BOTTOM, 0) ?: 0
                 val base = LiveReserve.baseStatusBarPx(ctx)
                 val margin = (8 * ctx.resources.displayMetrics.density).toInt()

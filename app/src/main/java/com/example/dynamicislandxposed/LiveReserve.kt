@@ -190,6 +190,21 @@ object LiveReserve {
         wmProbeAlive = true
     }
 
+    /** 系统框架侧看到的通知栏窗（ty2040）是否在屏：实况卡展开时它在屏，收起后不可见 */
+    @Volatile
+    private var wmShadeVisible = false
+
+    @Volatile
+    private var wmShadeAt = 0L
+
+    fun onWmShade(visible: Boolean) {
+        wmShadeVisible = visible
+        wmShadeAt = android.os.SystemClock.elapsedRealtime()
+    }
+
+    private fun wmShadeFresh(): Boolean =
+        wmShadeAt > 0 && android.os.SystemClock.elapsedRealtime() - wmShadeAt < 1600L
+
     /** 窗探针史：卡片整屏挡着时人点不到诊断，只能靠探针自己记，事后翻 */
     private val wmHist = ArrayDeque<String>(8)
 
@@ -399,6 +414,18 @@ object LiveReserve {
     private fun probeReserve(context: Context): Int {
         val barOk = probeFresh()
         val cardOk = cardFresh()
+        val shadeOk = wmShadeFresh()
+        // 系统框架侧最可靠的一条：通知栏窗在屏 = 实况卡展开。它是窗级状态，不是动画帧。
+        if (shadeOk && wmShadeVisible) {
+            val dm = context.resources.displayMetrics
+            val value = (97.5f * dm.density).toInt()   // 卡底 330 − 状态栏 84 + 8dp ≈ 268px @2.75
+            if (value != lastPx) {
+                IslandTapDiag.recordEvent(context, "采用", "${value}px", "LiveReserve", "系统框架：通知栏窗在屏 → 让位 ${value}px")
+            }
+            assignPx(value)
+            lastSource = "系统框架：通知栏窗（ty2040）在屏 → 让位 ${value}px"
+            return value
+        }
         if (!barOk && !cardOk) return -1
         // 两个进程各报各的，取大的：卡片进程量到就是它，SystemUI 那边说 0 也不会把它清掉。
         val barVal = if (barOk) probeExtraPx.coerceAtLeast(0) else -1

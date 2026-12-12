@@ -188,12 +188,22 @@ object WmFrameProbe {
 
         var best = 0
         var seen = 0
+        var shadeSeen = false
+        var shadeVis = false
+        var shadeFrame = ""
         val sb = StringBuilder()
         val bigs = StringBuilder()
         synchronized(lock) {
             val it = entries.entries.iterator()
             while (it.hasNext()) {
                 val (ws, e) = it.next()
+                // 通知栏窗（ty2040）就是实况卡那层浮层：卡片展开时它在屏，收起后不可见。
+                // 必须在「不可见就删」之前取，否则收起态永远看不到这一条。
+                if (e.type == 2040) {
+                    shadeSeen = true
+                    shadeVis = visible(ws)
+                    shadeFrame = "${e.r - e.l}x${e.b - e.t}@${e.t}"
+                }
                 if (e.b <= 0 || !visible(ws)) {
                     it.remove()
                     continue
@@ -217,8 +227,9 @@ object WmFrameProbe {
                 if (e.b > best) best = e.b
             }
         }
-        val note = "hooks=$hookCount 候选=$seen 卡底=$best 卡窗=[$sb] 大窗=[$bigs]"
-        send(best, note)
+        val note = "hooks=$hookCount 候选=$seen 卡底=$best 卡窗=[$sb] 大窗=[$bigs] 遮罩=" +
+            (if (!shadeSeen) "没见" else (if (shadeVis) "显" else "隐")) + " " + shadeFrame
+        send(best, note, shadeVis)
     }
 
     private fun visible(ws: Any): Boolean = runCatching {
@@ -251,7 +262,7 @@ object WmFrameProbe {
         }
     }
 
-    private fun send(bottom: Int, note: String) {
+    private fun send(bottom: Int, note: String, shadeVisible: Boolean = false) {
         val ctx = context ?: return
         runCatching {
             ctx.contentResolver.call(
@@ -262,6 +273,7 @@ object WmFrameProbe {
                     putString("role", "wm")
                     putInt("bottom", bottom)
                     putString("note", note)
+                    putBoolean("shade", shadeVisible)
                 }
             )
         }
