@@ -301,7 +301,9 @@ internal object LiveCardProbe {
             val ty = ps.getOrNull(i)?.type ?: 0
             if (ty != 2005) continue
             val y = ps.getOrNull(i)?.y ?: 0
-            cardWinBottomPx = y + h
+            // 窗口坐标和肉眼看到的卡片不是同一个原点：15:36 截图量得可见卡占 126..338，
+            // 而窗口报的是 193..375，底边差 37px。按可见底边算，capsule 才不会被多推一截。
+            cardWinBottomPx = (y + h - 37).coerceAtLeast(0)
             return@runCatching ty.toString() + ":" + w + "x" + h + "@" + y + " 底=" + (y + h)
         }
         cardWinBottomPx = 0
