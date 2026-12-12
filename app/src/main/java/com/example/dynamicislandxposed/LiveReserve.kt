@@ -523,6 +523,12 @@ object LiveReserve {
     private const val TALL_TO_VISUAL = 157
 
     /**
+     * 多一行实况，卡片底往下多压多少。
+     * 单行卡可视区 126..338 ≈ 212 高，两行就是 338 + 212 = 550（还没拿到两行实测，先按行高等）。
+     */
+    private const val CARD_ROW_STEP_PX = 212
+
+    /**
      * 现在该不该让位：通知在占位 **而且** 卡片真的画在屏上（高窗 495）。
      *
      * 2026-12-12 之前只认通知，结果「通知还在、卡片已经收了」时也让位，胶囊赖在下面回不来。
@@ -550,7 +556,9 @@ object LiveReserve {
         // 取最大：两行卡时卡窗会更高（底边更靠下），任一来源量出更低的底就按它走，
         // 宁可多让一点也不压住。16:45 实测高窗在卡片窗口消失后仍是 495 —— 它是
         // 「有实况就预留」的固定高度，只回答有没有，不回答几行，所以不能只认它。
-        var bottom = CARD_BOTTOM_PX
+        // 用户 2026-12-12 定：不管实况是谁发的，只要在屏就得算高度 —— 它都会压住胶囊。
+        // 每一行实况就是一张卡，第二张卡会再往下压一行，所以按「行数 − 1」累加。
+        var bottom = CARD_BOTTOM_PX + (rows - 1).coerceAtLeast(0) * CARD_ROW_STEP_PX
         val tall = cardTallUp
         if (tall >= 300) bottom = maxOf(bottom, tall - TALL_TO_VISUAL)
         val raw = cardWinBottom
@@ -988,9 +996,6 @@ object LiveReserve {
         for (sbn in list) {
             val pkg = sbn.packageName ?: continue
             activePkgs.add(pkg)
-            // 自己发的测试通知不算实况：测试台「实况1行/2行」发出去的那几条如果忘了撤，
-            // 会一直占位、让位永久挂着，看起来就像「卡片收了还在让位」（16:46、17:20 都是它）。
-            if (pkg == context.packageName) continue
             val live = isLiveCapsule(sbn.notification)
             val fallback = !live && fallbackLive(sbn)
             if (!live && !fallback) continue

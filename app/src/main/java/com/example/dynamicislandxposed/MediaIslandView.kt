@@ -1408,6 +1408,9 @@ class MediaIslandView(private val context: Context) {
         IslandPrefs.DEFAULT_Y_DP, IslandPrefs.DEFAULT_X_DP, IslandPrefs.DEFAULT_WIDTH_PERCENT
     )
 
+    /** 上一次「抬到卡片下沿」记录的原始 y，防每帧刷屏 */
+    private var lastClampY = Int.MIN_VALUE
+
     private fun dp(value: Int): Int = (value * context.resources.displayMetrics.density).toInt()
 
     /** 用会话元数据算「歌身份」；拿不到元数据返回 null（这时才退回通知标题判断） */
@@ -2853,6 +2856,23 @@ class MediaIslandView(private val context: Context) {
                 dp(IslandLayout.capsuleYDp(context, snapNow.yDp)) + LiveReserve.px(context)
             }
         }
+        // 宿主按这个 y 落位，而上面三条来源里没有一条含让位（走的是窗参数 / 实测窗 / 配置直算）。
+        // 17:24 实测：实况卡片压到 338，宿主大胶囊落在 102、底 261 —— 整块在卡片底下。
+        // 这里统一收一句：有实况就让胶囊顶不高于「卡片底 + 8dp」，没有就原样。
+        val yFinal = if (LiveReserve.hasLive()) {
+            val floorY = LiveReserve.cardBottomPx() + dp(8)
+            if (y < floorY) {
+                if (lastClampY != y) {
+                    lastClampY = y
+                    IslandTapDiag.recordEvent(
+                        context, "BIGINJ", "宿主大胶囊", "HostBigMirror",
+                        "抬到卡片下沿 y=$y→$floorY 源=$ySource 让位=${LiveReserve.px(context)}px"
+                    )
+                }
+                floorY
+            } else y
+        } else y
+
         // 宽度也按同样口径：p.width 是我们写进去的目标值，carrierFrame 的宽会带 ±1px 浮动。
         // 只修 y 不修 w 的话，实况通知每秒刷新触发 mirrorTick，宿主每次都按新宽度重排，
         // 屏上就是「实况在就一直抖」。
@@ -2919,7 +2939,7 @@ class MediaIslandView(private val context: Context) {
         }
         if (rows.isEmpty()) return null
         return HostBigMirror.Model(
-            yPx = y,
+            yPx = yFinal,
             widthPx = w,
             rows = rows,
             badge = IslandInbox.size,
