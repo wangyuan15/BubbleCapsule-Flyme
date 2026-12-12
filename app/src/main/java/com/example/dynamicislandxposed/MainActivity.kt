@@ -1584,12 +1584,79 @@ class MainActivity : AppCompatActivity() {
             }
             addView(settingRow("🧩", "系统框架（实况卡量高）", null, scopeSwitch, null))
             addView(scopeState)
+
+            addView(divider())
+            // 实况卡本体是 Aicy 建议用 SurfaceControlViewHost 画的：不进它的进程，
+            // 永远只能靠 SystemUI 里那块壳去猜开/合（今天猜错两次）。
+            val aicyState = TextView(this@MainActivity).apply {
+                textSize = 12f
+                setTextColor(TEXT_HINT)
+                setPadding(dp(14), 0, dp(14), dp(8))
+                text = "读不到作用域"
+            }
+            val aicySwitch = Switch(this@MainActivity).apply {
+                isChecked = false
+                isEnabled = false
+            }
+            fun refreshAicyRow() {
+                val inScope = ScopeBridge.aicyInScope()
+                aicySwitch.isEnabled = ScopeBridge.available()
+                when (inScope) {
+                    true -> {
+                        aicySwitch.isChecked = true
+                        aicyState.text = "Aicy 建议：已勾选 — 卡片开/合与高度由它自己上报"
+                    }
+                    false -> {
+                        aicySwitch.isChecked = false
+                        aicyState.text = "Aicy 建议：未勾选 — 勾上才能直接看到卡片的展开与高度"
+                    }
+                    null -> {
+                        aicySwitch.isChecked = false
+                        aicyState.text = ScopeBridge.stateText()
+                    }
+                }
+            }
+            aicySwitch.setOnCheckedChangeListener { _, checked ->
+                if (checked) {
+                    ScopeBridge.requestPkg(ScopeBridge.AICY) { ok, msg ->
+                        runOnUiThread {
+                            android.widget.Toast.makeText(this@MainActivity, msg, android.widget.Toast.LENGTH_LONG).show()
+                            refreshAicyRow()
+                            if (ok) {
+                                androidx.appcompat.app.AlertDialog.Builder(this@MainActivity)
+                                    .setTitle("需要重启作用域")
+                                    .setMessage("Aicy 建议已经加进作用域，但它进程里还是旧代码。\n\n点「重启作用域」生效（Aicy 会重启一次，实况卡会闪一下）。")
+                                    .setPositiveButton("去重启") { _, _ ->
+                                        android.widget.Toast.makeText(
+                                            this@MainActivity, "设置里点「重启作用域」即可", android.widget.Toast.LENGTH_LONG
+                                        ).show()
+                                    }
+                                    .setNegativeButton("稍后", null)
+                                    .show()
+                            }
+                        }
+                    }
+                } else {
+                    ScopeBridge.removePkg(ScopeBridge.AICY) { ok ->
+                        runOnUiThread {
+                            android.widget.Toast.makeText(
+                                this@MainActivity,
+                                if (ok) "已移除 Aicy 建议作用域" else "移除失败，去 LSPosed 里手动取消",
+                                android.widget.Toast.LENGTH_SHORT
+                            ).show()
+                            refreshAicyRow()
+                        }
+                    }
+                }
+            }
+            addView(settingRow("🎯", "Aicy 建议（实况卡本体）", null, aicySwitch, null))
+            addView(aicyState)
             addView(divider())
             addView(settingRow("🔄", "刷新作用域状态", null, chevron()) {
                 refreshScopeRow()
                 android.widget.Toast.makeText(this@MainActivity, ScopeBridge.stateText(), android.widget.Toast.LENGTH_SHORT).show()
             })
-            pageContent.post { refreshScopeRow() }
+            pageContent.post { refreshScopeRow(); refreshAicyRow() }
         })
         addView(sectionTitle("工具"))
         addView(card {

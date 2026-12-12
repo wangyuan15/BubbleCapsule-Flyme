@@ -17,6 +17,9 @@ object ScopeBridge {
 
     const val FRAMEWORK = "android"
 
+    /** 实况卡是 Aicy 建议自己用 SurfaceControlViewHost 画的：不在它的进程里就永远看不到卡的高度 */
+    const val AICY = "com.meizu.suggestion"
+
     @Volatile
     private var service: XposedService? = null
 
@@ -86,6 +89,41 @@ object ScopeBridge {
                 }
             })
         }.onFailure { onDone(false, "发起失败：${it.message ?: it}") }
+    }
+
+    fun aicyInScope(): Boolean? = scope()?.contains(AICY)
+
+    /** 请求把指定包加进作用域（LSPosed 弹确认） */
+    fun requestPkg(pkg: String, onDone: (Boolean, String) -> Unit) {
+        init()
+        val s = service
+        if (s == null) {
+            onDone(false, "LSPosed 服务不可用，只能去 LSPosed 里手动勾「$pkg」")
+            return
+        }
+        runCatching {
+            s.requestScope(listOf(pkg), object : XposedService.OnScopeEventListener {
+                override fun onScopeRequestApproved(approved: List<String>) {
+                    lastEvent = "已加作用域：${approved.joinToString(",")}"
+                    onDone(true, "已加入作用域：${approved.joinToString("、")}\n重启作用域后生效")
+                }
+
+                override fun onScopeRequestFailed(message: String) {
+                    lastEvent = "加作用域失败：$message"
+                    onDone(false, "加作用域失败：$message")
+                }
+            })
+        }.onFailure { onDone(false, "发起失败：${it.message ?: it}") }
+    }
+
+    fun removePkg(pkg: String, onDone: (Boolean) -> Unit) {
+        init()
+        val s = service ?: run { onDone(false); return }
+        runCatching {
+            s.removeScope(listOf(pkg))
+            lastEvent = "已移除作用域：$pkg"
+            onDone(true)
+        }.onFailure { onDone(false) }
     }
 
     fun removeFramework(onDone: (Boolean) -> Unit) {

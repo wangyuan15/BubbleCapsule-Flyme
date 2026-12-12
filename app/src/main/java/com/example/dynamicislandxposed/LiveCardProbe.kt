@@ -71,6 +71,8 @@ internal object LiveCardProbe {
 
     @Volatile
     private var setViewCalls = 0
+    @Volatile
+    private var lastCardH = -1
 
     @Volatile
     private var hookCount = 0
@@ -406,7 +408,10 @@ internal object LiveCardProbe {
             val host = p.thisObject
             cardSeenAt = android.os.SystemClock.uptimeMillis()
             if (host != null && cardHosts.add(host)) cardHostCount++
-            stage(basePx + (78 * dm.density).toInt())
+            // 卡片内容顶在 base+14dp，所以卡底 = base + 14dp + 内容高。
+            // 以前固定按 78dp 算，量出来永远差三十几像素；现在直接用 setView 给的真高。
+            lastCardH = h
+            stage(basePx + (14 * dm.density).toInt() + h)
             runCatching {
                 v.addOnAttachStateChangeListener(object : View.OnAttachStateChangeListener {
                     override fun onViewAttachedToWindow(v: View) {}
