@@ -1219,7 +1219,7 @@ internal object LiveCardProbe {
         val notes = synchronized(hist) {
             if (hist.isEmpty()) "无" else hist.takeLast(6).joinToString(" ； ")
         }
-        return "卡片探针 v526 hooks=$hookCount vr=$rootCalls setView=$setViewCalls crop=$cropHits " +
+        return "卡片探针 ${BuildTag.DIAG_BUILD} hooks=$hookCount vr=$rootCalls setView=$setViewCalls crop=$cropHits " +
             "底=$cardBottom 卡=ty$cardTy ${cardH}@${cardTop}($cardDesc) @$now ｜ " +
             "setView最近=$lastSetView 卡host=$cardHostCount 栏脉冲=${barBottomPx} ｜ " +
             "栏帧=$barFrameH 卡帧=$frameCardBottom@${if (frameCardAt > 0) fmt.format(java.util.Date(frameCardAt)) else "未采"} ｜ 高窗:$tall ｜ " +
