@@ -157,6 +157,14 @@ internal object LiveCardProbe {
     private var cardHostCount = 0
     @Volatile
     private var lastSetView = "无"
+    /** ty2040（通知栏）整棵树的一次快照：卡片出现那一刻抓，事后看结构 */
+    @Volatile
+    private var shadeTree = "还没抓"
+
+    /** 卡片是否在屏（用来判定「刚出现」这个上升沿） */
+    @Volatile
+    private var cardOn = false
+
     @Volatile
     private var cardSeenAt = 0L
 
@@ -534,6 +542,12 @@ internal object LiveCardProbe {
             bestH = onH
             bestTop = onTop
             bestDesc = if (onH > 0) onDesc else ""
+            if (onH > 0 && !cardOn) {
+                cardOn = true
+                dumpShade(root)
+            } else if (onH <= 0 && cardOn) {
+                cardOn = false
+            }
         }
 
         // 卡片收起时这扇窗里就没通栏子 View 了：必须把旧值清掉，
@@ -604,6 +618,36 @@ internal object LiveCardProbe {
             while (cardSamples.size > 30) cardSamples.removeLast()
         }
     }
+
+    /**
+     * 把 ty2040（通知栏）整棵树抓一份：类名 + 像素框 + 可见性 + 透明度。
+     * 卡片是点开才出现的，人点不到诊断，所以在「卡片刚出现」那一刻由探针自己抓。
+     */
+    private fun dumpShade(root: View) {
+        val sb = StringBuilder()
+        var n = 0
+        fun walk(v: View, d: Int) {
+            if (n >= 90 || sb.length > 2600) return
+            n++
+            val loc = IntArray(2)
+            runCatching { v.getLocationOnScreen(loc) }
+            sb.append("  ".repeat(minOf(d, 7)))
+                .append(v.javaClass.simpleName)
+                .append(' ').append(v.width).append('x').append(v.height)
+                .append('@').append(loc[0]).append(',').append(loc[1])
+                .append(if (v.visibility == View.VISIBLE) " 显" else " 隐")
+            if (v.alpha < 0.99f) sb.append(" a=").append("%.2f".format(v.alpha))
+            sb.append('\n')
+            if (v is ViewGroup) {
+                val c = v.childCount
+                for (i in 0 until c) walk(v.getChildAt(i), d + 1)
+            }
+        }
+        walk(root, 0)
+        shadeTree = sb.toString().trim()
+    }
+
+    fun shadeTreeText(): String = shadeTree.replace("\n", " ‖ ")
 
     fun cardSamplesText(): String =
         synchronized(cardSamples) { if (cardSamples.isEmpty()) "无" else cardSamples.joinToString(" ‖ ") }
@@ -827,7 +871,7 @@ internal object LiveCardProbe {
             "底=$cardBottom 卡=ty$cardTy ${cardH}@${cardTop}($cardDesc) @$now ｜ " +
             "setView最近=$lastSetView 卡host=$cardHostCount 栏脉冲=${barBottomPx} ｜ " +
             "栏帧=$barFrameH 卡帧=$frameCardBottom@${if (frameCardAt > 0) fmt.format(java.util.Date(frameCardAt)) else "未采"} ｜ 高窗:$tall ｜ " +
-            "组=${lastOnH}@t${lastOnTop} 栏=$lastBarH ｜ 卡采样:${cardSamplesText()} ｜ 快照:$st ｜ 事件:$evs ｜ 备注:$notes"
+            "组=${lastOnH}@t${lastOnTop} 栏=$lastBarH ｜ 卡采样:${cardSamplesText()} ｜ 2040树:${shadeTreeText()} ｜ 快照:$st ｜ 事件:$evs ｜ 备注:$notes"
     }
 
     fun historyText(): String = synchronized(stateHist) {
