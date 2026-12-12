@@ -1,5 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
-<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:tools="http://schemas.android.com/tools">
 
     <!-- Android 11+ 查询已安装应用 -->
     <queries>
@@ -20,6 +21,15 @@
         android:roundIcon="@drawable/ic_island"
         android:label="气泡胶囊"
         android:theme="@style/Theme.AppCompat.DayNight.NoActionBar">
+
+        <!-- LSPosed 官方服务的入口：管理器通过这个 provider 把 XposedService 的 binder 交回来，
+             没有它 XposedServiceHelper 永远不会 onServiceBind（requestScope 也就无从谈起）。
+             authority 必须是 ${applicationId}.XposedService，这是 libxposed 的约定。 -->
+        <provider
+            android:name="io.github.libxposed.service.XposedProvider"
+            android:authorities="${applicationId}.XposedService"
+            android:exported="true"
+            tools:ignore="ExportedContentProvider" />
 
         <meta-data
             android:name="xposedmodule"

@@ -60,7 +60,9 @@ dependencies {
     // 现代 libxposed API（API 102）：仅编译期使用，运行时由 LSPosed / Vector 提供
     compileOnly(files("libs/libxposed-api-api102.jar"))
     // LSPosed 官方服务：让模块在自己的界面里读写作用域（requestScope / removeScope / getScope）
-    implementation("io.github.libxposed:service:101.0.0")
+    // 离线构建，直接放 jar（从 io.github.libxposed:service:101.0.0 的 aar 里取出）
+    implementation(files("libs/libxposed-service-101.jar"))
+    implementation(files("libs/libxposed-interface-101.jar"))
 }
 // LSPosed 读取的是 APK 内的 META-INF/xposed/module.prop，不是 AndroidManifest 的 versionCode。
 // 两者不一致时，模块管理器会把新包当成旧模块（或直接不重新注入），
