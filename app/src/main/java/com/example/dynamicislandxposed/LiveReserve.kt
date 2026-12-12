@@ -277,7 +277,11 @@ object LiveReserve {
     @Volatile var cardWinAt: Long = 0L
         private set
 
-    fun onCardWinState(extraPx: Int) {
+    @Volatile var cardWinBottom: Int = 0
+        private set
+
+    fun onCardWinState(extraPx: Int, bottomPx: Int = 0) {
+        cardWinBottom = bottomPx
         val next = extraPx.coerceAtLeast(0)
         if (next > 0) cardWinKnown = true
         cardWinAt = android.os.SystemClock.elapsedRealtime()
@@ -589,7 +593,7 @@ object LiveReserve {
         if (CARDWIN_DRIVES_RESERVE && cardWinKnown) {
             if (cardWinPx > 0) {
                 assignPx(cardWinPx, "卡窗")
-                lastSource = "卡窗在屏：底边量得让位 ${cardWinPx}px"
+                lastSource = "卡窗在屏：让位 ${cardWinPx}px（卡窗底 ${cardWinBottom}）"
                 return cardWinPx
             }
             if (!IslandPrefs.liveReserveAlways(context)) {

@@ -208,10 +208,12 @@ class CapsuleClockProvider : ContentProvider() {
                     // 让位是加在大面板静止顶上的，不是加在状态栏基线上：
                     // 15:36 截图实测 面板顶 178 + 313 = 491，与首行 490 对得上。
                     // 卡窗那 2005 浮层比卡片可见底边低 37px（窗底 375 / 可见 338），先扣掉。
+                    // 数值不再拿窗口底边算：那条 2005 浮层的 params 底边在动画里会飘（375/338/301 都见过），
+                    // 直接钉死截图量到的可见卡底 338，稳定可比。
                     "cardwin" -> {
-                        val visual = if (bottom <= 0) 0 else (bottom - 37).coerceAtLeast(0)
-                        val v = if (visual <= 0) 0 else (visual - PANEL_REST_TOP_PX + margin).coerceAtLeast(0)
-                        LiveReserve.onCardWinState(v)
+                        val v = if (bottom <= 0) 0
+                        else (CARD_VISUAL_BOTTOM_PX - PANEL_REST_TOP_PX + margin).coerceAtLeast(0)
+                        LiveReserve.onCardWinState(v, bottom)
                     }
                         else -> LiveReserve.onProbeState(extra, bottom, src)
                     }
@@ -269,6 +271,9 @@ class CapsuleClockProvider : ContentProvider() {
         /** 宿主探针 → App：实况卡片底边（0 = 没有展开的卡片）。binder 直连，同帧到。 */
         /** 大面板静止时的屏幕顶（px）：让位是在这个顶上叠加的 */
         private const val PANEL_REST_TOP_PX = 178
+
+        /** 实况卡可见底边（15:36 截图实测 338），卡窗 params 底边不可靠，用它定值 */
+        private const val CARD_VISUAL_BOTTOM_PX = 338
 
         const val METHOD_PROBE_STATE = "probe_state"
         const val EXTRA_PROBE_BOTTOM = "bottom"
