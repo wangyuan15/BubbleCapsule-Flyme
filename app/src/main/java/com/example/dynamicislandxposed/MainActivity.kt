@@ -1839,18 +1839,35 @@ class MainActivity : AppCompatActivity() {
     private fun showNotificationDiag() {
         // 只让宿主回自检，不再顺带扫窗口树；顶部结构由「抓一帧顶部结构」按需抓取
         runCatching { IslandBridge.pingHost(this) }
-        // 并行抓一份窗口列表：View 树里找不到胶囊时，窗口名能直接说明它是哪个进程画的
+        // 并行抓一份窗口列表：View 树里找不到胶囊时，窗口名能直接说明它是哪个进程画的。
+        // 抓原文没用——一条窗五行 attrs，40 条就是六千字，诊断里根本放不下（上次就被截在 1500 字）。
+        // 这里在 App 侧直接压成「窗口名 ⇒ 包名」一行一条，40 条也就两千字。
         Thread {
             runCatching {
-                val r = RootShell.run("dumpsys window windows | grep -F 'Window #' | head -40", 8000L)
+                val r = RootShell.run("dumpsys window windows 2>/dev/null", 8000L)
                 if (r.output.isNotBlank()) {
                     getSharedPreferences(IslandPrefs.PREFS_NAME, MODE_PRIVATE).edit()
-                        .putString(IslandPrefs.KEY_WINDOW_DUMP, r.output.trim().take(1500)).apply()
+                        .putString(IslandPrefs.KEY_WINDOW_DUMP, compactWindowList(r.output))
+                        .apply()
                 }
             }
         }.start()
         android.os.Handler(android.os.Looper.getMainLooper())
-            .postDelayed({ showNotificationDiagNow() }, 1800L)
+            .postDelayed({ showNotificationDiagNow() }, 2400L)
+    }
+
+    /** 把 dumpsys 的窗表压成「窗口名 ⇒ 包名」，一行一扇，诊断才放得下 */
+    private fun compactWindowList(raw: String): String {
+        val out = StringBuilder()
+        val blocks = raw.split(Regex("(?m)^\\s*Window #"))
+        for (b in blocks.drop(1)) {
+            val head = b.lineSequence().firstOrNull().orEmpty()
+            val title = Regex("u\\d+ ([^}]*)\\}").find(head)?.groupValues?.get(1)?.trim().orEmpty()
+            val pkg = Regex("package=([\\w.]+)").find(b)?.groupValues?.get(1).orEmpty()
+            if (title.isBlank() && pkg.isBlank()) continue
+            out.append(title.ifBlank { "?" }).append(" ⇒ ").append(pkg.ifBlank { "?" }).append('\n')
+        }
+        return out.toString()
     }
 
     private fun showNotificationDiagNow() {
@@ -2016,8 +2033,8 @@ class MainActivity : AppCompatActivity() {
             if (winDump.isNullOrBlank()) {
                 appendLine("窗口列表：没抓到（root 没通或这轮还在跑，再点一次诊断）")
             } else {
-                appendLine("窗口列表（root）：")
-                winDump.lineSequence().take(14).forEach { appendLine("  " + it.trim().take(70)) }
+                appendLine("窗口列表（root，窗口名 ⇒ 包名）：")
+                winDump.lineSequence().take(40).forEach { appendLine("  " + it.trim().take(90)) }
             }
             val winHist = getSharedPreferences(IslandPrefs.PREFS_NAME, MODE_PRIVATE)
                 .getString(IslandPrefs.KEY_WINDOW_HIST, null)
