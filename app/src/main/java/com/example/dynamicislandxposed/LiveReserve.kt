@@ -478,7 +478,7 @@ object LiveReserve {
      * 和我们自己那块 880x159@0,178 的大胶囊窗尺寸太接近，得先排除「认成自家窗」再开。
      * 关着的时候只进诊断，不参与落位。
      */
-    private const val CARDWIN_DRIVES_RESERVE = false
+    private const val CARDWIN_DRIVES_RESERVE = true
 
     /** 无占位要持续这么久才认，短暂断档维持上一拍（Aicy 每秒撤一次通知，立刻归零就是全屏跳） */
     private const val NO_LIVE_HOLD_MS = 900L
