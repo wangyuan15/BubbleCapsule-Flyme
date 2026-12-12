@@ -132,6 +132,12 @@ class DynamicIslandHook {
                 Hooks.log("aicy: install card probe")
                 LiveCardProbe.install(cl, "card")
             }
+            // 窗口表里唯一像实况卡的是 `Quick App Window ⇒ com.flyme.systemuitools`：
+            // 系统界面工具进程，同样挂一套只读探针（没勾作用域就只是没这行）。
+            "com.flyme.systemuitools" -> {
+                Hooks.log("suitools: install card probe")
+                LiveCardProbe.install(cl, "card")
+            }
         }
     }
 
@@ -474,6 +480,10 @@ class DynamicIslandHook {
 
     private fun hookSystemServer(cl: ClassLoader) {
         hookSystemReady(cl)
+        // 窗框探针：system_server 手里有所有进程每一扇窗的真实像素框，
+        // 桌面那张实况卡不在 SystemUI、dumpsys 又被 Flyme 裁了，只能从这儿量。
+        runCatching { WmFrameProbe.install(cl) }
+            .onFailure { log("wm probe failed: ${it.message}") }
 
         var total = 0
         for (name in SERVER_CLASSES) {

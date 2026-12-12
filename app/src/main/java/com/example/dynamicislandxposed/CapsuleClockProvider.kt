@@ -168,8 +168,10 @@ class CapsuleClockProvider : ContentProvider() {
                 val allowed = uid == mine || uid == 0 || uid == 1000 ||
                     pkgs.any {
                         it == "com.android.systemui" || it == "android" ||
-                            // Aicy 建议：桌面那张实况卡是它画的，探针要在它进程里报数
-                            it == "com.meizu.suggestion"
+                            // Aicy 建议：桌面那张实况卡可能是它画的，探针要在它进程里报数
+                            it == "com.meizu.suggestion" ||
+                            // 系统界面工具：窗口表里 `Quick App Window` 的宿主，实况卡另一个候选
+                            it == "com.flyme.systemuitools"
                     }
                 if (!allowed) return Bundle.EMPTY
                 val role = extras?.getString(EXTRA_PROBE_ROLE).orEmpty()
@@ -177,6 +179,11 @@ class CapsuleClockProvider : ContentProvider() {
                     main.post { LiveReserve.onCardProbeHello() }
                     return Bundle().apply { putBoolean("ok", true) }
                 }
+                if (role == "wm_hello") {
+                    main.post { LiveReserve.onWmProbeHello() }
+                    return Bundle().apply { putBoolean("ok", true) }
+                }
+                extras?.getString("note")?.let { n -> main.post { LiveReserve.onWmNote(n) } }
                 val bottom = extras?.getInt(EXTRA_PROBE_BOTTOM, 0) ?: 0
                 val base = LiveReserve.baseStatusBarPx(ctx)
                 val margin = (8 * ctx.resources.displayMetrics.density).toInt()
@@ -185,7 +192,7 @@ class CapsuleClockProvider : ContentProvider() {
                 // 探针在 binder 线程：让位订阅者里有 View 操作，统一扔回主线程
                 val src = when (role) {
                     "card" -> "Aicy 探针"
-                    "wm" -> "input 表探针"
+                    "wm" -> "系统框架窗探针"
                     else -> "SystemUI 探针"
                 }
                 main.post {

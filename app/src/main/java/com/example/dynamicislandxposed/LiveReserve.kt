@@ -175,6 +175,43 @@ object LiveReserve {
         cardProbeAlive = true
     }
 
+    /** 系统框架里的 WindowState 探针装上了没有 */
+    @Volatile
+    var wmProbeAlive: Boolean = false
+        private set
+
+    @Volatile
+    private var wmNote = "还没回"
+
+    @Volatile
+    private var wmNoteAt = 0L
+
+    fun onWmProbeHello() {
+        wmProbeAlive = true
+    }
+
+    /** 窗探针史：卡片整屏挡着时人点不到诊断，只能靠探针自己记，事后翻 */
+    private val wmHist = ArrayDeque<String>(8)
+
+    fun onWmNote(note: String) {
+        wmNote = note
+        wmNoteAt = android.os.SystemClock.elapsedRealtime()
+        if (wmHist.firstOrNull()?.substringAfter(' ') == note) return
+        val hhmmss = java.text.SimpleDateFormat("HH:mm:ss", java.util.Locale.US)
+            .format(java.util.Date())
+        wmHist.addFirst("$hhmmss $note")
+        while (wmHist.size > 6) wmHist.removeLast()
+    }
+
+    fun wmHistText(): String = if (wmHist.isEmpty()) "无" else wmHist.joinToString(" ‖ ")
+
+    fun wmDiagText(): String {
+        if (!wmProbeAlive) return "没装载（作用域里没勾「系统框架」或模块没重启）"
+        if (wmNoteAt <= 0L) return "已装载，心跳还没来"
+        val age = (android.os.SystemClock.elapsedRealtime() - wmNoteAt) / 1000.0
+        return "$wmNote（%.1fs 前）".format(age)
+    }
+
     fun onCardProbeState(extraPx: Int, bottomPx: Int, source: String) {
         cardBottomPx = bottomPx
         cardAt = android.os.SystemClock.elapsedRealtime()
@@ -503,8 +540,9 @@ object LiveReserve {
             "采样=$at ｜ 采用=${lastPx}px（${lastSource}）｜ 最近让位=${lastChangeText()}\n实况弹窗：$host\n" +
             "卡片进程探针：${if (cardAt > 0L) "${cardExtraPx}px 底=${cardBottomPx} ${cardSource} 新鲜=${cardFresh()}"
             else if (cardProbeAlive) "已装载，但一次都没量到卡片窗"
-            else "没装载（作用域里没勾「Aicy 建议」或模块没重启作用域）"}\n" +
-            InputWinProbe.diagLine() + "\n" +
+            else "没装载（作用域里没勾「Aicy 建议 / 系统界面工具」或模块没重启作用域）"}\n" +
+            "系统框架窗探针：${wmDiagText()}\n" +
+            "窗探针史：${wmHistText()}\n" +
             "无障碍：${if (a11yReported) "${a11yExtraPx}px ｜ ${a11ySource} ｜ ${a11yDump}"
             else "未开启（探针只看得见 SystemUI 自己的窗，桌面实况卡在别的进程，量不到）"}" +
             " ｜ 消费者=${consumerCount()}\n" +

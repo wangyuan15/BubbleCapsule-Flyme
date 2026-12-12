@@ -1842,19 +1842,8 @@ class MainActivity : AppCompatActivity() {
         // 只让宿主回自检，不再顺带扫窗口树；顶部结构由「抓一帧顶部结构」按需抓取
         runCatching { IslandBridge.pingHost(this) }
         // 面板立刻开：以前这里等 2.4 秒抓窗表、测试台还有 40 秒抓窗，点一下要等半天。
-        // 现在先把已有的数据摆出来，input 窗表抓完再就地补那一行。
+        // 系统框架窗探针是常驻心跳，打开就有数，不用再抓。
         showNotificationDiagNow()
-        InputWinProbe.sampleOnce(this) { if (!isFinishing) refreshDiagInputLine() }
-    }
-
-    /** input 窗表抓完后，只替换诊断里的那一行，不重开面板 */
-    private fun refreshDiagInputLine() {
-        val tv = diagViewRef ?: return
-        val line = InputWinProbe.diagLine()
-        val lines = tv.text.toString().split('\n').toMutableList()
-        val idx = lines.indexOfFirst { it.startsWith("input 窗表：") }
-        if (idx >= 0) lines[idx] = line else lines.add(line)
-        tv.text = lines.joinToString("\n")
     }
 
     /** 把 dumpsys 的窗表压成「窗口名 ⇒ 包名」，一行一扇，诊断才放得下 */
