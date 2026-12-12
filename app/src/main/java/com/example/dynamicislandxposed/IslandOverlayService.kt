@@ -2466,19 +2466,6 @@ class IslandOverlayService : Service() {
                     )
                 }, 2000L)
             }
-            "sim_card_1", "sim_card_2", "sim_card_off" -> {
-                // 高窗 495 = 一行卡（可视底 338）；两行按每行 212 加 8 的间距估 558。
-                val tall = when (kind) {
-                    "sim_card_1" -> 495
-                    "sim_card_2" -> 715      // 558 + 157（高窗→可视底的换算余量）
-                    else -> 0
-                }
-                LiveReserve.simulateCardTall(tall)
-                IslandTapDiag.recordEvent(
-                    this, "TEST", "模拟卡片", "CapsuleTest",
-                    if (tall == 0) "取消模拟" else "高窗=$tall 卡底=${LiveReserve.cardBottomPx()} 让位=${LiveReserve.px(this)}"
-                )
-            }
             "live_off" -> runCatching { FlymeLiveCapsule.cancel(this) }
             "download_off" -> {
                 val cleared = runCatching { big?.clearTestDownload() == true }.getOrDefault(false)

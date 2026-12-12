@@ -203,15 +203,6 @@ class CapsuleTestActivity : AppCompatActivity() {
                 "收掉下载" to "download_off"
             )
         ), rowParams(extraTop = dp(10)))
-        // 数值模拟：Flyme 只把 Aicy 的通知画成实况卡，自己发的进不了状态栏实况位，
-        // 所以真实两行只能这样喂进来验落位。
-        root.addView(buttonRow(
-            listOf(
-                "模拟卡1行" to "sim_card_1",
-                "模拟卡2行" to "sim_card_2",
-                "取消模拟" to "sim_card_off"
-            )
-        ), rowParams(extraTop = dp(10)))
         // 模拟宿主发 CLOSE：专门验收 366 的“宿主来源不再回声”，不是真实宿主操作。
         root.addView(buttonRow(
             listOf(

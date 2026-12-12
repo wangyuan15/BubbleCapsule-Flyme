@@ -278,7 +278,8 @@ internal object LiveCardProbe {
                 putInt("bottom", cardWinBottomPx)
                 // 卡片在状态栏窗里那个够高的子 View 的高度（1 行时 495）。两张实况叠两行时
                 // 它会不会长高，是「卡片底能不能跟着长」的唯一依据，一并回传。
-                putInt("hgt", if (cardTy == 2000 && cardH >= 300) cardH else 0)
+                putInt("hgt", if (barChildH >= 300) barChildH
+                       else if (cardTy == 2000 && cardH >= 300) cardH else 0)
                 putString("role", "cardwin")
                 putString("note", "窗口表：实况卡浮层")
             }
@@ -382,12 +383,15 @@ internal object LiveCardProbe {
         0
     }.getOrDefault(0)
 
+    /** 状态栏窗(ty2000)里最高的子 View 高度，窗口表直读，绕开会乱锁的选择器 */
+    @Volatile private var barChildH = 0
+
     private fun watchCardSpan() {
         // 起点不能盯窗口高度：那扇窗一直是 84，495 在它里面（ty2000 的一个 495 高子 View）。
         // 也不能走「最佳卡片候选」：那个选择器会锁到 FlymeOngoingFilterGroup(ty2040) 上，
         // 16:50:45 之后就再没报过 495，卡片明明在屏却被判成不在屏。
         // 直接从窗口表里取类型 2000 那扇窗最高的子 View。
-        val barChildH = synchronized(tallOf) {
+        barChildH = synchronized(tallOf) {
             tallOf.values.filter { it[2] == 2000 }.maxOfOrNull { it[0] } ?: 0
         }
         val h = when {

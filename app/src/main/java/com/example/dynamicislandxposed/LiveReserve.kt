@@ -528,28 +528,17 @@ object LiveReserve {
      * 2026-12-12 之前只认通知，结果「通知还在、卡片已经收了」时也让位，胶囊赖在下面回不来。
      * 高窗 84↔495 与卡片同帧（16:45:00.438 84 → 16:45:01.453 495），拿它当在屏判据。
      */
-    fun hasLive(): Boolean =
-        if (simTall > 0) true
-        else rows > 0 && lastLive.isNotEmpty() && cardTallUp >= 300
-
-    /** 卡片此刻在不在屏（诊断用，不受通知占位影响） */
-    fun cardOnScreen(): Boolean = effectiveTall() >= 300
-
     /**
-     * 测试台「模拟卡片 N 行」：直接喂一个高窗高度，整条链路（卡底 → 让位 → 落位）照跑。
-     * 真实的第二行只在外卖 / 打车时出现，平时造不出来；而 Flyme 只把 Aicy 的通知画成实况卡，
-     * 我们自己发的只能进通知中心，所以只能这样验落位。0 = 取消模拟。
+     * 该不该让位：只要有实况在占位就让。
+     *
+     * 不拿「高窗 495」当门槛：那个子 View 的取数路径换过几次，每次判错的结果都是
+     * 实况明明在屏、胶囊却纹丝不动（16:53 就是这样）。占位是唯一稳定信号；
+     * 高窗只用来决定「让多少」，不用来决定「让不让」。
      */
-    @Volatile private var simTall = 0
+    fun hasLive(): Boolean = rows > 0 && lastLive.isNotEmpty()
 
-    fun simulateCardTall(tall: Int) {
-        simTall = tall.coerceAtLeast(0)
-        notifyChanged()
-    }
-
-    fun simulating(): Boolean = simTall > 0
-
-    private fun effectiveTall(): Int = if (simTall > 0) simTall else cardTallUp
+    /** 卡片此刻在不在屏（诊断用，只看高窗，不参与决策） */
+    fun cardOnScreen(): Boolean = cardTallUp >= 300
 
     /**
      * 卡片可视底。三个来源按可信度排：
@@ -584,7 +573,7 @@ object LiveReserve {
         if (gap <= 0) return 0
         // 上限按「一张卡最高 120dp + 8dp」放，不能用 182 卡死：
         // 两行卡卡底会到 550 左右，让位需要 390，卡在 182 就压住了。
-        val maxGap = (128 * dm.density).toInt()
+        val maxGap = (MAX_AVOID_DP * dm.density).toInt()
         return gap.coerceAtMost(maxGap)
     }
 

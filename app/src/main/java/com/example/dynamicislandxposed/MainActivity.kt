@@ -2143,7 +2143,6 @@ class MainActivity : AppCompatActivity() {
             appendLine(
                 "实况让位：状态栏实况 ${LiveReserve.rows} 位 ｜ 卡片在屏=${if (LiveReserve.cardOnScreen()) "是" else "否"}" +
                 " ｜ 常驻让位=${if (IslandPrefs.liveReserveAlways(this@MainActivity)) "开" else "关"}" +
-                " ｜ 模拟=${if (LiveReserve.simulating()) "开" else "关"}" +
                     " ｜ 每条 ${IslandPrefs.liveAvoidDp(this@MainActivity)}dp" +
                     " ｜ 胶囊下移 ${(LiveReserve.px(this@MainActivity) / resources.displayMetrics.density).toInt()}dp" +
                     " ｜ 最近让位=${LiveReserve.lastChangeText()}" +
