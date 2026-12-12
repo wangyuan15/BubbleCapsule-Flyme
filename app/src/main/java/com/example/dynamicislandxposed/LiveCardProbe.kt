@@ -212,6 +212,34 @@ internal object LiveCardProbe {
     @Volatile
     private var lastGroupVisibleAt = 0L
 
+    /**
+     * 「点外面收起」那层全屏透明触摸层（Flyme 的 TouchHandlingView）。
+     *
+     * 用户实测：实况卡展开后点屏幕任意位置就能收起 —— 收起这一下必须由某层 view 收事件，
+     * 抓到的整屏候选就是它。假设「它只在展开时显」，那就是今天第一个事件级判据。
+     * 先只观测：显/隐 + 尺寸 + alpha + 每次变化带时刻，等设备上对一两次开合再决定要不要驱动让位。
+     */
+    @Volatile private var touchVis = false
+    @Volatile private var touchW = -1
+    @Volatile private var touchH = -1
+    @Volatile private var touchAlpha = 1f
+    @Volatile private var touchAt = 0L
+    private val touchLog = ArrayList<String>()
+    private fun noteTouch(s: String) {
+        synchronized(touchLog) {
+            touchLog.add(fmt.format(java.util.Date()) + " " + s)
+            while (touchLog.size > 8) touchLog.removeAt(0)
+        }
+    }
+    private fun touchText(): String = synchronized(touchLog) {
+        if (touchLog.isEmpty()) "无" else touchLog.joinToString(" › ")
+    }
+    private fun touchStateText(): String = when {
+        touchAt <= 0L -> "未采"
+        else -> (if (touchVis) "显" else "隐") + " ${touchW}x${touchH} a=" +
+            "%.2f".format(touchAlpha) + "@" + fmt.format(java.util.Date(touchAt))
+    }
+
     /** 展开/收起判定的紧凑时间线：诊断里一行看全，不用再翻被截断的事件段 */
     private val latchLog = ArrayList<String>()
     private fun noteLatch(s: String) {
@@ -613,6 +641,12 @@ internal object LiveCardProbe {
         var gTop = -1
         var gVis = false
         var hVisNow = false
+        // 触摸层（TouchHandlingView）本拍的状态
+        var touchSeen = false
+        var touchVisNow = false
+        var touchWNow = -1
+        var touchHNow = -1
+        var touchAlphaNow = 1f
         var hw = -1
         // 广度优先：以前用栈是深搜，2040 第三层那个 SurfaceView 是「靠前的兄弟」，
         // 深搜会先扎进最后一个子树的几百个节点里，260 个额度用光都轮不到它（宿主=-1 就是这么来的）。
@@ -630,6 +664,13 @@ internal object LiveCardProbe {
             // 收起后这组不是消失，而是「还在树上、变成 INVISIBLE / alpha=0」（宽层实采：
             // FlymeOngoingFilterGroup 1080x171@0,0 隐 a=0.00）。所以必须在可见性过滤之前先记账，
             // 它的可见性就是我们一直缺的「卡片开/关」状态量。
+            if (ty == 2040 && name0.contains("TouchHandling")) {
+                touchSeen = true
+                touchWNow = v.width
+                touchHNow = v.height
+                touchAlphaNow = v.alpha
+                touchVisNow = v.visibility == View.VISIBLE && v.alpha > 0.02f
+            }
             if (ty == 2040 && name0 == "FlymeOngoingFilterGroup") {
                 gH = v.height
                 val gl = IntArray(2)
@@ -681,6 +722,22 @@ internal object LiveCardProbe {
         }
 
         if (ty == 2040) {
+            // 触摸层：记变化，不参与判定。数据攒够（展开显、收起隐）再谈驱动让位。
+            if (touchSeen) {
+                val visChanged = touchVisNow != touchVis || touchHNow != touchH
+                touchVis = touchVisNow
+                touchW = touchWNow
+                touchH = touchHNow
+                touchAlpha = touchAlphaNow
+                touchAt = now
+                if (visChanged) {
+                    noteTouch("触层=${if (touchVisNow) "显" else "隐"} ${touchWNow}x${touchHNow} a=${"%.2f".format(touchAlphaNow)}")
+                    Hooks.log("实况触摸层：${if (touchVisNow) "显" else "隐"} ${touchWNow}x${touchHNow}")
+                }
+            } else if (touchVis && now - touchAt > 3000L) {
+                touchVis = false
+                noteTouch("触层=消失（3 秒没扫到）")
+            }
             hostH = hh
             hostTop = ht
             hostW = hw
@@ -1166,7 +1223,7 @@ internal object LiveCardProbe {
             "底=$cardBottom 卡=ty$cardTy ${cardH}@${cardTop}($cardDesc) @$now ｜ " +
             "setView最近=$lastSetView 卡host=$cardHostCount 栏脉冲=${barBottomPx} ｜ " +
             "栏帧=$barFrameH 卡帧=$frameCardBottom@${if (frameCardAt > 0) fmt.format(java.util.Date(frameCardAt)) else "未采"} ｜ 高窗:$tall ｜ " +
-            "组=${lastOnH}@t${lastOnTop} 栏=$lastBarH ｜ 锁存=${if (cardLatched) "开" else "关"} 组态=${if (groupVisible) "显" else "隐"}${groupH} 轮询=${pollTicks} 簇=$burstMaxH 走=$scanVisited${if (scanCut.isNotEmpty()) "截=$scanCut" else ""} 宿主=${if (hostH > 0) "${hostW}x${hostH}" else "-1"}@${hostTop}${if (hostH > 0 && !hostVis) "隐" else ""}${if (hostSeenAt > 0) "·${(android.os.SystemClock.uptimeMillis() - hostSeenAt)}ms前" else ""} 簇记:${latchText()} ｜ 宽层:${wideTextOut()} ｜ 卡采样:${cardSamplesText()} ｜ 开时宽层:$shadeWide ｜ 2040树:${shadeTreeText()} ｜ 快照:$st ｜ 事件:$evs ｜ 备注:$notes"
+            "组=${lastOnH}@t${lastOnTop} 栏=$lastBarH ｜ 触层=${touchStateText()} 触层史:${touchText()} ｜ 锁存=${if (cardLatched) "开" else "关"} 组态=${if (groupVisible) "显" else "隐"}${groupH} 轮询=${pollTicks} 簇=$burstMaxH 走=$scanVisited${if (scanCut.isNotEmpty()) "截=$scanCut" else ""} 宿主=${if (hostH > 0) "${hostW}x${hostH}" else "-1"}@${hostTop}${if (hostH > 0 && !hostVis) "隐" else ""}${if (hostSeenAt > 0) "·${(android.os.SystemClock.uptimeMillis() - hostSeenAt)}ms前" else ""} 簇记:${latchText()} ｜ 宽层:${wideTextOut()} ｜ 卡采样:${cardSamplesText()} ｜ 开时宽层:$shadeWide ｜ 2040树:${shadeTreeText()} ｜ 快照:$st ｜ 事件:$evs ｜ 备注:$notes"
     }
 
     fun historyText(): String = synchronized(stateHist) {
