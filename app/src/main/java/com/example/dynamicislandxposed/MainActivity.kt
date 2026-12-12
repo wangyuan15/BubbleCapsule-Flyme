@@ -1866,7 +1866,7 @@ class MainActivity : AppCompatActivity() {
         val allowed = IslandPrefs.allowedPackages(this)
         val diagText = buildString {
             appendLine(if (granted) "通知使用权：已开启" else "通知使用权：未开启")
-            appendLine("App 版本：${BuildConfig.VERSION_NAME}（vc${BuildConfig.VERSION_CODE}）")
+            appendLine("App 版本：${BuildConfig.VERSION_NAME}（vc${BuildConfig.VERSION_CODE}）｜ 构建：${BuildTag.DIAG_BUILD}")
             val modeNow = IslandPrefs.carrierMode(this@MainActivity)
             appendLine(
                 "承载模式：" + when (modeNow) {
@@ -2052,7 +2052,7 @@ class MainActivity : AppCompatActivity() {
         diagViewRef = diagView
         // 复制时按面板当前正文拼：input 窗表可能刚补进来，不能拿开面板那刻的旧串
         fun copyBodyNow(): String = buildString {
-            appendLine("气泡胶囊诊断 ｜ ${BuildConfig.VERSION_NAME}（vc${BuildConfig.VERSION_CODE}）" +
+            appendLine("气泡胶囊诊断 ｜ ${BuildConfig.VERSION_NAME}（vc${BuildConfig.VERSION_CODE}）｜ ${BuildTag.DIAG_BUILD}" +
                 " ｜ ${java.text.SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.getDefault()).format(java.util.Date())}")
             appendLine("Device: ${RomCompat.platformLabel}")
             append(diagViewRef?.text ?: diagText)
