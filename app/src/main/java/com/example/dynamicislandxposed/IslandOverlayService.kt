@@ -670,10 +670,9 @@ class IslandOverlayService : Service() {
         val y = computeHostPanelY()
         val live = LiveReserve.px(this)
         if (live <= 0) return y
-        // 让位就是「面板顶再往下挪多少」：静止顶 + 让位。
-        // 以前这里按 base(84) + live + 8dp 算 floor，和 restY 那条「pillTop + live」是两套基线，
-        // 15:36 实测 178+313=491 对得上、而 floor 算出 419，两边打架面板就没动过。
-        return y + live
+        // computeHostPanelY() 里已经含让位了（它按大胶囊底边算，而大胶囊底边本身已经让过）。
+        // 16:16 实测：基=360（=178+182），这里再加 182 就成了 542，让位被加两遍。
+        return y
     }
 
     /** 宿主面板的几何：宿主读不到 App 的 prefs，位置和宽度只能 App 算好带过去 */
