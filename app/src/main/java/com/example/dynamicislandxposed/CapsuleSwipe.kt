@@ -46,6 +46,9 @@ internal object CapsuleSwipe {
     const val JELLY_MS = 230L
     /** 小胶囊给大胶囊让位 */
     const val Y_SHIFT_MS = 190L
+
+    /** 让位归零（往上回原位）专用：比下移快得多，卡一收就走完 */
+    const val Y_BACK_MS = 90L
     /** 让位与大胶囊入场的衔接提前量：面板先动这么久，大胶囊随即起跑，空档压到一两帧 */
     const val ENTER_LEAD_MS = 80L
     /**

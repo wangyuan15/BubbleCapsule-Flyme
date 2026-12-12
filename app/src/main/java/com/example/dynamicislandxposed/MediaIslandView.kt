@@ -6454,7 +6454,8 @@ class MediaIslandView(private val context: Context) {
             // carrierFrame 的 ±1~2px 浮动反复重排，屏上就是胶囊一直上下抖。
             // 只在动画跑完推一次，宿主一次性落到目标位。
             onFrame = { runCatching { relayout(v, p) } },
-            onEnd = { noteLand(target) }
+            onEnd = { noteLand(target) },
+            durationMs = if (target < from) CapsuleSwipe.Y_BACK_MS else CapsuleSwipe.Y_SHIFT_MS
         )
         reflowAnimator?.start()
         // 动画跑完再推：这一拍的 p.y 已经是目标值，model 读它，宿主不会拿到中间态

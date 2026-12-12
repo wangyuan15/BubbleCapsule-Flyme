@@ -55,6 +55,19 @@ internal object SurfaceLayerProbe {
 
     private var installed = false
 
+    // ── SCVH（SurfaceControlViewHost）：实况卡真正的宿主 ──
+    // 证据链：SystemUI 所有窗口的视图树里没有 700..1080 x 90..420 的可见视图（卡候选=无），
+    // 495 容器下面全是 0x0/GONE，WMS 窗口表里也没有卡 —— 但屏幕上明明挂着卡。
+    // 那就只剩 SCVH 这条路：走 WindowlessWindowManager 托管子 surface，不建窗口、不进 mViews。
+    // 这里记下 setView 的宿主视图与尺寸，以及该 surface 的 setPosition/setBufferSize，拼出屏幕上那块矩形。
+    @Volatile
+    private var scvhHits = 0
+
+    private val scvhLast = ArrayList<String>(4)
+
+    /** 图层名 → [x, y, w, h]，未知为 -1 */
+    private val scvhRects = LinkedHashMap<String, IntArray>()
+
     /**
      * 图层名关键词。魅族自己的东西不一定叫 live/capsule：
      * Aicy 建议（实况的来源）也可能直接出现在图层名里，所以一并收。
@@ -111,7 +124,23 @@ internal object SurfaceLayerProbe {
             }
         }
 
-        Hooks.log("层探针：hooks=$n builder=${builderCls.name}")
+        // 4) SCVH：setView 是「有东西要托管一块 surface」的唯一入口
+        val scvhCls = Hooks.findClass("android.view.SurfaceControlViewHost", cl)
+        if (scvhCls != null) {
+            n += Hooks.hookAll(scvhCls, "setView") { p -> onScvhSetView(p) }
+        }
+        // 5) 托管 surface 多大只有 setBufferSize 说得清（宿主视图本身常年 0x0）
+        if (txCls != null) {
+            for (m in runCatching { txCls.declaredMethods }.getOrNull().orEmpty()) {
+                if (m.name != "setBufferSize") continue
+                val pt = m.parameterTypes
+                if (pt.size != 3) continue
+                if (pt[0].name != "android.view.SurfaceControl") continue
+                if (Hooks.hookMethod(m) { p -> onSetBufferSize(p) }) n++
+            }
+        }
+
+        Hooks.log("层探针：hooks=$n builder=${builderCls.name} scvh=${scvhCls?.name ?: "无"}")
     }
 
     private fun onSetPosition(p: HookParam) {
@@ -126,10 +155,86 @@ internal object SurfaceLayerProbe {
         lastPosKey = key
         watchHits++
         val nm = scName[sc] ?: "?"
+        if (nm.startsWith("SCVH:")) {
+            synchronized(scvhRects) {
+                val cur = scvhRects.getOrPut(nm) { intArrayOf(-1, -1, -1, -1) }
+                cur[0] = x.toInt()
+                cur[1] = y.toInt()
+            }
+        }
         synchronized(posHist) {
             posHist.add("${fmt.format(java.util.Date())} $nm @${x.toInt()},${y.toInt()}")
             while (posHist.size > POS_MAX) posHist.removeAt(0)
         }
+    }
+
+    private fun onScvhSetView(p: HookParam) {
+        val host = p.thisObject ?: return
+        val v = p.args?.firstOrNull { it is android.view.View } as? android.view.View ?: return
+        scvhHits++
+        val cls = v.javaClass.simpleName
+        // setView(View, int, int) 的两个 int 才是托管 surface 的目标尺寸；
+        // 宿主视图在 WindowlessWindowManager 里不被测量，常年 0x0。
+        val ints = p.args?.filterIsInstance<Int>() ?: emptyList()
+        var w = if (ints.size >= 2) ints[0] else -1
+        var h = if (ints.size >= 2) ints[1] else -1
+        if (w <= 0) w = v.width
+        if (h <= 0) h = v.height
+        val sc = runCatching {
+            val pkg = host.javaClass.getMethod("getSurfacePackage").invoke(host)
+            if (pkg == null) null else pkg.javaClass.getMethod("getSurfaceControl").invoke(pkg)
+        }.getOrNull()
+        if (sc != null) {
+            val nm = "SCVH:" + cls
+            scName[sc] = nm
+            watched.add(sc)
+            synchronized(scvhRects) {
+                val cur = scvhRects.getOrPut(nm) { intArrayOf(-1, -1, -1, -1) }
+                if (w > 0) cur[2] = w
+                if (h > 0) cur[3] = h
+            }
+        }
+        synchronized(scvhLast) {
+            scvhLast.add(fmt.format(java.util.Date()) + " " + cls + " " + w + "x" + h)
+            while (scvhLast.size > 4) scvhLast.removeAt(0)
+        }
+    }
+
+    private fun onSetBufferSize(p: HookParam) {
+        val sc = p.args?.getOrNull(0) ?: return
+        val nm = scName[sc] ?: return
+        if (!nm.startsWith("SCVH:")) return
+        val w = (p.args?.getOrNull(1) as? Int) ?: return
+        val h = (p.args?.getOrNull(2) as? Int) ?: return
+        synchronized(scvhRects) {
+            val cur = scvhRects.getOrPut(nm) { intArrayOf(-1, -1, -1, -1) }
+            cur[2] = w
+            cur[3] = h
+        }
+    }
+
+    /** 诊断：SCVH 托管出来的矩形，底 = y + h 就是卡片可见底边 */
+    fun scvhText(): String {
+        val sb = StringBuilder("命中=" + scvhHits)
+        synchronized(scvhRects) {
+            if (scvhRects.isEmpty()) {
+                sb.append(" 矩形=无")
+            } else {
+                sb.append(" 矩形=[")
+                for ((nm, r) in scvhRects.entries.take(4)) {
+                    sb.append(nm.removePrefix("SCVH:")).append(' ')
+                    sb.append(if (r[2] > 0) r[2] else -1).append('x').append(if (r[3] > 0) r[3] else -1)
+                    sb.append('@').append(r[0]).append(',').append(r[1])
+                    if (r[1] >= 0 && r[3] > 0) sb.append(" 底=").append(r[1] + r[3])
+                    sb.append(" | ")
+                }
+                sb.append(']')
+            }
+        }
+        synchronized(scvhLast) {
+            if (scvhLast.isNotEmpty()) sb.append(" 最近=").append(scvhLast.joinToString(" › "))
+        }
+        return sb.toString()
     }
 
     private fun countName(name: String) {

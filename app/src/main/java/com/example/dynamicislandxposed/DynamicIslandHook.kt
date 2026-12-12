@@ -122,8 +122,15 @@ class DynamicIslandHook {
         when (packageName) {
             // SystemUI 有子进程（实测 com.android.systemui:screenshot 也会被注入）。
             // 子进程里注入的结果只会污染诊断（窗口=0、共建N 来回跳），不参与画岛，所以直接跳过。
+            // 以前把 SystemUI 子进程整段跳过。但卡片那块子 surface 至今没有归属，
+            // 而主进程里 setView=0（从没建过 SurfaceControlViewHost）——
+            // 说明真正建它的是某个子进程。这里改成子进程也装一套只读探针（不画岛、不改行为），
+            // 主进程照旧走 hookSystemUi。
             PKG_SYSTEMUI -> if (isSystemUiMainProcess()) hookSystemUi(cl)
-            else Hooks.log("skip systemui subprocess")
+            else {
+                Hooks.log("systemui subprocess: install card probe (${moduleProc()})")
+                LiveCardProbe.install(cl, "card")
+            }
             "android" -> hookSystemServer(cl)
             // 桌面那张实况卡不在 SystemUI 的窗里（980×208 @(50,122)，25 扇窗一扇都对不上），
             // 是 Aicy 建议自己画的。在它进程里装同一套只读探针，用 role=card 报卡底。
@@ -131,11 +138,20 @@ class DynamicIslandHook {
             "com.meizu.suggestion" -> {
                 Hooks.log("aicy: install card probe")
                 LiveCardProbe.install(cl, "card")
+                // 卡片如果真是 SCVH 建的子 surface，图层名/位置只能从 SurfaceControl 那条线拿到
+                SurfaceLayerProbe.install(cl)
             }
             // 窗口表里唯一像实况卡的是 `Quick App Window ⇒ com.flyme.systemuitools`：
             // 系统界面工具进程，同样挂一套只读探针（没勾作用域就只是没这行）。
             "com.flyme.systemuitools" -> {
                 Hooks.log("suitools: install card probe")
+                LiveCardProbe.install(cl, "card")
+            }
+            // 桌面：卡片在桌面上照常出现，而桌面的状态栏区也是它自己那套。
+            // 前面 Aicy / 系统界面工具 / SystemUI 主进程都已经证明「没建过那块 surface」，
+            // 这是最后一个没过筛的常驻进程。
+            "com.meizu.flyme.launcher" -> {
+                Hooks.log("launcher: install card probe")
                 LiveCardProbe.install(cl, "card")
             }
         }

@@ -248,7 +248,8 @@ internal class HostRowWindow(private val context: Context) {
         }
         val from = params.y
         yAnimator = android.animation.ValueAnimator.ofFloat(0f, 1f).apply {
-            duration = durationMs
+            // 往上是「卡走了、回原位」，比往下让位快得多；调用方不传 durationMs 也生效
+            duration = if (baseY < from) minOf(durationMs, CapsuleSwipe.Y_BACK_MS) else durationMs
             startDelay = delayMs.coerceAtLeast(0L)
             addUpdateListener { a ->
                 params.y = (from + (baseY - from) * (a.animatedValue as Float)).toInt()

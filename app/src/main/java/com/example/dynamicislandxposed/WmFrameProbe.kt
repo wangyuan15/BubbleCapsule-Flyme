@@ -167,6 +167,21 @@ object WmFrameProbe {
         return runCatching { (attrs as android.view.WindowManager.LayoutParams).type }.getOrDefault(0)
     }
 
+    /**
+     * 这扇窗归谁：mOwnerUid（窗口 uid）+ mSession.mUid/mPid（真正 addWindow 的那个进程）。
+     * pkg 为空时靠它认人——实况卡那种窗 attrs 里常常不带包名。
+     */
+    private fun ownerHint(ws: Any): String = runCatching {
+        val uid = Hooks.getObjectField(ws, "mOwnerUid") as? Int ?: -1
+        val sess = Hooks.getObjectField(ws, "mSession")
+        val suid = sess?.let { Hooks.getObjectField(it, "mUid") as? Int } ?: -1
+        val pid = sess?.let { Hooks.getObjectField(it, "mPid") as? Int } ?: -1
+        val name = if (suid > 0) runCatching {
+            context?.packageManager?.getNameForUid(suid)
+        }.getOrNull().orEmpty().substringAfterLast(':').take(12) else ""
+        "u$uid/s$suid/p$pid${if (name.isEmpty()) "" else "/$name"}"
+    }.getOrDefault("u?")
+
     // ---------------------------------------------------------------- 心跳
 
     private fun startBeat() {
@@ -197,6 +212,9 @@ object WmFrameProbe {
         var shadeFrame = ""
         val sb = StringBuilder()
         val bigs = StringBuilder()
+        // 自定义类型窗（ty>=2000，Flyme 的浮层都在这段）：不看宽高比例，原样记「谁开的」。
+        // 实况卡那扇是 880x182，比 90% 屏宽窄，正是被上面那道筛子漏掉的。
+        val cust = StringBuilder()
         synchronized(lock) {
             val it = entries.entries.iterator()
             while (it.hasNext()) {
@@ -210,9 +228,14 @@ object WmFrameProbe {
                     it.remove()
                     continue
                 }
-                if (e.pkg.isEmpty() || e.pkg == BuildConfig.APPLICATION_ID) continue
                 val w = e.r - e.l
                 val h = e.b - e.t
+                if (e.type >= 2000 && cust.length < 240) {
+                    cust.append(if (e.pkg.isEmpty()) "?" else e.pkg.substringAfterLast('.').take(16))
+                        .append('|').append(e.type).append('|').append(w).append('x').append(h)
+                        .append('@').append(e.t).append('|').append(ownerHint(ws)).append(' ')
+                }
+                if (e.pkg.isEmpty() || e.pkg == BuildConfig.APPLICATION_ID) continue
                 if (w >= screenW * 0.9f && h >= 480 && e.t <= base + (60 * dm.density).toInt()) {
                     // 整屏/近整屏的浮层：实况卡整屏挡住触摸时，就是这类窗在吃事件，
                     // 记下包名就能知道该把探针装进哪个进程
@@ -239,7 +262,9 @@ object WmFrameProbe {
                 "${fr.width()}x${fr.height()}@${fr.top}"
             }.getOrDefault("")
         }
-        val note = "hooks=$hookCount 候选=$seen 卡底=$best 卡窗=[$sb] 大窗=[$bigs] 遮罩=" +
+        // 开头打构建号：system_server 只能靠「重启 Zygote」换代码，光看 hooks 数分不清新旧，
+        // 有这个 v= 就能一眼判断这行到底是哪个版本吐出来的。
+        val note = "v=${BuildTag.DIAG_BUILD} hooks=$hookCount 候选=$seen 卡底=$best 卡窗=[$sb] 大窗=[$bigs] 自定义窗=[$cust] 遮罩=" +
             (if (!shadeSeen) "没见" else (if (shadeVis) "显" else "隐")) + " " + shadeFrame
         send(best, note, shadeVis)
     }

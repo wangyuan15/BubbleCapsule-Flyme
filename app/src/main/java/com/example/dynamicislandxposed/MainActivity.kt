@@ -2150,6 +2150,7 @@ class MainActivity : AppCompatActivity() {
                     " ｜ 花不吃让位"
             )
             appendLine("实况占用：${IslandNotificationListener.liveDiagText(this@MainActivity)}")
+            appendLine("全窗（root）：${LiveReserve.allWinText()}")
             appendLine("实况高度源：${LiveReserve.heightDiag(this@MainActivity)}")
             appendLine("实况字段：${IslandNotificationListener.liveDumpText(this@MainActivity)}")
             val flowerSnap = IslandPrefs.load(this@MainActivity)

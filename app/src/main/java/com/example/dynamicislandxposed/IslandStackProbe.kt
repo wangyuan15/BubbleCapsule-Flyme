@@ -83,25 +83,44 @@ object IslandStackProbe {
      */
     @Volatile
     private var liveBest = ""
+    /** 实况树：卡片到底画在哪只容器里（只观测，不参与任何判断） */
+    @Volatile
+    private var liveTree = ""
 
+    /**
+     * 认实况容器：以前只认 `live_notification_capsule`，结果真机上那颗小条挂在
+     * `live_notification_area` 下的 `LiveNotificationView#live_notification_view_display`，
+     * 跟 `live_notification_capsule_anim_container_on_statusbar` 是两个兄弟，认不到。
+     * 18:36 那次「实况胶囊=0 / 实况子=0/0」就是认错了容器（认到一个空的那只）。
+     * 现在凡 id 里带 live 的容器都算，量到的取最大值，不让空的那个把有内容的覆盖掉。
+     */
     private fun isLiveContainer(v: View): Boolean =
-        v is ViewGroup && v.id != View.NO_ID && idName(v).contains(liveIdName)
+        v is ViewGroup && v.id != View.NO_ID && idName(v).contains("live")
 
-    private fun measureLiveContainer(v: View) {
+    private fun resetLive() {
         liveRows = 0
         liveHeightPx = 0
         liveKids = 0
         liveKidsShown = 0
+        liveDetail = ""
+    }
+
+    private fun measureLiveContainer(v: View) {
         val detail = StringBuilder()
         if (v !is ViewGroup) return
+        // 每个容器单独数，最后取「最像有内容的那只」，避免空的兄弟容器把真数据清零
+        var kids = 0
+        var shownKids = 0
+        var rows = 0
+        var tall = 0
         for (i in 0 until v.childCount) {
             val c = v.getChildAt(i) ?: continue
-            liveKids++
+            kids++
             val shown = c.visibility == View.VISIBLE && c.isShown && c.height >= 30
             if (shown) {
-                liveKidsShown++
-                if (c.height >= 40) liveRows++
-                if (c.height > liveHeightPx) liveHeightPx = c.height
+                shownKids++
+                if (c.height >= 40) rows++
+                if (c.height > tall) tall = c.height
             }
             if (detail.length < 300 && c.width > 0) {
                 if (detail.isNotEmpty()) detail.append(" ／ ")
@@ -110,13 +129,90 @@ object IslandStackProbe {
                     .append(if (shown) " 显]" else " 隐]")
             }
         }
+        if (shownKids < liveKidsShown) return
+        liveKids = kids
+        liveKidsShown = shownKids
+        liveRows = rows
+        liveHeightPx = tall
         liveDetail = detail.toString()
-        if (liveKidsShown > 0) {
+        if (shownKids > 0) {
             val t = java.text.SimpleDateFormat("HH:mm:ss", java.util.Locale.US)
                 .format(java.util.Date())
-            liveBest = "$t 子=$liveKidsShown/$liveKids 高=$liveHeightPx $liveDetail"
+            liveBest = "$t 子=$shownKids/$kids 高=$tall $detail"
         }
     }
+
+    /** 一行摘要：类名#资源id[宽x高 显/隐] */
+    private fun brief(v: View): String =
+        v.javaClass.simpleName + "#" + (if (v.id != View.NO_ID) idName(v) else "-") +
+            "[" + v.width + "x" + v.height + (if (v.isShown) " 显]" else " 隐]")
+
+    /** 子树摊平（类名#id[宽x高]），depth 控制层数，sb 有长度上限 */
+    private fun kidsBrief(parent: ViewGroup, depth: Int, sb: StringBuilder) {
+        for (i in 0 until parent.childCount) {
+            val c = parent.getChildAt(i) ?: continue
+            if (sb.length > 700) return
+            sb.append(brief(c))
+            if (depth > 1 && c is ViewGroup && c.childCount > 0) {
+                sb.append("{")
+                kidsBrief(c, depth - 1, sb)
+                sb.append("}")
+            }
+            if (i < parent.childCount - 1) sb.append(" ")
+        }
+    }
+
+    /**
+     * 「实况树」：卡片到底是谁画的。
+     *
+     * 只扫状态栏窗（StatusBarWindowView），做两件事：
+     * ① 找窗里最高的那个容器（实测 495px、常年不动、无 id），摊开它的子树——
+     *    大卡（30米后/路口左转）要画就一定画在这只里，谁在画、多高，一目了然；
+     * ② 把所有 id 里带 live 的节点连同它两层的子摊开，小条「导航中」就在这里。
+     * 结果进诊断的「实况树=」，不参与任何让位计算。
+     */
+    private fun collectLiveTree(all: List<View>): String {
+        val bar = all.firstOrNull { it.javaClass.simpleName == "StatusBarWindowView" } ?: return ""
+        var tall: View? = null
+        var tallH = 0
+        var guard = 0
+        fun seek(v: View) {
+            if (guard++ > 5000) return
+            if (v !== bar && v.width >= 900 && v.height > tallH) {
+                tallH = v.height
+                tall = v
+            }
+            if (v is ViewGroup) for (i in 0 until v.childCount) v.getChildAt(i)?.let { seek(it) }
+        }
+        seek(bar)
+        val sb = StringBuilder()
+        val t = tall
+        if (tallH >= 200 && t is ViewGroup) {
+            sb.append("最高").append(brief(t)).append("{")
+            kidsBrief(t, 3, sb)
+            sb.append("}")
+        }
+        guard = 0
+        val seen = HashSet<String>()
+        fun seekLive(v: View) {
+            if (guard++ > 5000 || sb.length > 800) return
+            if (v.id != View.NO_ID && idName(v).contains("live") && v.isShown) {
+                val sig = brief(v)
+                if (seen.add(sig)) {
+                    sb.append("｜").append(sig)
+                    if (v is ViewGroup && v.childCount > 0) {
+                        sb.append("{")
+                        kidsBrief(v, 2, sb)
+                        sb.append("}")
+                    }
+                }
+            }
+            if (v is ViewGroup) for (i in 0 until v.childCount) v.getChildAt(i)?.let { seekLive(it) }
+        }
+        seekLive(bar)
+        return sb.toString()
+    }
+
 
     /**
      * 资源 id 的可读名。Flyme 自己画的视图都带 id（`com.android.systemui:id/xxx`），
@@ -329,7 +425,9 @@ object IslandStackProbe {
         }
 
         val rootNames = all.take(8).joinToString("、") { it.javaClass.simpleName }
+        resetLive()
         for (root in all) walk(root, root.javaClass.simpleName)
+        liveTree = runCatching { collectLiveTree(all) }.getOrElse { "失败=${it.javaClass.simpleName}" }
 
         val sb = StringBuilder()
         sb.append("窗口=").append(all.size).append("(").append(rootNames).append(")")
@@ -347,6 +445,7 @@ object IslandStackProbe {
         sb.append("｜胶囊高=").append(liveHeightPx)
         if (liveDetail.isNotEmpty()) sb.append("｜实况明细=").append(liveDetail)
         if (liveBest.isNotEmpty()) sb.append("｜实况最佳=").append(liveBest)
+        if (liveTree.isNotEmpty()) sb.append("｜实况树=").append(liveTree)
         if (topTexts.isNotEmpty()) sb.append("｜顶部文字=").append(topTexts)
         return sb.toString()
     }

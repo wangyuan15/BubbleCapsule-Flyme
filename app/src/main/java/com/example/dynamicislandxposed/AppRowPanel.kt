@@ -668,7 +668,8 @@ class AppRowPanel(private val context: Context) {
             val from = lp.y
             if (from == y) return
             val anim = ValueAnimator.ofFloat(from.toFloat(), y.toFloat()).apply {
-                duration = CapsuleSwipe.Y_SHIFT_MS
+                // 回位（往上）比让位（往下）更快：用户要的是「卡一走立刻归位」
+                duration = if (y < from) CapsuleSwipe.Y_BACK_MS else CapsuleSwipe.Y_SHIFT_MS
                 interpolator = DecelerateInterpolator(1.5f)
                 addUpdateListener {
                     val yy = it.animatedValue as Float

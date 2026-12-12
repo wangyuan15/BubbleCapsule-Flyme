@@ -2450,6 +2450,32 @@ class IslandOverlayService : Service() {
             }
             "burst" -> testBurst(sequential = false)
             "burst_seq" -> testBurst(sequential = true)
+            "tap_pill" -> {
+                // 只用 root 点一下状态栏那颗胶囊，不自己发实况 ——
+                // 胶囊由百度地图等真实 App 生成，模块只负责代手点开。
+                runCatching { tapLivePill() }
+                handler.postDelayed({
+                    runCatching { LiveReserve.sampleInsets(this) }
+                    IslandTapDiag.recordEvent(
+                        this, "TEST", "实况自测", "CapsuleTest",
+                        "6s后 ${LiveReserve.heightDiag(this)} ｜ 行底=${LiveReserve.rowDiagText()}"
+                    )
+                }, 6000L)
+            }
+            "live_auto" -> {
+                // 发一条实况，然后自己把这颗胶囊点开 —— 卡展开会吃掉触摸，
+                // 所以这一步只能由 root 代劳，人只需要按一次按钮。
+                val sent = runCatching { FlymeLiveCapsule.postRows(this, 1) }.getOrDefault(0)
+                IslandTapDiag.recordEvent(this, "TEST", "实况自测", "CapsuleTest", "自动点开 发=${sent > 0}")
+                handler.postDelayed({ runCatching { tapLivePill() } }, 1400L)
+                handler.postDelayed({
+                    runCatching { LiveReserve.sampleInsets(this) }
+                    IslandTapDiag.recordEvent(
+                        this, "TEST", "实况自测", "CapsuleTest",
+                        "8s后 ${LiveReserve.heightDiag(this)} ｜ 行底=${LiveReserve.rowDiagText()}"
+                    )
+                }, 8000L)
+            }
             "live", "live_1", "live_2" -> {
                 val rows = if (kind == "live_2") 2 else 1
                 val sent = runCatching { FlymeLiveCapsule.postRows(this, rows) }.getOrDefault(0)
@@ -3227,4 +3253,21 @@ class IslandOverlayService : Service() {
     }
 
     override fun onBind(intent: Intent?): IBinder? = null
+
+    /**
+     * 用 root 点一下状态栏里的实况胶囊，让卡片展开。
+     * 位置取实测：胶囊 211x61 @ (158,15) —— 中心 (263,45)。取不到就按屏幕中上兜一下。
+     */
+    private fun tapLivePill() {
+        val dm = resources.displayMetrics
+        val c = LiveReserve.pillCenter()
+        val x = c?.get(0) ?: 263
+        val y = c?.get(1) ?: 45
+        val cmd = "input tap $x $y"
+        val p = Runtime.getRuntime().exec(arrayOf("su", "-c", cmd))
+        p.errorStream?.close()
+        p.inputStream?.close()
+        p.waitFor()
+        IslandTapDiag.recordEvent(this, "TEST", "实况自测", "CapsuleTest", "点胶囊 ($x,$y) 屏=${dm.widthPixels}x${dm.heightPixels}")
+    }
 }

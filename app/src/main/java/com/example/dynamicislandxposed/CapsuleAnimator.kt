@@ -609,7 +609,8 @@ internal object CapsuleAnimator {
         fromY: Int,
         toY: Int,
         onFrame: () -> Unit = {},
-        onEnd: () -> Unit = {}
+        onEnd: () -> Unit = {},
+        durationMs: Long = CapsuleSwipe.Y_SHIFT_MS
     ): ValueAnimator {
         if (!ENABLED) {
             p.y = toY
@@ -617,7 +618,7 @@ internal object CapsuleAnimator {
             return instant(onEnd = onEnd)
         }
         return ValueAnimator.ofFloat(0f, 1f).apply {
-            duration = CapsuleSwipe.Y_SHIFT_MS
+            duration = durationMs
             interpolator = DecelerateInterpolator(1.5f)
             addUpdateListener { a ->
                 val f = a.animatedValue as Float

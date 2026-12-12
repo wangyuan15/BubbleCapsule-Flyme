@@ -199,6 +199,8 @@ class CapsuleTestActivity : AppCompatActivity() {
             listOf(
                 "实况1行" to "live_1",
                 "实况2行" to "live_2",
+                "自动点开" to "live_auto",
+                "点胶囊" to "tap_pill",
                 "收掉实况" to "live_off",
                 "收掉下载" to "download_off"
             )
@@ -217,6 +219,16 @@ class CapsuleTestActivity : AppCompatActivity() {
                 "抓窗40秒" to "window_watch",
                 "复制抓窗" to "window_watch_copy",
                 "root自检" to "root_check"
+            )
+        ), rowParams(extraTop = dp(10)))
+        // 卡片是 Aicy 画的（com.meizu.suggestion_floatball），探针得在它进程里装。
+        // 一直显示「没装载」时，靠这行看 logcat / LSPosed 日志里到底有没有进过它。
+        root.addView(buttonRow(
+            listOf(
+                "抓当前窗" to "win_now",
+                "重启Aicy" to "aicy_kill",
+                "查Aicy注入" to "aicy_check",
+                "复制Aicy检查" to "aicy_check_copy"
             )
         ), rowParams(extraTop = dp(10)))
         return root
@@ -272,6 +284,30 @@ class CapsuleTestActivity : AppCompatActivity() {
             getSharedPreferences(IslandPrefs.PREFS_NAME, MODE_PRIVATE)
                 .edit().remove(IslandPrefs.KEY_WINDOW_HIST).apply()
             toast("已清空抓窗记录")
+            return
+        }
+        if (kind == "win_now") {
+            runWindowNow()
+            return
+        }
+        if (kind == "aicy_kill") {
+            runKillAicy()
+            return
+        }
+        if (kind == "aicy_check") {
+            runAicyCheck()
+            return
+        }
+        if (kind == "aicy_check_copy") {
+            val t = getSharedPreferences(IslandPrefs.PREFS_NAME, MODE_PRIVATE)
+                .getString("aicy_check", null)
+            if (t.isNullOrBlank()) toast("先点「查Aicy注入」") else {
+                val ok = runCatching {
+                    getSystemService(android.content.ClipboardManager::class.java)
+                        .setPrimaryClip(android.content.ClipData.newPlainText("Aicy注入检查", t))
+                }.isSuccess
+                toast(if (ok) "已复制（${t.length} 字）" else "复制被系统拦")
+            }
             return
         }
         if (kind == "root_check") {
@@ -342,78 +378,97 @@ class CapsuleTestActivity : AppCompatActivity() {
      * （dev-448 栏树历史全程没变化），只可能是别的进程建的 overlay 窗。
      * 跨进程窗表只有 dumpsys 能看，所以这里趁展开那几秒反复抓，把窗名和 frame 记下来。
      */
+    /**
+     * 抓窗 40 秒：卡片展开时那层全屏触摸层会吃掉点击，按钮根本按不到，
+     * 所以只能「先开抓、再去点开卡」，让它自己连拍。
+     *
+     * 每 700ms 拍一次 `dumpsys window windows`（root），用 [compactWindows] 直接解析成
+     * `名字 | ty | [x1,y1][x2,y2] h=`，只在「相关窗口集合发生变化」时留一条，
+     * 新出现的窗打 ★新。这样卡一冒头就会留证，不用人手动按。
+     */
+    /**
+     * 抓窗 40 秒：卡展开时全屏那层挡住按钮，人根本按不到键，
+     * 所以只能先按这个（卡片还没出来时按），它自己每 700ms 用 root 拍一次窗口表，
+     * 把「新出现的窗」标 ＋、「消失的窗」标 －，只留变化的那几拍。
+     */
     private fun startWindowWatch() {
-        toast("开始抓窗 40 秒，现在去点开实况")
-        val endAt = System.currentTimeMillis() + 40_000L
-        val hist = ArrayList<String>(10)
+        toast("开始抓窗 20 秒，现在去把实况卡调出来")
+        val endAt = System.currentTimeMillis() + 20_000L
+        val hist = ArrayList<String>(12)
         var lastKey = ""
+        var prevNames = emptySet<String>()
+        var prevSf = emptySet<String>()
+        var prevSfHits = emptyList<String>()
         val fmt = java.text.SimpleDateFormat("HH:mm:ss", java.util.Locale.US)
-
-        // 两者互相调用，用变量先占位，避免局部函数前向引用
         var loop: () -> Unit = {}
 
         fun runOnce() {
             Thread {
-                // 三段分开打标记：窗名、frame、原始前 40 行。
-                // 原始那段只在抓不到 frame 时救命用 —— Flyme 可能把 mFrame 换名字，
-                // 到时候看原文就知道该 grep 什么。
-                // Flyme 的 dumpsys 不打 mFrame，窗口的像素高度从这儿拿不到。
-                // 退一步看 SurfaceFlinger 的 layer 列表：真要是独立一层，layer 名会是
-                // com.meizu.suggestion#xxx 这种，再往下就能从 SF dump 里读 bounds。
-                val cmd = "dumpsys window windows -a > /data/local/tmp/bc_win.txt 2>/dev/null; " +
-                    "echo '===NAME==='; grep -F 'Window #' /data/local/tmp/bc_win.txt | head -40; " +
-                    "echo '===FRAME==='; grep -F 'Frame' /data/local/tmp/bc_win.txt | head -20; " +
-                    "echo '===SF==='; dumpsys SurfaceFlinger --list 2>/dev/null | head -80; " +
-                    "echo '===RAW==='; grep -A12 -F 'Window #' /data/local/tmp/bc_win.txt | head -40"
-                val raw = runCatching { RootShell.run(cmd, 12_000L).output }.getOrDefault("")
-                val sum = summarizeWindows(raw)
-                val preview = rawPreview(raw)
-                handler.post {
-                    // 第一条窗口快照顺手带一份原文，只带一次，免得历史爆掉
-                    if (hist.size <= 1 && preview.isNotBlank()) hist.add("[原文] $preview")
-                    if (sum.isNotBlank() && sum != lastKey) {
-                        lastKey = sum
-                        hist.add("${fmt.format(java.util.Date())} $sum")
-                        while (hist.size > 10) hist.removeAt(0)
+                // 卡片是 SurfaceControlViewHost + WindowlessWindowManager 画的，
+                // 在 WindowManager 里没有窗口（实测整段抓窗只有 StatusBar/Dim 三扇），
+                // 所以每拍顺手把图层表也拍一份，只看「这一拍新冒出来的层名」。
+                val out = runCatching {
+                    RootShell.run(
+                        "dumpsys window windows; echo '===SF==='; dumpsys SurfaceFlinger --list 2>/dev/null | head -160",
+                        15_000L
+                    ).output
+                }.getOrDefault("")
+                val raw = out.substringBefore("===SF===")
+                val sfNames = out.substringAfter("===SF===", "")
+                    .lineSequence()
+                    .map { it.trim() }
+                    .filter { it.isNotEmpty() && it.length < 90 }
+                    .toSet()
+                // 只认名字里带关键词的层，其余 RequestedLayerState{…} 全是噪声
+                val sfKey = arrayOf("suggest", "card", "live", "island", "aicy", "float", "quick")
+                val sfHits = sfNames
+                    .filter { n -> sfKey.any { k -> n.contains(k, ignoreCase = true) } }
+                    .map { it.takeLast(50) }
+                    .take(6)
+                val sfAdded = if (sfHits != prevSfHits) sfHits else emptyList()
+                prevSfHits = sfHits
+                prevSf = sfNames
+                val rows = compactRows(raw)
+                val names = rows.map { it.first }.toSet()
+                val added = names - prevNames
+                val removed = prevNames - names
+                val body = buildString {
+                    if (removed.isNotEmpty()) append("－").append(removed.joinToString(",")).append("  ")
+                    rows.joinTo(this, " ｜ ") { (n, line) -> if (n in added) "＋$line" else line }
+                    if (sfAdded.isNotEmpty()) {
+                        append("  ［SF＋］").append(sfAdded.joinToString(" , "))
                     }
-                    handler.postDelayed(loop, 400L)
+                }
+                val key = body.replace(Regex("^－[^ ]+\\s+"), "")
+                handler.post {
+                    if (body.isNotBlank() && key != lastKey) {
+                        lastKey = key
+                        prevNames = names
+                        hist.add("${fmt.format(java.util.Date())} " + body.take(900))
+                        while (hist.size > 12) hist.removeAt(0)
+                        // 每拍就落盘：不用等抓窗跑完，随时点「复制抓窗」都能拿到当前内容
+                        getSharedPreferences(IslandPrefs.PREFS_NAME, MODE_PRIVATE)
+                            .edit().putString(IslandPrefs.KEY_WINDOW_HIST, hist.joinToString("\n"))
+                            .apply()
+                    }
+                    handler.postDelayed(loop, 700L)
                 }
             }.start()
         }
 
         loop = {
             if (System.currentTimeMillis() > endAt) {
-                getSharedPreferences(IslandPrefs.PREFS_NAME, MODE_PRIVATE).edit()
-                    .putString(IslandPrefs.KEY_WINDOW_HIST, hist.joinToString("\n"))
-                    .apply()
-                toast("抓窗结束，${hist.size} 条，去诊断页看")
+                val text = hist.joinToString("\n").ifBlank { "没抓到相关窗口" }
+                getSharedPreferences(IslandPrefs.PREFS_NAME, MODE_PRIVATE)
+                    .edit().putString(IslandPrefs.KEY_WINDOW_HIST, text).apply()
+                toast("抓窗结束：${hist.size} 条，用「复制抓窗」取")
             } else {
                 runOnce()
             }
         }
-
-        // 先自检：诊断页的「root：可用」只证明 su 这个二进制在，不代表真能执行。
-        // 自检结果写进时间线第一条，抓不到窗时一眼能看出是 su 不通还是命令有问题。
-        Thread {
-            val chk = RootShell.selfCheck()
-            val line = "[自检] ${RootShell.summarize(chk)}"
-            handler.post {
-                hist.add(line)
-                toast("root 自检：${RootShell.summarize(chk)}")
-                loop()
-            }
-        }.start()
+        loop()
     }
 
-    /**
-     * 窗名段 + frame 段按顺序配对。
-     *
-     * 输出形如：
-     *   ===NAME===
-     *   Window #0 Window{7aaad46 u0 ScreenDecorOverlayBottom}:
-     *   ===FRAME===
-     *   mFrame=[0,2226][1080,2400]
-     */
     private fun summarizeWindows(raw: String): String {
         if (raw.isBlank()) return ""
         val namePart = raw.substringAfter("===NAME===", "").substringBefore("===FRAME===")
@@ -497,6 +552,130 @@ class CapsuleTestActivity : AppCompatActivity() {
             logView.text = text
             logScroll.post { logScroll.fullScroll(View.FOCUS_DOWN) }
         }
+    }
+
+    /**
+     * Aicy 注入检查：卡片是 com.meizu.suggestion 画的浮窗
+     * （`com.meizu.suggestion_floatball`），模块要先被注进那个进程才有探针。
+     * 这里只读日志，不改行为：
+     *   1) logcat 里 LSPosed-Bridge 有没有 `onPackageLoaded com.meizu.suggestion`；
+     *   2) 有没有我们自己的 `aicy: install card probe` / `卡片探针：hooks=`；
+     *   3) Aicy 进程在不在（进程在但没日志 = 注入没生效）。
+     */
+    /**
+     * 重启 Aicy 进程：作用域勾了也不会往「已经在跑」的进程里补注入，
+     * LSPosed 只在 fork 时挂。实测 Aicy 的 pid 比 SystemUI 小一大截，
+     * 说明从模块装上到现在它一次都没重启过，所以探针永远装不进去。
+     * 这里 kill -9 让它自动重生（不是 force-stop，后者会被系统按住不让起）。
+     */
+    /**
+     * 当场拍一次窗口表（root），只留可能跟实况卡有关的：浮层类型、名字带 suggest/card/live/float、
+     * 或者贴顶且高度像一两行卡。输出压成一行一扇窗：名字 | ty | frame。
+     * 目的：卡在屏上的时候按一下，直接看清「哪扇窗、什么类型、底边到哪」—— 不再靠钩子猜。
+     */
+    private fun runWindowNow() {
+        toast("正在拍当前窗口…")
+        Thread {
+            val r = runCatching { RootShell.run("dumpsys window windows", 20_000L) }.getOrNull()
+            val text = compactWindows(r?.output.orEmpty()).ifBlank()
+                { "没抓到相关窗口（卡片此刻可能不在屏上）" }
+            runCatching {
+                getSharedPreferences(IslandPrefs.PREFS_NAME, MODE_PRIVATE)
+                    .edit().putString("win_now", text).apply()
+            }
+            runCatching {
+                getSystemService(android.content.ClipboardManager::class.java)
+                    ?.setPrimaryClip(android.content.ClipData.newPlainText("当前窗口", text))
+            }
+            handler.post { toast("已复制当前窗口（${text.lines().size} 行）") }
+        }.start()
+    }
+
+    private fun compactWindows(raw: String): String =
+        compactRows(raw).joinToString("\n") { it.second }
+
+    /** 一行一扇窗：名字 | ty | frame h=，按 y 从小到大（贴顶的排前面） */
+    private fun compactRows(raw: String): List<Pair<String, String>> {
+        if (raw.isBlank()) return emptyList()
+        val rows = ArrayList<Triple<Int, String, String>>()   // y1, name, line
+        for (block in raw.split("Window #").drop(1)) {
+            val title = Regex("u0\\s+([^}:]+)").find(block)?.groupValues?.get(1)?.trim() ?: continue
+            val ty = Regex("ty=([A-Z_0-9]+)").find(block)?.groupValues?.get(1) ?: "?"
+            val m = Regex("frame=\\[(-?\\d+),(-?\\d+)\\]\\[(-?\\d+),(-?\\d+)\\]").find(block)
+            val y1 = m?.groupValues?.get(2)?.toIntOrNull() ?: 9999
+            val y2 = m?.groupValues?.get(4)?.toIntOrNull() ?: -9999
+            val h = y2 - y1
+            val fr = if (m == null) "frame=?" else
+                "[${m.groupValues[1]},${m.groupValues[2]}][${m.groupValues[3]},${m.groupValues[4]}] h=$h"
+            val name = title.take(40)
+            // 应用窗（BASE_APPLICATION，满屏 1080x2400）全是噪声，除非名字看着像卡片；
+            // 其余系统窗一律保留，按 y 排，最多 10 条 —— 太长会把真正多出来的那扇挤掉。
+            val noisy = ty == "BASE_APPLICATION" &&
+                !(name.contains("suggest") || name.contains("quick") ||
+                    name.contains("card") || name.contains("live") || name.contains("float"))
+            if (name.isNotEmpty() && !noisy) rows.add(Triple(y1, name, "$name | ty=$ty | $fr"))
+        }
+        return rows.sortedBy { it.first }.take(10).map { it.second to it.third }
+    }
+
+    private fun runKillAicy() {
+        toast("正在重启探针进程…")
+        Thread {
+            // 光勾作用域不够：LSPosed 只在 fork 那一刻注入，已经在跑的进程永远不会补挂。
+            // 这几个都是「可能在画实况卡」的嫌疑进程，一把全杀掉让它们重生。
+            val pkgs = arrayOf(
+                "com.meizu.suggestion",
+                "com.flyme.systemuitools",
+                "com.flyme.aicymanager",
+                "com.meizu.flyme.launcher"
+            )
+            val sb = StringBuilder()
+            for (p in pkgs) {
+                val before = runCatching {
+                    RootShell.run("pidof $p", 8_000L).output.trim()
+                }.getOrDefault("")
+                runCatching { RootShell.run("kill -9 $(pidof $p) 2>/dev/null", 8_000L) }
+                sb.append(p.substringAfterLast('.'))
+                    .append("=").append(if (before.isBlank()) "未跑" else before)
+                    .append("→").append("kill ")
+            }
+            runCatching { Thread.sleep(2_500L) }
+            val after = runCatching {
+                RootShell.run("pidof com.meizu.suggestion com.flyme.systemuitools com.flyme.aicymanager", 8_000L)
+                    .output.trim().replace("\n", " ")
+            }.getOrDefault("")
+            val txt = sb.toString().trim() + " ｜ 现在=" + after.ifBlank { "都未起" }
+            handler.post { toast(txt.take(180)) }
+        }.start()
+    }
+
+    private fun runAicyCheck() {
+        toast("正在查 Aicy 注入…")
+        Thread {
+            // 只扫最新一份 modules 日志，按 [card] 抓（日志里的中文在 shell 里容易被转义），
+            // 输出全程不再过 RootShell.summarize（它只要 120 字，等于把证据全砍了）。
+            // 不用 shell 变量：Kotlin 字符串里 $ 会被当模板。直接跨文件 grep，tail 取最后几条。
+            val cmd = "grep -a '\\[card\\]' /data/adb/lspd/log/modules_*.log 2>/dev/null | tail -10" +
+                "; echo ===TAIL===; grep -a DynamicIsland /data/adb/lspd/log/modules_*.log 2>/dev/null | tail -5" +
+                "; echo ===PS===; ps -A | grep -iE 'systemui|suggestion|flyme' | head -12"
+            val r = runCatching { RootShell.run(cmd, 25_000L) }.getOrNull()
+            // 取「头 + 尾」：最新那几条在末尾，以前 take(3500) 只留了开头，正好把新证据截掉
+            val out = r?.output.orEmpty().trim()
+            val body = if (out.length <= 4000) out
+            else out.take(1000) + "\n……（中间省略 " + (out.length - 3400) + " 字）……\n" + out.takeLast(3000)
+            val text = if (body.isBlank())
+                "空：日志里没有一行提到 com.meizu.suggestion —— 模块没进过这个进程"
+            else body
+            runCatching {
+                getSharedPreferences(IslandPrefs.PREFS_NAME, MODE_PRIVATE)
+                    .edit().putString("aicy_check", text).apply()
+            }
+            runCatching {
+                getSystemService(android.content.ClipboardManager::class.java)
+                    ?.setPrimaryClip(android.content.ClipData.newPlainText("Aicy注入检查", text))
+            }
+            handler.post { toast("已复制 Aicy 检查（${text.length} 字），直接粘给我") }
+        }.start()
     }
 
     private fun copyLog() {

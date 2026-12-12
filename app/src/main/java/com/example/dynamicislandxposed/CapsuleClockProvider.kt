@@ -175,6 +175,18 @@ class CapsuleClockProvider : ContentProvider() {
                     }
                 if (!allowed) return Bundle.EMPTY
                 val role = extras?.getString(EXTRA_PROBE_ROLE).orEmpty()
+                // 行底专用通道：只有这一个字段，不参与任何 bottom 计算
+                if (role == "row") {
+                    val rb = extras?.getInt("rowBottom", 0) ?: 0
+                    val bh = extras?.getInt("barH", 0) ?: 0
+                    val sv = if (extras?.containsKey("shadeVis") == true)
+                        (if (extras.getBoolean("shadeVis")) 1 else 0) else -1
+                    val off = extras?.getLong("shadeOffAt", 0L) ?: 0L
+                    val hpx = extras?.getInt("hostPx", -1) ?: -1
+                    if (hpx >= 0) main.post { LiveReserve.onHostSidePx(hpx) }
+                    if (rb > 0 || bh > 0 || sv >= 0) main.post { LiveReserve.onCardRow(rb, bh, sv, off) }
+                    return Bundle().apply { putBoolean("ok", true) }
+                }
                 if (role == "card_hello") {
                     main.post { LiveReserve.onCardProbeHello() }
                     return Bundle().apply { putBoolean("ok", true) }
@@ -185,6 +197,24 @@ class CapsuleClockProvider : ContentProvider() {
                 }
                 extras?.getString("note")?.let { n -> main.post { LiveReserve.onWmNote(n) } }
                 extras?.getBoolean("shade", false)?.let { sv -> main.post { LiveReserve.onWmShade(sv) } }
+                // 2005 卡窗底边：测试台上探针每 500ms 心跳带一次，App 用它判断「卡还在屏」
+                extras?.getInt("card2005", -1)?.takeIf { it >= 0 }?.let { b5 ->
+                    main.post { LiveReserve.onCard2005(b5) }
+                }
+                // 通知行实测底边：这是「卡到底压到哪」的直接测量值，优先级高于一切旁证
+                extras?.getInt("rowBottom", 0)?.takeIf { it > 0 }?.let { rb ->
+                    main.post { LiveReserve.onCardRow(rb) }
+                }
+                val px = extras?.getInt("pillX", 0) ?: 0
+                val py = extras?.getInt("pillY", 0) ?: 0
+                if (px > 0 && py > 0) main.post { LiveReserve.onPillCenter(px, py) }
+                // 卡片进程里的「顶部文字」：SystemUI 那边已证明看不到卡，
+                // 只剩 Aicy / 系统界面工具 / 桌面这三个进程可能画它。
+                if (role == "card") {
+                    extras?.getString("note")?.takeIf { it.isNotBlank() }?.let { t ->
+                        main.post { LiveReserve.onCardProbeText(t) }
+                    }
+                }
                 val bottom = extras?.getInt(EXTRA_PROBE_BOTTOM, 0) ?: 0
                 val base = LiveReserve.baseStatusBarPx(ctx)
                 val margin = (8 * ctx.resources.displayMetrics.density).toInt()
@@ -211,9 +241,11 @@ class CapsuleClockProvider : ContentProvider() {
                     // 数值不再拿窗口底边算：那条 2005 浮层的 params 底边在动画里会飘（375/338/301 都见过），
                     // 直接钉死截图量到的可见卡底 338，稳定可比。
                     "cardwin" -> {
-                        // v 只是「卡窗判据在线」的标志位（现已不驱动让位），底边换算改到 LiveReserve 里做
+                        // bottom 传进来时已经是「卡片可视底」（探针那边减过 37）。
+                        // 以前这里用死常数 338，两行卡（底更靠下）就压不住；
+                        // 19:07 实测 2005 窗活在 193..375，可视底 338 —— 跟常数一致，改回用实测量。
                         val v = if (bottom <= 0) 0
-                        else (CARD_VISUAL_BOTTOM_PX - PANEL_REST_TOP_PX + margin).coerceAtLeast(0)
+                        else (bottom - PANEL_REST_TOP_PX + margin).coerceAtLeast(0)
                         val hgt = extras?.getInt("hgt", 0) ?: 0
                         LiveReserve.onCardWinState(v, bottom, hgt)
                     }

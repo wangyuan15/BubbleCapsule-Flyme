@@ -787,7 +787,9 @@ class InboxPanelView(
             onEnd = {
                 panelAnimator = null
                 onEnd?.invoke()
-            }
+            },
+            // 往上（让位归零）是「躲开的东西走了」，要立刻回；往下（来卡了）才用标准时长。
+            durationMs = if (target < p.y) CapsuleSwipe.Y_BACK_MS else CapsuleSwipe.Y_SHIFT_MS
         )
         panelAnimator?.start()
     }

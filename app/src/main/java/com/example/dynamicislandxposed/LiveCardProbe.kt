@@ -237,6 +237,40 @@ internal object LiveCardProbe {
     @Volatile private var touchHookNote = ""
     private var touchSig = ""
     private var touchView: java.lang.ref.WeakReference<View>? = null
+    /**
+     * ty2005 那扇卡窗的可视底（y + 高），没有就 0。
+     *
+     * 为什么单独开一条：通知会每秒撤了重发、还能整段断 6 秒（21:14 实测），
+     * 但卡片此时明明还在屏上。窗口在不在，比通知在不在硬得多。
+     * 小卡 395x119 底 312、导航提示 880x182 底 375，都在 240 以上，好和杂窗分开。
+     */
+    /** 当前进程名（诊断里用来分清是哪个探针报的） */
+    private fun procTag(): String = runCatching {
+        val cls = Class.forName("android.app.ActivityThread")
+        val m = cls.getDeclaredMethod("currentProcessName").apply { isAccessible = true }
+        (m.invoke(null) as? String).orEmpty().substringAfterLast(':')
+    }.getOrNull().orEmpty().ifEmpty { "?" }
+
+    fun card2005Bottom(): Int = runCatching {
+        val cls = Class.forName("android.view.WindowManagerGlobal")
+        val inst = cls.getMethod("getInstance").invoke(null)
+        val fv = cls.getDeclaredField("mViews").apply { isAccessible = true }
+        val fp = cls.getDeclaredField("mParams").apply { isAccessible = true }
+        @Suppress("UNCHECKED_CAST")
+        val views = fv.get(inst) as ArrayList<View>
+        @Suppress("UNCHECKED_CAST")
+        val ps = fp.get(inst) as ArrayList<android.view.WindowManager.LayoutParams>
+        var best = 0
+        for (i in views.indices) {
+            val v = views[i] ?: continue
+            if (!v.isAttachedToWindow || v.width <= 0 || v.height < 80) continue
+            if ((ps.getOrNull(i)?.type ?: 0) != 2005) continue
+            val b = (ps.getOrNull(i)?.y ?: 0) + v.height
+            if (b > best) best = b
+        }
+        best
+    }.getOrDefault(0)
+
     // ── 视层：SystemUI 进程里所有窗口的类型/尺寸，直接从 WindowManagerGlobal 摊开。
     // 实况卡在状态栏那颗胶囊上原地变成大卡，状态栏并不下拉，所以必须看「哪个窗口变了」，
     // 不能再靠视图树里找某个子 View。
@@ -249,21 +283,28 @@ internal object LiveCardProbe {
         val views = fv.get(inst) as ArrayList<View>
         @Suppress("UNCHECKED_CAST")
         val ps = fp.get(inst) as ArrayList<android.view.WindowManager.LayoutParams>
-        val sb = StringBuilder()
-        var n = 0
+        // 以前这里取前 9 扇就 break：实况卡那扇（ty2005）常常排在第 10 位，
+        // 于是 18:15 那张卡明明在屏，「卡窗/视层」里一条都没有。现在按类型排序、
+        // 2000/2005 优先，整体放宽到 14 扇，保证卡片那扇一定在名单里。
+        val rows = ArrayList<Pair<Int, String>>()
         for (i in views.indices) {
             val v = views[i] ?: continue
             if (!v.isAttachedToWindow || v.width <= 0) continue
             val ty = ps.getOrNull(i)?.type ?: 0
-            if (n >= 9) break
-            n++
-            if (sb.isNotEmpty()) sb.append(" / ")
-            sb.append(ty).append(':').append(v.width).append('x').append(v.height)
+            val b = StringBuilder()
+            b.append(ty).append(':').append(v.width).append('x').append(v.height)
             val px = ps.getOrNull(i)?.x ?: 0
             val py = ps.getOrNull(i)?.y ?: 0
-            if (px != 0 || py != 0) sb.append('@').append(px).append(',').append(py)
+            if (px != 0 || py != 0) b.append('@').append(px).append(',').append(py)
             val cn = v.javaClass.simpleName
-            if (cn.isNotEmpty() && cn.length <= 40) sb.append('(').append(cn).append(')')
+            if (cn.isNotEmpty() && cn.length <= 40) b.append('(').append(cn).append(')')
+            rows.add(ty to b.toString())
+        }
+        rows.sortBy { if (it.first == 2000 || it.first == 2005) it.first - 10000 else it.first }
+        val sb = StringBuilder()
+        for ((_, s) in rows.take(14)) {
+            if (sb.isNotEmpty()) sb.append(" / ")
+            sb.append(s)
         }
         if (sb.isEmpty()) "无" else sb.toString()
     }.getOrElse { "读不到(${it.javaClass.simpleName})" }
@@ -386,6 +427,85 @@ internal object LiveCardProbe {
     /** 状态栏窗(ty2000)里最高的子 View 高度，窗口表直读，绕开会乱锁的选择器 */
     @Volatile private var barChildH = 0
 
+    /** ty2000 那扇窗的根：摊开它的子树，才知道卡片到底画在哪一层 */
+    @Volatile private var barRootRef: java.lang.ref.WeakReference<View>? = null
+    /** 状态栏窗里最高那只容器的子树（类名#id[宽x高]），自动刷，只观测不参与判断 */
+    @Volatile private var barTree = ""
+    private var barTreeAt = 0L
+    private var lastBarChildH = -1
+    /**
+     * 实况树历史：手点「抓一帧」时人必须已经退出展开态（按钮在我们自己的页面里），
+     * 所以展开态永远抓不到。改成这里自己记：形态一变就留一条，最多 4 条。
+     */
+    private val treeHist = ArrayList<String>()
+    private var lastTreeSig = ""
+
+    private fun idNameOf(v: View): String = runCatching {
+        if (v.id == View.NO_ID) "-"
+        else v.resources.getResourceName(v.id).substringAfterLast(':').substringAfterLast('/')
+    }.getOrNull() ?: "-"
+
+    private fun dumpKids(p: ViewGroup, depth: Int, sb: StringBuilder) {
+        for (i in 0 until p.childCount) {
+            val c = p.getChildAt(i) ?: continue
+            if (sb.length > 620) return
+            sb.append(c.javaClass.simpleName).append("#").append(idNameOf(c))
+                .append("[").append(c.width).append("x").append(c.height)
+                .append(if (c.isShown) " 显]" else " 隐]")
+            if (depth > 1 && c is ViewGroup && c.childCount > 0) {
+                sb.append("{")
+                dumpKids(c, depth - 1, sb)
+                sb.append("}")
+            }
+            if (i < p.childCount - 1) sb.append(" ")
+        }
+    }
+
+    /**
+     * 自动记「实况树」：状态栏窗里最高的那只是谁、里面装了谁。
+     * 18:36 抓帧显示那只是个无 id 的 495 高 FrameLayout，里面到底是不是大卡没人知道——
+     * 这里每次刷新都摊开它三层，卡片一出现就能看见它的类名和 id，不用手点「抓一帧」。
+     */
+    private fun dumpBarTree() {
+        val r = barRootRef?.get() ?: return
+        // 不再挑「盒子」或「最高」：状态栏窗的直接子节点全列出来，谁在里面一眼看到。
+        // 前几版只展开两只候选，卡片要是挂在第三个分支就永远看不见。
+        val sb = StringBuilder()
+        sb.append("窗").append(r.width).append("x").append(r.height).append("{")
+        if (r is ViewGroup) {
+            for (i in 0 until r.childCount) {
+                val c = r.getChildAt(i) ?: continue
+                if (sb.length > 900) {
+                    sb.append("…")
+                    break
+                }
+                sb.append(brief2(c))
+                if (c is ViewGroup && c.childCount > 0) {
+                    sb.append("{")
+                    dumpKids(c, 2, sb)
+                    sb.append("}")
+                }
+                if (i < r.childCount - 1) sb.append(" ")
+            }
+        }
+        sb.append("}")
+        val txt = sb.toString()
+        // 形态一变就留档：展开那几秒的树就靠这几条活下来，人退出以后再回来看
+        if (txt != lastTreeSig) {
+            lastTreeSig = txt
+            synchronized(treeHist) {
+                treeHist.add(fmt.format(java.util.Date()) + " " + txt)
+                while (treeHist.size > 8) treeHist.removeAt(0)
+            }
+        }
+        barTree = txt
+    }
+
+    /** brief 的副本：这里要标出容器是不是显示中 */
+    private fun brief2(v: View): String =
+        v.javaClass.simpleName + "#" + idNameOf(v) +
+            "[" + v.width + "x" + v.height + (if (v.isShown) " 显]" else " 隐]")
+
     private fun watchCardSpan() {
         // 起点不能盯窗口高度：那扇窗一直是 84，495 在它里面（ty2000 的一个 495 高子 View）。
         // 也不能走「最佳卡片候选」：那个选择器会锁到 FlymeOngoingFilterGroup(ty2040) 上，
@@ -394,6 +514,22 @@ internal object LiveCardProbe {
         barChildH = synchronized(tallOf) {
             tallOf.values.filter { it[2] == 2000 }.maxOfOrNull { it[0] } ?: 0
         }
+        // 顺手摊开状态栏窗的子树：谁在画卡片、画多高，直接看这一行。
+        // 高度一变立刻记（卡片进出就那几帧），其余每 500ms 记一次。
+        val nowT = android.os.SystemClock.uptimeMillis()
+        if (barChildH != lastBarChildH) {
+            lastBarChildH = barChildH
+            barTreeAt = nowT
+            runCatching { dumpBarTree() }
+        } else if (nowT - barTreeAt > 500L) {
+            barTreeAt = nowT
+            runCatching { dumpBarTree() }
+        }
+        // 卡窗每拍都刷一次，变了立刻回传：19:07 证明它才是卡片本体（880x182@193），
+        // 以前只在「高窗变化」时推一次，那会儿窗还没建完，底边永远是 0，判据永远不生效。
+        val cw0 = cardWinBottomPx
+        runCatching { cardWinSig() }
+        if (cardWinBottomPx != cw0) runCatching { pushCardWin() }
         val h = when {
             barChildH >= 300 -> barChildH
             cardTy == 2000 && cardH >= 300 -> cardH
@@ -585,6 +721,16 @@ internal object LiveCardProbe {
     @Volatile
     private var appCtx: android.content.Context? = null
 
+    /**
+     * 专用发送线程：心跳以前也丢在 [sender] 里，而 [sender] 是单线程，
+     * 心跳那个 `while(true)` 一占上，后面所有 publish 的 sender.execute 就全排在它屁股后面永不执行 ——
+     * Aicy 进程连 hello 都没发出来（诊断一直「卡片进程探针：没装载」就是这个）。
+     * 现在心跳走自己的线程，发送走这条独立线程，互不挤。
+     */
+    private val poster = java.util.concurrent.Executors.newSingleThreadExecutor { r ->
+        Thread(r, "capsule-probe-post").apply { isDaemon = true }
+    }
+
     private val sender = java.util.concurrent.Executors.newSingleThreadExecutor { r ->
         Thread(r, "live-card-probe").apply { isDaemon = true }
     }
@@ -596,6 +742,7 @@ internal object LiveCardProbe {
     private var role = "bar"
 
     fun install(cl: ClassLoader, roleName: String = "bar") {
+        Hooks.log("卡片探针[$roleName]：install 进入 installed=$installed flyme=${RomCompat.isFlyme}")
         if (installed) return
         // 只用得上 Flyme：实况卡片是 Flyme 的窗（ty2038）。别的 ROM 上挂了也是空转。
         if (!RomCompat.isFlyme) {
@@ -622,7 +769,8 @@ internal object LiveCardProbe {
             // 窗框长高、视图没长。只能从 ViewRootImpl#setFrame 拿真实窗框。
             hookCount += Hooks.hookAll(vri, "setFrame") { p -> onFrame(p) }
         }
-        Hooks.log("卡片探针：hooks=$hookCount（ViewRootImpl=${vri != null}）")
+        Hooks.log("卡片探针[$role]：hooks=$hookCount（ViewRootImpl=${vri != null}）")
+        mainHandler.postDelayed(steadyScan, 400L)
         mainHandler.postDelayed(idleTicker, 3000L)
         mainHandler.postDelayed(recorder, 500L)
         if (role == "card") {
@@ -636,8 +784,13 @@ internal object LiveCardProbe {
      * 以前两种情况都显示「还没回」，等于白跑一轮。
      */
     private fun sendHello() {
-        val ctx = appCtx ?: Hooks.currentApplication()?.also { appCtx = it } ?: return
-        sender.execute {
+        val ctx = appCtx ?: Hooks.currentApplication()?.also { appCtx = it }
+        if (ctx == null) {
+            Hooks.log("卡片探针[$role]：hello 放弃，ctx=null（Application 还没起来）")
+            return
+        }
+        Hooks.log("卡片探针[$role]：hello 发出 ctx=$ctx")
+        poster.execute {
             runCatching {
                 val b = android.os.Bundle().apply {
                     putInt("bottom", -1)
@@ -654,8 +807,21 @@ internal object LiveCardProbe {
      * SystemUI 那边靠状态栏窗每帧发心跳；这个进程没有状态栏窗，卡收起后没人再发，
      * App 会一直停在最后一个高度上。这里每 500ms 发一次当前值，800ms 没再量到卡就归零。
      */
+    private var frameLogs = 0
+
+    /** 实况胶囊那颗 View（卡片就是它原地展开出来的），量它的屏幕坐标最直接 */
+    private var livePill = java.lang.ref.WeakReference<View>(null)
+    @Volatile private var pillDesc = "未采"
+    @Volatile private var pillBottom = 0
+    @Volatile private var tallKidText = "未采"
+    @Volatile private var ongoingDesc = "未采"
+    private var setViewLogs = 0
+    private var postOk = 0
+    private var postFails = 0
+
     private fun startCardHeartbeat() {
-        sender.execute {
+        Hooks.log("卡片探针[$role]：心跳线程启动")
+        Thread({
             while (true) {
                 runCatching { Thread.sleep(500L) }
                 runCatching {
@@ -666,7 +832,7 @@ internal object LiveCardProbe {
                     publish(cardBottomMeasured)
                 }
             }
-        }
+        }, "capsule-probe-card-hb").apply { isDaemon = true }.start()
     }
 
     private fun onCrop(args: Array<Any?>?) {
@@ -706,7 +872,13 @@ internal object LiveCardProbe {
         val name = "${v.javaClass.simpleName} ${w}x$h"
         lastSetView = name
         note("setView $name")
-        if (w >= screenW * 0.9f && h in 60..400) {
+        // Aicy 进程里 setView 一次都没在诊断里出现过，先不打任何过滤，原样记下来看看有没有
+        if (role == "card" && setViewLogs < 20) {
+            setViewLogs++
+            Hooks.log("卡片探针[card]：setView ${v.javaClass.name} w=$w h=$h screen=$screenW")
+        }
+        val minRatio = if (role == "card") 0.55f else 0.9f
+        if (w >= screenW * minRatio && h in 60..600) {
             // 通栏、一条实况的高度：认成卡片
             val host = p.thisObject
             cardSeenAt = android.os.SystemClock.uptimeMillis()
@@ -769,10 +941,26 @@ internal object LiveCardProbe {
             p.thisObject?.javaClass?.getMethod("getView")?.invoke(p.thisObject) as? View
         }.getOrNull() ?: return
         if (ownViews.contains(root)) return
-        val ty = tyOf[root] ?: return
+        // Aicy 进程里先把每个窗框原样吐出来：卡片到底长什么样、有没有 ty 都还不知道，
+        // 以前直接在 `tyOf[root] ?: return` 这里被吞掉，所以 bottom 永远是 0。
+        val tyR = tyOf[root]
+        if (role == "card" && frameLogs < 40) {
+            frameLogs++
+            Hooks.log("卡片探针[card]：frame ty=$tyR l=$l t=$t r=$r b=$b w=$w h=$h cls=${root.javaClass.simpleName}")
+        }
+        if (role != "card") {
+            val ty = tyR ?: return
+            val screen0 = screenW
+            if (screen0 <= 0) return
+            if (w < screen0 * 0.9f) return
+        }
+        val ty = tyR ?: -1
         val screen = screenW
         if (screen <= 0) return
-        if (w < screen * 0.9f) return
+        // Aicy 那张卡是它自己的浮窗（窗口名 com.meizu.suggestion_floatball，实测宽 880/1080=0.81），
+        // 不是通栏；role=card 的进程里放宽到 0.6，其余进程照旧 0.9。
+        val minRatio = if (role == "card") 0.6f else 0.9f
+        if (w < screen * minRatio) return
         val dm = root.resources.displayMetrics
         val base = basePx
         val now = android.os.SystemClock.uptimeMillis()
@@ -791,6 +979,21 @@ internal object LiveCardProbe {
         val topMax = base + (120 * dm.density).toInt()
         val bottomMin = base + (40 * dm.density).toInt()
         val bottomMax = base + (220 * dm.density).toInt()
+        // card 进程里 ty 拿不到（SurfaceControlViewHost 那条路不经过 WindowManagerGlobal），
+        // 用几何自证：贴顶、宽度够、高度像一两行卡。
+        if (role == "card" && (ty < 0)) {
+            if (t in 0..topMax && h in 80..420 && w >= (screen * 0.6f)) {
+                frameCardBottom = b
+                frameCardAt = now
+                frameCardRoot = java.lang.ref.WeakReference(root)
+                if (frameLogs < 60) {
+                    frameLogs++
+                    Hooks.log("卡片探针[card]：认到卡 b=$b h=$h w=$w")
+                }
+                stage(b)
+            }
+            return
+        }
         if (t in 0..topMax && h in 60..400 && b in bottomMin..bottomMax) {
             frameCardBottom = b
             frameCardAt = now
@@ -845,6 +1048,852 @@ internal object LiveCardProbe {
         }
     }
 
+    /**
+     * 直接量「实况胶囊」那颗 View 的屏幕坐标。
+     *
+     * 20:16:38 的抓窗给了决定性的一拍：状态栏窗从 1080x84 张成 1080x2400，下一秒缩回。
+     * 卡片没有自己的窗（整段 20 秒只有 5 扇常驻窗），它是**状态栏窗里那棵视图树原地长大**的
+     * —— 也就是那颗「导航中」胶囊被点开、撑成卡片。所以卡底 = 这颗 View 的底边，不用再找窗。
+     *
+     * 收起来时它只有 84 高（还在状态栏里，不遮任何东西），这时不算卡片。
+     */
+    private fun measureLivePill(root: View) {
+        val v = livePill.get()?.takeIf { it.isAttachedToWindow }
+            ?: findByIdName(root, "live_notification_view_display")?.also { livePill = java.lang.ref.WeakReference(it) }
+        if (v == null) {
+            pillDesc = "无"
+            pillBottom = 0
+            return
+        }
+        // 顺便把状态栏树里「高过 100 且贴顶」的子视图全列出来：
+        // 卡片就在这几只里面，谁高过 100 谁可疑，不用猜 id。
+        runCatching { tallyKid(root) }
+        runCatching { tallKidText = tallKids(root) }
+        runCatching { dump495(root) }
+        runCatching { scanCardViews() }
+        runCatching { scanShadeRow() }
+        runCatching { snapshotCardState() }
+        runCatching { scanTopTexts() }
+        if (root.height > 90) runCatching { startBurst(root) }
+        val pos = IntArray(2)
+        runCatching { v.getLocationOnScreen(pos) }
+        if (v.isShown && v.width > 0) {
+            pillCx = pos[0] + v.width / 2
+            pillCy = pos[1] + v.height / 2
+        }
+        val b = pos[1] + v.height
+        pillDesc = "${v.width}x${v.height}@${pos[0]},${pos[1]} 底=$b 显=${v.isShown}"
+        pillBottom = b
+        // 只认「长大并伸到状态栏下面」的那态；84 高的胶囊态不让位
+        if (v.isShown && v.height >= 100 && b > basePx + 30) {
+            stage(b)
+        }
+    }
+
+    /**
+     * 量 `FlymeOngoingFilterGroup` 的屏幕底边。
+     *
+     * 20:35 的诊断里它一直在：`卡=ty2040 220@0(FlymeOngoingFilterGroup)`，220 高 ——
+     * 正好是两行导航卡的高度。SCVH 那条路四个进程都证明没建过，所以卡片就是这组
+     * 普通视图（Ongoing 区），只是以前只看它的「可见性」被否掉，从来没量过它的坐标。
+     */
+    private fun measureOngoingGroup(root: View) {
+        val v = findGroupByClass(root, "FlymeOngoingFilterGroup", 0) ?: run {
+            ongoingDesc = "无"
+            return
+        }
+        val pos = IntArray(2)
+        runCatching { v.getLocationOnScreen(pos) }
+        val b = pos[1] + v.height
+        ongoingDesc = "${v.width}x${v.height}@${pos[1]} 底=$b 显=${v.isShown}"
+        if (v.isShown && v.height >= 90) stage(b)
+    }
+
+    private fun findGroupByClass(v: View, key: String, depth: Int): View? {
+        if (v.javaClass.simpleName.contains(key)) return v
+        if (depth > 12 || v !is ViewGroup) return null
+        for (i in 0 until v.childCount) {
+            val c = v.getChildAt(i) ?: continue
+            findGroupByClass(c, key, depth + 1)?.let { return it }
+        }
+        return null
+    }
+
+    /** 状态栏树里高度 ≥100、顶部在屏上半部分的子视图，最多列 3 只 */
+    /** 495 容器子树：卡在屏时到底是它下面哪一层显形，只有摊开看才知道 */
+    @Volatile
+    private var sub495 = "没扫"
+
+    private var last495Sig = ""
+
+    private val sub495Hist = ArrayList<String>(4)
+
+    fun sub495HistText(): String = synchronized(sub495Hist) {
+        if (sub495Hist.isEmpty()) "无（这段没出现过有内容的卡）" else sub495Hist.joinToString(" › ")
+    }
+
+    /** 全窗口扫出来的「疑似卡片」：显 + 接近满宽 + 高 90~420 + 贴顶 */
+    @Volatile
+    private var cardViews = "没扫"
+
+    private val cardHist = ArrayList<String>(4)
+    private var lastCardSig = ""
+
+    fun cardHistText(): String = synchronized(cardHist) {
+        if (cardHist.isEmpty()) "无（这段没扫到过候选）" else cardHist.joinToString(" › ")
+    }
+
+    /** 自己的面板/花：不剔掉的话它永远占着候选第一位，把真卡挤出去 */
+    private val SELF_CLASSES = setOf(
+        "HostBigMessageRow", "RowContent", "HostBigCapsule", "BigCapsuleView",
+        "FlowerView", "IslandView", "GlassPlate", "RowMotion", "CapsuleRow"
+    )
+
+    /** 屏幕上部的文字：卡片上「实况 1/1」「沿道路」这类字，是内容级证据 */
+    @Volatile
+    private var topTexts = "没扫"
+
+    private val topTextHist = ArrayList<String>(4)
+    private var lastTopSig = ""
+
+    fun topTextHistText(): String = synchronized(topTextHist) {
+        if (topTextHist.isEmpty()) "无" else topTextHist.joinToString(" › ")
+    }
+
+    /**
+     * 屏幕上那块白卡到底是谁：不再猜容器，直接把 SystemUI 所有窗口的视图树扫一遍，
+     * 只留下「显形 + 宽 700~1080 + 高 90~420 + 顶在 60..520」的视图。
+     * 这类尺寸在状态栏一带只可能是实况卡，量到它就量到了卡底。
+     */
+    private fun scanCardViews() {
+        val sb = StringBuilder()
+        runCatching {
+            val cls = Class.forName("android.view.WindowManagerGlobal")
+            val inst = cls.getMethod("getInstance").invoke(null)
+            val fv = cls.getDeclaredField("mViews").apply { isAccessible = true }
+            val fp = cls.getDeclaredField("mParams").apply { isAccessible = true }
+            @Suppress("UNCHECKED_CAST")
+            val views = fv.get(inst) as ArrayList<View>
+            @Suppress("UNCHECKED_CAST")
+            val ps = fp.get(inst) as ArrayList<android.view.WindowManager.LayoutParams>
+            for (i in views.indices) {
+                val root = views[i] ?: continue
+                if (!root.isAttachedToWindow || root.width <= 0) continue
+                val ty = ps.getOrNull(i)?.type ?: 0
+                fun walk(v: View, d: Int) {
+                    if (sb.length > 520 || d > 9) return
+                    if (SELF_CLASSES.contains(v.javaClass.simpleName)) return
+                    if (v.isShown && v.width in 700..1080 && v.height in 90..420) {
+                        val p = IntArray(2)
+                        if (runCatching { v.getLocationOnScreen(p) }.isSuccess && p[1] in 60..520) {
+                            sb.append(ty).append(':').append(v.javaClass.simpleName).append('#')
+                                .append(idNameOf(v)).append('[').append(v.width).append('x')
+                                .append(v.height).append('@').append(p[0]).append(',').append(p[1])
+                                .append(" 底=").append(p[1] + v.height).append("] ")
+                            if (v is android.widget.TextView) {
+                                val tx = v.text?.toString().orEmpty().replace(' ', '_')
+                                if (tx.isNotEmpty()) sb.append("字=").append(tx.take(8)).append(' ')
+                            }
+                        }
+                    }
+                    if (v is ViewGroup) for (c in 0 until v.childCount) v.getChildAt(c)?.let { walk(it, d + 1) }
+                }
+                walk(root, 0)
+            }
+        }
+        cardViews = if (sb.isEmpty()) "无" else sb.toString()
+        if (cardViews != "无") {
+            val sig = cardViews
+            if (sig != lastCardSig) {
+                lastCardSig = sig
+                synchronized(cardHist) {
+                    cardHist.add(fmt.format(java.util.Date()) + " " + cap(sig, 300))
+                    while (cardHist.size > 4) cardHist.removeAt(0)
+                }
+            }
+        }
+    }
+
+    /**
+     * 通知行视角：已确认卡是 ExpandableNotificationRow（970x269@55,124 底=393），
+     * 落在 type=2040（TYPE_NOTIFICATION_SHADE）那扇窗里。这里只回答三个问题：
+     * 2040 窗本身多大、在屏什么位置、行是不是真的显形。
+     */
+    @Volatile
+    private var shadeRow = "没扫"
+
+    /** 当前在屏那张卡（ExpandableNotificationRow）的实测底边，0=没有 */
+    @Volatile
+    private var rowBottomNow = 0
+
+    /** 最后一次真正看见行的时刻：刷新空档里靠它判断「是重建还是真收起了」 */
+    @Volatile
+    private var rowSeenAt = 0L
+
+    /** 卡窗（ty2040）此刻是否在屏 */
+    @Volatile
+    private var shadeVisible = false
+
+    /** 实况胶囊在屏幕上的中心：自动点开时用，别再写死坐标 */
+    @Volatile
+    private var pillCx = 0
+
+    @Volatile
+    private var pillCy = 0
+
+    /** 状态栏窗里那个 495 容器内部，真实可见内容的最低边 —— 0 表示里面是空的 */
+    @Volatile
+    private var sub495Bottom = 0
+
+    /** 卡片展开后的顶边：两种卡实测都是 124/125，动画起点会被钳到这里 */
+    private val CARD_TOP_PX = 124
+
+    /** 行消失后仍认这个底边多久：Flyme 实况通知每秒刷新一次，行会整个重建 */
+    // 实况通知每秒重建一次，新行从 y=15 淡入。两行实况时重建空档实测 380ms
+    // （00:36:49.852 行=无 → 50.234 又出现 @160,15），加上 400ms 采样间隔就是 780ms；
+    // 600ms 必漏，让位史会每秒在 238/0 之间翻。900ms = 780 + 余量，是这套节奏的下限。
+    private val ROW_KEEP_MS = 2000L
+
+    /**
+     * 行底单独推一条通道（role=row）。
+     * 之前把 rowBottom 塞进 publish() 里，但 publish 只在卡片量测值变化时才发，
+     * 状态栏这条路径根本不走它 —— 结果行量到了、数字永远送不到 App。
+     */
+    /** ty2000 那扇窗的 root.height：实况树里它卡在屏时是 2400，平时 84 */
+    @Volatile
+    private var barRootH = 0
+
+    private fun pushRow() {
+        if (role != "bar") return
+        val ctx = appCtx ?: Hooks.currentApplication()?.also { appCtx = it } ?: return
+        runCatching {
+            val b = android.os.Bundle().apply {
+                putString("role", "row")
+                putInt("rowBottom", rowBottomNow)
+                putInt("barH", barRootH)
+                // 通知面板窗(ty2040)自己还在不在屏：副本重建时「在屏 行=无」，
+                // 真收起时「不在屏 行=无」—— 这才是唯一能分清两者的信号。
+                putBoolean("shadeVis", shadeVisible)
+                putLong("shadeOffAt", shadeOffAt)
+                // 宿主进程自己的让位值：屏幕上那颗胶囊若由宿主画，它算的就是这个数
+                putInt("hostPx", runCatching { LiveReserve.px(ctx) }.getOrDefault(-1))
+            }
+            ctx.contentResolver.call(CapsuleClockProvider.URI, "probe_state", null, b)
+        }
+    }
+
+    /** 待定行底 + 起算时刻：同值撑过 300ms 才认，避免把入场动画的滑行帧当成卡 */
+    private var rowPending = 0
+    private var rowPendingSince = 0L
+
+    private val shadeRowHist = ArrayList<String>(4)
+    private var lastShadeSig = ""
+
+    fun shadeRowHistText(): String = synchronized(shadeRowHist) {
+        if (shadeRowHist.isEmpty()) "无" else shadeRowHist.joinToString(" › ")
+    }
+
+    // ── 面板窗可见性快判：收起延时全靠它压 ──
+    // 稳态扫描 400ms 一拍，卡收起后最多要等 400ms 才知道窗没了，App 再回位就是半秒起。
+    // 这里只读 ty2040 那扇窗的 isShown（不遍历子树），100ms 一拍，窗一消失立刻推出去。
+    private var shadeTickRunning = false
+    private var lastShadeOnAt = 0L
+
+    /** 面板窗由「在屏」变「不在屏」的那一刻：用来量收起检测有多快 */
+    private var shadeOffAt = 0L
+    private var wmgInst: Any? = null
+    private var wmgViewsF: java.lang.reflect.Field? = null
+    private var wmgParamsF: java.lang.reflect.Field? = null
+
+    /** 返回 (面板窗2040是否在屏, 状态栏窗2000高度)。后者才是屏幕上「有没有卡」的真相 */
+    private fun readShadeBar(): Pair<Boolean, Int> {
+        if (wmgInst == null) {
+            val cls = Class.forName("android.view.WindowManagerGlobal")
+            wmgInst = cls.getMethod("getInstance").invoke(null)
+            wmgViewsF = cls.getDeclaredField("mViews").apply { isAccessible = true }
+            wmgParamsF = cls.getDeclaredField("mParams").apply { isAccessible = true }
+        }
+        @Suppress("UNCHECKED_CAST")
+        val views = wmgViewsF!!.get(wmgInst) as ArrayList<View>
+        @Suppress("UNCHECKED_CAST")
+        val ps = wmgParamsF!!.get(wmgInst) as ArrayList<android.view.WindowManager.LayoutParams>
+        var shade = false
+        var barH = 0
+        for (i in views.indices) {
+            val root = views[i] ?: continue
+            if (!root.isAttachedToWindow) continue
+            when (ps.getOrNull(i)?.type ?: 0) {
+                2040 -> shade = root.isShown
+                2000 -> barH = root.height
+            }
+        }
+        return shade to barH
+    }
+
+    private val shadeTick = object : Runnable {
+        override fun run() {
+            val r = runCatching { readShadeBar() }.getOrNull()
+            if (r == null) { shadeTickRunning = false; return }
+            val vis = r.first
+            val bh = r.second
+            var dirty = false
+            if (vis != shadeVisible) {
+                shadeVisible = vis
+                if (vis) lastShadeOnAt = android.os.SystemClock.uptimeMillis()
+                else shadeOffAt = android.os.SystemClock.uptimeMillis()
+                dirty = true
+            }
+            // 2000 栏窗高度变化也要立刻推：它从 2400 落回 84 才是「屏幕上卡没了」
+            if (bh != barRootH) {
+                barRootH = bh
+                dirty = true
+            }
+            if (dirty && role == "bar") runCatching { pushRow() }
+            if (vis || bh > 200) lastShadeOnAt = android.os.SystemClock.uptimeMillis()
+            // 窗在屏就一直快判；刚收起后 2.5 秒内继续跑，跨过副本重建的闪烁
+            if (vis || bh > 200 || android.os.SystemClock.uptimeMillis() - lastShadeOnAt < 2500L) {
+                mainHandler.postDelayed(this, 60L)
+            } else {
+                shadeTickRunning = false
+            }
+        }
+    }
+
+    private fun startShadeTick() {
+        lastShadeOnAt = android.os.SystemClock.uptimeMillis()
+        if (shadeTickRunning) return
+        shadeTickRunning = true
+        mainHandler.postDelayed(shadeTick, 60L)
+    }
+
+    private fun scanShadeRow() {
+        val sb = StringBuilder()
+        var rowBottom = 0
+        var rowTopSeen = Int.MAX_VALUE
+        var shadeVis = false
+        runCatching {
+            val cls = Class.forName("android.view.WindowManagerGlobal")
+            val inst = cls.getMethod("getInstance").invoke(null)
+            val fv = cls.getDeclaredField("mViews").apply { isAccessible = true }
+            val fp = cls.getDeclaredField("mParams").apply { isAccessible = true }
+            @Suppress("UNCHECKED_CAST")
+            val views = fv.get(inst) as ArrayList<View>
+            @Suppress("UNCHECKED_CAST")
+            val ps = fp.get(inst) as ArrayList<android.view.WindowManager.LayoutParams>
+            for (i in views.indices) {
+                val root = views[i] ?: continue
+                if (!root.isAttachedToWindow) continue
+                val ty = ps.getOrNull(i)?.type ?: 0
+                if (ty == 2040 && root.isShown) shadeVis = true
+                // 屏幕上的卡挂在状态栏窗里：卡在屏时它从 84 长到 2400/495，收起才回落。
+                // 2040 那份行是副本，每秒重建但屏幕不动，不能拿它判「卡在不在」。
+                if (ty == 2000) barRootH = root.height
+                val wp = IntArray(2)
+                runCatching { root.getLocationOnScreen(wp) }
+                val hits = StringBuilder()
+                // 用屏幕坐标判断「有没有行」，但把动画位移钳掉：
+                // 卡展开时行会从 y=15、alpha=0 滑到 y=124，用原始 y 会量成 284 而不是 337。
+                // 卡永远贴在状态栏下面（两种卡实测都是 124/125），所以顶取 max(y, 124)。
+                fun walk(v: View, d: Int) {
+                    if (d > 12) return
+                    val cn = v.javaClass.simpleName
+                    if (cn.contains("NotificationRow") && v.isShown && v.width > 600 &&
+                        v.height in 90..700 && v.alpha > 0.3f
+                    ) {
+                        val p = IntArray(2)
+                        if (runCatching { v.getLocationOnScreen(p) }.isSuccess && p[1] < 860) {
+                            val top = maxOf(p[1], CARD_TOP_PX)
+                            val bottom = top + v.height
+                            // 取最底那行：两行实况时只躲第一行，第二行会压在面板上
+                            // （00:39 实测行1 底=393、行2 底=634，让 237 后面板顶 415 被第二行盖住）。
+                            // 用户 2026-12-13 定：几行就躲几行，不留半截。
+                            if (bottom in 200..860 && bottom > rowBottom) {
+                                rowTopSeen = top
+                                rowBottom = bottom
+                            }
+                            hits.append("行=").append(cn).append('[').append(v.width).append('x')
+                                .append(v.height).append("@屏").append(p[0]).append(',').append(p[1])
+                                .append(" 底=").append(bottom)
+                                .append(" a=").append(String.format("%.2f", v.alpha)).append(']')
+                        }
+                    }
+                    if (v is ViewGroup) for (c in 0 until v.childCount) v.getChildAt(c)?.let { walk(it, d + 1) }
+                }
+                walk(root, 0)
+                if (hits.isNotEmpty()) {
+                    sb.append("窗").append(ty).append(':').append(root.javaClass.simpleName)
+                        .append('[').append(root.width).append('x').append(root.height)
+                        .append(" 显=").append(root.isShown).append("] ").append(hits).append("｜ ")
+                }
+                if (sb.length > 400) break
+            }
+        }
+        shadeVisible = shadeVis
+        if (shadeVis || rowBottom > 0 || barRootH > 200) startShadeTick()
+        val nowR = android.os.SystemClock.uptimeMillis()
+        if (rowBottom > 0) {
+            // 布局坐标本来就稳，不需要再攒 300ms；直接把最新值记下来
+            if (kotlin.math.abs(rowBottom - rowBottomNow) > 0) rowBottomNow = rowBottom
+            rowSeenAt = nowR
+        } else if (nowR - rowSeenAt > ROW_KEEP_MS) {
+            // 刷新空档里行会整个消失，这时候不能立刻归零 —— 卡还在屏上，只是重建了视图
+            rowBottomNow = 0
+        }
+        shadeRow = if (sb.isEmpty()) {
+            (if (shadeVis) "窗2040 在屏" else "窗2040 不在屏") + " 行=无"
+        } else sb.toString()
+        val sig = shadeRow
+        if (sig != lastShadeSig) {
+            lastShadeSig = sig
+            synchronized(shadeRowHist) {
+                shadeRowHist.add(fmt.format(java.util.Date()) + " " + cap(sig, 260))
+                while (shadeRowHist.size > 4) shadeRowHist.removeAt(0)
+            }
+        }
+    }
+
+    /**
+     * 卡展开时会盖一层全屏拦截（RegionIntercepting / EdgeBack），触摸全被吃掉，
+     * 用户根本按不到「复制诊断」。所以快照必须自动打，且只记「卡在屏」那些拍，
+     * 不能被后面空拍冲掉。
+     */
+    private val cardStates = ArrayList<String>(4)
+    private var lastCardStateSig = ""
+
+    fun cardStateText(): String = synchronized(cardStates) {
+        if (cardStates.isEmpty()) "无（这段没抓到过卡在屏的拍）" else cardStates.joinToString(" › ")
+    }
+
+    /** 太像状态栏家具的类直接跳过，别让时钟/图标把「大视」占掉 */
+    private fun cn2(v: View): Boolean {
+        val n = v.javaClass.simpleName
+        return !(n.contains("StatusBar") || n.contains("NavigationBar") || n.contains("Wallpaper") ||
+            n.contains("Keyguard") || n.contains("RegionIntercept") || n.contains("EdgeBack") ||
+            n.contains("LightsOut") || n.contains("Launcher"))
+    }
+
+    private fun snapshotCardState() {
+        val sb = StringBuilder()
+        var rowFound = false
+        var interceptSeen = false
+        var bigSeen = false
+        runCatching {
+            val cls = Class.forName("android.view.WindowManagerGlobal")
+            val inst = cls.getMethod("getInstance").invoke(null)
+            val fv = cls.getDeclaredField("mViews").apply { isAccessible = true }
+            val fp = cls.getDeclaredField("mParams").apply { isAccessible = true }
+            @Suppress("UNCHECKED_CAST")
+            val views = fv.get(inst) as ArrayList<View>
+            @Suppress("UNCHECKED_CAST")
+            val ps = fp.get(inst) as ArrayList<android.view.WindowManager.LayoutParams>
+            val wins = StringBuilder()
+            for (i in views.indices) {
+                val root = views[i] ?: continue
+                if (!root.isAttachedToWindow || root.width <= 0) continue
+                val ty = ps.getOrNull(i)?.type ?: 0
+                val rp = IntArray(2)
+                runCatching { root.getLocationOnScreen(rp) }
+                val cn = root.javaClass.simpleName
+                if (root.isShown && cn.contains("RegionIntercepting") && root.height > 1800) interceptSeen = true
+                if (root.isShown && root.height > 1800) {
+                    wins.append(ty).append(':').append(root.width).append('x').append(root.height)
+                        .append('@').append(rp[1]).append(' ')
+                }
+                fun walk(v: View, d: Int) {
+                    if (d > 12) return
+                    if (v.javaClass.simpleName.contains("NotificationRow") && v.isShown &&
+                        v.width > 600 && v.height in 90..700
+                    ) {
+                        val p = IntArray(2)
+                        if (runCatching { v.getLocationOnScreen(p) }.isSuccess) {
+                            if (!rowFound) sb.append("行=")
+                            rowFound = true
+                            sb.append('[').append(v.width).append('x').append(v.height)
+                                .append('@').append(p[0]).append(',').append(p[1])
+                                .append(" 底=").append(p[1] + v.height)
+                                .append(" ty=").append(ty)
+                                .append(" 根=").append(root.width).append('x').append(root.height)
+                                .append('@').append(rp[1]).append(']')
+                        }
+                    }
+                    val sn = v.javaClass.simpleName
+                    if (!bigSeen && v.isShown && !SELF_CLASSES.contains(sn) && cn2(v) &&
+                        v.width >= 600 && v.height in 100..600
+                    ) {
+                        val p = IntArray(2)
+                        if (runCatching { v.getLocationOnScreen(p) }.isSuccess && p[1] in 50..620) {
+                            bigSeen = true
+                            bigHint = sn + '[' + v.width + 'x' + v.height + '@' + p[1] + " ty=" + ty + "]"
+                            sb.append(" 大视=").append(sn).append('#').append(idNameOf(v)).append('[')
+                                .append(v.width).append('x').append(v.height).append('@').append(p[0])
+                                .append(',').append(p[1]).append(" 底=").append(p[1] + v.height)
+                                .append(" ty=").append(ty).append(']')
+                        }
+                    }
+                    if (v is ViewGroup) for (c in 0 until v.childCount) v.getChildAt(c)?.let { walk(it, d + 1) }
+                }
+                walk(root, 0)
+            }
+            if (wins.isNotEmpty()) sb.append(" 全屏窗=").append(if (wins.length > 120) wins.substring(0, 120) else wins.toString())
+        }
+        if (!bigSeen) bigHint = "无"
+        if (!rowFound && !interceptSeen && !bigSeen) return
+        val sig = (if (rowFound) "R" else "I") + sb
+        if (sig == lastCardStateSig) return
+        lastCardStateSig = sig
+        val line = fmt.format(java.util.Date()) + (if (rowFound) " [行]" else if (interceptSeen) " [拦]" else " [大]") + " " + cap(sb.toString(), 260)
+        synchronized(cardStates) {
+            cardStates.add(line)
+            while (cardStates.size > 4) cardStates.removeAt(0)
+        }
+    }
+
+    /** 顶层文字：凡是屏幕上部的可见文字，连同坐标和尺寸记下来 —— 按内容找卡最硬 */
+    private fun scanTopTexts() {
+        val sb = StringBuilder()
+        runCatching {
+            val cls = Class.forName("android.view.WindowManagerGlobal")
+            val inst = cls.getMethod("getInstance").invoke(null)
+            val fv = cls.getDeclaredField("mViews").apply { isAccessible = true }
+            val fp = cls.getDeclaredField("mParams").apply { isAccessible = true }
+            @Suppress("UNCHECKED_CAST")
+            val views = fv.get(inst) as ArrayList<View>
+            @Suppress("UNCHECKED_CAST")
+            val ps = fp.get(inst) as ArrayList<android.view.WindowManager.LayoutParams>
+            for (i in views.indices) {
+                val root = views[i] ?: continue
+                if (!root.isAttachedToWindow || root.width <= 0) continue
+                val ty = ps.getOrNull(i)?.type ?: 0
+                val rp = IntArray(2)
+                runCatching { root.getLocationOnScreen(rp) }
+                val ws = StringBuilder()
+                fun walk(v: View, d: Int) {
+                    if (ws.length > 340 || d > 10) return
+                    if (v is android.widget.TextView && v.isShown) {
+                        val t = v.text?.toString().orEmpty().trim().replace(' ', '_')
+                        if (t.isNotEmpty() && v.width >= 40) {
+                            val p = IntArray(2)
+                            val lw = IntArray(2)
+                            if (runCatching { v.getLocationOnScreen(p) }.isSuccess && p[1] in -60..700) {
+                                runCatching { v.getLocationInWindow(lw) }
+                                ws.append(t.take(10)).append('[').append(v.width).append('x')
+                                    .append(v.height).append("@屏").append(p[0]).append(',').append(p[1])
+                                    .append("/窗").append(lw[0]).append(',').append(lw[1])
+                                    .append(']').append(' ')
+                            }
+                        }
+                    }
+                    if (v is ViewGroup) for (c in 0 until v.childCount) v.getChildAt(c)?.let { walk(it, d + 1) }
+                }
+                walk(root, 0)
+                if (ws.isNotEmpty()) {
+                    sb.append("窗").append(ty).append('{').append(root.width).append('x').append(root.height)
+                        .append("@屏").append(rp[0]).append(',').append(rp[1]).append(' ')
+                        .append(ws).append("} ")
+                }
+                if (sb.length > 560) break
+            }
+        }
+        topTexts = if (sb.isEmpty()) "无" else sb.toString()
+        if (topTexts != "无" && topTexts != lastTopSig) {
+            lastTopSig = topTexts
+            synchronized(topTextHist) {
+                topTextHist.add(fmt.format(java.util.Date()) + " " + cap(topTexts, 340))
+                while (topTextHist.size > 4) topTextHist.removeAt(0)
+            }
+        }
+    }
+
+    /**
+     * 卡展开那一刻的扫描全压在「布局那一拍」上，量到的子视图还都是 0x0。
+     * 这里补一个连拍：状态栏窗变高（=卡展开）之后 5 秒内每 120ms 重扫一遍。
+     */
+    private var burst: Runnable? = null
+    private var burstEndAt = 0L
+    private var burstRootRef: java.lang.ref.WeakReference<View>? = null
+
+    /** 状态栏窗自身的高度：84 正常，>90 就是卡展开了 */
+    @Volatile
+    private var barWinH = 0
+
+    private fun tallyKid(root: View) {
+        barWinH = root.height
+    }
+
+    /**
+     * 常驻慢扫。之前所有扫描都挂在「状态栏窗变高」这个条件上，结果卡展开时那扇窗根本没变高
+     * （一直 1080x84），连拍一次都没跑起来。现在跟窗高彻底解绑，所有角色每 400ms 都扫。
+     */
+    private val steadyScan = object : Runnable {
+        override fun run() {
+            runCatching { scanTopTexts() }
+            runCatching { barRootRef?.get()?.let { dump495(it) } }
+            runCatching { snapshotCardState() }
+            if (role == "bar") runCatching { scanShadeRow() }
+            if (role == "bar" && !fastRunning && rowBottomNow > 0 &&
+                android.os.SystemClock.uptimeMillis() - fastLastRunAt > 4000L
+            ) {
+                fastRunning = true
+                fastStartAt = android.os.SystemClock.uptimeMillis()
+                fastLastRunAt = fastStartAt
+                fastTicks.clear()
+                fastHandler.post(fastTick)
+            }
+            mainHandler.postDelayed(this, 400L)
+        }
+    }
+
+    // ── 行高频采样：一看到行就自动跑 5 秒 × 100ms ──
+    // 目的：把「一个重建周期多长、其中完全无行几拍、有行但 alpha 很低几拍」量清楚。
+    // 只观测，不写 rowBottomNow / cardRowAt，绝不干扰让位链。
+    private val fastHandler = android.os.Handler(android.os.Looper.getMainLooper())
+    private val fastTicks = ArrayList<String>(64)
+    private var fastRunning = false
+    private var fastStartAt = 0L
+    private var fastLastRunAt = 0L
+    private var fastReport = "还没跑（要有行出现）"
+    private val FAST_MS = 12000L
+
+    fun rowFastText(): String = fastReport
+
+    /** 宽松扫描：alpha 门槛放到 0.01，只看不写 */
+    private fun scanRowLoose(): Pair<Int, Float> {
+        var usableBottom = 0
+        var alphaMax = 0f
+        var alphaMin = 1f
+        var rowCount = 0
+        runCatching {
+            val cls = Class.forName("android.view.WindowManagerGlobal")
+            val inst = cls.getMethod("getInstance").invoke(null)
+            val fv = cls.getDeclaredField("mViews").apply { isAccessible = true }
+            val fp = cls.getDeclaredField("mParams").apply { isAccessible = true }
+            @Suppress("UNCHECKED_CAST")
+            val views = fv.get(inst) as ArrayList<View>
+            @Suppress("UNCHECKED_CAST")
+            val ps = fp.get(inst) as ArrayList<android.view.WindowManager.LayoutParams>
+            for (i in views.indices) {
+                val root = views[i] ?: continue
+                if (!root.isAttachedToWindow) continue
+                if ((ps.getOrNull(i)?.type ?: 0) != 2040) continue
+                fun walk(v: View, d: Int) {
+                    if (d > 12) return
+                    val cn = v.javaClass.simpleName
+                    if (cn.contains("NotificationRow") && v.isShown &&
+                        v.width > 600 && v.height in 90..700 && v.alpha > 0.01f
+                    ) {
+                        if (v.alpha > alphaMax) alphaMax = v.alpha
+                        if (v.alpha < alphaMin) alphaMin = v.alpha
+                        rowCount++
+                        if (v.alpha > 0.3f) {
+                            val pp = IntArray(2)
+                            if (runCatching { v.getLocationOnScreen(pp) }.isSuccess && pp[1] < 860) {
+                                val top2 = maxOf(pp[1], CARD_TOP_PX)
+                                val b = top2 + v.height
+                                if (b in 200..860 && b > usableBottom) usableBottom = b
+                            }
+                        }
+                    }
+                    if (v is ViewGroup) for (c in 0 until v.childCount) v.getChildAt(c)?.let { walk(it, d + 1) }
+                }
+                walk(root, 0)
+            }
+        }
+        // 单行时 min==max；多行时 min 代表「正在淡出/爬升的那一行」
+        return usableBottom to (if (rowCount > 0) alphaMin else 0f)
+    }
+
+    private val fastTick = object : Runnable {
+        override fun run() {
+            val (b, a) = scanRowLoose()
+            // 0=完全无行  x=有行但 alpha<0.3  l=可量但还没长稳  F=可用的稳值
+            val ch = when {
+                a <= 0.01f -> "0"
+                b > 0 && a >= 0.9f -> "F"
+                b > 0 -> "l"
+                else -> "x"
+            }
+            fastTicks.add(ch)
+            // 边跑边出结果：不然 12 秒窗口里复制诊断只能看到上一轮的旧值
+            if (fastTicks.size % 10 == 0) fastReport = analyzeFast()
+            if (android.os.SystemClock.uptimeMillis() - fastStartAt >= FAST_MS) {
+                fastRunning = false
+                fastReport = analyzeFast()
+            } else {
+                fastHandler.postDelayed(this, 100L)
+            }
+        }
+    }
+
+    private fun analyzeFast(): String {
+        val str = fastTicks.joinToString("")
+        if (str.isBlank()) return "还没跑"
+        val emptySegs = ArrayList<Int>()
+        val lowSegs = ArrayList<Int>()
+        var i = 0
+        while (i < str.length) {
+            if (str[i] == '0') {
+                var j = i
+                while (j < str.length && str[j] == '0') j++
+                emptySegs.add(j - i); i = j
+            } else i++
+        }
+        i = 0
+        while (i < str.length) {
+            if (str[i] == '0' || str[i] == 'x') {
+                var j = i
+                while (j < str.length && (str[j] == '0' || str[j] == 'x')) j++
+                lowSegs.add(j - i); i = j
+            } else i++
+        }
+        val longest = lowSegs.maxOrNull() ?: 0
+        // 翻转次数：有值 ↔ 无值 的切换数，直接对应肉眼看到的「每秒跳一下」
+        var flips = 0
+        var prevGood = str[0] == 'F' || str[0] == 'l'
+        for (c in str) {
+            val good = c == 'F' || c == 'l'
+            if (good != prevGood) { flips++; prevGood = good }
+        }
+        // 游程压缩，200 拍也能一行看完
+        val run = StringBuilder()
+        var i2 = 0
+        while (i2 < str.length) {
+            var j = i2
+            while (j < str.length && str[j] == str[i2]) j++
+            run.append(str[i2]).append('*').append(j - i2).append(' ')
+            i2 = j
+        }
+        val tag = if (fastRunning) "跑中${str.length * 100 / 1000}.${str.length % 10}s" else "完成"
+        return "行频($tag):${str.length}拍/${FAST_MS / 1000}s ｜ 最长a<0.3=${longest}拍=${longest * 100}ms ｜ 翻转=${flips}次 ｜ 低a段=$lowSegs ｜ 全空段=$emptySegs ｜ 游=$run"
+    }
+
+    /** 给三进程 note 用的短摘要：本进程里有没有像卡的大块视图 */
+    @Volatile
+    private var bigHint = "无"
+
+    private fun startBurst(root: View) {
+        burstRootRef = java.lang.ref.WeakReference(root)
+        burstEndAt = android.os.SystemClock.uptimeMillis() + 5000L
+        if (burst != null) return
+        val r = object : Runnable {
+            override fun run() {
+                val rr = burstRootRef?.get()
+                if (android.os.SystemClock.uptimeMillis() > burstEndAt || rr == null || !rr.isAttachedToWindow) {
+                    burst = null
+                    return
+                }
+                runCatching { dump495(rr) }
+                runCatching { scanCardViews() }
+                runCatching { scanShadeRow() }
+                // 卡展开时主线程被动画占住，400ms 慢扫会被拖到 1 秒以上，
+                // 推送一断 App 侧就判「卡没了」，让位每秒掉 0（03:45 让位史 182/0 交替）。
+                // 连拍本来就是 120ms 一拍，顺手把行底也推过去。
+                if (role == "bar") runCatching { pushRow() }
+                runCatching { snapshotCardState() }
+                runCatching { scanTopTexts() }
+                mainHandler.postDelayed(this, 120L)
+            }
+        }
+        burst = r
+        mainHandler.postDelayed(r, 120L)
+    }
+
+    private fun dump495(root: View) {
+        var target: View? = null
+        fun find(v: View, d: Int) {
+            if (target != null || d > 7) return
+            if (v.isShown && v.width >= 900 && v.height in 300..700) {
+                target = v
+                return
+            }
+            if (v is ViewGroup) for (i in 0 until v.childCount) v.getChildAt(i)?.let { find(it, d + 1) }
+        }
+        runCatching { find(root, 0) }
+        val t = target ?: run { sub495 = "无（没找到 495 容器）"; return }
+        val sb = StringBuilder()
+        var contentBottom = 0
+        fun walk(v: View, depth: Int, offY: Int) {
+            if (sb.length > 620 || depth > 3) return
+            val p = IntArray(2)
+            runCatching { v.getLocationOnScreen(p) }
+            if (depth > 0 && v.isShown && v.alpha > 0.3f && v.width > 200 && v.height > 20) {
+                val b = p[1] + v.height
+                if (b > contentBottom && b < 900) contentBottom = b
+            }
+            sb.append("|".repeat(depth))
+                .append(v.javaClass.simpleName).append('#').append(idNameOf(v))
+                .append('[').append(v.width).append('x').append(v.height).append('@').append(p[1])
+                .append(if (v.isShown) " 显" else " 隐")
+                .append(" a=").append("%.2f".format(v.alpha))
+                .append(" y=").append(v.translationY.toInt())
+                .append(" v=").append(v.visibility)
+            if (v is android.widget.TextView) {
+                val tx = v.text?.toString().orEmpty().replace(' ', '_')
+                if (tx.isNotEmpty()) sb.append(" 字=").append(tx.take(6))
+            }
+            sb.append("] ")
+            if (v is ViewGroup && depth < 3) {
+                val sy = v.scrollY
+                for (i in 0 until minOf(v.childCount, 6)) {
+                    val ch = v.getChildAt(i) ?: continue
+                    walk(ch, depth + 1, offY + ch.top - sy)
+                }
+            }
+        }
+        runCatching { walk(t, 0, 0) }
+        sub495Bottom = contentBottom
+        sub495 = sb.toString()
+        // 卡片在屏那一拍按不到按钮（全屏拦截层吃触摸），所以这里自己记：
+        // 只要子视图从 0x0/GONE 变成有尺寸，就存一条带时刻的快照，事后翻。
+        val sig = sub495.filter { it.isDigit() }
+        val hasContent = runCatching {
+            fun any(v: View, d: Int): Boolean {
+                if (d > 3) return false
+                if (v !== t && v.visibility == View.VISIBLE && v.width > 0 && v.height > 0) return true
+                if (v is ViewGroup) for (i in 0 until v.childCount) v.getChildAt(i)?.let { if (any(it, d + 1)) return true }
+                return false
+            }
+            any(t, 0)
+        }.getOrDefault(false)
+        if (sig != last495Sig) {
+            last495Sig = sig
+            if (hasContent) {
+                val hms = fmt.format(java.util.Date())
+                synchronized(sub495Hist) {
+                    sub495Hist.add("$hms " + cap(sub495, 420))
+                    while (sub495Hist.size > 4) sub495Hist.removeAt(0)
+                }
+            }
+        }
+    }
+
+    private fun tallKids(root: View): String {
+        val out = ArrayList<String>(3)
+        fun walk(v: View, d: Int) {
+            if (out.size >= 3 || d > 6) return
+            if (v !== root && v.isShown && v.height >= 100) {
+                val p = IntArray(2)
+                runCatching { v.getLocationOnScreen(p) }
+                if (p[1] in -50..500) {
+                    out.add("${v.javaClass.simpleName}#${idNameOf(v)}[${v.width}x${v.height}@${p[1]}]")
+                    if (out.size >= 3) return
+                }
+            }
+            if (v is ViewGroup) for (i in 0 until v.childCount) v.getChildAt(i)?.let { walk(it, d + 1) }
+        }
+        runCatching { walk(root, 0) }
+        return if (out.isEmpty()) "无" else out.joinToString(" ")
+    }
+
+    private fun findByIdName(v: View, name: String, depth: Int = 0): View? {
+        if (idNameOf(v) == name) return v
+        if (depth > 12 || v !is ViewGroup) return null
+        for (i in 0 until v.childCount) {
+            val c = v.getChildAt(i) ?: continue
+            findByIdName(c, name, depth + 1)?.let { return it }
+        }
+        return null
+    }
+
     private fun scan(root: View, ty: Int) {
         val now = android.os.SystemClock.uptimeMillis()
         val last = scanOf[root] ?: 0L
@@ -854,6 +1903,7 @@ internal object LiveCardProbe {
         if (ty == 2000) {
             watchBar(root)
             measureBottom(root)
+            measureLivePill(root)
             // 无障碍同一条判据：状态栏窗自己长高 8dp 以上就是实况展开（84→117）。
             // 卡片落定后栏高会缩回 84，所以这里只当「起手」；卡还在不在由 SurfaceControlViewHost 的宿主计数管。
             val dm = root.resources.displayMetrics
@@ -884,6 +1934,7 @@ internal object LiveCardProbe {
         }
         if (ty == 2040) {
             last2040 = java.lang.ref.WeakReference(root)
+            measureOngoingGroup(root)
             runCatching { wideSnapshot(root, now) }
             var g = ongoing
             if (g == null || !g.isAttachedToWindow) {
@@ -1128,6 +2179,7 @@ internal object LiveCardProbe {
             return
         }
         synchronized(tallOf) { tallOf[root] = intArrayOf(bestH, bestTop, ty) }
+        if (ty == 2000) barRootRef = java.lang.ref.WeakReference(root)
         synchronized(tallName) { tallName[root] = bestDesc }
         cardH = bestH
         cardTop = bestTop
@@ -1437,6 +2489,9 @@ internal object LiveCardProbe {
      * 另外每 500ms 打一次心跳，免得 App 那边超时退回无障碍的旧口径。
      */
     private fun publish(bottom: Int) {
+        // 卡片进程（Aicy / 系统界面工具 / 桌面）没有状态栏树，扫文字不能挂在量树那条路上，
+        // 必须在这里独立跑一遍：它遍历的是本进程所有窗口，不需要任何根视图。
+        runCatching { scanTopTexts() }
         val now = android.os.SystemClock.uptimeMillis()
         if (bottom == lastSentBottom && now - lastSentAt < 500) return
         lastSentBottom = bottom
@@ -1444,16 +2499,36 @@ internal object LiveCardProbe {
         cardBottom = if (bottom > 0) bottom else basePx
         // 缓存住 Application：currentApplication 偶尔会返回 null，导致心跳整段静默失败、
         // App 端判「探针不新鲜」后掉回条数兜底（07:14 那次 77dp 就是这么来的）
-        val ctx = appCtx ?: Hooks.currentApplication()?.also { appCtx = it } ?: return
+        val ctx = appCtx ?: Hooks.currentApplication()?.also { appCtx = it }
+        if (ctx == null) {
+            if (postFails++ < 3) Hooks.log("卡片探针[$role]：publish 放弃 ctx=null bottom=$bottom")
+            return
+        }
         // binder 调用不能压在 SystemUI 的绘制线程上：扔给一条专用线程发，丢一两次也无所谓（有 500ms 心跳）
         runCatching {
-            sender.execute {
-                runCatching {
+            poster.execute {
+                val ok = runCatching {
                     val b = android.os.Bundle().apply {
                         putInt("bottom", bottom)
                         putString("role", role)
+                        // 卡窗在不在屏，跟 bottom 一起送：App 那边断档时靠它按住让位
+                        putInt("card2005", card2005Bottom())
+                        putInt("rowBottom", rowBottomNow)
+                        putBoolean("shadeVis", shadeVisible)
+                        putInt("pillX", pillCx)
+                        putInt("pillY", pillCy)
+                        // 自己这个进程里「屏幕上部的文字」：卡片不在 SystemUI 的视图里，
+                        // 那就只能去 Aicy / 系统界面工具 / 桌面这三个进程里按文字找。
+                        putString("note", procTag() + " 顶=" + cap(topTexts, 110) + " 大=" + cap(bigHint, 90))
                     }
                     ctx.contentResolver.call(CapsuleClockProvider.URI, "probe_state", null, b)
+                }
+                // 只记前几次：成功/失败各留一条，之后安静（心跳 500ms 一次，不能刷屏）
+                val good = ok.isSuccess
+                if (ok.isFailure) {
+                    if (postFails++ < 3) Hooks.log("卡片探针[$role]：publish 失败 bottom=$bottom ex=${ok.exceptionOrNull()}")
+                } else if (postOk++ < 3) {
+                    Hooks.log("卡片探针[$role]：publish 成功 bottom=$bottom")
                 }
             }
         }
@@ -1514,6 +2589,13 @@ internal object LiveCardProbe {
         }
     }
 
+    /**
+     * 字段截断：诊断曾经涨到 8 万字，全是「整棵视图树 × 8 条历史」这种原样堆叠。
+     * 每条历史留个前缀够认状态就行，尾巴标出还省了多少字，不静默丢。
+     */
+    private fun cap(s: String, n: Int): String =
+        if (s.length <= n) s else s.take(n) + "…+" + (s.length - n)
+
     fun summary(): String {
         if (!installed) return "卡片探针未装"
         val tall = synchronized(tallOf) {
@@ -1533,11 +2615,22 @@ internal object LiveCardProbe {
         val notes = synchronized(hist) {
             if (hist.isEmpty()) "无" else hist.takeLast(6).joinToString(" ； ")
         }
-        return "卡片探针 ${BuildTag.DIAG_BUILD} hooks=$hookCount vr=$rootCalls setView=$setViewCalls crop=$cropHits " +
+        // 诊断太长，手机端粘贴到尾部会被截掉（视层原本就排在最后，好几次整段丢失）。
+        // 把「谁画了卡」这几项提到最前面，截断也截不到它们。
+        // 最要紧的三项排最前：卡片那颗 View 的实测坐标、状态栏树里的高子视图。
+        // 后面几个字段又长又是历史，手机端一粘就断，别让它们挡在前面。
+        val head = "胶囊View:$pillDesc 底=$pillBottom ｜ 组视:$ongoingDesc ｜ 495底:${sub495Bottom} ｜ 卡行:${cap(shadeRow, 300)} ｜ 行频:${cap(rowFastText(), 420)} ｜ 栏窗高=${barWinH}/根=${barRootH}[role=$role run=$fastRunning now=${rowBottomNow} left=${if (fastRunning) ((FAST_MS - (android.os.SystemClock.uptimeMillis() - fastStartAt)) / 1000) else -1}s] ｜ 卡行史:${cap(shadeRowHistText(), 520)} ｜ 卡态史:${cap(cardStateText(), 900)} ｜ 顶文字:${cap(topTexts, 420)} ｜ 顶文字史:${cap(topTextHistText(), 320)} ｜ " +
+            "实况树:${cap(barTree, 240)} ｜ " +
+            "实况树史:${cap(synchronized(treeHist) { if (treeHist.isEmpty()) "无" else treeHist.joinToString(" ； ") }, 420)} ｜ " +
+            "视层:${cap(winSig(), 300)} ｜ 卡窗:${cardWinSig()} 卡窗史:${cap(cardWinText(), 240)} ｜ "
+        val out = "卡片探针 ${BuildTag.DIAG_BUILD} ｜ " + head +
+            "hooks=$hookCount vr=$rootCalls setView=$setViewCalls crop=$cropHits " +
             "底=$cardBottom 卡=ty$cardTy ${cardH}@${cardTop}($cardDesc) @$now ｜ " +
             "setView最近=$lastSetView 卡host=$cardHostCount 栏脉冲=${barBottomPx} ｜ " +
-            "栏帧=$barFrameH 卡帧=$frameCardBottom@${if (frameCardAt > 0) fmt.format(java.util.Date(frameCardAt)) else "未采"} ｜ 高窗:$tall 高窗史:${tallText()} 卡底=${LiveReserve.cardBottomPx()} ｜ " +
-            "组=${lastOnH}@t${lastOnTop} 栏=$lastBarH ｜ 触层=${touchStateText()} 事件=${touchEvents}(${touchLastEvent}) 监听=$touchHookNote 触层史:${touchText()} ｜ 卡窗=${cardWinSig()} 卡窗史:${cardWinText()} ｜ 实况时段:${spanText()} ｜ 视层:${winSig()} ｜ 视层史:${winTraceText()} ｜ 锁存=${if (cardLatched) "开" else "关"} 组态=${if (groupVisible) "显" else "隐"}${groupH} 轮询=${pollTicks} 簇=$burstMaxH 走=$scanVisited${if (scanCut.isNotEmpty()) "截=$scanCut" else ""} 宿主=${if (hostH > 0) "${hostW}x${hostH}" else "-1"}@${hostTop}${if (hostH > 0 && !hostVis) "隐" else ""}${if (hostSeenAt > 0) "·${(android.os.SystemClock.uptimeMillis() - hostSeenAt)}ms前" else ""} 簇记:${latchText()} ｜ 宽层:${wideTextOut()} ｜ 卡采样:${cardSamplesText()} ｜ 开时宽层:$shadeWide ｜ 2040树:${shadeTreeText()} ｜ 快照:$st ｜ 事件:$evs ｜ 备注:$notes"
+            "栏帧=$barFrameH 卡帧=$frameCardBottom@${if (frameCardAt > 0) fmt.format(java.util.Date(frameCardAt)) else "未采"} ｜ 高窗:$tall 高窗史:${cap(tallText(), 160)} 卡底=${LiveReserve.cardBottomPx()} ｜ " +
+            "组=${lastOnH}@t${lastOnTop} 栏=$lastBarH ｜ 触层=${touchStateText()} 事件=${touchEvents}(${touchLastEvent}) 监听=$touchHookNote 触层史:${cap(touchText(), 200)} ｜ 实况时段:${cap(spanText(), 160)} ｜ 视层史:${cap(winTraceText(), 280)} ｜ 锁存=${if (cardLatched) "开" else "关"} 组态=${if (groupVisible) "显" else "隐"}${groupH} 轮询=${pollTicks} 簇=$burstMaxH 走=$scanVisited${if (scanCut.isNotEmpty()) "截=$scanCut" else ""} 宿主=${if (hostH > 0) "${hostW}x${hostH}" else "-1"}@${hostTop}${if (hostH > 0 && !hostVis) "隐" else ""}${if (hostSeenAt > 0) "·${(android.os.SystemClock.uptimeMillis() - hostSeenAt)}ms前" else ""} 簇记:${cap(latchText(), 140)} ｜ 宽层:${cap(wideTextOut(), 120)} ｜ 卡采样:${cap(cardSamplesText(), 160)} ｜ 开时宽层:$shadeWide ｜ 2040树:${cap(shadeTreeText(), 160)} ｜ 快照:${cap(st, 200)} ｜ 事件:${cap(evs, 200)} ｜ 备注:${cap(notes, 200)}"
+        // 硬顶：手机端一粘就断，长也没人看。核心项都在前面，截的是尾巴。
+        return if (out.length <= 2200) out else out.take(2200) + "…[共${out.length}字，已截断]"
     }
 
     fun historyText(): String = synchronized(stateHist) {

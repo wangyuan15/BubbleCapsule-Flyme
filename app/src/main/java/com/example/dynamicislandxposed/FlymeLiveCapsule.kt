@@ -190,6 +190,10 @@ object FlymeLiveCapsule {
             if (ok) okCount++
         }
         Log.d(TAG, "flyme live rows=$rows posted=$okCount")
+        if (okCount > 0) {
+            runCatching { SfDiff.watch() }
+            runCatching { ScreenProbe.watch() }
+        }
         return okCount
     }
 

@@ -837,7 +837,9 @@ class IslandView(
             p = p,
             fromY = p.y,
             toY = target,
-            onFrame = { runCatching { wm.updateViewLayout(view, p) } }
+            onFrame = { runCatching { wm.updateViewLayout(view, p) } },
+            // 往上 = 卡走了回原位，要快；往下 = 来卡了让位，保持原节奏
+            durationMs = if (target < p.y) CapsuleSwipe.Y_BACK_MS else CapsuleSwipe.Y_SHIFT_MS
         )
         stackAnimator?.start()
     }
@@ -856,7 +858,8 @@ class IslandView(
             p = p,
             fromY = p.y,
             toY = targetY,
-            onFrame = { runCatching { wm.updateViewLayout(view, p) } }
+            onFrame = { runCatching { wm.updateViewLayout(view, p) } },
+            durationMs = if (targetY < p.y) CapsuleSwipe.Y_BACK_MS else CapsuleSwipe.Y_SHIFT_MS
         )
         stackAnimator?.start()
     }

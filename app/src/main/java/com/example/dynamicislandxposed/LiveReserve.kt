@@ -105,7 +105,7 @@ object LiveReserve {
 
     /** 让位变化史：每次真的变了记一条「HH:mm:ss 值 来源」，收起时能回看展开那几秒到底给了多少 */
     private val pxHist = ArrayList<String>(10)
-    private val pxFmt = java.text.SimpleDateFormat("HH:mm:ss", java.util.Locale.US)
+    private val pxFmt = java.text.SimpleDateFormat("HH:mm:ss.SSS", java.util.Locale.US)
 
     fun changeHistoryText(): String = synchronized(pxHist) {
         if (pxHist.isEmpty()) "无" else pxHist.joinToString(" ； ")
@@ -121,6 +121,10 @@ object LiveReserve {
             lastSource = "量到 ${rawValue}px 超过上限 ${cap}px，判为满屏/误测，不让位"
             0
         } else rawValue.coerceAtLeast(0)
+        if (value == 0 && lastPx != 0 && probeShadeOffAt > 0L) {
+            lastBackDetectMs = android.os.SystemClock.elapsedRealtime() - probeShadeOffAt
+            probeShadeOffAt = 0L
+        }
         if (value != lastPx) {
             lastPx = value
             lastPxAt = System.currentTimeMillis()
@@ -136,7 +140,7 @@ object LiveReserve {
     /** 诊断：最近一次让位变化「值@时刻」，从没变过就写无记录 */
     fun lastChangeText(): String {
         if (lastPxAt <= 0L) return "无记录"
-        val t = java.text.SimpleDateFormat("HH:mm:ss", java.util.Locale.US)
+        val t = java.text.SimpleDateFormat("HH:mm:ss.SSS", java.util.Locale.US)
             .format(java.util.Date(lastPxAt))
         return "${lastPx}px@$t"
     }
@@ -202,6 +206,27 @@ object LiveReserve {
     fun cardFresh(): Boolean =
         cardAt > 0L && android.os.SystemClock.elapsedRealtime() - cardAt < 1500L
 
+    /** Aicy 那条探针有没有活着（发过 hello 就算活） */
+    @Volatile private var cardBottomSeenAt = 0L
+
+    /** Aicy 那条通道到底量到过正值没有：只报 0 的话不能让它挡住 SystemUI 的判据 */
+    @Volatile private var cardEverMeasured = false
+
+    /**
+     * 卡片在不在屏：只认 Aicy 自己报的「卡片底 > 0」。
+     *
+     * 20:00 全窗实测把载体钉死了：点开实况中心时多出来的那扇窗叫
+     * `com.meizu.suggestion_floatball`，19:19:38 没有、19:19:43 有 —— 卡片是 Aicy
+     * 用 SurfaceControlViewHost 托管的浮窗，压根不在 SystemUI 的进程里，
+     * 所以之前所有在 SystemUI 侧量的高窗、视层、触层都对不上。
+     * 心跳 500ms 一次，800ms 没量到就归零，这里再留 900ms 余量防抖。
+     */
+    fun aicyCardOnScreen(): Boolean {
+        if (cardBottomPx > 0) return true
+        return cardBottomSeenAt > 0L &&
+            android.os.SystemClock.elapsedRealtime() - cardBottomSeenAt < NO_LIVE_HOLD_MS
+    }
+
     /** Aicy 进程里的探针装上了没有（装载时发一次回执） */
     @Volatile
     var cardProbeAlive: Boolean = false
@@ -225,6 +250,213 @@ object LiveReserve {
     fun onWmProbeHello() {
         wmProbeAlive = true
     }
+
+    // ── 2005 卡窗：SystemUI 自己那扇 ty2005（小卡 395x119、导航提示 880x182 都是它）。
+    // 通知会每秒撤了重发、还会断 6 秒，但卡要是还在屏上，让位就不能回零 —— 这条比通知硬。
+    @Volatile
+    private var win2005Bottom = 0
+
+    @Volatile
+    private var win2005At = 0L
+
+    /** SystemUI 实测到的通知行底边（卡的真实可视底），0=这一拍没有卡 */
+    @Volatile
+    private var cardRowBottom = 0
+
+    @Volatile
+    private var cardRowAt = 0L
+
+    private val rowHandler by lazy { android.os.Handler(android.os.Looper.getMainLooper()) }
+
+    /** 状态栏窗高度：卡在屏时 2400/495，收起回 84。屏幕信号，不受 2040 副本重建影响 */
+    @Volatile
+    private var cardRowBarH = 0
+
+    /** 栏窗第一次掉到 ≤200 的时刻。收起动画里栏窗会在 2400/84 之间跳，
+     *  必须连续 300ms（≈两拍推送）都在低位才算真收起，否则让位一秒翻四次。 */
+    @Volatile
+    private var barLowAt = 0L
+
+    /** 通知面板窗(ty2040)最后一次上报：1=在屏 0=不在屏 -1=没报过。卡就画在这扇窗里 */
+    @Volatile
+    private var cardRowShade = -1
+
+    @Volatile
+    private var cardRowShadeAt = 0L
+
+    private fun shadeFresh(): Boolean =
+        cardRowShadeAt > 0 && android.os.SystemClock.elapsedRealtime() - cardRowShadeAt < 1500L
+
+    private fun shadeOn(): Boolean = cardRowShade == 1
+
+    /**
+     * 卡到底还在不在屏上 —— 唯一负责回答这个问题的函数。
+     * 面板窗的可见性是硬信号：副本重建时窗「在屏 行=无」，真收起时窗「不在屏 行=无」。
+     * 栏窗高只能当旁证（它撑到 2400 是胶囊动画容器撑的，不是卡），行扫不到更不能当收起。
+     */
+    private fun cardGone(): Boolean {
+        // 面板窗最近一次报的是「不在屏」→ 收起。这个状态是持久的：
+        // 探针只在变化时推，卡收起后就没消息了，不能因为 1.5 秒没推送就作废，
+        // 否则收起判定失效，只能等 px() 里 2 秒时间保鲜（卡走了还让着 2 秒）。
+        if (cardRowShadeAt > 0L && cardRowShade == 0) return true
+        if (cardRowShadeAt > 0L && cardRowShade == 1) return false
+        // 没收到过面板窗状态时，栏窗撑着就能证明没走
+        if (barFresh() && cardRowBarH > 200) return false
+        return false
+    }
+
+    /** 栏窗高最后一次上报的时刻。太旧（>3s）就不能拿它判「卡在不在」 */
+    @Volatile
+    private var cardRowBarAt = 0L
+
+    private fun barFresh(): Boolean =
+        cardRowBarAt > 0 && android.os.SystemClock.elapsedRealtime() - cardRowBarAt < 3000L
+
+    /** 栏窗已稳定回落：连续 200ms（约 3 拍快判）都在 ≤200 */
+    private fun barSettledLow(): Boolean {
+        if (cardRowBarH !in 1..200) return false
+        val t = barLowAt
+        return t > 0 && android.os.SystemClock.elapsedRealtime() - t >= 200L
+    }
+
+    /** 探针报「窗刚没了」的时刻（elapsedRealtime），用来量收起检测耗时 */
+    @Volatile
+    private var probeShadeOffAt = 0L
+
+    /** 最近一次归零：从探针发现窗消失到 App 改值，用了多少 ms */
+    @Volatile
+    var lastBackDetectMs = -1L
+        private set
+
+    /** SystemUI 进程自己算出来的让位值：屏幕上那颗胶囊若由宿主画，用的就是这个数 */
+    @Volatile
+    var hostSidePx = -1
+        private set
+
+    fun onHostSidePx(v: Int) {
+        if (v != hostSidePx) hostSidePx = v
+    }
+
+    fun onCardRow(bottom: Int, barH: Int = 0, shade: Int = -1, shadeOffAt: Long = 0L) {
+        if (shade >= 0) {
+            cardRowShade = shade
+            cardRowShadeAt = android.os.SystemClock.elapsedRealtime()
+            if (shadeOffAt > 0L) probeShadeOffAt = shadeOffAt
+        }
+        if (barH > 0) {
+            cardRowBarH = barH
+            cardRowBarAt = android.os.SystemClock.elapsedRealtime()
+            if (barH in 1..200) {
+                if (barLowAt == 0L) barLowAt = android.os.SystemClock.elapsedRealtime()
+            } else {
+                barLowAt = 0L
+            }
+        }
+        // 0 = 这一拍没扫到。但「没扫到」有两种：副本在重建（栏窗仍 2400），
+        // 和卡真的收起了（栏窗回 84）。后者要立刻回位 —— 实测 04:11:02 收起、
+        // 04:11:07 才回，中间 4.3 秒没人重算，只能等兜底定时器。
+        if (bottom <= 0 || cardGone()) {
+            // 行没扫到有两种：副本重建（面板窗仍在屏）和真收起（面板窗不在屏）。
+            // 前者必须继续维持让位，否则就是用户说的「就让一下就回去了」。
+            // 反过来，收起后残留行还会往回报 393 底（副本 a=0.39），那时 bottom>0，
+            // 只靠这个分支等 1 秒后的兜底 → 经常几秒都不回位。所以 cardGone() 一并拦掉。
+            if (cardGone() && lastPx != 0) {
+                assignPx(0, "行=无")
+                lastSource = "卡片收起（面板窗不在屏），立即回原位"
+                notifyChanged()
+            }
+            return
+        }
+        cardRowBottom = bottom
+        cardRowAt = android.os.SystemClock.elapsedRealtime()
+        // 只把数字存下来没用：px() 平时没人调用，面板和大胶囊都是被动等通知。
+        // 卡展开那几秒没有任何其它事件，所以必须在这里主动喊一嗓子。
+        val ctx = appCtx
+        if (ctx != null) {
+            val dm = ctx.resources.displayMetrics
+            val v = ((bottom + (8 * dm.density).toInt()) - REST_TOP_PX)
+                .coerceIn(0, (128 * dm.density).toInt())
+            if (kotlin.math.abs(v - lastPx) >= 4 || lastPx == 0) notifyChanged()
+        }
+        // 卡收起后行不再上报，1.7 秒后没有新值就触发一次回位
+        rowHandler.postDelayed({
+            if (!cardRowHold() && lastPx != 0) notifyChanged()
+        }, 1000L)
+    }
+
+    @Volatile
+    private var pillCx = 0
+
+    @Volatile
+    private var pillCy = 0
+
+    @Volatile
+    private var pillAt = 0L
+
+    fun onPillCenter(x: Int, y: Int) {
+        pillCx = x
+        pillCy = y
+        pillAt = android.os.SystemClock.elapsedRealtime()
+    }
+
+    /** 实况胶囊中心（5 秒内有效），自动点开用 */
+    fun pillCenter(): IntArray? =
+        if (pillCx > 0 && android.os.SystemClock.elapsedRealtime() - pillAt < 5000L)
+            intArrayOf(pillCx, pillCy) else null
+
+    fun rowDiagText(): String {
+        val sh = when {
+            !shadeFresh() -> "未知"
+            shadeOn() -> "在屏"
+            else -> "不在屏"
+        }
+        val hp = if (hostSidePx >= 0) " ｜ 宿主侧=${hostSidePx}px" else ""
+        return if (cardRowAt > 0L) "${cardRowBottom}px 新鲜=${cardRowHold()} ｜ 面板窗=$sh$hp"
+        else "还没量到 ｜ 面板窗=$sh$hp"
+    }
+
+    /** 行底够新才认：1.2 秒没刷新就当卡已经收了 */
+    // 700ms 是这套判据的硬伤：行每 400ms 才采一次，Flyme 又把通知每秒撤回重发，
+    // 撤回时行往上滑走（实测 @55,125 → @99,106 → @124,73 → @140,51，约 126ms 消失）。
+    // 一拍错过(400) + 滑走空档(200) 就到 600，再加点延迟就跨过 700 → 判成「卡没了」，
+    // 让位每秒归零一次（03:37 让位史 181/0 交替）。取 1000 = 400 + 200 + 余量。
+    private fun cardRowHold(): Boolean {
+        if (cardRowAt <= 0 || cardRowBottom < 240) return false
+        // 面板窗可见性是主判据（它消失才是真收起）；同理，报过就持久有效
+        if (cardRowShadeAt > 0L && cardRowShade == 0) return false
+        if (cardRowShadeAt > 0L && cardRowShade == 1) return true
+        // 面板窗没报过：栏窗撑着就算在屏
+        if (barFresh() && cardRowBarH > 200) return true
+        // 从没量过栏窗高时才退回时间保鲜
+        return android.os.SystemClock.elapsedRealtime() - cardRowAt < 1500L
+    }
+
+    fun onCard2005(bottom: Int) {
+        win2005Bottom = bottom
+        win2005At = android.os.SystemClock.elapsedRealtime()
+    }
+
+    /** 卡片进程（Aicy / 系统界面工具 / 桌面）自己扫到的「屏幕上部的文字」 */
+    private val cardTexts = ArrayDeque<String>(6)
+
+    fun onCardProbeText(t: String) {
+        val hms = java.text.SimpleDateFormat("HH:mm:ss", java.util.Locale.US)
+            .format(java.util.Date())
+        synchronized(cardTexts) {
+            if (cardTexts.firstOrNull()?.substringAfter(' ') == t) return
+            cardTexts.addFirst("$hms $t")
+            while (cardTexts.size > 6) cardTexts.removeLast()
+        }
+    }
+
+    fun cardTextsText(): String = synchronized(cardTexts) {
+        if (cardTexts.isEmpty()) "无（三个进程一次都没报上来）" else cardTexts.joinToString(" ‖ ")
+    }
+
+    /** 2005 卡窗此刻还在不在屏：3 秒内刷新过，而且底边落在「真能压到胶囊」的范围内 */
+    private fun win2005Hold(): Boolean =
+        win2005At > 0 && android.os.SystemClock.elapsedRealtime() - win2005At < 3000L &&
+            win2005Bottom >= 240
 
     /** 系统框架侧看到的通知栏窗（ty2040）是否在屏：实况卡展开时它在屏，收起后不可见 */
     @Volatile
@@ -274,7 +506,9 @@ object LiveReserve {
         if (!wmProbeAlive) return "没装载（作用域里没勾「系统框架」或模块没重启）"
         if (wmNoteAt <= 0L) return "已装载，心跳还没来"
         val age = (android.os.SystemClock.elapsedRealtime() - wmNoteAt) / 1000.0
-        return "$wmNote（%.1fs 前）".format(age)
+        // 一条窗探针的 note 本来就带了十来个窗，整段原文没必要全留在诊断里
+        val n = if (wmNote.length <= 600) wmNote else wmNote.take(600) + "…+" + (wmNote.length - 600)
+        return "$n（%.1fs 前）".format(age)
     }
 
     /** 卡窗判据：SystemUI 窗口表里那张实况卡浮层还在不在，extraPx 已换算成让位像素（0 = 不在屏） */
@@ -288,6 +522,9 @@ object LiveReserve {
     @Volatile var cardWinBottom: Int = 0
         private set
 
+    /** 最后一次「卡窗在屏」的时刻：导航每次更新会把这扇窗收掉再弹，中间有断档 */
+    @Volatile private var cardWinNonZeroAt: Long = 0L
+
     /** 状态栏窗里那个 495 高子 View 的高度（卡片在屏的唯一标志；两行时应更长） */
     @Volatile var cardTallUp: Int = 0
         private set
@@ -298,17 +535,69 @@ object LiveReserve {
         // 只认「有值才写」的话，收起后这个数会一直停在 495，让位就永远不回来。
         cardTallUp = if (tallPx >= 300) tallPx else 0
         val next = extraPx.coerceAtLeast(0)
-        if (next > 0) cardWinKnown = true
+        if (next > 0) {
+            cardWinKnown = true
+            cardWinNonZeroAt = android.os.SystemClock.elapsedRealtime()
+        }
         cardWinAt = android.os.SystemClock.elapsedRealtime()
         if (next != cardWinPx) {
             cardWinPx = next
             notifyChanged()
         }
+        // 卡片一露头就抓一次全系统窗口：本进程只能看见 SystemUI 自己的窗，
+        // 可见的「实况中心」活了 5 秒多、这里却一条都对不上，说明它画在别的进程里。
+        if (next > 0) captureAllWindows()
+    }
+
+    // ── 全窗抓取（root）：跨进程看清到底谁画了那张卡 ──
+    private val allWinHist = ArrayList<String>()
+    @Volatile private var lastAllWinCap = 0L
+
+    /**
+     * 诊断正文里的全窗只用得着「最新一拍、前几扇窗」：整块三拍 ×1600 字会把推送内容撑到几十 KB，
+     * 手机上粘出来连尾巴都截没了。全量仍在 [allWinHist] 里，「复制抓窗」能取。
+     */
+    fun allWinText(): String = synchronized(allWinHist) {
+        if (allWinHist.isEmpty()) "还没抓过（要等实况卡出现一次）"
+        else "共${allWinHist.size}拍·只显最后一拍·" + allWinHist.last().take(420)
+    }
+
+    /**
+     * 卡片出现后连抓三拍（+0.2s / +1.6s / +4.2s），覆盖「刚弹出 / 展开中 / 停稳」三个阶段。
+     * 白名单只留窗口头、位置、类型、包名，一行一扇窗，避免整份 dumpsys 撑爆诊断。
+     */
+    private fun captureAllWindows() {
+        val nowU = android.os.SystemClock.elapsedRealtime()
+        if (nowU - lastAllWinCap < 4000L) return
+        lastAllWinCap = nowU
+        Thread {
+            val cmd = "dumpsys window windows | grep -E 'Window #|mFrame=|ty=|package=' | head -150"
+            val delays = longArrayOf(200L, 1600L, 4200L)
+            for ((idx, d) in delays.withIndex()) {
+                runCatching { if (d > 0) Thread.sleep(d) }
+                val r = runCatching { RootShell.run(cmd, 10_000L) }.getOrNull() ?: continue
+                if (r.output.isBlank()) continue
+                val t = java.text.SimpleDateFormat("HH:mm:ss", java.util.Locale.US)
+                    .format(java.util.Date())
+                val line = "${t}·${idx + 1} " + r.output.replace("\n", " ").replace("  ", " ").trim()
+                synchronized(allWinHist) {
+                    allWinHist.add(line.take(1600))
+                    while (allWinHist.size > 3) allWinHist.removeAt(0)
+                }
+            }
+        }.apply { isDaemon = true }.start()
     }
 
     fun onCardProbeState(extraPx: Int, bottomPx: Int, source: String) {
-        cardBottomPx = bottomPx
         cardAt = android.os.SystemClock.elapsedRealtime()
+        // 0 不能覆盖别人量到的值：Aicy 那条心跳是 500ms 一次的「现在没有」，它和 SystemUI
+        // 量到的 330 写的是同一组字段，谁后到谁算 —— 19:30 那串「119px → 0px 卡窗=无」来回跳
+        // 就是这个互相覆盖。没有正值就只当「活着」，不动数值。
+        if (bottomPx > 0) {
+            cardBottomPx = bottomPx
+            cardBottomSeenAt = cardAt
+        }
+        if (bottomPx > 0 || extraPx > 0) cardEverMeasured = true
         cardSource = source.ifBlank { "卡片进程探针" }
         val next = extraPx.coerceAtLeast(0)
         if (next > 0) {
@@ -499,8 +788,26 @@ object LiveReserve {
      */
     private const val CARDWIN_DRIVES_RESERVE = true
 
-    /** 无占位要持续这么久才认，短暂断档维持上一拍（Aicy 每秒撤一次通知，立刻归零就是全屏跳） */
-    private const val NO_LIVE_HOLD_MS = 900L
+    /**
+     * 断档粘滞时长：没有实况占位要持续这么久才认，中途断档一律维持上一拍。
+     *
+     * 21:26 实测：导航中 Aicy 那条「导航中」通知断了 11 秒（55 有 → 56 无 → 07 有），
+     * 6 秒兜底在 21:27:03 到期，胶囊弹回静止位，4 秒后又让下去 —— 用户看到的就是上下跳。
+     * 那 11 秒里 ty2005 卡窗也不存在（导航卡只在路线更新时画三秒），
+     * 「卡在屏就不回零」帮不上忙。
+     *
+     * 但靠加时间只是糊，不是解。真实锚点是状态栏树里那块 495 容器（见诊断「495子树」）：
+     * 它下面必定有一层在「卡在屏」时才显形，找到它，这条兜底就该退回纯保险。
+     */
+    private const val NO_LIVE_HOLD_MS = 6000L
+
+    /**
+     * 卡窗消失后的维持时长。
+     * 用户 19:07 实测：可见的实况中心在屏幕上撑了 5 秒以上，而 ty2005 那扇窗只活了 3 秒，
+     * 说明「窗在」比「卡在」短。在没找到真正载体之前，宁可多维持，不能让面板提前弹回去
+     * 又被卡压住。等全窗抓取把真正的窗找出来，这个值再收紧。
+     */
+    private const val CARD_WIN_HOLD_MS = 3000L
 
     /**
      * 实况在时面板该下移的量上限（叠在面板静止顶上；本机实测 338 + 22 − 178）。
@@ -552,10 +859,39 @@ object LiveReserve {
 
     fun touchExpandedNow(): Boolean = touchExpanded
 
-    fun hasLive(): Boolean = touchExpanded
+    /**
+     * 卡片此刻在不在屏。
+     *
+     * 19:07 实测把这件事定死了：点小胶囊后冒出来的是**一扇独立的 ty2005 浮窗**
+     * （880x182 @ y=193，可视底 338），3 秒后自己收掉；状态栏窗里那只 495 的盒子
+     * 从始至终是 0x0 的空模板，跟卡片无关。触摸层的 isShown 也会被抽屉和卡展开同时
+     * 点亮，不能当判据。
+     * 所以只认这一扇窗，其它信号全部退出。
+     */
+    fun cardWinOnScreen(): Boolean {
+        if (cardWinPx > 0) return true
+        // 断档 900ms 维持：导航每几秒更新一次，窗会被收掉再弹，不能让面板跟着跳
+        return cardWinNonZeroAt > 0L &&
+            android.os.SystemClock.elapsedRealtime() - cardWinNonZeroAt < CARD_WIN_HOLD_MS
+    }
 
-    /** 卡片此刻在不在屏（诊断用，只看高窗，不参与决策） */
-    fun cardOnScreen(): Boolean = cardTallUp >= 300
+    fun hasLive(): Boolean = when {
+        // 通知行是唯一硬判据（px() 里已经这么定），这里必须同口径：
+        // 不然「抬到卡底以下」那道 clamp 永远不会执行，面板就停在 基位+让位 处，
+        // 2026-12-13 00:31 实测 101+181=282 而卡底 337，压住 55px 就是这个原因。
+        cardRowAt > 0L -> cardRowHold()
+        // 只有 Aicy 真报过正值才让它接管；只报 0 的时候继续看 SystemUI 的宿主判据
+        cardEverMeasured -> aicyCardOnScreen()
+        cardWinKnown -> cardWinOnScreen()
+        else -> touchExpanded
+    }
+
+    /** 卡片此刻在不在屏（诊断用） */
+    fun cardOnScreen(): Boolean = when {
+        cardEverMeasured -> aicyCardOnScreen()
+        cardWinKnown -> cardWinOnScreen()
+        else -> cardTallUp >= 300
+    }
 
     /**
      * 卡片可视底。三个来源按可信度排：
@@ -569,6 +905,15 @@ object LiveReserve {
         // 「有实况就预留」的固定高度，只回答有没有，不回答几行，所以不能只认它。
         // 用户 2026-12-12 定：不管实况是谁发的，只要在屏就得算高度 —— 它都会压住胶囊。
         // 每一行实况就是一张卡，第二张卡会再往下压一行，所以按「行数 − 1」累加。
+        // 实测优先：SystemUI 直接量了那颗实况胶囊 View 的屏幕底边（卡片就是它原地长大的），
+        // 有这一条就不需要任何常数或猜行数。20 秒抓窗实测：栏 84 → 2400 那一拍就是卡展开。
+        val nowU = android.os.SystemClock.elapsedRealtime()
+        // 最硬的一条：SystemUI 里通知行的实测底边。百度导航卡 337、自造实况卡 394，
+        // 都在同一扇窗同一行上，只有高度不同 —— 常数永远只能对一张卡。
+        if (cardRowHold()) return cardRowBottom
+        if (probeBottomPx > 240 && probeAt > 0 && nowU - probeAt < 1200L) {
+            return probeBottomPx
+        }
         var bottom = CARD_BOTTOM_PX + (rows - 1).coerceAtLeast(0) * CARD_ROW_STEP_PX
         val tall = cardTallUp
         if (tall >= 300) bottom = maxOf(bottom, tall - TALL_TO_VISUAL)
@@ -677,16 +1022,95 @@ object LiveReserve {
             lastSource = "让位测试：固定 ${forcedPx}px"
             return forcedPx
         }
+        // ── 唯一硬判据：SystemUI 里那条通知行 ──
+        // 卡就是通知面板窗里的 ExpandableNotificationRow（截图逐像素：导航卡 125..337、
+        // 自造卡 125..394，同一扇窗同一行，只有高度不同）。这一路量到过之后，
+        // 让位就只由它决定：行在屏按实测底边让，行不在屏立刻回原位 ——
+        // 有实况不再等于要让位（用户 2026-12-12 定：能准确判断了就别一直让）。
+        if (cardRowAt > 0L) {
+            val dmR = context.resources.displayMetrics
+            if (cardRowHold()) {
+                val target = cardRowBottom + (8 * dmR.density).toInt()
+                val maxGap = (128 * dmR.density).toInt()
+                val v = (target - REST_TOP_PX).coerceIn(0, maxGap)
+                // 行底每拍会在 337/338/339 之间跳 1~2px，直接跟就会把面板搬来搬去
+                // （00:31 实测 183→181，肉眼就是「轻微抖一下」）。4px 以内当没变。
+                if (lastPx > 0 && kotlin.math.abs(v - lastPx) < 4) return lastPx
+                assignPx(v, "通知行")
+                lastSource = "卡片在屏：行底 ${cardRowBottom}px → 让位 ${v}px"
+                return v
+            }
+            // 行每 400ms 采一次，中间那一拍没采到不算「卡没了」，短暂维持上一拍，避免上下抽
+            val age = android.os.SystemClock.elapsedRealtime() - cardRowAt
+            if (cardGone()) {
+                assignPx(0, "行=无")
+                lastSource = "卡片收起（面板窗不在屏），回原位"
+                return 0
+            }
+            if (age < 2000L && lastPx > 0) {
+                lastSource = "通知行短暂断拍 ${age}ms，维持 ${lastPx}px"
+                return lastPx
+            }
+            assignPx(0, "行=无")
+            lastSource = "卡片不在屏（通知行 ${age}ms 未见），回原位"
+            return 0
+        }
+        // Aicy 探针优先：卡是它画的（SurfaceControlViewHost 托管的
+        // com.meizu.suggestion_floatball 浮窗），底边由它自己报，比任何旁证都准。
+        if (cardEverMeasured) {
+            val dmA = context.resources.displayMetrics
+            if (aicyCardOnScreen() && cardBottomPx > 0) {
+                val target = cardBottomPx + (8 * dmA.density).toInt()
+                val v = (target - REST_TOP_PX)
+                    .coerceIn(0, (MAX_AVOID_DP * dmA.density).toInt())
+                assignPx(v, "Aicy卡")
+                lastSource = "Aicy 自报：卡底 ${cardBottomPx}px → 让位 ${v}px"
+                return v
+            }
+            assignPx(0, "Aicy卡=无")
+            lastSource = "Aicy 探针在线：卡片不在屏，不让位"
+            return 0
+        }
+        // 卡窗判据优先：19:07 实测卡片就是那扇独立 ty2005 浮窗（880x182@193，可视底 338）。
+        // 一旦这扇窗被看见过一次，让位就只由它决定 —— 通知在不在、触层「示」都不再参与。
+        // 这正是「实况通知在、卡片没在屏也让 182」的病根：老逻辑第一道门只查通知有无。
+        if (cardWinKnown) {
+            if (cardWinPx > 0 && cardWinOnScreen()) {
+                assignPx(cardWinPx, "卡窗")
+                lastSource = "卡片在屏：让位 ${cardWinPx}px（卡底 ${cardWinBottom}）"
+                return cardWinPx
+            }
+            // 卡窗只活约 3 秒，一消失就归 0 会让胶囊「让一下又弹回」（20:38:08 182 → 20:38:19 0）。
+            // 实况还在占位时不要归零，直接落到下面「有实况就让」的恒定 182 去，稳定不抖。
+            if (rows > 0 && lastLive.isNotEmpty()) {
+                lastSource = "卡窗刚消失但实况还在，落到恒定让位"
+            } else {
+                assignPx(0, "卡窗=无")
+                lastSource = "卡窗判据在线：卡片不在屏，不让位"
+                return 0
+            }
+        }
         val dm = context.resources.displayMetrics
         val base = baseStatusBarPx(context)
+
         val margin = (8 * dm.density).toInt()
         // 实况卡本身最高 120dp（330px）。任何一路量出比它还高的数，量的都不是卡片：
         // 13:40 那串 528 / 253 就是「压根没有实况通知」时，宿主窗树扫到动画中的组算出来的。
         val cardCap = (120f * dm.density).toInt()
 
-        // 存在性只认一条：还有没有实况在占位（refresh() 里按包锁存，通知还在就算在）。
-        // 没有就直接 0 —— 探针、宿主、insets 一律不许翻案，这是「收起立刻回位」的唯一出口。
-        if (rows <= 0 || lastLive.isEmpty()) {
+        // 存在性：实况通知还在占位（refresh() 里按包锁存），或者 2005 卡窗此刻还在屏。
+        // 后者是 21:14 那一晚补的：Aicy 的通知每秒撤了重发、还会整段断 6 秒，
+        // 只认通知的话导航途中胶囊会弹回去压住卡片；卡还在屏就不该回位。
+        val cardHold = win2005Hold()
+        // 两条都没有才回 0 —— 探针、宿主、insets 一律不许翻案，这是「收起立刻回位」的唯一出口。
+        if ((rows <= 0 || lastLive.isEmpty()) && !cardHold) {
+            // 无障碍开着的时候，它比「有没有通知」更可信：Aicy 那条通知会每秒撤了重发，
+            // 而窗口表说的是卡片此刻到底展没展开。
+            if (a11yReported && a11yExtraPx > 0) {
+                assignPx(a11yExtraPx, "无障碍")
+                lastSource = "无障碍：${a11ySource} → 让位 ${a11yExtraPx}px（通知已撤，卡还在）"
+                return a11yExtraPx
+            }
             // 15:16 实测：Aicy 那条约每秒被撤一次再重发（removed reason=10，渠道 importance=none），
             // 一断就归零 = 胶囊上下每秒跳一次。断档 900ms 以内维持上一拍，真的没了再回位。
             val nowU = android.os.SystemClock.elapsedRealtime()
@@ -719,6 +1143,22 @@ object LiveReserve {
                 return 0
             }
             lastSource = "卡窗判据在线：卡片不在屏，常驻让位兜底"
+        }
+
+        // 无障碍一旦开着就是唯一凭据：它读的是系统窗口表 + 状态栏树里的文字，
+        // 给的是「确认展开 / 确认收起」的离散状态，比「有没有通知」准得多。
+        // 以前这一支排在固定 182 后面，被 if (true) 直接短路掉，从来没跑过。
+        if (a11yReported) {
+            val rawA = a11yExtraPx.coerceAtLeast(0)
+            val capA = (MAX_AVOID_DP * dm.density).toInt()
+            if (rawA > capA) {
+                assignPx(0, "无障碍超限")
+                lastSource = "无障碍报了 ${rawA}px > 上限 ${capA}px，判为满屏装饰层（${a11yDump}）"
+                return 0
+            }
+            assignPx(rawA, "无障碍")
+            lastSource = "无障碍：${a11ySource} → 让位 ${rawA}px"
+            return rawA
         }
 
         // 「有实况就让」：导航在就固定 268，导航没了上面那条已经回了 0，中间不猜状态、不抖。
@@ -830,13 +1270,20 @@ object LiveReserve {
         val probe = segs.firstOrNull { it.startsWith("卡片探针") }
             ?: "未上报（探针要重启作用域才装得上）"
         val layer = segs.firstOrNull { it.startsWith("层：") } ?: "无（宿主 dump 还是旧格式）"
-        return "卡片探针：$probe\n层探针：$layer\n" +
+        // 窗探针（system_server 侧）放最前：它现在带着「自定义窗 u/s/p」，是唯一能指名道姓
+        // 「这扇 2005 是谁开的」的东西，排在后面必然被复制截断。
+        val blk = "行底：${rowDiagText()} ｜ 采用=${lastPx}px（${lastSource}）\n" +
+            "卡片进程文字：${cardTextsText()}\n" +
+            "系统框架窗探针：${wmDiagText()}\n" +
+            "卡片探针：$probe\n层探针：$layer\n" +
             "insets=${if (insetsPx < 0) "未取到" else "${insetsPx}px"} ｜ 基线=${base}px ｜ " +
-            "采样=$at ｜ 采用=${lastPx}px（${lastSource}）｜ 最近让位=${lastChangeText()} ｜ 让位史=${changeHistoryText()}\n实况弹窗：$host\n" +
+            "采样=$at ｜ 采用=${lastPx}px（${lastSource}）｜ 最近让位=${lastChangeText()}" +
+            "${if (lastBackDetectMs >= 0) "（收起检测 ${lastBackDetectMs}ms）" else ""} ｜ 让位史=${changeHistoryText()}\n实况弹窗：$host\n" +
+            "通知行底：${rowDiagText()}\n" +
             "卡片进程探针：${if (cardAt > 0L) "${cardExtraPx}px 底=${cardBottomPx} ${cardSource} 新鲜=${cardFresh()}"
             else if (cardProbeAlive) "已装载，但一次都没量到卡片窗"
             else "没装载（作用域里没勾「Aicy 建议 / 系统界面工具」或模块没重启作用域）"}\n" +
-            "系统框架窗探针：${wmDiagText()}\n" +
+            "截图测卡：${ScreenProbe.text} ｜ 图层差异：${SfDiff.text}\n" +
             "窗探针史：${wmHistText()}\n" +
             "无障碍：${if (a11yReported) "${a11yExtraPx}px ｜ ${a11ySource} ｜ ${a11yDump}"
             else "未开启（探针只看得见 SystemUI 自己的窗，桌面实况卡在别的进程，量不到）"}" +
@@ -846,6 +1293,9 @@ object LiveReserve {
             "时间链（实况→让位→采用→落位）：\n" +
             IslandTapDiag.formatCompact(context, 14) + "\n" +
             "实况窗候选：$hostDump"
+        // 硬顶：这一整块曾经涨到 8 万字，手机端粘不全还看不出重点。核心项排在最前，
+        // 超了就截尾巴并标出总字数，不静默丢。
+        return if (blk.length <= 4000) blk else blk.take(4000) + "…[共${blk.length}字，已截断]"
     }
 
     /**
