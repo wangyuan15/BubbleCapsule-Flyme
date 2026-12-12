@@ -753,6 +753,10 @@ class IslandOverlayService : Service() {
     private val liveReserveHook: () -> Unit = {
         runCatching {
             if (hostPanelActive) syncHostPanelGeometry()
+            // 关键：宿主大胶囊的位置是拿 App 这扇（隐身）窗的 p.y 发的。
+            // 只 poke 不重排，p.y 还是建窗时那个不含实况让位的旧值，
+            // 宿主就一直按旧位画 —— 表现就是「卡片开了，胶囊不动」。
+            if (::island.isInitialized) island.repositionForReserve()
             if (HostBigMirror.bound()) HostBigMirror.poke(this)
         }
     }
