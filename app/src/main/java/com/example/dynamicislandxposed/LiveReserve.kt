@@ -988,6 +988,9 @@ object LiveReserve {
         for (sbn in list) {
             val pkg = sbn.packageName ?: continue
             activePkgs.add(pkg)
+            // 自己发的测试通知不算实况：测试台「实况1行/2行」发出去的那几条如果忘了撤，
+            // 会一直占位、让位永久挂着，看起来就像「卡片收了还在让位」（16:46、17:20 都是它）。
+            if (pkg == context.packageName) continue
             val live = isLiveCapsule(sbn.notification)
             val fallback = !live && fallbackLive(sbn)
             if (!live && !fallback) continue
