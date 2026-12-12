@@ -77,6 +77,14 @@ object LiveReserve {
     @Volatile
     var lastPx: Int = 0
 
+    /** 让位测试：非 0 时直接用它当让位值，用来单独验证「消费端会不会动」 */
+    @Volatile var forcedPx: Int = 0
+
+    fun setForced(px: Int) {
+        forcedPx = px
+        notifyChanged()
+    }
+
     /** 无占位起点（elapsedRealtime），用来做断档退避 */
     private var noLiveSince: Long = 0L
 
@@ -561,6 +569,12 @@ object LiveReserve {
             assignPx(0, "非Flyme")
             lastSource = "非 Flyme 系统（${RomCompat.flymeVersion ?: Build.DISPLAY}），不启用实况让位"
             return 0
+        }
+        // 测试通道：直接把让位钉死，绕开一切判据，只验证「谁去搬面板」
+        if (forcedPx > 0) {
+            assignPx(forcedPx, "强制")
+            lastSource = "让位测试：固定 ${forcedPx}px"
+            return forcedPx
         }
         val dm = context.resources.displayMetrics
         val base = baseStatusBarPx(context)

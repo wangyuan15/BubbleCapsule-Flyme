@@ -8,5 +8,5 @@ package com.example.dynamicislandxposed
  * 每次出包改这里，诊断第一行就会写清楚。
  */
 object BuildTag {
-    const val DIAG_BUILD = "dev-582"
+    const val DIAG_BUILD = "dev-583"
 }

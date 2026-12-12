@@ -1330,6 +1330,22 @@ class MainActivity : AppCompatActivity() {
                 )
             }
             addView(divider())
+            if (RomCompat.isFlyme) {
+                val test = Switch(this@MainActivity).apply {
+                    isChecked = LiveReserve.forcedPx > 0
+                    setOnCheckedChangeListener { _, checked ->
+                        LiveReserve.setForced(if (checked) 182 else 0)
+                    }
+                }
+                addView(
+                    settingRow(
+                        "🧪", "让位测试（固定 182）",
+                        "打开后不管有没有卡片都让 182px，只用来验证面板会不会跟着动",
+                        test, null
+                    )
+                )
+                addView(divider())
+            }
             addView(
                 settingRow(
                     "🖼", "导航状态",
