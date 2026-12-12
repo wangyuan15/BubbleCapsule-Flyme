@@ -541,7 +541,18 @@ object LiveReserve {
      * 实况明明在屏、胶囊却纹丝不动（16:53 就是这样）。占位是唯一稳定信号；
      * 高窗只用来决定「让多少」，不用来决定「让不让」。
      */
-    fun hasLive(): Boolean = rows > 0 && lastLive.isNotEmpty()
+    /** 触摸板 isShown：展开 = 实况通知在（用户 2026-12-12 定），收起 = 没了 */
+    @Volatile private var touchExpanded = false
+
+    fun onTouchShown(shown: Boolean) {
+        if (shown == touchExpanded) return
+        touchExpanded = shown
+        notifyChanged()
+    }
+
+    fun touchExpandedNow(): Boolean = touchExpanded
+
+    fun hasLive(): Boolean = touchExpanded
 
     /** 卡片此刻在不在屏（诊断用，只看高窗，不参与决策） */
     fun cardOnScreen(): Boolean = cardTallUp >= 300

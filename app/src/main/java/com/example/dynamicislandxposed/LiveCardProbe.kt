@@ -445,6 +445,9 @@ internal object LiveCardProbe {
     @Volatile private var lastCardWin = ""
 
     private fun captureWin() {
+        // 触摸板的 isShown = 「展开态」：用户定的口径是
+        // 展开就是实况通知在、收起就是实况通知没了，直接拿它当让位开关。
+        runCatching { LiveReserve.onTouchShown(touchShown) }
         runCatching { watchCardSpan() }
         val cw = cardWinSig()
         if (cw != lastCardWin) {
