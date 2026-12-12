@@ -644,7 +644,10 @@ internal object LiveCardProbe {
             val h = v.height
             // 卡片宿主：SurfaceControlViewHost 挂进来的那块 SurfaceView。
             // 11:13 实测它是 1080x2400 全屏（以前以为 636/730），所以不能再按高度上限过滤。
-            if (name == "SurfaceView" && h >= 100 && w >= need) {
+            // 必须「自己可见」且不是整屏那块：11:34 实测收起状态下，2040 树里仍有一块
+            // 1080x2400 的 SurfaceView（透明整屏壳），只按尺寸认会一直判成「卡片开着」，
+            // 让位就永远回不来。卡片真正的宿主是 208 上下、跟着内容变高的那一块。
+            if (name == "SurfaceView" && selfVis && h in 120..1200 && w >= need) {
                 val loc0 = IntArray(2)
                 runCatching { v.getLocationOnScreen(loc0) }
                 if (h > hh) { hh = h; ht = loc0[1]; hw = w; hVisNow = selfVis }
@@ -694,7 +697,7 @@ internal object LiveCardProbe {
                 }
             } else {
                 hostStreak = 0
-                if (cardLatched && hostSeenAt > 0 && now - hostSeenAt > 2000) {
+                if (cardLatched && hostSeenAt > 0 && now - hostSeenAt > 800) {
                     cardLatched = false
                     stageForce(0)
                     noteLatch("宿主关")
