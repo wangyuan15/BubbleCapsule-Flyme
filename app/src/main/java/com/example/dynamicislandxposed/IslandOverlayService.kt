@@ -740,6 +740,9 @@ class IslandOverlayService : Service() {
      * 宿主小面板是否在屏：只是 DockBus「host」槽的视图，不再另存一份。
      * 写还是走 DockBus.setSmallPanelVisible(_, "host") 这一个入口。
      */
+    /** 宿主回执说「没画出来」时挂起的回落任务：宽限期内宿主画成了就撤 */
+    private var pendingHostFallback: Runnable? = null
+
     private var hostPanelActive: Boolean
         get() = DockBus.isSmallPanelOn("host")
         set(value) { DockBus.setSmallPanelVisible(value, "host") }
@@ -2776,23 +2779,39 @@ class IslandOverlayService : Service() {
                             " 排队=${q}ms 建=${b}ms 回传=${back}ms"
                     )
                     if (!shown) {
-                        svc.hostPanelActive = false
-                        // 宿主画不出来：先落公开 API（Flyme 上这是唯一可靠的本地承载）；
-                        // API 也失败才用 App 整块面板兜底。
-                        val apiOk = when (svc.panelMode) {
-                            2 -> svc.showContactLayerApi(svc.panelPkg, svc.panelUser)
-                            else -> svc.showAppLayerApi()
-                        }
-                        if (!apiOk) {
-                            val p = svc.panel ?: InboxPanelView(svc).also { svc.panel = it }
-                            svc.showAppLayer(p)
-                            p.bindSharedTimer()
-                            if (p.isShowing()) {
-                                CapsuleCountdown.showPanel(
-                                    p, { p.hide("计时") }, IslandPrefs.load(svc).messageDwellMs
-                                )
+                        // 宿主会先回一条「还没建」（排队/建/回传 都是 -1），紧接着才回真正的结果。
+                        // 以前把这条当失败，立刻落 API —— 结果宿主随后画成，屏上就是
+                        // 宿主面板 + API 行窗两层胶囊（11:44:07 那一局）。
+                        // 现在给 600ms 宽限：期间来一条 shown=true 就撤掉回落。
+                        svc.pendingHostFallback?.let { svc.handler.removeCallbacks(it) }
+                        val r = Runnable {
+                            svc.pendingHostFallback = null
+                            svc.hostPanelActive = false
+                            IslandTapDiag.recordEvent(
+                                svc, "FALLBACK", "小面板", "HostInboxPanel",
+                                "宿主 600ms 内没画出来，回落公开 API"
+                            )
+                            val apiOk = when (svc.panelMode) {
+                                2 -> svc.showContactLayerApi(svc.panelPkg, svc.panelUser)
+                                else -> svc.showAppLayerApi()
+                            }
+                            if (!apiOk) {
+                                val p = svc.panel ?: InboxPanelView(svc).also { svc.panel = it }
+                                svc.showAppLayer(p)
+                                p.bindSharedTimer()
+                                if (p.isShowing()) {
+                                    CapsuleCountdown.showPanel(
+                                        p, { p.hide("计时") }, IslandPrefs.load(svc).messageDwellMs
+                                    )
+                                }
                             }
                         }
+                        svc.pendingHostFallback = r
+                        svc.handler.postDelayed(r, 600L)
+                    } else {
+                        // 宿主真的画成了：撤掉待定的回落，别让它 600ms 后再补一层 API
+                        svc.pendingHostFallback?.let { svc.handler.removeCallbacks(it) }
+                        svc.pendingHostFallback = null
                     }
                     return
                 }
