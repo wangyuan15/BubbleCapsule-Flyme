@@ -38,13 +38,16 @@ object FlymeLiveCapsule {
     private const val TAG = "DynamicIsland"
     private const val CHANNEL_ID = "island_live_capsule"
     private const val NOTIFICATION_ID = 4101
+    /** 造「两行实况」时用到的 id 段：同包不同 id 才会被 SystemUI 排成两条 */
+    private val ROW_IDS = intArrayOf(4101, 4102, 4103)
 
     fun post(
         context: Context,
         title: String,
         text: String,
         pkg: String,
-        pending: PendingIntent?
+        pending: PendingIntent?,
+        id: Int = NOTIFICATION_ID
     ): Boolean {
         val appCtx = context.applicationContext ?: context
         runCatching { ensureChannel(appCtx) }.onFailure {
@@ -110,7 +113,7 @@ object FlymeLiveCapsule {
             return false
         }
         val ok = runCatching {
-            mgr.notify(NOTIFICATION_ID, notification)
+            mgr.notify(id, notification)
         }.onFailure {
             Log.d(TAG, "live notify failed: ${it.message}")
         }.isSuccess
@@ -165,10 +168,34 @@ object FlymeLiveCapsule {
         return sb.toString()
     }
 
+    /**
+     * 造一张 N 行的实况卡：同一包里用不同 id 连发，SystemUI 会把它们排成上下 N 条。
+     * 用来验证「卡片底边会不会随行数往下长」——真实两行只在外卖 / 打车时出现，没法随时复现。
+     * 返回实际发出去几条。
+     */
+    fun postRows(context: Context, rows: Int): Int {
+        var okCount = 0
+        for (i in 0 until rows.coerceIn(1, ROW_IDS.size)) {
+            val ok = runCatching {
+                post(
+                    context,
+                    "实况 ${i + 1}/${rows}",
+                    "模拟第 ${i + 1} 行 · ${CapsuleTest.digits5()}",
+                    context.packageName,
+                    null,
+                    ROW_IDS[i]
+                )
+            }.getOrDefault(false)
+            if (ok) okCount++
+        }
+        Log.d(TAG, "flyme live rows=$rows posted=$okCount")
+        return okCount
+    }
+
     fun cancel(context: Context) {
         runCatching {
             val mgr = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-            mgr.cancel(NOTIFICATION_ID)
+            ROW_IDS.forEach { mgr.cancel(it) }
         }
     }
 

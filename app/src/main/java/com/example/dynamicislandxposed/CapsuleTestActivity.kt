@@ -197,7 +197,8 @@ class CapsuleTestActivity : AppCompatActivity() {
         ), rowParams(extraTop = dp(10)))
         root.addView(buttonRow(
             listOf(
-                "发一条实况" to "live",
+                "实况1行" to "live_1",
+                "实况2行" to "live_2",
                 "收掉实况" to "live_off",
                 "收掉下载" to "download_off"
             )

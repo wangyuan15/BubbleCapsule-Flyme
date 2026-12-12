@@ -2450,12 +2450,10 @@ class IslandOverlayService : Service() {
             }
             "burst" -> testBurst(sequential = false)
             "burst_seq" -> testBurst(sequential = true)
-            "live" -> {
-                val ok = runCatching {
-                    FlymeLiveCapsule.post(
-                        this, "实况自测", "让位探针 ${CapsuleTest.digits5()}", packageName, null
-                    )
-                }.getOrDefault(false)
+            "live", "live_1", "live_2" -> {
+                val rows = if (kind == "live_2") 2 else 1
+                val sent = runCatching { FlymeLiveCapsule.postRows(this, rows) }.getOrDefault(0)
+                val ok = sent > 0
                 IslandTapDiag.recordEvent(this, "TEST", "实况自测", "CapsuleTest", "发=$ok")
                 handler.postDelayed({
                     runCatching { LiveReserve.sampleInsets(this) }
