@@ -276,6 +276,9 @@ internal object LiveCardProbe {
         runCatching {
             val b = android.os.Bundle().apply {
                 putInt("bottom", cardWinBottomPx)
+                // 卡片在状态栏窗里那个够高的子 View 的高度（1 行时 495）。两张实况叠两行时
+                // 它会不会长高，是「卡片底能不能跟着长」的唯一依据，一并回传。
+                putInt("hgt", if (cardTy == 2000 && cardH >= 300) cardH else 0)
                 putString("role", "cardwin")
                 putString("note", "窗口表：实况卡浮层")
             }
@@ -326,6 +329,23 @@ internal object LiveCardProbe {
     /** 点击候选：只有「之后卡片真的降回去」才算收起时刻 */
     @Volatile private var pendingDownAt = 0L
     @Volatile private var pendingDownMs = 0L
+    /** 高窗（状态栏窗里那个 495 高的子 View）的取值变化史：两张实况时看它有没有变高 */
+    private val tallLog = ArrayList<String>()
+    private var tallShown = -1
+
+    private fun noteTall(h: Int) {
+        if (h == tallShown) return
+        tallShown = h
+        synchronized(tallLog) {
+            tallLog.add(fmt.format(java.util.Date()) + " 高窗=$h")
+            while (tallLog.size > 6) tallLog.removeAt(0)
+        }
+    }
+
+    fun tallText(): String = synchronized(tallLog) {
+        if (tallLog.isEmpty()) "无" else tallLog.joinToString(" › ")
+    }
+
     private val spanLog = ArrayList<String>()
     @Volatile private var cardUpAt = 0L
     @Volatile private var cardUpH = 0
@@ -363,6 +383,7 @@ internal object LiveCardProbe {
         // 起点不能盯窗口高度：那扇窗一直是 84，495 在它里面（ty2000 的一个 495 高子 View）。
         // 直接认「状态栏窗里有个够高的子 View」当卡片在屏。
         val h = if (cardTy == 2000 && cardH >= 300) cardH else 84
+        noteTall(h)
         if (h == cardUpH) return
         val old = cardUpH
         cardUpH = h
@@ -1496,7 +1517,7 @@ internal object LiveCardProbe {
         return "卡片探针 ${BuildTag.DIAG_BUILD} hooks=$hookCount vr=$rootCalls setView=$setViewCalls crop=$cropHits " +
             "底=$cardBottom 卡=ty$cardTy ${cardH}@${cardTop}($cardDesc) @$now ｜ " +
             "setView最近=$lastSetView 卡host=$cardHostCount 栏脉冲=${barBottomPx} ｜ " +
-            "栏帧=$barFrameH 卡帧=$frameCardBottom@${if (frameCardAt > 0) fmt.format(java.util.Date(frameCardAt)) else "未采"} ｜ 高窗:$tall ｜ " +
+            "栏帧=$barFrameH 卡帧=$frameCardBottom@${if (frameCardAt > 0) fmt.format(java.util.Date(frameCardAt)) else "未采"} ｜ 高窗:$tall 高窗史:${tallText()} 卡底=${LiveReserve.cardBottomPx()} ｜ " +
             "组=${lastOnH}@t${lastOnTop} 栏=$lastBarH ｜ 触层=${touchStateText()} 事件=${touchEvents}(${touchLastEvent}) 监听=$touchHookNote 触层史:${touchText()} ｜ 卡窗=${cardWinSig()} 卡窗史:${cardWinText()} ｜ 实况时段:${spanText()} ｜ 视层:${winSig()} ｜ 视层史:${winTraceText()} ｜ 锁存=${if (cardLatched) "开" else "关"} 组态=${if (groupVisible) "显" else "隐"}${groupH} 轮询=${pollTicks} 簇=$burstMaxH 走=$scanVisited${if (scanCut.isNotEmpty()) "截=$scanCut" else ""} 宿主=${if (hostH > 0) "${hostW}x${hostH}" else "-1"}@${hostTop}${if (hostH > 0 && !hostVis) "隐" else ""}${if (hostSeenAt > 0) "·${(android.os.SystemClock.uptimeMillis() - hostSeenAt)}ms前" else ""} 簇记:${latchText()} ｜ 宽层:${wideTextOut()} ｜ 卡采样:${cardSamplesText()} ｜ 开时宽层:$shadeWide ｜ 2040树:${shadeTreeText()} ｜ 快照:$st ｜ 事件:$evs ｜ 备注:$notes"
     }
 

@@ -288,8 +288,13 @@ object LiveReserve {
     @Volatile var cardWinBottom: Int = 0
         private set
 
-    fun onCardWinState(extraPx: Int, bottomPx: Int = 0) {
+    /** 状态栏窗里那个 495 高子 View 的高度（卡片在屏的唯一标志；两行时应更长） */
+    @Volatile var cardTallUp: Int = 0
+        private set
+
+    fun onCardWinState(extraPx: Int, bottomPx: Int = 0, tallPx: Int = 0) {
         cardWinBottom = bottomPx
+        if (tallPx >= 300) cardTallUp = tallPx
         val next = extraPx.coerceAtLeast(0)
         if (next > 0) cardWinKnown = true
         cardWinAt = android.os.SystemClock.elapsedRealtime()
@@ -508,11 +513,25 @@ object LiveReserve {
     private const val CARD_BOTTOM_PX = 338
     private const val CARD_WIN_TO_VISUAL = 37
 
+    /**
+     * 高窗（状态栏窗里那个 495 的子 View）→ 卡片可视底的换算余量。
+     * 单行卡实测：高窗 495、可视底 338，差 157。两张实况叠两行时高窗会长高，
+     * 这个换算让卡底跟着长，不再死钉 338（还没两行样本，等实测校正）。
+     */
+    private const val TALL_TO_VISUAL = 157
+
     /** 现在有没有实况卡在占位（有就一直挂，不存在「收起态」） */
     fun hasLive(): Boolean = rows > 0 && lastLive.isNotEmpty()
 
-    /** 卡片可视底：卡窗量到过就用实测，否则用截图量出来的常量 */
+    /**
+     * 卡片可视底。三个来源按可信度排：
+     * 1. 高窗高度（卡片在屏的直接标志）− 157：单行 495→338，两行跟着变长；
+     * 2. 卡窗实测底 − 37（只在卡窗真的出来时才有）；
+     * 3. 都没有就用截图量的 338。
+     */
     fun cardBottomPx(): Int {
+        val tall = cardTallUp
+        if (tall >= 300) return (tall - TALL_TO_VISUAL).coerceAtLeast(84)
         val raw = cardWinBottom
         return if (raw > CARD_WIN_TO_VISUAL) raw - CARD_WIN_TO_VISUAL else CARD_BOTTOM_PX
     }

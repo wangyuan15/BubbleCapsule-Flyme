@@ -211,9 +211,11 @@ class CapsuleClockProvider : ContentProvider() {
                     // 数值不再拿窗口底边算：那条 2005 浮层的 params 底边在动画里会飘（375/338/301 都见过），
                     // 直接钉死截图量到的可见卡底 338，稳定可比。
                     "cardwin" -> {
+                        // v 只是「卡窗判据在线」的标志位（现已不驱动让位），底边换算改到 LiveReserve 里做
                         val v = if (bottom <= 0) 0
                         else (CARD_VISUAL_BOTTOM_PX - PANEL_REST_TOP_PX + margin).coerceAtLeast(0)
-                        LiveReserve.onCardWinState(v, bottom)
+                        val hgt = extras?.getInt("hgt", 0) ?: 0
+                        LiveReserve.onCardWinState(v, bottom, hgt)
                     }
                         else -> LiveReserve.onProbeState(extra, bottom, src)
                     }
