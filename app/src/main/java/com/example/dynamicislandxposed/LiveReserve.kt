@@ -434,7 +434,7 @@ object LiveReserve {
      * 实测只在「比基线高 2px 以上」才认，避免状态栏高度取整误差把胶囊多推一格。
      */
     /** 探针是否驱动让位。关着的时候只测量、不参与落位 */
-    private const val PROBE_DRIVES_RESERVE = true
+    private const val PROBE_DRIVES_RESERVE = false
 
     /**
      * 探针让位的独立上限（dp）。
@@ -510,6 +510,27 @@ object LiveReserve {
             assignPx(0)
             lastSource = "非 Flyme 系统（${RomCompat.flymeVersion ?: Build.DISPLAY}），不启用实况让位"
             return 0
+        }
+        // 「有实况就让」这一支现在是默认口径（设置里可关）：
+        // 导航在就固定 268，导航没了立刻 0，中间不猜状态、不抖。
+        if (IslandPrefs.liveReserveAlways(context)) {
+            if (rows <= 0 && lastLive.isEmpty()) {
+                assignPx(0)
+                lastSource = "没有实况占位，不让位"
+                return 0
+            }
+            val dm0 = context.resources.displayMetrics
+            val base0 = baseStatusBarPx(context)
+            val margin0 = (8 * dm0.density).toInt()
+            val value0 = ((120f * dm0.density).toInt() - base0 + margin0).coerceAtLeast(0)
+            if (value0 != lastPx) {
+                IslandTapDiag.recordEvent(
+                    context, "采用", "${value0}px", "LiveReserve", "实况在占位 → 固定让位 ${value0}px"
+                )
+            }
+            assignPx(value0)
+            lastSource = "实况在占位：固定让位 ${value0}px（设置开启，不猜展开）"
+            return value0
         }
         // 探针接管先关掉：16:56 实测卡片窗在展开瞬间会 236↔0 连翻，直接把让位推成跳。
         // 探针继续量、继续进诊断，等去抖验证过再打开这一支。
