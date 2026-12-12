@@ -28,7 +28,7 @@ internal object LiveCardProbe {
 
     private const val EV_MAX = 14
 
-    private const val SCAN_NODES = 260
+    private const val SCAN_NODES = 900
 
     private const val SCAN_GAP_MS = 40L
 
@@ -554,11 +554,13 @@ internal object LiveCardProbe {
         var onDesc = ""
         var hh = -1
         var ht = -1
-        val stack = ArrayList<View>(48)
-        stack.add(root)
+        // 广度优先：以前用栈是深搜，2040 第三层那个 SurfaceView 是「靠前的兄弟」，
+        // 深搜会先扎进最后一个子树的几百个节点里，260 个额度用光都轮不到它（宿主=-1 就是这么来的）。
+        val stack = java.util.ArrayDeque<View>(64)
+        stack.addLast(root)
         var visited = 0
         while (stack.isNotEmpty() && visited < SCAN_NODES) {
-            val v = stack.removeAt(stack.size - 1)
+            val v = stack.removeFirst()
             visited++
             if (v.visibility != View.VISIBLE) continue
             val name = v.javaClass.simpleName
@@ -588,7 +590,7 @@ internal object LiveCardProbe {
             }
             if (v is ViewGroup) {
                 val c = v.childCount
-                for (i in 0 until c) stack.add(v.getChildAt(i))
+                for (i in 0 until c) stack.addLast(v.getChildAt(i))
             }
         }
 
