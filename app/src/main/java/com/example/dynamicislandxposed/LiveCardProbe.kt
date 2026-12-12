@@ -491,6 +491,12 @@ internal object LiveCardProbe {
         var bestH = -1
         var bestTop = -1
         var bestDesc = ""
+        // ty2040 里卡片入场动画会先后冒出 GradientMaskView(792)、SurfaceView(261)、
+        // 最后才是 FlymeOngoingFilterGroup(220)。按「最高」取会把动画中间态当卡片，
+        // 底边跟着 792→550→261→220 一路跳。这里单独只认名字带 Ongoing 的那组。
+        var onH = -1
+        var onTop = -1
+        var onDesc = ""
         val stack = ArrayList<View>(48)
         stack.add(root)
         var visited = 0
@@ -512,11 +518,22 @@ internal object LiveCardProbe {
                     bestTop = top
                     bestDesc = name
                 }
+                if (name.contains("Ongoing") && h > onH) {
+                    onH = h
+                    onTop = top
+                    onDesc = name
+                }
             }
             if (v is ViewGroup) {
                 val c = v.childCount
                 for (i in 0 until c) stack.add(v.getChildAt(i))
             }
+        }
+
+        if (ty == 2040) {
+            bestH = onH
+            bestTop = onTop
+            bestDesc = if (onH > 0) onDesc else ""
         }
 
         // 卡片收起时这扇窗里就没通栏子 View 了：必须把旧值清掉，
@@ -566,14 +583,15 @@ internal object LiveCardProbe {
     }
 
     /** 卡片候选的 (顶,高,底) 采样，去重留最近 6 条，诊断里看它到底落在哪 */
-    private val cardSamples = ArrayDeque<String>(6)
+    private val cardSamples = ArrayDeque<String>(30)
+    private val sampleFmt = java.text.SimpleDateFormat("HH:mm:ss.SSS", java.util.Locale.US)
 
     private fun noteCardSample(top: Int, h: Int, bottom: Int, desc: String) {
-        val s = "t$top+h$h=b$bottom ${desc.take(22)}"
+        val s = "t$top+h$h=b$bottom ${desc.take(16)}"
         synchronized(cardSamples) {
-            if (cardSamples.firstOrNull() == s) return
-            cardSamples.addFirst(s)
-            while (cardSamples.size > 6) cardSamples.removeLast()
+            if (cardSamples.firstOrNull()?.substringAfter(' ') == s) return
+            cardSamples.addFirst(sampleFmt.format(java.util.Date()) + " " + s)
+            while (cardSamples.size > 30) cardSamples.removeLast()
         }
     }
 
