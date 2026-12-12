@@ -262,6 +262,24 @@ object LiveReserve {
         return "$wmNote（%.1fs 前）".format(age)
     }
 
+    /** 卡窗判据：SystemUI 窗口表里那张实况卡浮层还在不在，extraPx 已换算成让位像素（0 = 不在屏） */
+    @Volatile var cardWinKnown: Boolean = false
+        private set
+    @Volatile var cardWinPx: Int = 0
+        private set
+    @Volatile var cardWinAt: Long = 0L
+        private set
+
+    fun onCardWinState(extraPx: Int) {
+        val next = extraPx.coerceAtLeast(0)
+        if (next > 0) cardWinKnown = true
+        cardWinAt = android.os.SystemClock.elapsedRealtime()
+        if (next != cardWinPx) {
+            cardWinPx = next
+            notifyChanged()
+        }
+    }
+
     fun onCardProbeState(extraPx: Int, bottomPx: Int, source: String) {
         cardBottomPx = bottomPx
         cardAt = android.os.SystemClock.elapsedRealtime()
@@ -525,6 +543,23 @@ object LiveReserve {
             assignPx(0, "无占位")
             lastSource = "没有实况占位，不让位"
             return 0
+        }
+
+        // 卡窗判据（dev-577）：SystemUI 直接从窗口表里看到那张 880x182 的实况卡浮层，
+        // 它和卡片同生共死、和通知栏无关（14:51 实测：出现 3.16 秒，栏全程 84）。
+        // 一旦这一路报过一次真值，就以它为准：在屏按底边让，不在屏立刻归 0。
+        if (cardWinKnown) {
+            if (cardWinPx > 0) {
+                assignPx(cardWinPx, "卡窗")
+                lastSource = "卡窗在屏：底边量得让位 ${cardWinPx}px"
+                return cardWinPx
+            }
+            if (!IslandPrefs.liveReserveAlways(context)) {
+                assignPx(0, "卡窗=无")
+                lastSource = "卡窗判据在线：卡片不在屏，不让位"
+                return 0
+            }
+            lastSource = "卡窗判据在线：卡片不在屏，常驻让位兜底"
         }
 
         // 「有实况就让」：导航在就固定 268，导航没了上面那条已经回了 0，中间不猜状态、不抖。

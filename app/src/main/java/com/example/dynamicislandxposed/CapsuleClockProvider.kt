@@ -203,6 +203,9 @@ class CapsuleClockProvider : ContentProvider() {
                         // 330 反复清成 0（10:43:27 采用 268 → 10:43:30 被清 0 就是这么来的）。
                         "card" -> LiveReserve.onCardProbeState(extra, bottom, src)
                         "wm" -> LiveReserve.onWmCardBottom(bottom)
+                    // 系统界面探针从窗口表里直接认出来的实况卡窗（2005 浮层），
+                    // 和卡片同生共死，不跟通知栏联动。
+                    "cardwin" -> LiveReserve.onCardWinState(extra)
                         else -> LiveReserve.onProbeState(extra, bottom, src)
                     }
                 }
