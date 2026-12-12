@@ -655,12 +655,8 @@ internal object LiveCardProbe {
             groupH = gH
             groupVisible = gVis && gH >= 180
             if (groupVisible) lastGroupVisibleAt = now
-            if (cardLatched && now - lastGroupVisibleAt > 400L) {
-                cardLatched = false
-                stageForce(0)
-                noteLatch("组隐收")
-                mainHandler.removeCallbacks(poller)
-            }
+            // 组在稳定展开态也是「隐 a=0」（两次实测都是开卡后 420ms 变隐），
+            // 所以不能拿它的可见性当收起信号，这里只记录不动作。
             if (onH > 0) {
                 hostSeenAt = now
                 if (!cardOn) {

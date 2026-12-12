@@ -197,8 +197,14 @@ class CapsuleClockProvider : ContentProvider() {
                     else -> "SystemUI 探针"
                 }
                 main.post {
-                    if (role == "card" || role == "wm") LiveReserve.onCardProbeState(extra, bottom, src)
-                    else LiveReserve.onProbeState(extra, bottom, src)
+                    when (role) {
+                        // card = Aicy/SystemUI 那条卡通道；wm = system_server 的窗通道。
+                        // 以前两个都往卡通道里写，wm 每 800ms 发一次 bottom=0，把 SystemUI 量到的
+                        // 330 反复清成 0（10:43:27 采用 268 → 10:43:30 被清 0 就是这么来的）。
+                        "card" -> LiveReserve.onCardProbeState(extra, bottom, src)
+                        "wm" -> LiveReserve.onWmCardBottom(bottom)
+                        else -> LiveReserve.onProbeState(extra, bottom, src)
+                    }
                 }
                 return Bundle().apply { putInt("extra", extra) }
             }

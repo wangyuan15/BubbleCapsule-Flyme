@@ -197,6 +197,19 @@ object LiveReserve {
     @Volatile
     private var wmShadeAt = 0L
 
+    /** system_server 侧的卡底：只在自己量到（>0）时参与，0 不代表「卡没了」 */
+    @Volatile
+    private var wmCardBottom = 0
+
+    @Volatile
+    private var wmCardAt = 0L
+
+    fun onWmCardBottom(bottom: Int) {
+        if (bottom <= 0) return
+        wmCardBottom = bottom
+        wmCardAt = android.os.SystemClock.elapsedRealtime()
+    }
+
     fun onWmShade(visible: Boolean) {
         wmShadeVisible = visible
         wmShadeAt = android.os.SystemClock.elapsedRealtime()
@@ -416,8 +429,9 @@ object LiveReserve {
         val barOk = probeFresh()
         val cardOk = cardFresh()
         val shadeOk = wmShadeFresh()
-        // 系统框架侧最可靠的一条：通知栏窗在屏 = 实况卡展开。它是窗级状态，不是动画帧。
-        if (shadeOk && wmShadeVisible) {
+        // 遮罩可见性实测在无卡片时也在显/隐之间跳（10:39:40~46 六拍里三显三隐），
+        // 拿它当状态会自己给自己让位，先只记录不参与。等找到稳定窗级信号再启用。
+        if (false && shadeOk && wmShadeVisible) {
             val dm = context.resources.displayMetrics
             val value = (97.5f * dm.density).toInt()   // 卡底 330 − 状态栏 84 + 8dp ≈ 268px @2.75
             if (value != lastPx) {
