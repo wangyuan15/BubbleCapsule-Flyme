@@ -193,6 +193,9 @@ internal object LiveCardProbe {
     /** 宿主那层自己是不是 VISIBLE：Flyme 的 SurfaceView 常挂在 INVISIBLE 父容器下，画面照画 */
     @Volatile
     private var hostVis = false
+    @Volatile
+    private var hostW = -1
+    private var hostStreak = 0
     /** 本拍遍历实数 / 是否被节点上限或时间预算截断 */
     @Volatile
     private var scanVisited = 0
@@ -605,6 +608,7 @@ internal object LiveCardProbe {
         var gTop = -1
         var gVis = false
         var hVisNow = false
+        var hw = -1
         // 广度优先：以前用栈是深搜，2040 第三层那个 SurfaceView 是「靠前的兄弟」，
         // 深搜会先扎进最后一个子树的几百个节点里，260 个额度用光都轮不到它（宿主=-1 就是这么来的）。
         val stack = java.util.ArrayDeque<View>(64)
@@ -638,10 +642,12 @@ internal object LiveCardProbe {
             // 所以遍历一律往下走，可见性只用来记账和排序。
             val w = v.width
             val h = v.height
-            if (name == "SurfaceView" && h in 60..900 && w >= need) {
+            // 卡片宿主：SurfaceControlViewHost 挂进来的那块 SurfaceView。
+            // 11:13 实测它是 1080x2400 全屏（以前以为 636/730），所以不能再按高度上限过滤。
+            if (name == "SurfaceView" && h >= 100 && w >= need) {
                 val loc0 = IntArray(2)
                 runCatching { v.getLocationOnScreen(loc0) }
-                if (h > hh) { hh = h; ht = loc0[1]; hVisNow = selfVis }
+                if (h > hh) { hh = h; ht = loc0[1]; hw = w; hVisNow = selfVis }
             }
             if (selfVis && w >= need && h in 60..900) {
                 val loc = IntArray(2)
@@ -669,10 +675,32 @@ internal object LiveCardProbe {
         if (ty == 2040) {
             hostH = hh
             hostTop = ht
+            hostW = hw
             hostVis = hVisNow
             scanVisited = visited
             scanCut = cut
-            if (hh in 150..900) hostSeenAt = now
+            if (hh >= 100) hostSeenAt = now
+            // 宿主在不在 = 卡片在不在：这块 surface 由 Aicy 通过 SurfaceControlViewHost
+            // 挂进状态栏窗，卡片收起时它整个被摘掉（实测收起态走完整棵树 430 个节点都没有 SurfaceView）。
+            val hostNow = hh >= 100 && hVisNow
+            if (hostNow) {
+                hostStreak++
+                if (!cardLatched && hostStreak >= 2) {
+                    cardLatched = true
+                    cardOpenAt = now
+                    stageForce(basePx + 246)
+                    noteLatch("宿主开")
+                    ev("宿主 SurfaceView 在场 ${hw}x${hh} → 展开")
+                }
+            } else {
+                hostStreak = 0
+                if (cardLatched && hostSeenAt > 0 && now - hostSeenAt > 800) {
+                    cardLatched = false
+                    stageForce(0)
+                    noteLatch("宿主关")
+                    ev("宿主 SurfaceView 不在 → 收起")
+                }
+            }
             bestH = onH
             bestTop = onTop
             bestDesc = if (onH > 0) onDesc else ""
@@ -825,7 +853,7 @@ internal object LiveCardProbe {
         var total = 0
         val q = java.util.ArrayDeque<View>(64)
         q.addLast(root)
-        while (q.isNotEmpty() && total < 1200) {
+        while (q.isNotEmpty() && total < 4000) {
             val v = q.removeFirst()
             total++
             val w = v.width
@@ -1131,7 +1159,7 @@ internal object LiveCardProbe {
             "底=$cardBottom 卡=ty$cardTy ${cardH}@${cardTop}($cardDesc) @$now ｜ " +
             "setView最近=$lastSetView 卡host=$cardHostCount 栏脉冲=${barBottomPx} ｜ " +
             "栏帧=$barFrameH 卡帧=$frameCardBottom@${if (frameCardAt > 0) fmt.format(java.util.Date(frameCardAt)) else "未采"} ｜ 高窗:$tall ｜ " +
-            "组=${lastOnH}@t${lastOnTop} 栏=$lastBarH ｜ 锁存=${if (cardLatched) "开" else "关"} 组态=${if (groupVisible) "显" else "隐"}${groupH} 轮询=${pollTicks} 簇=$burstMaxH 走=$scanVisited${if (scanCut.isNotEmpty()) "截=$scanCut" else ""} 宿主=${hostH}@${hostTop}${if (hostH > 0 && !hostVis) "隐" else ""}${if (hostSeenAt > 0) "·${(android.os.SystemClock.uptimeMillis() - hostSeenAt)}ms前" else ""} 簇记:${latchText()} ｜ 宽层:${wideTextOut()} ｜ 卡采样:${cardSamplesText()} ｜ 开时宽层:$shadeWide ｜ 2040树:${shadeTreeText()} ｜ 快照:$st ｜ 事件:$evs ｜ 备注:$notes"
+            "组=${lastOnH}@t${lastOnTop} 栏=$lastBarH ｜ 锁存=${if (cardLatched) "开" else "关"} 组态=${if (groupVisible) "显" else "隐"}${groupH} 轮询=${pollTicks} 簇=$burstMaxH 走=$scanVisited${if (scanCut.isNotEmpty()) "截=$scanCut" else ""} 宿主=${if (hostH > 0) "${hostW}x${hostH}" else "-1"}@${hostTop}${if (hostH > 0 && !hostVis) "隐" else ""}${if (hostSeenAt > 0) "·${(android.os.SystemClock.uptimeMillis() - hostSeenAt)}ms前" else ""} 簇记:${latchText()} ｜ 宽层:${wideTextOut()} ｜ 卡采样:${cardSamplesText()} ｜ 开时宽层:$shadeWide ｜ 2040树:${shadeTreeText()} ｜ 快照:$st ｜ 事件:$evs ｜ 备注:$notes"
     }
 
     fun historyText(): String = synchronized(stateHist) {
