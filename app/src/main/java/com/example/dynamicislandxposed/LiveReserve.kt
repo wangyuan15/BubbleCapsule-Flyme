@@ -76,6 +76,13 @@ object LiveReserve {
 
     @Volatile
     var lastPx: Int = 0
+
+    /** 无占位起点（elapsedRealtime），用来做断档退避 */
+    private var noLiveSince: Long = 0L
+
+    /** 宿主回告的待定值：连续两次一致且站稳 250ms 才认 */
+    private var hostPending: Int = -1
+    private var hostPendingAt: Long = 0L
         private set
 
     /**
@@ -401,6 +408,15 @@ object LiveReserve {
         hostSource = source.ifBlank { "未命名窗" }
         hostDump = dump
         val next = extraPx.coerceAtLeast(0)
+        // 宿主靠窗名扫子树，动画期间会 253↔0 乱报（15:16:42-47 让位史里那串就是）。
+        // 同一个值必须连续站稳 250ms 才采用，抖的样本一律丢掉。
+        val nowU = android.os.SystemClock.elapsedRealtime()
+        if (next != hostPending) {
+            hostPending = next
+            hostPendingAt = nowU
+            return
+        }
+        if (nowU - hostPendingAt < 250L) return
         hostExpanded = next > 0
         if (kotlin.math.abs(next - hostExtraPx) >= 4) {
             hostExtraPx = next
@@ -454,6 +470,18 @@ object LiveReserve {
      */
     /** 探针是否驱动让位。关着的时候只测量、不参与落位 */
     private const val PROBE_DRIVES_RESERVE = false
+
+    /**
+     * 卡窗判据是否驱动让位（dev-578 先关）。
+     *
+     * 15:16 那轮实况一直没展开，`卡窗` 从头到尾是「无」，但 14:51 抓到的 `2005:880x182@0,193`
+     * 和我们自己那块 880x159@0,178 的大胶囊窗尺寸太接近，得先排除「认成自家窗」再开。
+     * 关着的时候只进诊断，不参与落位。
+     */
+    private const val CARDWIN_DRIVES_RESERVE = false
+
+    /** 无占位要持续这么久才认，短暂断档维持上一拍（Aicy 每秒撤一次通知，立刻归零就是全屏跳） */
+    private const val NO_LIVE_HOLD_MS = 900L
 
     /**
      * 探针让位的独立上限（dp）。
@@ -540,15 +568,25 @@ object LiveReserve {
         // 存在性只认一条：还有没有实况在占位（refresh() 里按包锁存，通知还在就算在）。
         // 没有就直接 0 —— 探针、宿主、insets 一律不许翻案，这是「收起立刻回位」的唯一出口。
         if (rows <= 0 || lastLive.isEmpty()) {
+            // 15:16 实测：Aicy 那条约每秒被撤一次再重发（removed reason=10，渠道 importance=none），
+            // 一断就归零 = 胶囊上下每秒跳一次。断档 900ms 以内维持上一拍，真的没了再回位。
+            val nowU = android.os.SystemClock.elapsedRealtime()
+            if (noLiveSince == 0L) noLiveSince = nowU
+            val gap = nowU - noLiveSince
+            if (gap < NO_LIVE_HOLD_MS && lastPx > 0) {
+                lastSource = "实况短暂断档 ${gap}ms，维持 ${lastPx}px"
+                return lastPx
+            }
             assignPx(0, "无占位")
             lastSource = "没有实况占位，不让位"
             return 0
         }
+        noLiveSince = 0L
 
         // 卡窗判据（dev-577）：SystemUI 直接从窗口表里看到那张 880x182 的实况卡浮层，
         // 它和卡片同生共死、和通知栏无关（14:51 实测：出现 3.16 秒，栏全程 84）。
         // 一旦这一路报过一次真值，就以它为准：在屏按底边让，不在屏立刻归 0。
-        if (cardWinKnown) {
+        if (CARDWIN_DRIVES_RESERVE && cardWinKnown) {
             if (cardWinPx > 0) {
                 assignPx(cardWinPx, "卡窗")
                 lastSource = "卡窗在屏：底边量得让位 ${cardWinPx}px"
