@@ -1312,6 +1312,23 @@ class MainActivity : AppCompatActivity() {
             addView(divider())
             // 实况让位只在 Flyme 上有意义：别的系统没有这套实况胶囊
             if (RomCompat.isFlyme) addView(avoidRow)
+            if (RomCompat.isFlyme) {
+                addView(divider())
+                val always = Switch(this@MainActivity).apply {
+                    isChecked = IslandPrefs.liveReserveAlways(this@MainActivity)
+                    setOnCheckedChangeListener { _, checked ->
+                        sp.edit().putBoolean(IslandPrefs.KEY_LIVE_RESERVE_ALWAYS, checked).apply()
+                        LiveReserve.notifyChanged()
+                    }
+                }
+                addView(
+                    settingRow(
+                        "📌", "导航时始终下移",
+                        "有导航实况就固定在卡片下方，不依赖「卡片是否展开」的判定",
+                        always, null
+                    )
+                )
+            }
             addView(divider())
             addView(
                 settingRow(

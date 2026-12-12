@@ -441,6 +441,21 @@ object LiveReserve {
             lastSource = "系统框架：通知栏窗（ty2040）在屏 → 让位 ${value}px"
             return value
         }
+        // 兜底方案（设置里默认开）：只要有导航类实况在占位，就始终把胶囊放在卡片下方。
+        // Flyme 的实况卡在稳定展开态没有任何可用的视图/窗口状态（组 INVISIBLE、遮罩自己跳显隐），
+        // 与其猜动画帧，不如按「导航实况存在即下移」来保证不被压住。
+        if (IslandPrefs.liveReserveAlways(context) && rows > 0 && lastLive.any { it.contains("type10") }) {
+            val dm = context.resources.displayMetrics
+            val base = baseStatusBarPx(context)
+            val margin = (8 * dm.density).toInt()
+            val value = ((120f * dm.density).toInt() - base + margin).coerceAtLeast(0)
+            if (value != lastPx) {
+                IslandTapDiag.recordEvent(context, "采用", "${value}px", "LiveReserve", "导航实况常驻让位（设置开启）")
+            }
+            assignPx(value)
+            lastSource = "导航实况常驻让位：${value}px（设置开启，不依赖卡片展开）"
+            return value
+        }
         if (!barOk && !cardOk) return -1
         // 两个进程各报各的，取大的：卡片进程量到就是它，SystemUI 那边说 0 也不会把它清掉。
         val barVal = if (barOk) probeExtraPx.coerceAtLeast(0) else -1

@@ -183,6 +183,13 @@ object IslandPrefs {
     /** 状态栏有实况胶囊时，自绘胶囊整体下移多少 dp（按条数乘） */
     const val KEY_LIVE_AVOID_DP = "live_avoid_dp"
 
+    /** 导航实况在的时候始终把胶囊压在卡片下面，不依赖「卡片是否展开」的判定 */
+    const val KEY_LIVE_RESERVE_ALWAYS = "live_reserve_always"
+
+    fun liveReserveAlways(context: Context): Boolean =
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .getBoolean(KEY_LIVE_RESERVE_ALWAYS, true)
+
     /** 胶囊里点掉/划走一条消息时，顺手把通知栏那条原通知也撤掉（默认关） */
     const val KEY_CLEAR_NOTIF = "clear_notif_on_dismiss"
 
