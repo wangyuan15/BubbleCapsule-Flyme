@@ -531,7 +531,13 @@ internal object LiveCardProbe {
             return
         }
         val prev = synchronized(tallOf) { tallOf[root] }
-        if (prev != null && kotlin.math.abs(prev[0] - bestH) < 6) return
+        val isCardNow = ty == CARD_TY || bestDesc.contains("Ongoing")
+        // 卡片候选不能因为「高度没变」就提前 return：它刚加进来那一刻 getLocationOnScreen
+        // 常常还是 0（没走完第一帧布局），高度却已经是 220。于是量出来 bottom=220，
+        // 而屏幕上卡片实际是 110..330 —— 少了整整一截，让位自然压不住。
+        // 所以候选每次扫描都重新取一次位置，位置变了就重发。
+        if (!isCardNow && prev != null && kotlin.math.abs(prev[0] - bestH) < 6) return
+        if (isCardNow && prev != null && prev[0] == bestH && prev[1] == bestTop) return
         synchronized(tallOf) { tallOf[root] = intArrayOf(bestH, bestTop, ty) }
         synchronized(tallName) { tallName[root] = bestDesc }
         cardH = bestH
@@ -542,12 +548,27 @@ internal object LiveCardProbe {
         ev("高 ty$ty ${prev?.get(0) ?: "?"}→$bestH $bestDesc@t$bestTop")
         // 卡片不一定在 ty2038：08:11 的锁屏诊断里，实况那一组是
         // ty2040 的 FlymeOngoingFilterGroup，220 高、贴在 t0。按名字认，别只认窗型。
-        val isCard = ty == CARD_TY || bestDesc.contains("Ongoing")
-        if (isCard) {
+        if (isCardNow) {
             val b = if (bestH in 60..400 && bestTop in -8..400) bestTop + bestH else 0
+            noteCardSample(bestTop, bestH, b, bestDesc)
             stage(b)
         }
     }
+
+    /** 卡片候选的 (顶,高,底) 采样，去重留最近 6 条，诊断里看它到底落在哪 */
+    private val cardSamples = ArrayDeque<String>(6)
+
+    private fun noteCardSample(top: Int, h: Int, bottom: Int, desc: String) {
+        val s = "t$top+h$h=b$bottom ${desc.take(22)}"
+        synchronized(cardSamples) {
+            if (cardSamples.firstOrNull() == s) return
+            cardSamples.addFirst(s)
+            while (cardSamples.size > 6) cardSamples.removeLast()
+        }
+    }
+
+    fun cardSamplesText(): String =
+        synchronized(cardSamples) { if (cardSamples.isEmpty()) "无" else cardSamples.joinToString(" ‖ ") }
 
     /**
      * 卡片底边：实况展开时，状态栏窗会张成满屏（2400）当「点外面收起」的拦截层，
@@ -740,7 +761,7 @@ internal object LiveCardProbe {
             "底=$cardBottom 卡=ty$cardTy ${cardH}@${cardTop}($cardDesc) @$now ｜ " +
             "setView最近=$lastSetView 卡host=$cardHostCount 栏脉冲=${barBottomPx} ｜ " +
             "栏帧=$barFrameH 卡帧=$frameCardBottom@${if (frameCardAt > 0) fmt.format(java.util.Date(frameCardAt)) else "未采"} ｜ 高窗:$tall ｜ " +
-            "组=${lastOnH}@t${lastOnTop} 栏=$lastBarH ｜ 快照:$st ｜ 事件:$evs ｜ 备注:$notes"
+            "组=${lastOnH}@t${lastOnTop} 栏=$lastBarH ｜ 卡采样:${cardSamplesText()} ｜ 快照:$st ｜ 事件:$evs ｜ 备注:$notes"
     }
 
     fun historyText(): String = synchronized(stateHist) {
