@@ -204,6 +204,20 @@ internal object LiveCardProbe {
 
     private val mainHandler by lazy { android.os.Handler(android.os.Looper.getMainLooper()) }
 
+    /** 空闲心跳：静止时通知栏窗不重绘，preDraw 不触发就永远看不到「收起态」长什么样 */
+    private val idleTicker = object : Runnable {
+        override fun run() {
+            val r = last2040?.get()
+            if (r != null && r.isAttachedToWindow) {
+                runCatching {
+                    scanOf.remove(r)
+                    scan(r, 2040)
+                }
+            }
+            mainHandler.postDelayed(this, 3000L)
+        }
+    }
+
     private val poller = object : Runnable {
         override fun run() {
             val r = last2040?.get()
@@ -284,6 +298,7 @@ internal object LiveCardProbe {
             hookCount += Hooks.hookAll(vri, "setFrame") { p -> onFrame(p) }
         }
         Hooks.log("卡片探针：hooks=$hookCount（ViewRootImpl=${vri != null}）")
+        mainHandler.postDelayed(idleTicker, 3000L)
         if (role == "card") {
             startCardHeartbeat()
             sendHello()
@@ -540,6 +555,7 @@ internal object LiveCardProbe {
         }
         if (ty == 2040) {
             last2040 = java.lang.ref.WeakReference(root)
+            runCatching { wideSnapshot(root, now) }
             var g = ongoing
             if (g == null || !g.isAttachedToWindow) {
                 g = findOngoing(root)
@@ -731,6 +747,53 @@ internal object LiveCardProbe {
     }
 
     fun shadeTreeText(): String = shadeTree.replace("\n", " ‖ ")
+
+    /** 宽层快照：每 2.5 秒一次，不限可见性、不限高度，专门回答「卡片收掉后这些层还在不在」 */
+    @Volatile
+    private var wideText = "还没采"
+    @Volatile
+    private var wideAt = 0L
+    @Volatile
+    private var wideCount = 0
+
+    private fun wideSnapshot(root: View, now: Long) {
+        if (now - wideAt < 2500L) return
+        wideAt = now
+        val w0 = screenW
+        if (w0 <= 0) return
+        val need = w0 * 0.9f
+        val sb = StringBuilder()
+        var n = 0
+        var total = 0
+        val q = java.util.ArrayDeque<View>(64)
+        q.addLast(root)
+        while (q.isNotEmpty() && total < 1200) {
+            val v = q.removeFirst()
+            total++
+            val w = v.width
+            val h = v.height
+            if (w >= need && h >= 40) {
+                if (n < 10) {
+                    if (n > 0) sb.append(" / ")
+                    val loc = IntArray(2)
+                    runCatching { v.getLocationOnScreen(loc) }
+                    sb.append(v.javaClass.simpleName).append(' ').append(w).append('x').append(h)
+                        .append('@').append(loc[0]).append(',').append(loc[1])
+                        .append(if (v.visibility == View.VISIBLE) "显" else "隐")
+                    if (v.alpha < 0.99f) sb.append("a=").append("%.2f".format(v.alpha))
+                    n++
+                }
+            }
+            if (v is ViewGroup) {
+                val c = v.childCount
+                for (i in 0 until c) q.addLast(v.getChildAt(i))
+            }
+        }
+        wideCount = total
+        wideText = if (sb.isEmpty()) "无" else sb.toString()
+    }
+
+    fun wideTextOut(): String = wideText + "（节点$wideCount）"
 
     fun cardSamplesText(): String =
         synchronized(cardSamples) { if (cardSamples.isEmpty()) "无" else cardSamples.joinToString(" ‖ ") }
@@ -1010,7 +1073,7 @@ internal object LiveCardProbe {
             "底=$cardBottom 卡=ty$cardTy ${cardH}@${cardTop}($cardDesc) @$now ｜ " +
             "setView最近=$lastSetView 卡host=$cardHostCount 栏脉冲=${barBottomPx} ｜ " +
             "栏帧=$barFrameH 卡帧=$frameCardBottom@${if (frameCardAt > 0) fmt.format(java.util.Date(frameCardAt)) else "未采"} ｜ 高窗:$tall ｜ " +
-            "组=${lastOnH}@t${lastOnTop} 栏=$lastBarH ｜ 锁存=${if (cardLatched) "开" else "关"} 轮询=${pollTicks} 簇=$burstMaxH 宿主=${hostH}@${hostTop}${if (hostSeenAt > 0) "·${(android.os.SystemClock.uptimeMillis() - hostSeenAt)}ms前" else ""} 簇记:${latchText()} ｜ 卡采样:${cardSamplesText()} ｜ 2040树:${shadeTreeText()} ｜ 快照:$st ｜ 事件:$evs ｜ 备注:$notes"
+            "组=${lastOnH}@t${lastOnTop} 栏=$lastBarH ｜ 锁存=${if (cardLatched) "开" else "关"} 轮询=${pollTicks} 簇=$burstMaxH 宿主=${hostH}@${hostTop}${if (hostSeenAt > 0) "·${(android.os.SystemClock.uptimeMillis() - hostSeenAt)}ms前" else ""} 簇记:${latchText()} ｜ 宽层:${wideTextOut()} ｜ 卡采样:${cardSamplesText()} ｜ 2040树:${shadeTreeText()} ｜ 快照:$st ｜ 事件:$evs ｜ 备注:$notes"
     }
 
     fun historyText(): String = synchronized(stateHist) {
