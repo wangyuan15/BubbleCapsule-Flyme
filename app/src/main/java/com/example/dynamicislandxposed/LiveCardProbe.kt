@@ -189,6 +189,19 @@ internal object LiveCardProbe {
     @Volatile
     private var hostSeenAt = 0L
 
+    /** 展开/收起判定的紧凑时间线：诊断里一行看全，不用再翻被截断的事件段 */
+    private val latchLog = ArrayList<String>()
+    private fun noteLatch(s: String) {
+        synchronized(latchLog) {
+            latchLog.add(fmt.format(java.util.Date()) + " " + s)
+            while (latchLog.size > 8) latchLog.removeAt(0)
+        }
+    }
+
+    private fun latchText(): String = synchronized(latchLog) {
+        if (latchLog.isEmpty()) "无" else latchLog.joinToString(" › ")
+    }
+
     private val mainHandler by lazy { android.os.Handler(android.os.Looper.getMainLooper()) }
 
     private val poller = object : Runnable {
@@ -622,6 +635,7 @@ internal object LiveCardProbe {
             if (cardLatched && now - hostSeenAt > 1500L) {
                 cardLatched = false
                 stageForce(0)
+                noteLatch("宿主收")
                 ev("宿主卡消失 ${now - hostSeenAt}ms → 收起")
                 mainHandler.removeCallbacks(poller)
             }
@@ -824,17 +838,20 @@ internal object LiveCardProbe {
             mainHandler.removeCallbacks(poller)
             mainHandler.postDelayed(poller, 70L)
             stageForce(basePx + 246)
+            noteLatch("${maxH}开")
             ev("卡簇 maxH=$maxH → 展开 底=${basePx + 246}")
             return
         }
         // 刚展开 1.2 秒内的小簇不当作收起：卡片刚出来时会再闪几帧小高度，
         // 之前就是这些闪烁把刚落下的让位立刻清成了 0（09:27:12 那次）。
         if (cardLatched && now - cardOpenAt < 1200L) {
+            noteLatch("${maxH}忽")
             ev("卡簇 maxH=$maxH 忽略（刚展开 ${now - cardOpenAt}ms）")
             return
         }
         cardLatched = false
         stageForce(0)
+        noteLatch("${maxH}关")
         ev("卡簇 maxH=$maxH → 收起")
         mainHandler.removeCallbacks(poller)
     }
@@ -993,7 +1010,7 @@ internal object LiveCardProbe {
             "底=$cardBottom 卡=ty$cardTy ${cardH}@${cardTop}($cardDesc) @$now ｜ " +
             "setView最近=$lastSetView 卡host=$cardHostCount 栏脉冲=${barBottomPx} ｜ " +
             "栏帧=$barFrameH 卡帧=$frameCardBottom@${if (frameCardAt > 0) fmt.format(java.util.Date(frameCardAt)) else "未采"} ｜ 高窗:$tall ｜ " +
-            "组=${lastOnH}@t${lastOnTop} 栏=$lastBarH ｜ 锁存=${if (cardLatched) "开" else "关"} 轮询=${pollTicks} 簇=$burstMaxH 宿主=${hostH}@${hostTop}${if (hostSeenAt > 0) "·${(android.os.SystemClock.uptimeMillis() - hostSeenAt)}ms前" else ""} ｜ 卡采样:${cardSamplesText()} ｜ 2040树:${shadeTreeText()} ｜ 快照:$st ｜ 事件:$evs ｜ 备注:$notes"
+            "组=${lastOnH}@t${lastOnTop} 栏=$lastBarH ｜ 锁存=${if (cardLatched) "开" else "关"} 轮询=${pollTicks} 簇=$burstMaxH 宿主=${hostH}@${hostTop}${if (hostSeenAt > 0) "·${(android.os.SystemClock.uptimeMillis() - hostSeenAt)}ms前" else ""} 簇记:${latchText()} ｜ 卡采样:${cardSamplesText()} ｜ 2040树:${shadeTreeText()} ｜ 快照:$st ｜ 事件:$evs ｜ 备注:$notes"
     }
 
     fun historyText(): String = synchronized(stateHist) {
