@@ -305,7 +305,7 @@ internal object LiveCardProbe {
         if (w >= screenW * 0.9f && h in 60..400) {
             // 通栏、一条实况的高度：认成卡片
             val host = p.thisObject
-            cardSeenAt = System.currentTimeMillis()
+            cardSeenAt = android.os.SystemClock.uptimeMillis()
             if (host != null && cardHosts.add(host)) cardHostCount++
             stage(basePx + (78 * dm.density).toInt())
             runCatching {
@@ -526,7 +526,10 @@ internal object LiveCardProbe {
             if (prev0 != null && prev0[0] > 0) {
                 synchronized(tallOf) { tallOf.remove(root) }
                 ev("高 ty$ty ${prev0[0]}→0")
-                if (ty == CARD_TY || cardDesc.contains("Ongoing")) stage(0)
+                if (ty == CARD_TY || cardDesc.contains("Ongoing")) {
+                    cardSeenAt = 0L
+                    stage(0)
+                }
             }
             return
         }
@@ -557,6 +560,7 @@ internal object LiveCardProbe {
             val top = if (bestTop < 40) topFloor else bestTop
             val b = if (bestH in 60..400) (top + bestH).coerceAtMost(800) else 0
             noteCardSample(bestTop, bestH, b, bestDesc)
+            if (b > 0) cardSeenAt = android.os.SystemClock.uptimeMillis()
             stage(b)
         }
     }
@@ -653,6 +657,12 @@ internal object LiveCardProbe {
      */
     private fun stage(bottom: Int) {
         val now = android.os.SystemClock.uptimeMillis()
+        // 状态栏窗（ty2000）每帧都会按自己的高度兜底一次（84/242），
+        // 卡片刚报 330 的下一毫秒就被这条更小的值盖回去（08:53:40.680 底 330→84 就是这么来的）。
+        // 卡片刚出现 600ms 内，不许更小的非零值把它压掉；0 仍然放行（收卡要能立刻归零）。
+        if (bottom > 0 && cardBottomMeasured > 0 && bottom < cardBottomMeasured &&
+            now - cardSeenAt < 600L
+        ) return
         if (bottom <= 0) {
             if (zeroSince == 0L) zeroSince = now
             if (now - zeroSince >= 150L && lastSentBottom != 0) {
