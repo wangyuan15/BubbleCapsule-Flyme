@@ -495,6 +495,9 @@ object LiveReserve {
     /** 无占位要持续这么久才认，短暂断档维持上一拍（Aicy 每秒撤一次通知，立刻归零就是全屏跳） */
     private const val NO_LIVE_HOLD_MS = 900L
 
+    /** 实况在时面板该下移的量（叠在面板静止顶上；本机实测 338 + 22 − 178） */
+    private const val LIVE_SHIFT_PX = 182
+
     /**
      * 探针让位的独立上限（dp）。
      *
@@ -604,7 +607,9 @@ object LiveReserve {
         // 卡窗判据（dev-577）：SystemUI 直接从窗口表里看到那张 880x182 的实况卡浮层，
         // 它和卡片同生共死、和通知栏无关（14:51 实测：出现 3.16 秒，栏全程 84）。
         // 一旦这一路报过一次真值，就以它为准：在屏按底边让，不在屏立刻归 0。
-        if (CARDWIN_DRIVES_RESERVE && cardWinKnown) {
+        // 卡窗只留观测：2005:880x182 是导航更新时弹的瞬时提示（3 秒），不是卡片本体。
+        // 卡片本体常驻在状态栏那扇窗里（ty2000 84→495），所以这里不再拿它当 0 的依据。
+        if (CARDWIN_DRIVES_RESERVE && cardWinKnown && false) {
             if (cardWinPx > 0) {
                 assignPx(cardWinPx, "卡窗")
                 lastSource = "卡窗在屏：让位 ${cardWinPx}px（卡窗底 ${cardWinBottom}）"
@@ -619,15 +624,19 @@ object LiveReserve {
         }
 
         // 「有实况就让」：导航在就固定 268，导航没了上面那条已经回了 0，中间不猜状态、不抖。
-        if (IslandPrefs.liveReserveAlways(context)) {
-            val value0 = (cardCap - base + margin).coerceAtLeast(0)
+        // 以用户实际看到为准：导航一开，卡片就一直挂在面板上方，不存在「收起态」。
+        // 所以有实况就固定让 182，不再看开关、不再猜窗口。
+        if (true) {
+            // 让位是叠在面板静止顶（178）上的：卡片可见底 338 + 22 − 178 = 182。
+            // 旧的 268 是按状态栏基线 84 算的，口径不一样，不能混用。
+            val value0 = LIVE_SHIFT_PX
             if (value0 != lastPx) {
                 IslandTapDiag.recordEvent(
                     context, "采用", "${value0}px", "LiveReserve", "实况在占位 → 固定让位 ${value0}px"
                 )
             }
             assignPx(value0, "常驻")
-            lastSource = "实况在占位：固定让位 ${value0}px（常驻口径，不猜展开）"
+            lastSource = "实况在占位：固定让位 ${value0}px（卡片常驻在面板上方）"
             return value0
         }
 

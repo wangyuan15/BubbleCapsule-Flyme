@@ -322,6 +322,57 @@ internal object LiveCardProbe {
         if (winTrace.isEmpty()) "无" else winTrace.joinToString(" › ")
     }
 
+    // ── 实况时段：起点认状态栏窗 ty2000 长高（84→495），终点认触摸层收到的那一下点击 ──
+    private val spanLog = ArrayList<String>()
+    @Volatile private var cardUpAt = 0L
+    @Volatile private var cardUpH = 0
+
+    private fun noteSpan(s: String) {
+        synchronized(spanLog) {
+            spanLog.add(fmt.format(java.util.Date()) + " " + s)
+            while (spanLog.size > 6) spanLog.removeAt(0)
+        }
+    }
+
+    private fun spanText(): String = synchronized(spanLog) {
+        if (spanLog.isEmpty()) "无" else spanLog.joinToString(" › ")
+    }
+
+    /** 状态栏那扇窗（ty2000）当前高度：卡片常驻在它里面，展开时 84→495 */
+    private fun barWinHeight(): Int = runCatching {
+        val cls = Class.forName("android.view.WindowManagerGlobal")
+        val inst = cls.getMethod("getInstance").invoke(null)
+        val fv = cls.getDeclaredField("mViews").apply { isAccessible = true }
+        val fp = cls.getDeclaredField("mParams").apply { isAccessible = true }
+        @Suppress("UNCHECKED_CAST")
+        val views = fv.get(inst) as ArrayList<View>
+        @Suppress("UNCHECKED_CAST")
+        val ps = fp.get(inst) as ArrayList<android.view.WindowManager.LayoutParams>
+        for (i in views.indices) {
+            val v = views[i] ?: continue
+            if (!v.isAttachedToWindow) continue
+            if ((ps.getOrNull(i)?.type ?: 0) == 2000) return@runCatching v.height
+        }
+        0
+    }.getOrDefault(0)
+
+    private fun watchCardSpan() {
+        val h = barWinHeight()
+        if (h == cardUpH) return
+        val old = cardUpH
+        cardUpH = h
+        val up = h in 200..1200
+        val wasUp = old in 200..1200
+        if (up && !wasUp) {
+            cardUpAt = System.currentTimeMillis()
+            noteSpan("卡片起 栏窗=$old→$h")
+        } else if (!up && wasUp && cardUpAt > 0) {
+            val ms = System.currentTimeMillis() - cardUpAt
+            noteSpan("卡片止 栏窗=$old→$h 共 ${ms}ms")
+            cardUpAt = 0L
+        }
+    }
+
     private val cardWinLog = ArrayList<String>()
     private fun noteCardWin(s: String) {
         synchronized(cardWinLog) {
@@ -337,6 +388,7 @@ internal object LiveCardProbe {
     @Volatile private var lastCardWin = ""
 
     private fun captureWin() {
+        runCatching { watchCardSpan() }
         val cw = cardWinSig()
         if (cw != lastCardWin) {
             lastCardWin = cw
@@ -390,6 +442,10 @@ internal object LiveCardProbe {
         val consumed = (p.result as? Boolean) == true
         touchLastEvent = "$act 消费=$consumed " + fmt.format(java.util.Date())
         if (act == "UP") noteTouch("点击 消费=$consumed")
+        if (act == "DOWN" && cardUpH in 200..1200 && cardUpAt > 0) {
+            val ms = System.currentTimeMillis() - cardUpAt
+            noteSpan("触摸层收到 DOWN 收起 共 ${ms}ms 消费=$consumed")
+        }
     }
 
     /** 展开/收起判定的紧凑时间线：诊断里一行看全，不用再翻被截断的事件段 */
@@ -1415,7 +1471,7 @@ internal object LiveCardProbe {
             "底=$cardBottom 卡=ty$cardTy ${cardH}@${cardTop}($cardDesc) @$now ｜ " +
             "setView最近=$lastSetView 卡host=$cardHostCount 栏脉冲=${barBottomPx} ｜ " +
             "栏帧=$barFrameH 卡帧=$frameCardBottom@${if (frameCardAt > 0) fmt.format(java.util.Date(frameCardAt)) else "未采"} ｜ 高窗:$tall ｜ " +
-            "组=${lastOnH}@t${lastOnTop} 栏=$lastBarH ｜ 触层=${touchStateText()} 事件=${touchEvents}(${touchLastEvent}) 监听=$touchHookNote 触层史:${touchText()} ｜ 卡窗=${cardWinSig()} 卡窗史:${cardWinText()} ｜ 视层:${winSig()} ｜ 视层史:${winTraceText()} ｜ 锁存=${if (cardLatched) "开" else "关"} 组态=${if (groupVisible) "显" else "隐"}${groupH} 轮询=${pollTicks} 簇=$burstMaxH 走=$scanVisited${if (scanCut.isNotEmpty()) "截=$scanCut" else ""} 宿主=${if (hostH > 0) "${hostW}x${hostH}" else "-1"}@${hostTop}${if (hostH > 0 && !hostVis) "隐" else ""}${if (hostSeenAt > 0) "·${(android.os.SystemClock.uptimeMillis() - hostSeenAt)}ms前" else ""} 簇记:${latchText()} ｜ 宽层:${wideTextOut()} ｜ 卡采样:${cardSamplesText()} ｜ 开时宽层:$shadeWide ｜ 2040树:${shadeTreeText()} ｜ 快照:$st ｜ 事件:$evs ｜ 备注:$notes"
+            "组=${lastOnH}@t${lastOnTop} 栏=$lastBarH ｜ 触层=${touchStateText()} 事件=${touchEvents}(${touchLastEvent}) 监听=$touchHookNote 触层史:${touchText()} ｜ 卡窗=${cardWinSig()} 卡窗史:${cardWinText()} ｜ 实况时段:${spanText()} ｜ 视层:${winSig()} ｜ 视层史:${winTraceText()} ｜ 锁存=${if (cardLatched) "开" else "关"} 组态=${if (groupVisible) "显" else "隐"}${groupH} 轮询=${pollTicks} 簇=$burstMaxH 走=$scanVisited${if (scanCut.isNotEmpty()) "截=$scanCut" else ""} 宿主=${if (hostH > 0) "${hostW}x${hostH}" else "-1"}@${hostTop}${if (hostH > 0 && !hostVis) "隐" else ""}${if (hostSeenAt > 0) "·${(android.os.SystemClock.uptimeMillis() - hostSeenAt)}ms前" else ""} 簇记:${latchText()} ｜ 宽层:${wideTextOut()} ｜ 卡采样:${cardSamplesText()} ｜ 开时宽层:$shadeWide ｜ 2040树:${shadeTreeText()} ｜ 快照:$st ｜ 事件:$evs ｜ 备注:$notes"
     }
 
     fun historyText(): String = synchronized(stateHist) {
