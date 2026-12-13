@@ -185,6 +185,8 @@ class CapsuleClockProvider : ContentProvider() {
                     val hpx = extras?.getInt("hostPx", -1) ?: -1
                     if (hpx >= 0) main.post { LiveReserve.onHostSidePx(hpx) }
                     if (rb > 0 || bh > 0 || sv >= 0) main.post { LiveReserve.onCardRow(rb, bh, sv, off) }
+                    val gone = extras?.getLong("rowGoneMs", 0L) ?: 0L
+                    if (gone > 0L) main.post { LiveReserve.onRowGone(gone) }
                     return Bundle().apply { putBoolean("ok", true) }
                 }
                 if (role == "card_hello") {

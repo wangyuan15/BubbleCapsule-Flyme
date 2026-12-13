@@ -1275,6 +1275,9 @@ internal object LiveCardProbe {
                 // 真收起时「不在屏 行=无」—— 这才是唯一能分清两者的信号。
                 putBoolean("shadeVis", shadeVisible)
                 putLong("shadeOffAt", shadeOffAt)
+                // 缓存行已经连续读不到多久：>0 就是「卡正在缩成小胶囊」，App 据此秒回位
+                putLong("rowGoneMs", if (rowGoneAt > 0L)
+                    android.os.SystemClock.uptimeMillis() - rowGoneAt else 0L)
                 // 宿主进程自己的让位值：屏幕上那颗胶囊若由宿主画，它算的就是这个数
                 putInt("hostPx", runCatching { LiveReserve.px(ctx) }.getOrDefault(-1))
             }
@@ -1296,11 +1299,54 @@ internal object LiveCardProbe {
     // ── 面板窗可见性快判：收起延时全靠它压 ──
     // 稳态扫描 400ms 一拍，卡收起后最多要等 400ms 才知道窗没了，App 再回位就是半秒起。
     // 这里只读 ty2040 那扇窗的 isShown（不遍历子树），100ms 一拍，窗一消失立刻推出去。
+    /** 缓存的行已经没了：让稳态扫描下一拍重扫 */
+    @Volatile
+    private var cachedRowMissing = false
+
     private var shadeTickRunning = false
     private var lastShadeOnAt = 0L
 
     /** 面板窗由「在屏」变「不在屏」的那一刻：用来量收起检测有多快 */
     private var shadeOffAt = 0L
+
+    /** 上一次扫到的那一行。快判只读它的位置/alpha，不再遍历整棵通知树 */
+    private var rowRef: java.lang.ref.WeakReference<View>? = null
+
+    /** 缓存行从哪一刻起连续读不到（uptimeMillis）。0 = 现在读得到。
+     *  卡收起的真相是「行被移除」，比面板窗隐藏早 400~500ms */
+    private var rowGoneAt = 0L
+
+    /** 这一局见过「卡展开」的稳态（alpha 满、底在 350 以上）。见过了才允许用「缩回贴顶」判收起，
+     *  否则入场动画那几帧（同样贴顶、alpha 从 0 往上爬）会被当成收起 */
+    @Volatile private var rowSawExpanded = false
+
+    /** 行缩回贴顶的起算时刻 */
+    @Volatile private var rowShrunkAt = 0L
+
+    /** 上一次心跳推送时刻：行底静止时每 500ms 补推一次，
+     *  让 App 侧知道「行还活着」，别把它当过期 */
+    private var lastBeatAt = 0L
+
+
+    @Volatile private var lastRowAlpha = 1f
+    @Volatile private var lastRowY = 0
+
+    /** 快判里读到的行底（真实坐标，不做 124 钳制），用来跟住卡收缩 */
+    private fun sampleCachedRow(): Int {
+        val v = rowRef?.get() ?: return -1
+        if (!v.isAttachedToWindow || !v.isShown) return -1
+        if (v.width <= 600 || v.height !in 90..700) return -1
+        val p = IntArray(2)
+        if (runCatching { v.getLocationOnScreen(p) }.isFailure) return -1
+        if (p[1] >= 860) return -1
+        // alpha≥0.9 是稳态：卡贴在状态栏下面，顶钳到 124/125，免得细碎浮动改让位
+        // alpha 在 0.3~0.9 是入场/收起的动画段：用真实 y，让胶囊贴着卡一起升/降
+        lastRowAlpha = v.alpha
+        lastRowY = p[1]
+        val top = if (v.alpha >= 0.9f) maxOf(p[1], CARD_TOP_PX) else p[1]
+        val bottom = top + v.height
+        return if (bottom in 200..860) bottom else -1
+    }
     private var wmgInst: Any? = null
     private var wmgViewsF: java.lang.reflect.Field? = null
     private var wmgParamsF: java.lang.reflect.Field? = null
@@ -1347,6 +1393,45 @@ internal object LiveCardProbe {
             if (bh != barRootH) {
                 barRootH = bh
                 dirty = true
+            }
+            // 卡在屏时顺手读一眼缓存行的真实底：收起动画里它会从 393 一路降到 284/240，
+            // 让位就能贴着卡一起收，而不是等卡彻底没了再跳回原位（用户 05:38 指出的）。
+            if (vis) {
+                val rb = runCatching { sampleCachedRow() }.getOrDefault(-1)
+                if (rb > 0) {
+                    // 探针只做忠实转发：行底是多少就报多少。
+                    // 「卡缩回去了」的判断全部收到 App 侧一处做，两个地方各判一套会互相打架
+                    // （09:48 实测：探针推 0 归位 → 下一拍又推回 393 → 让位 237/0 来回抖）。
+                    if (rowGoneAt != 0L) { rowGoneAt = 0L; dirty = true }
+                    if (kotlin.math.abs(rb - rowBottomNow) >= 2) {
+                        rowBottomNow = rb
+                        rowSeenAt = android.os.SystemClock.uptimeMillis()
+                        lastBeatAt = rowSeenAt
+                        dirty = true
+                    } else if (android.os.SystemClock.uptimeMillis() - lastBeatAt >= 500L) {
+                        // 行静止不动时探针本来一声不吭，App 那边 2 秒就把它当过期了。
+                        // 补一次心跳，让「卡真的在屏」这件事持续有效。
+                        lastBeatAt = android.os.SystemClock.uptimeMillis()
+                        dirty = true
+                    }
+                } else {
+                    // 行读不到了：可能是副本重建，也可能是卡真的缩成了小胶囊。
+                    // 起算一次，之后每拍都推出去，让 App 侧按「已经没了多久」判收起 ——
+                    // 08:40 实测行 40.910 就没了，窗 41.423 才隐藏，等窗白等半秒。
+                    if (rowGoneAt == 0L) rowGoneAt = android.os.SystemClock.uptimeMillis()
+                    // 必须把行底清零再推：留着上一拍的 128 会让 App 以为「行还在」，
+                    // 既清掉行缺失计时，又把让位当新鲜的维持住（dev-686 就栽在这）。
+                    rowBottomNow = 0
+                    dirty = true
+                    if (rowRef?.get() == null) {
+                        // 行没了：下一拍稳态扫描重新找
+                        cachedRowMissing = true
+                    }
+                }
+            } else {
+                rowGoneAt = 0L
+                rowSawExpanded = false
+                rowShrunkAt = 0L
             }
             if (dirty && role == "bar") runCatching { pushRow() }
             if (vis || bh > 200) lastShadeOnAt = android.os.SystemClock.uptimeMillis()
@@ -1410,6 +1495,7 @@ internal object LiveCardProbe {
                             if (bottom in 200..860 && bottom > rowBottom) {
                                 rowTopSeen = top
                                 rowBottom = bottom
+                                if (ty == 2040) rowRef = java.lang.ref.WeakReference(v)
                             }
                             hits.append("行=").append(cn).append('[').append(v.width).append('x')
                                 .append(v.height).append("@屏").append(p[0]).append(',').append(p[1])
@@ -1435,9 +1521,12 @@ internal object LiveCardProbe {
             // 布局坐标本来就稳，不需要再攒 300ms；直接把最新值记下来
             if (kotlin.math.abs(rowBottom - rowBottomNow) > 0) rowBottomNow = rowBottom
             rowSeenAt = nowR
+            cachedRowMissing = false
+            rowGoneAt = 0L
         } else if (nowR - rowSeenAt > ROW_KEEP_MS) {
             // 刷新空档里行会整个消失，这时候不能立刻归零 —— 卡还在屏上，只是重建了视图
             rowBottomNow = 0
+            if (cachedRowMissing) { rowRef = null; cachedRowMissing = false }
         }
         shadeRow = if (sb.isEmpty()) {
             (if (shadeVis) "窗2040 在屏" else "窗2040 不在屏") + " 行=无"
@@ -2619,7 +2708,7 @@ internal object LiveCardProbe {
         // 把「谁画了卡」这几项提到最前面，截断也截不到它们。
         // 最要紧的三项排最前：卡片那颗 View 的实测坐标、状态栏树里的高子视图。
         // 后面几个字段又长又是历史，手机端一粘就断，别让它们挡在前面。
-        val head = "胶囊View:$pillDesc 底=$pillBottom ｜ 组视:$ongoingDesc ｜ 495底:${sub495Bottom} ｜ 卡行:${cap(shadeRow, 300)} ｜ 行频:${cap(rowFastText(), 420)} ｜ 栏窗高=${barWinH}/根=${barRootH}[role=$role run=$fastRunning now=${rowBottomNow} left=${if (fastRunning) ((FAST_MS - (android.os.SystemClock.uptimeMillis() - fastStartAt)) / 1000) else -1}s] ｜ 卡行史:${cap(shadeRowHistText(), 520)} ｜ 卡态史:${cap(cardStateText(), 900)} ｜ 顶文字:${cap(topTexts, 420)} ｜ 顶文字史:${cap(topTextHistText(), 320)} ｜ " +
+        val head = "胶囊View:$pillDesc 底=$pillBottom ｜ 组视:$ongoingDesc ｜ 495底:${sub495Bottom} ｜ 卡行:${cap(shadeRow, 300)} ｜ 行频:${cap(rowFastText(), 420)} ｜ 行态:a=${String.format(java.util.Locale.US, "%.2f", lastRowAlpha)} y=$lastRowY 展=${rowSawExpanded} 缩=${if (rowShrunkAt > 0L) (android.os.SystemClock.uptimeMillis() - rowShrunkAt).toString() + "ms" else "-"} ｜ 栏窗高=${barWinH}/根=${barRootH}[role=$role run=$fastRunning now=${rowBottomNow} left=${if (fastRunning) ((FAST_MS - (android.os.SystemClock.uptimeMillis() - fastStartAt)) / 1000) else -1}s] ｜ 卡行史:${cap(shadeRowHistText(), 520)} ｜ 卡态史:${cap(cardStateText(), 900)} ｜ 顶文字:${cap(topTexts, 420)} ｜ 顶文字史:${cap(topTextHistText(), 320)} ｜ " +
             "实况树:${cap(barTree, 240)} ｜ " +
             "实况树史:${cap(synchronized(treeHist) { if (treeHist.isEmpty()) "无" else treeHist.joinToString(" ； ") }, 420)} ｜ " +
             "视层:${cap(winSig(), 300)} ｜ 卡窗:${cardWinSig()} 卡窗史:${cap(cardWinText(), 240)} ｜ "

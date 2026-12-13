@@ -272,6 +272,12 @@ object LiveReserve {
     @Volatile
     private var cardRowBarH = 0
 
+    /** 栏窗这一局里撑高过（>200）。撑高过才允许用「落回 84」当收起信号
+     *  —— 06:07 实测证伪：栏窗撑高发生在卡出现前 12 秒（是大面板/胶囊动画容器撑的），
+     *  跟卡收起不是同一件事，这条判据已撤出主链路，字段只留诊断。 */
+    @Volatile
+    private var barWasHigh = false
+
     /** 栏窗第一次掉到 ≤200 的时刻。收起动画里栏窗会在 2400/84 之间跳，
      *  必须连续 300ms（≈两拍推送）都在低位才算真收起，否则让位一秒翻四次。 */
     @Volatile
@@ -295,6 +301,14 @@ object LiveReserve {
      * 栏窗高只能当旁证（它撑到 2400 是胶囊动画容器撑的，不是卡），行扫不到更不能当收起。
      */
     private fun cardGone(): Boolean {
+        if (collapsedActive()) return true
+        // 最快的一条：实况卡缩成状态栏那颗小胶囊时，2040 里的行会先被移除，
+        // 整扇窗要再晚 400~500ms 才隐藏（06:07 实测：行 58.657 就没了，窗 59.193 才隐藏）。
+        // 等窗等于白等半秒 —— 用户逐帧看到的「卡变胶囊了我们才回」就是这段。
+        // 行没了也可能只是副本重建，所以要求「这一局采到过行」+ 连续 200ms 都拿不到。
+        if (cardRowAt > 0L && rowEmptySince > 0L && lastPx != 0 &&
+            android.os.SystemClock.elapsedRealtime() - rowEmptySince >= ROW_GONE_MS
+        ) return true
         // 面板窗最近一次报的是「不在屏」→ 收起。这个状态是持久的：
         // 探针只在变化时推，卡收起后就没消息了，不能因为 1.5 秒没推送就作废，
         // 否则收起判定失效，只能等 px() 里 2 秒时间保鲜（卡走了还让着 2 秒）。
@@ -319,6 +333,78 @@ object LiveReserve {
         return t > 0 && android.os.SystemClock.elapsedRealtime() - t >= 200L
     }
 
+    /** 探针报「这一拍读不到行」的起算时刻。探针 60ms 一拍，卡缩成小胶囊时行会被
+     *  从树上摘掉，连续几拍都读不到 —— 这比面板窗隐藏早 400~500ms。
+     *  （不用探针跨进程传的毫秒数：实测那条字段会被「上一拍的旧行底」反复打断，
+     *   App 侧自己按拍数计最稳，探针只要老实推 bottom=0） */
+    @Volatile
+    private var rowEmptySince = 0L
+
+    /** 这一局见过「卡完全展开」的稳态。
+     *  门槛从 380 降到 300：380 是照自造实况卡（行底 393）定的，而真实百度地图导航卡
+     *  展开底只有 337（12:02 截图逐像素量到 338），380 让真卡永远不算展开、让位恒 0。
+     *  缩成胶囊贴顶是 284，300 正好卡在真卡与贴顶之间。 */
+    @Volatile
+    private var rowSawFull = false
+
+    /** 行缩回贴顶（底 ≤290，对应让位 ≤128px）的起算时刻 */
+    @Volatile
+    private var rowShrunkAt = 0L
+
+    /** 见过展开态、之后持续多久贴顶，就算卡已经缩成小胶囊。 */
+    private const val SHRUNK_MS = 0L
+
+    /** 这一局已经判定「卡缩成小胶囊」并回位。粘住，直到下一张卡重新完全展开才解锁 ——
+     *  否则探针还会继续推 284（行贴顶但留在树里），把让位一路拉回 128，就是用户看到的
+     *  「128→0→128→0」来回抖，最后才稳住。 */
+    @Volatile
+    private var cardCollapsed = false
+
+    /** 上锁时刻。锁最多保持 1.2 秒 —— 卡收起后 2040 在 500ms 内必定隐藏，
+     *  再往后就是新的一张卡了。之前用「行底回到 380」当唯一解锁条件，
+     *  结果快判在 alpha<0.9 时给的是真实 y（底 309 而不是 393），永远到不了 380，锁死。 */
+    @Volatile
+    private var collapsedAt = 0L
+
+    private const val COLLAPSED_HOLD_MS = 1200L
+
+    /** 「卡已经缩回去」的行底上限。展开稳态是 393，收尾时行底会停在 284~360 这一带
+     *  （点通知跳转应用走的是另一条动画，常停在 311/359）。取 320：
+     *  - 311 命中，359 不命中，避免正常展开路上的短暂回落被误判收起
+     *  - 入场段行底从 284 升起时不判，因为这时还没见过展开态 */
+    private const val SHRUNK_TOP_PX = 290
+
+    /** 让位门槛：卡底低于这个值就不值得躲（用户定 280）。和上面的收起门槛是两件事，
+     *  不要合并 —— 贴顶实测是 284，若共用一个 280，284 就卡在中间收不了、只能等窗隐藏。 */
+    private const val MIN_AVOID_BOTTOM_PX = 280
+
+    // ── 让位只走两个固定档，不跟行底连续变 ──
+    // 一张卡让 86dp（实测 237px，对应卡底 393），两张卡让 174dp（实测 478px，对应卡底 634）。
+    // 行底一旦超过一张卡的底，就按两张卡那一档算 —— 中间值统一往高靠，宁可多躲，不留半截。
+    private const val TIER_ONE_DP = 86
+    private const val TIER_TWO_DP = 174
+    private const val ONE_CARD_BOTTOM_PX = 396
+
+    /** 「这一拍算是展开态」的行底下限。真卡 337 / 自造卡 393 / 缩成胶囊 284 */
+    private const val EXPAND_BOTTOM_PX = 300
+
+    /** 解锁要求行底回到展开态（不是 284 那种贴顶残留），且距上锁至少 400ms */
+    private const val UNLOCK_TOP_PX = 300
+
+    /** 行底多久没刷新就不再认「卡还在屏」。探针 500ms 一次心跳，正常不会触发；
+     *  跳转应用 / 探针停摆时才靠它兜住，让让位自动归零 */
+    private const val ROW_KEEP_MS = 2000L
+    private const val UNLOCK_HOLD_MS = 400L
+
+    /** 这一局已经回位过了。行底 284 在收起动画里会来回出现几帧，不锁住就会 128↔0 抖 */
+    @Volatile
+    private var collapsedRound = false
+
+    /** 行连续读不到多久才当收起。不是越快越好：Flyme 每秒刷新实况通知，
+     *  刷新时行会被摘掉重建，探针会连续十几拍读不到（实测 0*17 ≈ 1 秒）。
+     *  取 1200ms 覆盖整个刷新周期 —— 卡真收起时靠「窗隐藏」那条判，约 500ms 就归零，不受这里影响。 */
+    private const val ROW_GONE_MS = 1200L
+
     /** 探针报「窗刚没了」的时刻（elapsedRealtime），用来量收起检测耗时 */
     @Volatile
     private var probeShadeOffAt = 0L
@@ -337,10 +423,32 @@ object LiveReserve {
         if (v != hostSidePx) hostSidePx = v
     }
 
+    /** 探针报「这一拍读不到行」。ms>0 = 已经连续读不到多久，用来提前起算 */
+    fun onRowGone(ms: Long) {
+        if (ms <= 0L) return
+        if (rowEmptySince == 0L && cardRowAt > 0L) {
+            rowEmptySince = android.os.SystemClock.elapsedRealtime() - ms
+        }
+    }
+
+    /** 折叠锁是否仍在有效期内。锁最多 1.2 秒，到期自动失效 ——
+     *  不能只靠 onCardRow 里那段解锁：新卡到来时 cardGone() 会先被调用，
+     *  它一看到 cardCollapsed 就直接判「已收起」并返回，让位永远等不到（10:41 实测卡在 393 却不让位）。 */
+    private fun collapsedActive(): Boolean =
+        cardCollapsed && collapsedAt > 0L &&
+            android.os.SystemClock.elapsedRealtime() - collapsedAt < COLLAPSED_HOLD_MS
+
+    /** 固定的两档让位：行底超过一张卡的底就往高档靠 */
+    private fun tierFor(bottom: Int, density: Float): Int =
+        if (bottom > ONE_CARD_BOTTOM_PX) (TIER_TWO_DP * density).toInt()
+        else (TIER_ONE_DP * density).toInt()
+
     fun onCardRow(bottom: Int, barH: Int = 0, shade: Int = -1, shadeOffAt: Long = 0L) {
         if (shade >= 0) {
             cardRowShade = shade
             cardRowShadeAt = android.os.SystemClock.elapsedRealtime()
+            // 窗没了 = 这一局彻底结束，下一张卡要从头认展开态
+            if (shade == 0) { rowSawFull = false; rowShrunkAt = 0L; collapsedRound = false }
             if (shadeOffAt > 0L) probeShadeOffAt = shadeOffAt
         }
         if (barH > 0) {
@@ -350,17 +458,50 @@ object LiveReserve {
                 if (barLowAt == 0L) barLowAt = android.os.SystemClock.elapsedRealtime()
             } else {
                 barLowAt = 0L
+                if (barH > 200) barWasHigh = true
             }
         }
         // 0 = 这一拍没扫到。但「没扫到」有两种：副本在重建（栏窗仍 2400），
         // 和卡真的收起了（栏窗回 84）。后者要立刻回位 —— 实测 04:11:02 收起、
         // 04:11:07 才回，中间 4.3 秒没人重算，只能等兜底定时器。
-        if (bottom <= 0 || cardGone()) {
-            // 行没扫到有两种：副本重建（面板窗仍在屏）和真收起（面板窗不在屏）。
-            // 前者必须继续维持让位，否则就是用户说的「就让一下就回去了」。
-            // 反过来，收起后残留行还会往回报 393 底（副本 a=0.39），那时 bottom>0，
-            // 只靠这个分支等 1 秒后的兜底 → 经常几秒都不回位。所以 cardGone() 一并拦掉。
-            if (cardGone() && lastPx != 0) {
+        // 上锁期间先看能不能解锁 —— 必须放在所有 return 之前。
+        // 以前放在 cardGone() 之后，而 cardGone() 里 `if (cardCollapsed) return true`
+        // 会先 return，解锁代码永远不可达，锁一上就再也打不开（10:41 实测：卡在屏 a=1.00
+        // 底 394 却完全不让位）。
+        if (cardCollapsed) {
+            val now0 = android.os.SystemClock.elapsedRealtime()
+            val hold = if (collapsedAt > 0L) now0 - collapsedAt else 0L
+            val expired = collapsedAt > 0L && hold >= COLLAPSED_HOLD_MS
+            val fresh = bottom >= UNLOCK_TOP_PX && hold >= UNLOCK_HOLD_MS
+            if (fresh || expired) {
+                cardCollapsed = false
+                collapsedAt = 0L
+                rowSawFull = false
+                rowShrunkAt = 0L
+            } else {
+                return
+            }
+        }
+        if (bottom <= 0) {
+            // 探针这一拍读不到行。卡缩成小胶囊时行会被摘掉，连续几拍都读不到；
+            // 副本重建只是零星一两拍。攒够 200ms 才认，就是「卡已经变成那颗小胶囊」。
+            if (cardRowAt > 0L && lastPx != 0) {
+                val now = android.os.SystemClock.elapsedRealtime()
+                if (rowEmptySince == 0L) rowEmptySince = now
+                if (now - rowEmptySince >= ROW_GONE_MS) {
+                    assignPx(0, "行=无")
+                    lastSource = "卡片缩成胶囊（行已移除），立即回原位"
+                    notifyChanged()
+                }
+            }
+            return
+        }
+        // 有效行到了就是「翻篇」：先把行缺失计时清掉再判收起。
+        // 否则上一局的 rowEmptySince 会留着一个老值，新卡一来就被 cardGone 当成
+        // 「已经收起」直接吞掉 —— 表现就是时好时坏、有时完全没反应（11:03 实测）。
+        rowEmptySince = 0L
+        if (cardGone()) {
+            if (lastPx != 0) {
                 assignPx(0, "行=无")
                 lastSource = "卡片收起（面板窗不在屏），立即回原位"
                 notifyChanged()
@@ -369,13 +510,33 @@ object LiveReserve {
         }
         cardRowBottom = bottom
         cardRowAt = android.os.SystemClock.elapsedRealtime()
+        rowEmptySince = 0L
+        // 用让位自己的行底判「卡缩回小胶囊」：393 → 284 就是它被推回状态栏贴顶停住。
+        // 必须见过展开态（>300）才认，否则入场动画那几帧（同样从 284 长出来）会误判。
+        val nowMs = android.os.SystemClock.elapsedRealtime()
+        if (bottom > EXPAND_BOTTOM_PX) { rowSawFull = true; collapsedRound = false; rowShrunkAt = 0L }
+        if (collapsedRound) return
+        if (rowSawFull && bottom <= SHRUNK_TOP_PX) {
+            if (rowShrunkAt == 0L) rowShrunkAt = nowMs
+            if (nowMs - rowShrunkAt >= SHRUNK_MS) {
+                collapsedRound = true
+                rowShrunkAt = 0L
+                if (lastPx != 0) {
+                    assignPx(0, "行=无")
+                    lastSource = "卡片缩成胶囊（行底回到284贴顶），立即回原位"
+                    notifyChanged()
+                }
+                return
+            }
+        } else {
+            rowShrunkAt = 0L
+        }
         // 只把数字存下来没用：px() 平时没人调用，面板和大胶囊都是被动等通知。
         // 卡展开那几秒没有任何其它事件，所以必须在这里主动喊一嗓子。
         val ctx = appCtx
         if (ctx != null) {
             val dm = ctx.resources.displayMetrics
-            val v = ((bottom + (8 * dm.density).toInt()) - REST_TOP_PX)
-                .coerceIn(0, (128 * dm.density).toInt())
+            val v = tierFor(bottom, dm.density)
             if (kotlin.math.abs(v - lastPx) >= 4 || lastPx == 0) notifyChanged()
         }
         // 卡收起后行不再上报，1.7 秒后没有新值就触发一次回位
@@ -411,7 +572,12 @@ object LiveReserve {
             else -> "不在屏"
         }
         val hp = if (hostSidePx >= 0) " ｜ 宿主侧=${hostSidePx}px" else ""
-        return if (cardRowAt > 0L) "${cardRowBottom}px 新鲜=${cardRowHold()} ｜ 面板窗=$sh$hp"
+        val ge0 = (if (rowSawFull) " ｜ 展=是" else "") +
+            (if (rowShrunkAt > 0L)
+                " ｜ 缩=${android.os.SystemClock.elapsedRealtime() - rowShrunkAt}ms" else "")
+        val ge = if (rowEmptySince > 0L)
+            " ｜ 行缺失=${android.os.SystemClock.elapsedRealtime() - rowEmptySince}ms" else ""
+        return if (cardRowAt > 0L) "${cardRowBottom}px 新鲜=${cardRowHold()} ｜ 面板窗=$sh$hp$ge0$ge"
         else "还没量到 ｜ 面板窗=$sh$hp"
     }
 
@@ -421,10 +587,21 @@ object LiveReserve {
     // 一拍错过(400) + 滑走空档(200) 就到 600，再加点延迟就跨过 700 → 判成「卡没了」，
     // 让位每秒归零一次（03:37 让位史 181/0 交替）。取 1000 = 400 + 200 + 余量。
     private fun cardRowHold(): Boolean {
+        if (collapsedActive() || collapsedRound) return false
+        // 没见过「卡完全展开」（行底 >300）就不让位。这条挡住两类误判：
+        // ① 收起后残留的行还挂在树里（底 284/303），锁过期后又被当成「卡在屏」；
+        // ② 入场动画里行底从 284 往上爬的那几帧（09:48 实测就抖在这）。
+        if (!rowSawFull) return false
         if (cardRowAt <= 0 || cardRowBottom < 240) return false
         // 面板窗可见性是主判据（它消失才是真收起）；同理，报过就持久有效
         if (cardRowShadeAt > 0L && cardRowShade == 0) return false
-        if (cardRowShadeAt > 0L && cardRowShade == 1) return true
+        if (cardRowShadeAt > 0L && cardRowShade == 1) {
+            // 但「窗还在」不等于「卡还在」：点实况卡跳转应用后，卡没了，
+            // 2040 那扇窗在转场动画里还会在屏 1~2 秒，这里若无条件 true，
+            // 让位就永久挂在 237/155，胶囊浮在通知面板上把通知压住（用户 09:35 截图）。
+            // 行底 2 秒没刷新就不再让它保持；探针 500ms 补一次心跳，正常在屏不会误伤。
+            return android.os.SystemClock.elapsedRealtime() - cardRowAt < ROW_KEEP_MS
+        }
         // 面板窗没报过：栏窗撑着就算在屏
         if (barFresh() && cardRowBarH > 200) return true
         // 从没量过栏窗高时才退回时间保鲜
@@ -1029,24 +1206,23 @@ object LiveReserve {
         // 有实况不再等于要让位（用户 2026-12-12 定：能准确判断了就别一直让）。
         if (cardRowAt > 0L) {
             val dmR = context.resources.displayMetrics
+            // 收起判定必须在让位判定之前：卡已经缩成小胶囊时，2040 那份副本还挂着
+            // shade=1，cardRowHold 会一直返回 true，回位就永远等不到。
+            if (cardGone()) {
+                assignPx(0, "行=无")
+                lastSource = "卡片收起（栏窗落回或面板窗不在屏），回原位"
+                return 0
+            }
             if (cardRowHold()) {
-                val target = cardRowBottom + (8 * dmR.density).toInt()
-                val maxGap = (128 * dmR.density).toInt()
-                val v = (target - REST_TOP_PX).coerceIn(0, maxGap)
-                // 行底每拍会在 337/338/339 之间跳 1~2px，直接跟就会把面板搬来搬去
-                // （00:31 实测 183→181，肉眼就是「轻微抖一下」）。4px 以内当没变。
+                val v = tierFor(cardRowBottom, dmR.density)
                 if (lastPx > 0 && kotlin.math.abs(v - lastPx) < 4) return lastPx
+                val tier = if (cardRowBottom > ONE_CARD_BOTTOM_PX) "两张卡档" else "一张卡档"
                 assignPx(v, "通知行")
-                lastSource = "卡片在屏：行底 ${cardRowBottom}px → 让位 ${v}px"
+                lastSource = "卡片在屏：行底 ${cardRowBottom}px → $tier ${v}px"
                 return v
             }
             // 行每 400ms 采一次，中间那一拍没采到不算「卡没了」，短暂维持上一拍，避免上下抽
             val age = android.os.SystemClock.elapsedRealtime() - cardRowAt
-            if (cardGone()) {
-                assignPx(0, "行=无")
-                lastSource = "卡片收起（面板窗不在屏），回原位"
-                return 0
-            }
             if (age < 2000L && lastPx > 0) {
                 lastSource = "通知行短暂断拍 ${age}ms，维持 ${lastPx}px"
                 return lastPx
