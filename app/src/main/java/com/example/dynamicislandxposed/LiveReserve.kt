@@ -1210,7 +1210,17 @@ object LiveReserve {
             // shade=1，cardRowHold 会一直返回 true，回位就永远等不到。
             if (cardGone()) {
                 assignPx(0, "行=无")
-                lastSource = "卡片收起（栏窗落回或面板窗不在屏），回原位"
+                // 文案要说清是哪条判据让它归位的。旧文案写死「栏窗落回或面板窗不在屏」，
+                // 栏窗那条判据早撤了，连续三轮排查都拿这句话当「新逻辑已生效」的证据。
+                val nowG = android.os.SystemClock.elapsedRealtime()
+                val why = when {
+                    collapsedActive() -> "折叠锁未过期 ${nowG - collapsedAt}ms"
+                    cardRowShadeAt > 0L && cardRowShade == 0 -> "面板窗2040不在屏"
+                    rowEmptySince > 0L && nowG - rowEmptySince >= ROW_GONE_MS ->
+                        "行缺失 ${nowG - rowEmptySince}ms"
+                    else -> "已判收起"
+                }
+                lastSource = "卡片收起（$why），回原位"
                 return 0
             }
             if (cardRowHold()) {

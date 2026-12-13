@@ -2708,7 +2708,7 @@ internal object LiveCardProbe {
         // 把「谁画了卡」这几项提到最前面，截断也截不到它们。
         // 最要紧的三项排最前：卡片那颗 View 的实测坐标、状态栏树里的高子视图。
         // 后面几个字段又长又是历史，手机端一粘就断，别让它们挡在前面。
-        val head = "胶囊View:$pillDesc 底=$pillBottom ｜ 组视:$ongoingDesc ｜ 495底:${sub495Bottom} ｜ 卡行:${cap(shadeRow, 300)} ｜ 行频:${cap(rowFastText(), 420)} ｜ 行态:a=${String.format(java.util.Locale.US, "%.2f", lastRowAlpha)} y=$lastRowY 展=${rowSawExpanded} 缩=${if (rowShrunkAt > 0L) (android.os.SystemClock.uptimeMillis() - rowShrunkAt).toString() + "ms" else "-"} ｜ 栏窗高=${barWinH}/根=${barRootH}[role=$role run=$fastRunning now=${rowBottomNow} left=${if (fastRunning) ((FAST_MS - (android.os.SystemClock.uptimeMillis() - fastStartAt)) / 1000) else -1}s] ｜ 卡行史:${cap(shadeRowHistText(), 520)} ｜ 卡态史:${cap(cardStateText(), 900)} ｜ 顶文字:${cap(topTexts, 420)} ｜ 顶文字史:${cap(topTextHistText(), 320)} ｜ " +
+        val head = "胶囊View:$pillDesc 底=$pillBottom ｜ 组视:$ongoingDesc ｜ 495底:${sub495Bottom} ｜ 卡行:${cap(shadeRow, 300)} ｜ 行频:${cap(rowFastText(), 420)} ｜ 行态:a=${String.format(java.util.Locale.US, "%.2f", lastRowAlpha)} y=$lastRowY ｜ 栏窗高=${barWinH}/根=${barRootH}[role=$role run=$fastRunning now=${rowBottomNow} left=${if (fastRunning) ((FAST_MS - (android.os.SystemClock.uptimeMillis() - fastStartAt)) / 1000) else -1}s] ｜ 卡行史:${cap(shadeRowHistText(), 520)} ｜ 卡态史:${cap(cardStateText(), 900)} ｜ 顶文字:${cap(topTexts, 420)} ｜ 顶文字史:${cap(topTextHistText(), 320)} ｜ " +
             "实况树:${cap(barTree, 240)} ｜ " +
             "实况树史:${cap(synchronized(treeHist) { if (treeHist.isEmpty()) "无" else treeHist.joinToString(" ； ") }, 420)} ｜ " +
             "视层:${cap(winSig(), 300)} ｜ 卡窗:${cardWinSig()} 卡窗史:${cap(cardWinText(), 240)} ｜ "
