@@ -31,6 +31,8 @@ internal object HostBigMirror {
         val enterAt: Long = 0L,
         /** 位置/尺寸调整页的示例：每拖一格都要立刻到位，不走 220ms 补位动画 */
         val adjust: Boolean = false,
+        /** 横屏视频守护：宿主整组大胶囊按 30% 呈现且保持可点击 */
+        val dim: Boolean = false,
         /** 这一拍的落位从哪来：实测窗 / 窗参数 / 配置直算——建窗那一拍是直算，最容易出跳 */
         val ySource: String = ""
     )
@@ -43,6 +45,15 @@ internal object HostBigMirror {
     private var lastGeoW = -1
     private var posted = false
     private var hidePending: Runnable? = null
+    /** 模型暂时为空（建窗/让位锁还没放行）时的短重试：每 48ms 补一拍，最多约 1.5 秒 */
+    private var modelRetry: Runnable? = null
+    private var modelRetryCount = 0
+    private const val MODEL_RETRY_MS = 48L
+    private const val MODEL_RETRY_MAX = 30
+    /** dev-958：静默分支（为什么没发快照）的节流，1 秒最多记一条，别把 24 条链路刷满 */
+    private var quietLogAt = 0L
+    /** dev-958：模型空补拍耗尽只记一次（cancelModelRetry 时复位） */
+    private var retryExhaustedLogged = false
     private var appContext: Context? = null
     private var provider: (() -> Model?)? = null
     /** 面板本身还开着吗（窗口在、没在收）：行级换手不该把宿主窗关掉 */
@@ -184,10 +195,13 @@ internal object HostBigMirror {
     fun poke(context: Context) {
         if (!active(context)) {
             // 关掉开关时要把宿主那扇窗收掉，否则它会一直停在屏上
+            cancelModelRetry()
             if (lastSig.isNotEmpty()) {
                 lastSig = ""
                 postHide(context)
             }
+            // dev-958：以前这里静默返回，诊断里看不出「poke 了但没发」
+            quietNote(context, "poke 未发：active=false（${inactiveWhy(context)}）")
             return
         }
         appContext = context.applicationContext ?: context
@@ -203,9 +217,29 @@ internal object HostBigMirror {
     }
 
     fun dispatch(row: String, event: String): Boolean =
-        runCatching { dispatcher?.invoke(row, event) == true }.getOrDefault(false)
+        // dev-958：row=diag 是宿主回传的失败诊断（不是行事件），不进行点击分发，只留链路记录
+        if (row == "diag") false
+        else runCatching { dispatcher?.invoke(row, event) == true }.getOrDefault(false)
+
+    /** dev-958：诊断用——为什么 active=false（开关关 / 宿主没接管 / 已判失败） */
+    private fun inactiveWhy(context: Context): String {
+        val pref = runCatching { IslandPrefs.load(context).hostBigInject }.getOrDefault(false)
+        val host = runCatching { IslandPrefs.hostInjected(context) }.getOrDefault(false)
+        return "开关=${if (pref) "开" else "关"} 宿主接管=$host 已判失败=$failed"
+    }
+
+    /** dev-958：静默分支的链路记录，带 1 秒节流 */
+    private fun quietNote(ctx: Context, msg: String) {
+        val now = SystemClock.uptimeMillis()
+        if (now - quietLogAt < 1000L) return
+        quietLogAt = now
+        runCatching {
+            IslandTapDiag.recordEvent(ctx, "BIGINJ", "宿主大胶囊", "HostBigMirror", msg)
+        }
+    }
 
     private fun postHide(context: Context, fade: Boolean = false) {
+        cancelModelRetry()
         val ctx = appContext ?: context.applicationContext ?: context
         val m = lastModel
         val snap = HostBigSnapshot(
@@ -224,6 +258,7 @@ internal object HostBigMirror {
     /** 明确要收（用户收起 / 整组到点 / 点开播放器）：立刻发，不等那 220ms 观察窗 */
     fun hideNow(context: Context, fade: Boolean = false) {
         cancelPendingHide()
+        cancelModelRetry()
         if (lastSig.isEmpty() && hidePending == null) {
             // 这一局本来就是 App 在画（宿主一次都没接过）：没有快照可收，但一局结束同样要清失败标记，
             // 否则 failed 一直挂着，下一局永远不会再试宿主，注入就变成永久关闭。
@@ -262,13 +297,42 @@ internal object HostBigMirror {
         hidePending = null
     }
 
+    private fun cancelModelRetry() {
+        modelRetry?.let { handler.removeCallbacks(it) }
+        modelRetry = null
+        modelRetryCount = 0
+        retryExhaustedLogged = false
+    }
+
+    private fun scheduleModelRetry(ctx: Context) {
+        if (modelRetry != null) return
+        if (modelRetryCount >= MODEL_RETRY_MAX) {
+            // dev-958：以前耗尽后静默停掉，诊断里什么都没有；这里补一条
+            if (!retryExhaustedLogged) {
+                retryExhaustedLogged = true
+                quietNote(ctx, "模型空补拍耗尽：$MODEL_RETRY_MAX 次（约 ${MODEL_RETRY_MAX * MODEL_RETRY_MS}ms）仍未发快照")
+            }
+            return
+        }
+        modelRetryCount++
+        val r = Runnable {
+            modelRetry = null
+            if (hidePending == null) flush()
+        }
+        modelRetry = r
+        handler.postDelayed(r, MODEL_RETRY_MS)
+    }
+
     private fun flush() {
         val ctx = appContext ?: return
         if (!active(ctx)) {
+            cancelModelRetry()
             if (lastSig.isNotEmpty()) {
                 lastSig = ""
                 postHide(ctx)
             }
+            // dev-958：以前静默返回
+            quietNote(ctx, "flush 未发：active=false（${inactiveWhy(ctx)}）")
             return
         }
         val model = runCatching { provider?.invoke() }.getOrNull()
@@ -278,10 +342,23 @@ internal object HostBigMirror {
             // 787 宿主就收到空快照收起、829 又因为下载行回来重新在屏——
             // 42ms 里一次"收起→弹出"，肉眼就是闪一下，而且回执 shown=false 会把 App 面板点亮。
             // 整块收窗有 hideNow()，不必靠空模型兜底。
-            if (runCatching { stillOpen?.invoke() == true }.getOrDefault(false)) return
+            // 但也不能只等下一次外部 poke：15:18:34 首拍落在建窗中途/让位锁上，
+            // 之后没有新刷新就永远不会再发，宿主一直空着。这里短重试补拍。
+            if (runCatching { stillOpen?.invoke() == true }.getOrDefault(false)) {
+                // dev-958：开始补拍记一条（整串补拍只记第一次）
+                if (modelRetry == null && modelRetryCount == 0) {
+                    quietNote(ctx, "模型为空→开始补拍 ${MODEL_RETRY_MS}ms×$MODEL_RETRY_MAX")
+                }
+                scheduleModelRetry(ctx)
+                return
+            }
             // 已经发过空快照（hideNow 会把 lastSig 清空）就不再排一次兜底收窗：
             // 排了只会多几条「ACK shown=false」的重复回执，收窗时序也更乱
-            if (lastSig.isEmpty()) return
+            if (lastSig.isEmpty()) {
+                // dev-958：这条以前静默 return——「模型空 + 面板已关 + 从没发过」= 宿主这边永远空白
+                quietNote(ctx, "flush 未发：模型为空且面板已关（stillOpen=false lastSig=空 补拍=${modelRetryCount}次）")
+                return
+            }
             // 行全没了 = 面板整块收掉，但先等 220ms 再收：
             // 补位/切行/下载挂回的瞬间会有一拍「一行都没有」，立刻发空快照
             // 宿主就会「收起 → 58ms 后又弹出」（07:09:48.430→48.488 那一闪）。
@@ -293,6 +370,7 @@ internal object HostBigMirror {
     }
 
     private fun flushModel(ctx: Context, model: Model) {
+        cancelModelRetry()
         lastModel = model
         // 行几何参考：App 这一侧认的行高/落位，和宿主「宿主行几何」那条对着看。
         // 只在 y 或宽变化时打，避免每帧刷屏。
@@ -320,6 +398,7 @@ internal object HostBigMirror {
             mediaLive = model.mediaLive,
             enterAtUptimeMs = model.enterAt,
             adjust = model.adjust,
+            dim = model.dim,
             // P1 不给宿主到点兜底：收窗只由 App 的 CapsuleCountdown 决定，
             // 宿主再按自己那套 5 秒收一次会和 App 的整组计时错开，出现「App 以为还在、宿主已经飞走」。
             deadlineUptimeMs = 0L
@@ -328,6 +407,7 @@ internal object HostBigMirror {
             append(model.yPx).append('/').append(model.widthPx).append('/').append(model.badge)
             append('/').append(model.mediaDocked).append('/').append(model.mediaLive)
             append('/').append(if (model.adjust) "adj" else "")
+            append('/').append(if (model.dim) "dim" else "")
             model.rows.forEach { r ->
                 append('|').append(r.key).append(',').append(r.type).append(',')
                 append(r.pkg).append(',').append(r.title).append(',').append(r.subtitle).append(',')
@@ -418,6 +498,36 @@ internal object HostBigMirror {
     private var lastRowCount = 0
 
     fun stats(): String = "rev=$revision 行=$lastRowCount 最近=${lastSendAt}"
+
+    /**
+     * dev-958：诊断串——「写手=宿主、App 隐身、宿主没画」时看这一行就能定位卡在哪一步：
+     * 武装/隐身态、绑定、失败、lastSig 空否、最近一次发送的 rev 与距今、最近 ACK 的 rev/shown/path/距今、
+     * 模型空补拍次数、有没有待发的 hide/pending。
+     */
+    fun diagText(armed: Boolean, mode: Boolean): String {
+        val now = SystemClock.uptimeMillis()
+        val ack = if (lastAckAt <= 0L) "从未回执"
+        else "rev=$lastAckRev shown=$lastAckShown path=${lastAckPath.ifBlank { "none" }} ${now - lastAckAt}ms前"
+        val send = if (lastSendAt <= 0L) "未发过"
+        else "rev=$lastSentRevision ${now - lastSendAt}ms前 visible=$lastSnapVisible"
+        return buildString {
+            append("写手=").append(
+                when {
+                    mode -> "宿主(App隐身中)"
+                    armed -> "宿主(已武装未隐身)"
+                    else -> "App"
+                }
+            )
+            append(" ｜ 已判失败=").append(failed).append("(失败次=$failCount)")
+            append(" ｜ 绑定=").append(if (provider != null) "是" else "否")
+            append(" ｜ lastSig=").append(if (lastSig.isEmpty()) "空" else "有(${lastSig.length}字)")
+            append(" ｜ 最近发送=").append(send)
+            append(" ｜ 最近ACK=").append(ack)
+            append(" ｜ 补拍=").append(modelRetryCount).append("/").append(MODEL_RETRY_MAX)
+            append(" ｜ 待收=").append(if (hidePending != null) "有" else "无")
+            append(" ｜ pending=").append(if (posted) "有" else "无")
+        }
+    }
 
     /** 这一局第一条消息到达 App 的时刻：用来量 App 侧"建窗 + 攒模型"花了多久 */
     private var arriveAt = 0L

@@ -44,13 +44,8 @@ class InboxPanelView(
         const val KIND_APP = 0
         const val KIND_CONTACT = 1
         const val KIND_BIG = 2
-        const val APP_BG = "#F2121A27"
-        // 只装一个联系人的应用行（点一下直达聊天）：底色在 APP_BG 基础上压暗 10%
-        const val APP_BG_DARK = "#F2101723"
-        const val APP_STROKE = "#405AC8FA"
+        // 层级区分的左侧细竖条保留（应用层蓝 / 联系人层粉），行内容排版仍与大胶囊同口径
         const val APP_STRIP = "#FF5AC8FA"
-        const val CONTACT_BG = "#F2221622"
-        const val CONTACT_STROKE = "#40FF9FB0"
         const val CONTACT_STRIP = "#FFFF7A8C"
         const val CAPSULE_H = CapsuleSwipe.ROW_H_DP
         const val GAP = CapsuleSwipe.ROW_GAP_DP
@@ -192,6 +187,24 @@ class InboxPanelView(
      */
     private fun rowRegionsEnabled(): Boolean = rowRegionsOn
 
+    /** dev-944：宿主逐行 setBlurRegions 真实下发成功（系统磨砂已接通） */
+    @Volatile private var systemRegionBlur = false
+    private var systemBlurRepaintPosted = false
+
+    /** 逐行区域下发结果回写：成功才把行底切成 blurBacked 薄着色，让系统模糊露出来；失败退回快照玻璃 */
+    fun setSystemRegionBlur(on: Boolean) {
+        if (systemRegionBlur == on) return
+        systemRegionBlur = on
+        if (systemBlurRepaintPosted) return
+        systemBlurRepaintPosted = true
+        handler.post {
+            systemBlurRepaintPosted = false
+            val c = column ?: return@post
+            repaintColumnRows(c)
+            root?.invalidate()
+        }
+    }
+
     /** 每帧按行真实位置算签名；签名不变就不重复反射调 SurfaceControl。 */
     private fun rowRegionSignature(rows: List<View>): String {
         val r = root ?: return ""
@@ -226,6 +239,7 @@ class InboxPanelView(
                 rowRegionSig = ""
                 runCatching { RowBlurRegions.clearOn(r) }
             }
+            setSystemRegionBlur(false)
             return
         }
         // 淡出中的行（手势淡出 / 右出收尾 / 整块淡出）不能继续挂磨砂区域：
@@ -255,19 +269,21 @@ class InboxPanelView(
                 rowRegionSig = ""
                 runCatching { RowBlurRegions.clearOn(r) }
             }
+            setSystemRegionBlur(false)
             return
         }
         val sig = rowRegionSignature(rows)
         if (!force && sig == rowRegionSig) return
         rowRegionSig = sig
-        runCatching {
+        val regionRes = runCatching {
             RowBlurRegions.applyOn(
                 r, rows,
                 RowBlurRegions.PANEL_RADIUS_SCALE,
                 RowBlurRegions.PANEL_RADIUS_MAX_DP,
                 rowAlphas = alphas
             )
-        }
+        }.getOrNull().orEmpty()
+        setSystemRegionBlur(regionRes.startsWith("已下发"))
     }
 
     /** 淡出中换上的快照底；原底色存在 tag 里，淡回 1 时原样换回 */
@@ -280,7 +296,7 @@ class InboxPanelView(
             row.setTag(TAG_ORIGIN, row.background)
             if (!rowRegionsEnabled()) return
             val radius = if (row.height > 0) row.height / 2f else dp(CAPSULE_H / 2).toFloat()
-            row.background = GlassStyle.windowPill(row, radius, blurBacked = false, trackSnapshot = true)
+            row.background = GlassStyle.windowPill(row, radius, blurBacked = false, trackSnapshot = true, useStrip = true, small = true)
             row.invalidate()
         } else {
             if (row.getTag(TAG_FADE) != true) return
@@ -336,15 +352,6 @@ class InboxPanelView(
         root?.invalidate()
     }
 
-    /**
-     * 宿主回执前强制重贴一次行区域。
-     *
-     * 08:14:02.403 的 ACK 写着 rows=2、行区域=已下发 1 区：区域是 pre-draw 里算的，
-     * 补位那一帧行还没落到新位置，回执先拿到的就是上一帧的区域。回执里这两个数必须同源，
-     * 否则「行区域」这条诊断永远比真实行数少一格。
-     */
-    fun syncRowRegionsNow() = syncRowRegions(force = true)
-
     /** 绘制前对一次：入场/退场/横滑/补位/碎纸全都走这同一帧，不再为每种动画单独补区域。 */
     private val rowRegionPreDraw = ViewTreeObserver.OnPreDrawListener {
         syncRowRegions()
@@ -395,6 +402,7 @@ class InboxPanelView(
         val r = root ?: return
         runCatching { r.viewTreeObserver.removeOnPreDrawListener(rowRegionPreDraw) }
         rowRegionSig = ""
+        systemRegionBlur = false
         if (systemWindow) runCatching { RowBlurRegions.clearOn(r) }
     }
 
@@ -633,6 +641,9 @@ class InboxPanelView(
         if (widthPx > 0) hostWidth = widthPx
     }
 
+    /** 面板当前窗顶（真实 window params 优先），宿主大胶囊据此判断会不会发生让位 */
+    fun hostYNow(): Int = params?.y ?: hostY
+
     private var hostGeomAnimator: android.animation.ValueAnimator? = null
 
     /** 宿主里只挪窗（大胶囊拆窗后让位），行和区域都跟着窗走，不用重建 */
@@ -692,9 +703,14 @@ class InboxPanelView(
         // 大胶囊被拖动/拆窗时 dp 估算会滞后：和 API 面板用同一条实测底边兜底，
         // 否则大胶囊下滑途中，小面板还停在旧高度上被压住。
         val live = runCatching { DockBus.liveBigBottomPx() }.getOrDefault(0)
-        val bottom = maxOf(DockBus.bigPanelBottomPx, live)
+        // 实测优先、记录兜底：收行时记录值偏大，取 max 会把面板钉在原地留出一条空行
+        val bottom = if (live > 0) live else DockBus.bigPanelBottomPx
         val byBottom = if (bottom > 0) bottom + dp(8) else 0
-        return maxOf(byDp, byBottom)
+        val base = maxOf(byDp, byBottom)
+        // 和宿主面板同一口径：实况卡片展开时面板至少落到卡片底边 + 8dp 以下
+        return if (LiveReserve.hasLive()) {
+            maxOf(base, LiveReserve.cardBottomPx() + dp(8))
+        } else base
     }
 
     /**
@@ -867,148 +883,16 @@ class InboxPanelView(
     }
 
     /**
-     * 宿主大胶囊行集合变化：统一走「补位」，不再整列交叉淡变。
-     *
-     * - 新增的行：从左侧 16dp 滑入（0/90/180…）；
-     * - 保留的行：先把 translationY 设成旧位置，再 190ms 滑到新位置；
-     * - 删掉的行：60ms 间隔依次右出，出完再让剩下的行补位；
-     * - 动画期间窗高取新旧最大值，避免下移中的行被窗口下沿裁掉。
+     * dev-938：本地先摘掉一行时，同步移除对应层的 key。
+     * 否则 updateAppRowsInPlace / updateContactRowsInPlace 拿旧 key 列表的下标去索引已经少一行的
+     * oldRows，下标全部错位，最底一行会被误判为「新增」并在底部重新左入，而不是跟随其余行上移补位。
      */
-    fun reflowHostRows(
-        ordered: List<View>,
-        entering: Set<View>,
-        removed: List<View>,
-        onSettled: () -> Unit = {}
-    ) {
-        if (!bigMode) return
-        if (ordered.isEmpty()) {
-            hide("宿主大胶囊空快照")
-            return
+    private fun dropRowKeyAt(index: Int) {
+        if (index < 0) return
+        when (columnLayer) {
+            "应用层" -> if (index < appRowKeys.size) appRowKeys.removeAt(index)
+            "联系人层" -> if (index < contactRowKeys.size) contactRowKeys.removeAt(index)
         }
-        val col = column
-        if (col == null || root == null) {
-            showHostRows(ordered)
-            onSettled()
-            return
-        }
-        val oldTops = HashMap<View, Int>(col.childCount)
-        for (i in 0 until col.childCount) {
-            val v = col.getChildAt(i)
-            oldTops[v] = v.top
-        }
-        val oldHeight = col.height
-        val step = dp(CAPSULE_H + GAP)
-
-        fun install() {
-            col.removeAllViews()
-            ordered.forEachIndexed { i, row ->
-                (row.parent as? ViewGroup)?.removeView(row)
-                row.tag = KIND_BIG
-                row.layoutParams = LinearLayout.LayoutParams(
-                    LinearLayout.LayoutParams.MATCH_PARENT,
-                    dp(CAPSULE_H)
-                ).apply {
-                    bottomMargin = if (i == ordered.lastIndex) 0 else dp(GAP)
-                }
-                col.addView(row)
-            }
-            layerLabel = "宿主大胶囊"
-        }
-
-        fun settleLater() {
-            col.minimumHeight = 0
-            root?.requestLayout()
-            if (!col.isAttachedToWindow) {
-                onSettled()
-                return
-            }
-            col.viewTreeObserver.addOnPreDrawListener(object : ViewTreeObserver.OnPreDrawListener {
-                override fun onPreDraw(): Boolean {
-                    runCatching { col.viewTreeObserver.removeOnPreDrawListener(this) }
-                    syncRowRegions(force = true)
-                    onSettled()
-                    return true
-                }
-            })
-        }
-
-        if (!CapsuleAnimator.ENABLED) {
-            install()
-            trimLastMargin(col)
-            root?.requestLayout()
-            syncRowRegions(force = true)
-            onSettled()
-            return
-        }
-
-        val grow = {
-            install()
-            // 旧窗更高时先撑住，别让滑到一半的行被窗口下沿切掉
-            col.minimumHeight = maxOf(oldHeight, oldTops.size * step)
-            ordered.forEachIndexed { i, row ->
-                if (row !in entering) {
-                    val delta = (oldTops[row] ?: (i * step)) - i * step
-                    row.translationY = 0f
-                    if (delta != 0) {
-                        row.translationY = delta.toFloat()
-                        row.animate().translationY(0f)
-                            .setDuration(CapsuleSwipe.Y_SHIFT_MS)
-                            .setInterpolator(android.view.animation.DecelerateInterpolator(1.5f))
-                            .start()
-                    }
-                }
-            }
-            runRowEnter(entering.toList(), lead = 0L)
-            root?.requestLayout()
-            syncRowRegions(force = true)
-            // 只有新增行时要等左入跑完；纯收缩 190ms 的补位滑完就可以收值
-            val wait = if (entering.isEmpty()) CapsuleSwipe.Y_SHIFT_MS + 24L
-            else CapsuleSwipe.ENTER_MS + 24L
-            handler.postDelayed({ settleLater() }, wait)
-        }
-
-        if (removed.isEmpty()) {
-            grow()
-            return
-        }
-        groupAnimator?.cancel()
-        groupAnimator = null
-        val toX = context.resources.displayMetrics.widthPixels.toFloat()
-        // 两种退场分开：手势上滑划走的行走「上浮淡出」（和 App 手势同一条 fadeUpRow），
-        // 超时/清空这种非手势删行才继续右出。以前一律右出，上滑就是「明明往上划，行却往右飞」。
-        // 先摘标记再分流：标记是一次性的，摘晚了会被下一次无关删行吃掉
-        val fadeRows = removed.mapNotNull { row -> consumeGestureExit(row)?.let { row to it } }
-        val cascadeRows = removed.filter { r -> fadeRows.none { it.first === r } }
-        if (cascadeRows.isNotEmpty()) {
-            groupAnimator = cascade(
-                rows = cascadeRows,
-                baseDelay = 0L,
-                rowMs = CapsuleSwipe.EXIT_MS,
-                staggerMs = CapsuleSwipe.EXIT_STEP_MS,
-                onRow = { row, f ->
-                    row.translationX = toX * f
-                    row.alpha = CapsuleAnimator.exitAlpha(f)
-                },
-                onEnd = {}
-            )
-            groupAnimator?.start()
-        }
-        fadeRows.forEach { (row, inPlace) ->
-            if (inPlace) {
-                // 横滑：原地淡出，位置不动
-                row.animate().alpha(0f).setDuration(160L).start()
-            } else {
-                CapsuleAnimator.fadeUpRow(row, dp(28).toFloat()).start()
-            }
-        }
-        // 补位要等两种退场都跑完：右出按颗数错峰，淡出固定 230ms
-        val waitMs = when {
-            cascadeRows.isNotEmpty() ->
-                CapsuleSwipe.EXIT_MS + 16L + (cascadeRows.size - 1).coerceAtLeast(0) * CapsuleSwipe.EXIT_STEP_MS
-            fadeRows.isNotEmpty() -> CapsuleSwipe.COLLAPSE_MS + 16L
-            else -> 16L
-        }
-        handler.postDelayed({ grow() }, waitMs)
     }
 
     /** 缩完行数后新的末行不再需要 6dp 缝 */
@@ -1020,20 +904,6 @@ class InboxPanelView(
             last.layoutParams = it
         }
     }
-
-    /** 行内容原地刷新：不换列、不动窗，只让当前行重新量一次背景/文字。 */
-    fun refreshHostRows() {
-        if (!bigMode) return
-        rowViews().forEach { row ->
-            row.background = GlassStyle.capsulePlate(row)
-            GlassStyle.applyTextContrast(row)
-        }
-        root?.requestLayout()
-        syncRowRegions(force = true)
-    }
-
-    /** 宿主大胶囊的行是否已经挂上（给 HostBigCapsule 判首帧）。 */
-    fun hasHostRows(): Boolean = bigMode && rowViews().isNotEmpty()
 
     /** 应用层原地刷新：按 key 复用旧行，只有新出现的应用才新建（并在尾部播一次新增动画） */
     private fun updateAppRowsInPlace(
@@ -1145,16 +1015,19 @@ class InboxPanelView(
     private fun fillAppRow(row: LinearLayout, group: IslandInbox.AppGroupInfo) {
         val single = group.contacts <= 1
         row.removeAllViews()
-        // removeAllViews 会把 pill() 里加的左侧色条一起删掉，这里补回来，
-        // 否则刷新/原地更新一次之后蓝色竖条就没了。
+        // removeAllViews 会把 pill() 里加的左侧色条一起删掉，这里补回来
         row.addView(strip(APP_STRIP))
         applyPillBackground(row, KIND_APP, darker = single)
-        val icon = iconView(group.pkg).apply { layoutParams = LinearLayout.LayoutParams(dp(22), dp(22)) }
-        row.addView(icon)
+        row.addView(iconView(group.pkg))
         val texts = textColumn()
         texts.addView(titleText(appLabel(group.pkg) + if (group.user != 0) " · 分身" else "", bold = true))
         texts.addView(subText(group.lastText))
         row.addView(texts)
+        // 应用行也挂「回复」：只有一个联系人时点应用行直接跳应用，永远进不了第二层，
+        // 回复入口不能只放在联系人行（用户 12-13 指出）。
+        if (group.lastKey.isNotBlank() && IslandReply.canReply(group.lastKey)) {
+            row.addView(replyChip { hide(); IslandReply.openComposer(context, group.lastKey, appLabel(group.pkg)) })
+        }
         // 数字是「展开后有几个联系人胶囊」，不是消息条数；右侧不再画 ›
         val count = countText("×${group.contacts.coerceAtLeast(1)}")
         count.visibility = if (single) View.GONE else View.VISIBLE
@@ -1254,14 +1127,31 @@ class InboxPanelView(
         applyPillBackground(row, KIND_CONTACT)
         row.addView(avatarView(name, conv))
         val texts = textColumn()
-        texts.addView(titleText(name, bold = false))
+        texts.addView(titleText(name, bold = true))
         // 联系人行的数字是消息条数（和应用行的「联系人个数」不是一个口径）
         texts.addView(subText(timeText(conv.last.time) + "  " +
             (conv.last.text.takeIf { it.isNotBlank() } ?: conv.last.title)))
         row.addView(texts)
+        // 原通知带 RemoteInput 才给「回复」：点一下就在这里回，不用跳应用
+        val replyKey = conv.last.notifKey
+        if (replyKey.isNotBlank() && IslandReply.canReply(replyKey)) {
+            row.addView(replyChip { hide(); IslandReply.openComposer(context, replyKey, name) })
+        }
         row.addView(countText("×${conv.count.coerceAtLeast(1)}"))
         // 同上：背景先于文字挂，补一次对比度
         GlassStyle.applyTextContrast(row)
+    }
+
+    /** 联系人行右侧的「回复」小胶囊 */
+    private fun replyChip(onClick: () -> Unit): TextView = TextView(context).apply {
+        text = "回复"
+        textSize = 12f
+        setTextColor(Color.parseColor("#C3D0DF"))
+        setPadding(dp(9), dp(4), dp(9), dp(4))
+        GlassStyle.registerToneBackground(
+            this, darkColor = 0x1FFFFFFF, lightColor = 0x1A000000, radiusPx = dp(11).toFloat()
+        )
+        setOnClickListener { onClick() }
     }
 
     /** 原地刷新后：窗口按新行数重排；只有本次新加的行才走「新增」动画 */
@@ -1269,99 +1159,6 @@ class InboxPanelView(
         relayout()
         if (addedRow != null) animateBottomRowIn()
         resetAutoHide()
-    }
-
-    /** 兼容旧调用：整列会话（注入宿主用） */
-    fun showConversations(
-        conversations: List<IslandInbox.IslandConversation>,
-        onPick: (IslandInbox.IslandConversation) -> Unit
-    ) {
-        if (conversations.isEmpty()) {
-            hide()
-            return
-        }
-        layerLabel = "会话层"
-        val col = column()
-        for (conv in conversations.sortedBy { it.last.time }.takeLast(8)) {
-            val name = conv.contact.ifBlank { appLabel(conv.pkg) }
-            val pill = pill(KIND_CONTACT)
-            val texts = twoLineTexts(
-                title = name,
-                subtitle = conv.last.text.ifBlank { conv.last.title },
-                right = "×${conv.count.coerceAtLeast(1)}"
-            )
-            pill.addView(avatarView(name, conv))
-            pill.addView(texts.first)
-            pill.addView(texts.second)
-            attachPillGestures(col, pill, onTap = { hide(); onPick(conv) }, onSwipeDelete = null)
-            col.addView(pill)
-        }
-        present(col)
-    }
-
-    /** 兼容旧调用：单个人的消息详情（宿主 ensure 路径里还会用到） */
-    fun showMessages(
-        title: String,
-        messages: List<IslandMessage>,
-        onPickMessage: (IslandMessage) -> Unit,
-        onClearAll: () -> Unit
-    ) {
-        layerLabel = "消息层"
-        val col = column()
-        val header = LinearLayout(context).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            setPadding(dp(12), dp(8), dp(10), dp(8))
-            layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT, dp(CAPSULE_H)
-            ).apply { bottomMargin = dp(GAP) }
-            isClickable = true
-            setOnClickListener { hide(); onClearAll() }
-        }
-        applyPillBackground(header, KIND_APP)
-        header.addView(TextView(context).apply {
-            text = "$title · ${messages.size} 条"
-            setTextColor(Color.WHITE)
-            textSize = 13f
-            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
-        })
-        header.addView(TextView(context).apply {
-            text = "清空全部"
-            setTextColor(Color.parseColor("#B3FFFFFF"))
-            textSize = 12f
-        })
-        GlassStyle.applyTextContrast(header)
-        col.addView(header)
-        for (msg in messages.takeLast(6).reversed()) {
-            val row = LinearLayout(context).apply {
-                orientation = LinearLayout.VERTICAL
-                setPadding(dp(14), dp(8), dp(14), dp(8))
-                background = GradientDrawable().apply {
-                    setColor(Color.parseColor("#CC141418"))
-                    cornerRadius = dp(14).toFloat()
-                }
-                layoutParams = LinearLayout.LayoutParams(
-                    LinearLayout.LayoutParams.MATCH_PARENT,
-                    LinearLayout.LayoutParams.WRAP_CONTENT
-                ).apply { bottomMargin = dp(4) }
-                isClickable = true
-                setOnClickListener { hide(); onPickMessage(msg) }
-            }
-            row.addView(TextView(context).apply {
-                text = msg.text.ifBlank { msg.title }
-                setTextColor(Color.WHITE)
-                textSize = 12.5f
-                maxLines = 2
-            })
-            row.addView(TextView(context).apply {
-                text = timeText(msg.time)
-                setTextColor(Color.parseColor("#66FFFFFF"))
-                textSize = 10f
-                setPadding(0, dp(2), 0, 0)
-            })
-            col.addView(row)
-        }
-        present(col)
     }
 
     // ---------------------------------------------------------------- 视图
@@ -1373,70 +1170,27 @@ class InboxPanelView(
         clipToPadding = false
     }
 
-    private fun pillBackground(kind: Int, darker: Boolean = false): android.graphics.drawable.Drawable = GradientDrawable().apply {
-        // 底色一律跟「底色 + 浓度」走：撤回胶囊不再单开一套固定不透明度的漆色，
-        // 否则它和小胶囊永远是两个颜色（浅底时尤其明显：撤回偏白、小胶囊是玻璃灰）
-        setColor(GlassStyle.solidTint(context))
-        cornerRadius = dp(CAPSULE_H / 2).toFloat()
-        setStroke(dp(1), Color.parseColor(if (kind == KIND_APP) APP_STROKE else CONTACT_STROKE))
-    }
-
-    /**
-     * 胶囊底色：开了「胶囊磨砂」且已经拿到背景快照时，换成形状裁切的磨砂背景；
-     * 否则还是原来那块纯色。磨砂层的着色保留层级蓝 / 红，只是把不透明度压下来。
-     */
     /** 匀出真模糊状态给宿主面板/诊断：宿主进程的日志 App 读不到，只能靠这行回传 */
     fun realBlurState(): String = "真模糊=$panelRealBlur（$blurWhy）｜${GlassStyle.hostGlassDiag(context)}"
 
     private fun applyPillBackground(view: android.view.View, kind: Int, darker: Boolean = false) {
         // 宿主大胶囊的行是独立 View（通话/音乐/下载/消息各一套），
-        // 材质由 HostBigRowFactory 自己挂，不能用小面板的层级色条规则覆盖。
+        // 材质由 HostBigRowFactory 自己挂，不走小面板的材质入口。
         if (kind == KIND_BIG) {
             GlassStyle.applyTextContrast(view)
             return
         }
-        // 撤回胶囊以前单开一套「实心救命按钮」：固定 0xF2 不透明度、不叠模糊不叠快照，
-        // 结果和小胶囊是两个颜色（浅底上撤回发白、正文白字糊成一片）。
-        // 现在它和普通行走**完全同一条材质链路**：能糊就糊、能取样就取样、只能纯色就纯色，
-        // 颜色/透明度都由 GlassStyle 统一换算；可读性交给 applyTextContrast（浅底自动换深字）。
-        if (!GlassStyle.enabled(context)) {
-            view.background = pillBackground(kind, darker)
-            // 纯色板也要按底色明暗换字色：浅底白字等于没字
-            GlassStyle.applyTextContrast(view)
-            return
-        }
-        // 宿主进程不跑 screencap：没有真模糊时直接用纯色板，别注册整屏快照
-        if (systemWindow && !panelRealBlur) {
-            view.background = pillBackground(kind, darker)
-            GlassStyle.applyTextContrast(view)
-            return
-        }
-        // 兜底色也跟「胶囊底色」走；层级差异留给左侧竖条和描边，不靠底色区分
-        val solid = GlassStyle.solidTint(context)
-        val stroke = Color.parseColor(if (kind == KIND_APP) APP_STROKE else CONTACT_STROKE)
-        if (panelRealBlur) {
-            // 真模糊：底下由窗自己糊，行只叠一层薄着色 + 高光/颗粒，不再注册整屏快照
-            view.background = GlassPillDrawable(
-                host = view,
-                fallbackColor = solid,
-                tintColor = GlassStyle.snapshotTint(context),
-                liveTintColor = GlassStyle.panelLiveTint(context),
-                tintProvider = { live -> if (live) GlassStyle.panelLiveTint(context) else GlassStyle.snapshotTint(context) },
-                strokeColor = stroke,
-                strokeWidth = dp(1),
-                blurBacked = true,
-                trackSnapshot = false
-            )
-            GlassStyle.applyTextContrast(view)
-            return
-        }
-        view.background = GlassPillDrawable(
-            host = view,
-            fallbackColor = solid,
-            tintColor = GlassStyle.snapshotTint(context),
-            tintProvider = { live -> if (live) GlassStyle.liveTint(context) else GlassStyle.snapshotTint(context) },
-            strokeColor = stroke,
-            strokeWidth = dp(1)
+        // dev-939（§19.90）：小胶囊与大小胶囊共用 GlassStyle 同一条材质链路；
+        // 描边由样式档统一（不再用应用层/联系人层两套冷蓝/粉描边），
+        // 底色/浓度/透明度与大胶囊一致，只多一层 +8% HSV 明度提亮。
+        // dev-940（§19.91）：内容排版向大胶囊 RowContent.Preset.CAPSULE 看齐，
+        // 去掉左侧蓝/粉竖条、换 32dp 圆底图标/头像与同一套字号/内边距。
+        GlassStyle.applyPillBackground(
+            view,
+            dp(CAPSULE_H) / 2f,
+            blurBacked = panelRealBlur || systemRegionBlur,
+            useStrip = true,
+            small = true
         )
         GlassStyle.applyTextContrast(view)
     }
@@ -1445,7 +1199,8 @@ class InboxPanelView(
         tag = kind
         orientation = LinearLayout.HORIZONTAL
         gravity = Gravity.CENTER_VERTICAL
-        setPadding(dp(10), 0, dp(14), 0)
+        // 与 RowContent.Preset.CAPSULE 同一套 10/7/6/7 内边距
+        setPadding(dp(10), dp(7), dp(6), dp(7))
         applyPillBackground(this, kind, darker)
         addView(strip(if (kind == KIND_APP) APP_STRIP else CONTACT_STRIP))
         layoutParams = LinearLayout.LayoutParams(
@@ -1455,7 +1210,10 @@ class InboxPanelView(
     }
 
     private fun strip(color: String): View = View(context).apply {
-        layoutParams = LinearLayout.LayoutParams(dp(3), dp(36)).apply { marginEnd = dp(9) }
+        layoutParams = LinearLayout.LayoutParams(dp(3), dp(36)).apply {
+            marginEnd = dp(9)
+            gravity = Gravity.CENTER_VERTICAL
+        }
         background = GradientDrawable().apply {
             setColor(Color.parseColor(color))
             cornerRadius = dp(2).toFloat()
@@ -1482,9 +1240,10 @@ class InboxPanelView(
                 layoutParams = LinearLayout.LayoutParams(dp(26), dp(26)).apply {
                     rightMargin = dp(8)
                 }
-                background = GradientDrawable().apply {
-                    shape = GradientDrawable.OVAL
-                }
+                scaleType = ImageView.ScaleType.CENTER_CROP
+                GlassStyle.registerToneBackground(
+                    this, darkColor = 0x1FFFFFFF, lightColor = 0x14000000, radiusPx = -1f
+                )
                 clipToOutline = true
                 outlineProvider = object : android.view.ViewOutlineProvider() {
                     override fun getOutline(v: android.view.View, outline: android.graphics.Outline) {
@@ -1497,6 +1256,7 @@ class InboxPanelView(
             text = name.take(1).ifBlank { "?" }
             setTextColor(Color.WHITE)
             textSize = 12.5f
+            setTypeface(typeface, android.graphics.Typeface.BOLD)
             gravity = Gravity.CENTER
             layoutParams = LinearLayout.LayoutParams(dp(26), dp(26)).apply {
                 rightMargin = dp(8)
@@ -1509,8 +1269,17 @@ class InboxPanelView(
     }
 
     private fun iconView(pkg: String): ImageView = ImageView(context).apply {
-        layoutParams = LinearLayout.LayoutParams(dp(22), dp(22))
+        layoutParams = LinearLayout.LayoutParams(dp(26), dp(26)).apply { rightMargin = dp(8) }
         scaleType = ImageView.ScaleType.CENTER_CROP
+        GlassStyle.registerToneBackground(
+            this, darkColor = 0x1FFFFFFF, lightColor = 0x14000000, radiusPx = -1f
+        )
+        clipToOutline = true
+        outlineProvider = object : android.view.ViewOutlineProvider() {
+            override fun getOutline(v: View, outline: android.graphics.Outline) {
+                outline.setOval(0, 0, v.width, v.height)
+            }
+        }
         runCatching { context.packageManager.getApplicationIcon(pkg) }
             .getOrNull()?.let { setImageDrawable(it) }
     }
@@ -1518,7 +1287,7 @@ class InboxPanelView(
     /** 行内两行文字的容器（标题 / 副标题），占满剩余宽度 */
     private fun textColumn(): LinearLayout = LinearLayout(context).apply {
         orientation = LinearLayout.VERTICAL
-        setPadding(dp(8), 0, dp(6), 0)
+        gravity = Gravity.CENTER_VERTICAL
         layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
     }
 
@@ -1534,52 +1303,34 @@ class InboxPanelView(
 
     private fun subText(value: String): TextView = TextView(context).apply {
         text = value
-        setTextColor(Color.parseColor("#99FFFFFF"))
-        textSize = 12.5f
+        setTextColor(Color.parseColor("#B3FFFFFF"))
+        textSize = RowMetrics.CAPSULE_MSG_SUB_SP
+        setPadding(0, dp(2), 0, 0)
         maxLines = 1
         ellipsize = android.text.TextUtils.TruncateAt.END
     }
 
     private fun countText(value: String): TextView = TextView(context).apply {
         text = value
-        setTextColor(Color.parseColor("#99FFFFFF"))
-        textSize = 12.5f
-        setPadding(dp(4), 0, dp(4), 0)
+        setTextColor(Color.parseColor("#C3D0DF"))
+        textSize = 12f
+        setPadding(dp(4), 0, dp(3), 0)
     }
 
     private fun twoLineTexts(
         title: String,
         subtitle: String,
         right: String,
-        boldTitle: Boolean = false
+        boldTitle: Boolean = true
     ): Pair<LinearLayout, TextView> {
         val texts = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(dp(8), 0, dp(6), 0)
+            gravity = Gravity.CENTER_VERTICAL
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
         }
-        texts.addView(TextView(context).apply {
-            text = title
-            setTextColor(Color.WHITE)
-            textSize = RowMetrics.TITLE_SP
-            if (boldTitle) setTypeface(typeface, android.graphics.Typeface.BOLD)
-            maxLines = 1
-            ellipsize = android.text.TextUtils.TruncateAt.END
-        })
-        texts.addView(TextView(context).apply {
-            text = subtitle
-            setTextColor(Color.parseColor("#99FFFFFF"))
-            textSize = 12.5f
-            maxLines = 1
-            ellipsize = android.text.TextUtils.TruncateAt.END
-        })
-        val count = TextView(context).apply {
-            text = right
-            setTextColor(Color.parseColor("#99FFFFFF"))
-            textSize = 12.5f
-            setPadding(dp(4), 0, dp(4), 0)
-        }
-        return texts to count
+        texts.addView(titleText(title, boldTitle))
+        texts.addView(subText(subtitle))
+        return texts to countText(right)
     }
 
     // ---------------------------------------------------------------- 窗口
@@ -2601,11 +2352,8 @@ class InboxPanelView(
                         if (!cancel && onSwipeDelete != null &&
                             abs(dx) > dp(CapsuleSwipe.H_DISMISS_DP)
                         ) {
-                            // 左右划删一行：按划动方向飞出淡出（不碎纸），动画结束再摘行 + 删数据
-                            swipeOutPill(
-                                col, v, if (dx < 0) -1 else 1,
-                                onDeleted = { onSwipeDelete() }
-                            )
+                            // 左右划删一行：停在松手位置原地淡出（不右出、不飞出），结束再摘行 + 删数据
+                            swipeOutPill(col, v, onDeleted = { onSwipeDelete() })
                         } else {
                             swipeBackPill(v)
                         }
@@ -2993,219 +2741,6 @@ class InboxPanelView(
      * 期间把窗口设成不可触摸，不挡前台操作。这样收尾只要清子 View，
      * 不会再出现「独立覆盖层窗口摘不掉、最后一帧冻在别人 App 上」的残留。
      */
-    /**
-     * 左右划删一行：和「下划清空」同一条碎纸观感，只碎被划走的那一行。
-     *
-     * 碎片画在面板窗里（窗顶不动、只往下撑到屏底），其余行原地不动；碎完再摘这一行 + 补位 + 删数据。
-     * 撑不起窗 / 位图拿不到时退回原来的飞出，保证这一行一定删得掉。
-     */
-    private fun shredPill(
-        col: LinearLayout,
-        pill: View,
-        direction: Int,
-        onDeleted: (() -> Unit)? = null
-    ) {
-        val r = root
-        val p = params
-        val bmp = rowBitmap(pill)
-        if (r == null || p == null || bmp == null || shredding || !CapsuleAnimator.ENABLED) {
-            val bail = when {
-                r == null -> "noRoot"
-                p == null -> "noParams"
-                bmp == null -> "bmpNull ${pill.width}x${pill.height}"
-                shredding -> "alreadyShredding"
-                !CapsuleAnimator.ENABLED -> "disabled"
-                else -> ""
-            }
-            IslandTapDiag.recordEvent(
-                context, "SHRED", "横滑碎纸跳过", "InboxPanel",
-                "原因=$bail 层=$layerLabel"
-            )
-            runCatching { bmp?.recycle() }
-            swipeOutPill(col, pill, direction, onDeleted)
-            return
-        }
-        releasePausedTouchIfNeeded()
-        shredding = true
-        shredTargetRow = pill
-        autoHideRunnable?.let { handler.removeCallbacks(it) }
-        autoHideRunnable = null
-        pendingColumn = null
-        pendingLayerLabel = ""
-        CapsuleCountdown.hidePanel(this)
-        cancelHideAnimation()
-        enterAnimator?.cancel(); enterAnimator = null
-        contentAnimator?.cancel(); contentAnimator = null
-        panelAnimator?.cancel(); panelAnimator = null
-        hideAnimator?.cancel(); hideAnimator = null
-        detachShredOverlay()
-        // 碎片首帧继承松手那一刻的透明度（横滑时行已经淡了一半），别先跳回实心
-        val startAlpha = (r.alpha.coerceIn(0f, 1f) * p.alpha.coerceIn(0f, 1f)
-            * pill.alpha.coerceIn(0f, 1f)).coerceIn(0f, 1f)
-        r.alpha = 1f
-        p.alpha = 1f
-        pill.alpha = 1f
-        pill.translationX = 0f
-        val loc = IntArray(2)
-        runCatching { pill.getLocationOnScreen(loc) }
-        // 原行先藏起来：碎片在它上面落，底下不能还透出一枚实心胶囊
-        pill.visibility = View.INVISIBLE
-        IslandTapDiag.recordEvent(
-            context, "SHRED", "单行碎纸", "InboxPanel",
-            "loc=(${loc[0]},${loc[1]}) 行=${pill.width}x${pill.height} 层=$layerLabel"
-        )
-        val dm = context.resources.displayMetrics
-        val baseY = p.y
-        p.width = dm.widthPixels
-        p.x = 0
-        p.height = (dm.heightPixels - baseY).coerceIn(1, dm.heightPixels)
-        p.flags = p.flags or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
-        shredWindowExpanded = true
-        val relayoutOk = runCatching { relayout() }.isSuccess
-        if (!relayoutOk) {
-            // 撑不起来：不做假动画，退回飞出
-            IslandTapDiag.recordEvent(
-                context, "SHRED", "碎纸扩窗失败", "InboxPanel",
-                "relayout 异常 窗y=$baseY 高→${p.height} 层=$layerLabel"
-            )
-            restorePanelWindowGeometry()
-            shredding = false
-            shredTargetRow = null
-            pill.visibility = View.VISIBLE
-            runCatching { bmp.recycle() }
-            swipeOutPill(col, pill, direction, onDeleted)
-            return
-        }
-        shredPieces.forEach { runCatching { r.removeView(it) } }
-        shredPieces.clear()
-        shredAnimators.clear()
-        var handedOff = false
-        val handoff: () -> Unit = {
-            if (!handedOff) {
-                handedOff = true
-                shredAnimators.forEach { runCatching { it.start() } }
-            }
-        }
-        val rowW = bmp.width
-        val rowH = bmp.height
-        val strips = (rowW / dp(16)).coerceIn(6, 12)
-        val stripW = kotlin.math.ceil(rowW / strips.toFloat()).toInt()
-        var total = 0L
-        for (i in 0 until strips) {
-            val left = i * stripW
-            val w = kotlin.math.min(stripW, rowW - left)
-            if (w <= 0) continue
-            val piece = runCatching {
-                val sub = android.graphics.Bitmap.createBitmap(bmp, left, 0, w, rowH)
-                sub.copy(android.graphics.Bitmap.Config.ARGB_8888, false)
-            }.getOrNull() ?: continue
-            val iv = ImageView(context).apply {
-                setImageBitmap(piece)
-                scaleType = ImageView.ScaleType.FIT_XY
-                pivotX = w / 2f
-                pivotY = rowH / 2f
-                isClickable = false
-                isFocusable = false
-                alpha = startAlpha
-            }
-            r.addView(iv, FrameLayout.LayoutParams(w, rowH).apply {
-                // 窗顶还在 baseY：屏幕坐标减掉它换成窗内坐标
-                leftMargin = loc[0] + left
-                topMargin = loc[1] - baseY
-            })
-            shredPieces.add(iv)
-            val seed = i * 17
-            val delay = i * 8L
-            val dur = 620L + (seed % 180).toLong()
-            val drop = dp(170 + seed % 130)
-            val drift = if (seed % 2 == 0) dp(10 + seed % 22) else -dp(10 + seed % 22)
-            val rot = if (seed % 3 == 0) 18f + (seed % 12) else -(12f + (seed % 14))
-            val animator = android.animation.ValueAnimator.ofFloat(0f, 1f).apply {
-                startDelay = delay
-                duration = dur
-                interpolator = android.view.animation.AccelerateInterpolator(1.25f)
-                addUpdateListener { a ->
-                    val f = (a.animatedValue as Float).coerceIn(0f, 1f)
-                    iv.translationY = drop * f
-                    iv.translationX = drift * f
-                    iv.rotation = rot * f
-                    iv.alpha = startAlpha * ((0.62f - f) / 0.34f).coerceIn(0f, 1f)
-                }
-            }
-            shredAnimators.add(animator)
-            total = maxOf(total, delay + dur)
-        }
-        if (shredAnimators.isEmpty()) {
-            IslandTapDiag.recordEvent(
-                context, "SHRED", "碎片数=0", "InboxPanel",
-                "行=${rowW}x${rowH} 层=$layerLabel"
-            )
-            restorePanelWindowGeometry()
-            shredding = false
-            shredTargetRow = null
-            pill.visibility = View.VISIBLE
-            runCatching { bmp.recycle() }
-            swipeOutPill(col, pill, direction, onDeleted)
-            return
-        }
-        IslandTapDiag.recordEvent(
-            context, "SHRED", "单行碎片", "InboxPanel",
-            "碎片=${shredAnimators.size} 行=${rowW}x${rowH} 层=$layerLabel"
-        )
-        runCatching { bmp.recycle() }
-        val vto = r.viewTreeObserver
-        vto.addOnPreDrawListener(object : android.view.ViewTreeObserver.OnPreDrawListener {
-            override fun onPreDraw(): Boolean {
-                runCatching { vto.removeOnPreDrawListener(this) }
-                handoff()
-                return true
-            }
-        })
-        shredHandOffRunnable = Runnable { handoff() }
-        handler.postDelayed(shredHandOffRunnable!!, 120L)
-        shredFinishRunnable = Runnable { finishRowShred(pill, onDeleted) }
-        handler.postDelayed(shredFinishRunnable!!, total + 60L)
-        // 守护：收尾回调被打断（窗被摘/换层/宿主重建）时强制归位，别把窗留在满屏撑开态
-        shredGuard?.let { handler.removeCallbacks(it) }
-        val guard = Runnable { forceDropShred("单行碎纸守护超时") }
-        shredGuard = guard
-        handler.postDelayed(guard, total + 2500L)
-    }
-
-    /** 单行碎纸收尾：摘碎片、还窗几何、摘这一行、其余行补位，最后才删数据 */
-    private fun finishRowShred(target: View, onDeleted: (() -> Unit)?) {
-        shredFinishRunnable = null
-        shredHandOffRunnable = null
-        shredGuard?.let { handler.removeCallbacks(it) }; shredGuard = null
-        shredAnimators.forEach { runCatching { it.cancel() } }
-        shredAnimators.clear()
-        root?.let { r ->
-            shredPieces.forEach { runCatching { r.removeView(it) } }
-            r.alpha = 1f
-        }
-        shredPieces.clear()
-        params?.alpha = 1f
-        restorePanelWindowGeometry()
-        shredding = false
-        shredTargetRow = null
-        val col = column
-        if (col != null && target.parent === col) {
-            val gap = dp(GAP)
-            val rowHeight = if (target.height > 0) target.height else dp(CAPSULE_H)
-            val oldTops = (0 until col.childCount).mapNotNull { col.getChildAt(it) }
-                .filter { it !== target }.associateWith { it.top }
-            runCatching { col.removeView(target) }
-            if (col.childCount == 0) hide() else reflowRows(col, oldTops, rowHeight + gap)
-        } else {
-            runCatching { (target.parent as? ViewGroup)?.removeView(target) }
-        }
-        onDeleted?.invoke()
-        if (!undoMode && root != null) reposition(animated = false)
-        val waits = pendingYieldOnEnd.toList()
-        pendingYieldOnEnd.clear()
-        waits.forEach { runCatching { it() } }
-    }
-
     private fun shredColumn(clear: () -> Unit) {
         val r = root ?: return
         val p = params ?: return
@@ -3444,7 +2979,7 @@ class InboxPanelView(
             minOf(capsuleWidth(), dp(240)), dp(CAPSULE_H)
         ).apply { bottomMargin = dp(GAP) }
         val texts = textColumn()
-        texts.addView(titleText("已移除 $count 条消息", bold = false))
+        texts.addView(titleText("已移除 $count 条消息", bold = true))
         texts.addView(subText("点这里撤回"))
         row.addView(texts)
         // 文字是建完行之后才挂上去的，材质建行时还扫不到：这里补一次对比度换算，
@@ -3586,16 +3121,14 @@ class InboxPanelView(
     }
 
     /**
-     * 横滑划走一条：从手指带到的位置继续飞出屏外 + 淡出（EXIT_MS 曲线，和大胶囊同一条）。
-     * 以前这里 duration 写成了 0，位移和 alpha 一帧到位，看起来就是「划走后突然卡一下」。
+     * 横滑划走一条：停在手指带到的位置原地淡出（不接右出/飞出动画），结束后摘行 + 删数据。
+     * 透明度接松手时的当前值，和上滑/大胶囊/宿主行同一条 fadeUpRow 曲线。
      */
     private fun swipeOutPill(
         col: LinearLayout,
         pill: View,
-        direction: Int,
         onDeleted: (() -> Unit)? = null
     ) {
-        val to = direction * (context.resources.displayMetrics.widthPixels.toFloat())
         val gap = dp(GAP)
         val finish: () -> Unit = {
             swipeAnimating = false
@@ -3605,9 +3138,11 @@ class InboxPanelView(
                 .mapNotNull { col.getChildAt(it) }
                 .filter { it !== pill }
                 .associateWith { it.top }
+            val removedIndex = col.indexOfChild(pill)
             runCatching { col.removeView(pill) }
+            dropRowKeyAt(removedIndex)
             if (col.childCount == 0) {
-                hide()
+                hide(animate = true, reason = "横滑清空", fadeOut = true)
             } else {
                 // 底边先撑住一格占位，窗口高度不跟着塌，下面的行才不会被底边裁掉
                 reflowRows(col, oldTops, rowHeight + gap)
@@ -3618,10 +3153,11 @@ class InboxPanelView(
             finish()
             return
         }
-        // 从当前位移/透明度继续：松手那一刻不再闪回不透明
         noteRowsMotion()
         swipeAnimating = true
-        val anim = CapsuleAnimator.rowSwipeOut(pill, to, onEnd = finish)
+        val anim = CapsuleAnimator.fadeUpRow(
+            pill, 0f, fromAlpha = pill.alpha.coerceIn(0f, 1f)
+        ) { finish() }
         anim.start()
     }
 

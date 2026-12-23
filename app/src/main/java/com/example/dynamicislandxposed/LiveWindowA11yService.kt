@@ -2,11 +2,23 @@ package com.example.dynamicislandxposed
 
 import android.accessibilityservice.AccessibilityService
 import android.accessibilityservice.AccessibilityServiceInfo
+import android.accessibilityservice.AccessibilityService.TakeScreenshotCallback
+import android.accessibilityservice.AccessibilityService.ScreenshotResult
+import android.app.WallpaperManager
+import android.graphics.Bitmap
+import android.graphics.Canvas
+import android.graphics.Color
 import android.content.Context
 import android.content.Intent
+import android.content.res.Configuration
 import android.graphics.Rect
+import android.os.Build
+import android.os.Environment
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
+import android.view.Display
+import android.view.WindowManager
 import android.provider.Settings
 import android.util.DisplayMetrics
 import android.view.accessibility.AccessibilityEvent
@@ -29,8 +41,185 @@ import android.view.accessibility.AccessibilityWindowInfo
  */
 class LiveWindowA11yService : AccessibilityService() {
 
+    companion object {
+        /** 服务活着 = 可以拿整屏截图（`canTakeScreenshot`），这是唯一的「实时背景」来源 */
+        @Volatile
+        var alive = false
+            private set
+
+        @Volatile
+        private var inst: LiveWindowA11yService? = null
+
+        @Volatile
+        var shotError = ""
+            private set
+
+        @Volatile
+        var shotCount = 0L
+            private set
+
+        @Volatile
+        var lastShotAt = 0L
+            private set
+
+        /** 窗口表里认出来的「胶囊窗」矩形（App 进程截屏时用来把它们从背景里抹掉） */
+        val capsuleRects: List<Rect> get() = A11yWindows.capsuleRects
+
+        val appWindowId: Int get() = A11yWindows.appWindowId
+        val appWindowBounds: Rect? get() = A11yWindows.appWindowBounds
+        val appWindowPkg: String get() = A11yWindows.appWindowPkg
+
+        /** 这一拍是靠「只截应用窗」还是「整屏 + 抹自己」拿到的，进诊断 */
+        @Volatile
+        var lastGrabMode = "还没截"
+            private set
+
+        /** dev-998：最近两次选择/抓帧结果，进 App 导出时也能回看桌面那几拍 */
+        private val grabHist = java.util.ArrayDeque<String>()
+        fun recordGrab(s: String) {
+            val t = java.text.SimpleDateFormat("HH:mm:ss.SSS", java.util.Locale.US).format(java.util.Date())
+            synchronized(grabHist) {
+                grabHist.addLast("$t $s")
+                while (grabHist.size > 12) grabHist.removeFirst()
+            }
+        }
+        fun grabHistText(): String = synchronized(grabHist) { if (grabHist.isEmpty()) "无" else grabHist.joinToString("；") }
+
+        fun diagText(): String = when {
+            !alive -> "截屏=关（无障碍没开）"
+            shotError.isNotEmpty() -> "截屏=开 共${shotCount}张 错=$shotError"
+            else -> "截屏=开 共${shotCount}张"
+        }
+
+        /** dev-841：上一次「量亮度」的拍照时刻（跟玻璃快照那条 requestShot 分开限流） */
+        @Volatile
+        private var lastToneShotAt = 0L
+
+        /** dev-955：这一拍是谁要的（建行前 / 轮询），进诊断 */
+        @Volatile
+        private var lastToneShotOrigin = ""
+
+        /**
+         * dev-841：字色兜底 —— 单次拍一张整屏，只量胶囊亮度。
+         *
+         * 跟 [requestShot] 不同：不进 GlassSnapshot 那条缩放+模糊+分享的重流水线，
+         * 拿到的图算完 5×3 个点就丢掉。只在「拿不到状态栏明暗」时被调用。
+         *
+         * dev-955：`origin` 只用于诊断，区分「建行前 prefetch」和「5 秒轮询」两条触发源。
+         */
+        fun requestToneShot(origin: String = "轮询"): Boolean {
+            // dev-1005：非 root 完全不抓屏，字色改由壁纸快照采样
+            if (ToneSignal.wallpaperOnly()) return false
+            val s = inst ?: return false
+            val now = SystemClock.elapsedRealtime()
+            if (now - lastToneShotAt < 2000L) return false
+            lastToneShotAt = now
+            lastToneShotOrigin = origin
+            return runCatching {
+                s.takeScreenshot(Display.DEFAULT_DISPLAY, s.mainExecutor, s.toneShotCallback())
+                true
+            }.getOrDefault(false)
+        }
+
+        /** dev-892：上一拍是否还在路上（避免高帧率时回调/发布堆积） */
+        @Volatile
+        private var shotInFlight = false
+
+        @Volatile
+        private var shotStartedAt = 0L
+
+        /** dev-892：高帧率被系统限流拒绝后退回慢节拍（LSPosed 钩子没生效时的兜底） */
+        @Volatile
+        private var fastBlocked = false
+
+        /**
+         * dev-995：无障碍截屏系统限流是 333ms（约 3fps）。
+         * 没有 LSPosed 钩子时按 360ms 起步（留 27ms 余量）；遇到 error 3 先小幅退到 500ms，
+         * 仍失败再按 100ms 递增、上限 1000ms；连续 3 次窗口截图成功后回到 360ms。
+         * 85ms 快档只在 system_server 条带在流（钩子生效）时使用。
+         */
+        @Volatile
+        private var slowGapMs = 360L
+
+        @Volatile
+        private var shotOkStreak = 0
+
+        /**
+         * dev-892：清掉 app 进程里 AccessibilityInteractionClient 的截屏节流时间戳（若存在）。
+         * 系统限流可能在客户端一次、system_server 里一次，两边都清。
+         */
+        private fun clearClientShotThrottle(svc: AccessibilityService) {
+            runCatching {
+                val cls = Class.forName("android.accessibilityservice.AccessibilityInteractionClient")
+                val inst = cls.getMethod("getInstance", Context::class.java).invoke(null, svc) ?: return
+                var c: Class<*>? = cls
+                while (c != null) {
+                    for (f in c.declaredFields) {
+                        val isLong = f.type == Long::class.javaPrimitiveType ||
+                            f.type == java.lang.Long::class.java
+                        if (!isLong) continue
+                        val n = f.name.lowercase()
+                        if (!n.contains("screenshot")) continue
+                        runCatching {
+                            f.isAccessible = true
+                            if (f.type == Long::class.javaPrimitiveType) f.setLong(inst, 0L)
+                            else f.set(inst, 0L)
+                        }
+                    }
+                    c = c.superclass
+                }
+            }
+        }
+
+        /** 请求一张快照；返回 false 表示暂时拿不了（没开 / 太快 / 还在路上 / 服务不在） */
+        fun requestShot(): Boolean {
+            val s = inst ?: return false
+            if (shotInFlight) return false
+            val now = SystemClock.elapsedRealtime()
+            // dev-892：窗口帧可走 LSPosed 解除 333ms 限流后的 ~10fps 快节拍；
+            // 整屏/没窗口/被系统拒绝时保持 360ms 慢档。
+            // dev-994/995：只有 system_server 钩子确认生效（条带在流）才走 85ms 快档；
+            // 普通无障碍没有钩子，从 360ms 起步，遇限流退到 500ms。
+            val canWin = A11yWindows.appWindowId > 0
+            val hookActive = canWin && GlassSnapshot.stripFresh(3_000L)
+            val gap = if (hookActive && !fastBlocked) 85L else slowGapMs
+            if (now - lastShotAt < gap) return false
+            lastShotAt = now
+            shotInFlight = true
+            shotStartedAt = now
+            clearClientShotThrottle(s)
+            s.grab()
+            return true
+        }
+
+        private fun finishShot() {
+            shotInFlight = false
+        }
+    }
+
+    private var wallpaperListener: WallpaperManager.OnColorsChangedListener? = null
+
     override fun onServiceConnected() {
         super.onServiceConnected()
+        inst = this
+        alive = true
+        GlassSnapshot.noteContext(applicationContext)
+        // dev-1005：换壁纸/壁纸配色变化时重读壁纸快照
+        runCatching {
+            val l = object : WallpaperManager.OnColorsChangedListener {
+                override fun onColorsChanged(colors: android.app.WallpaperColors?, which: Int) {
+                    GlassSnapshot.markWallpaperDirty()
+                    requestShot()
+                }
+            }
+            wallpaperListener = l
+            WallpaperManager.getInstance(applicationContext)
+                .addOnColorsChangedListener(l, Handler(Looper.getMainLooper()))
+        }
+        fastBlocked = false
+        slowGapMs = 360L
+        shotOkStreak = 0
+        startShotLoop()
         // 只要窗口变化事件，不要文字变化：这里只量几何
         runCatching {
             serviceInfo = serviceInfo.apply {
@@ -56,18 +245,466 @@ class LiveWindowA11yService : AccessibilityService() {
             val id = runCatching { event.windowId }.getOrDefault(-1)
             val hint = runCatching { event.source?.window }.getOrNull()
             A11yWindows.sampleWindow(id, hint)
+            // dev-871：别的 App 内容滚动/变化 = 背景在动，唤醒抓帧窗口；
+            // 没有这些事件且帧间签名不再变化时就停拍，静止时零截屏。
+            val pkg = runCatching { event.packageName?.toString() }.getOrNull()
+            val type = event.eventType
+            // dev-1006：记录真实前景 App 包名/类名，供 App 侧游戏守护自判
+            if (!pkg.isNullOrEmpty() && pkg != packageName && pkg != "android" &&
+                pkg != "com.android.systemui" && pkg != "com.meizu.flyme.launcher" &&
+                type == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED
+            ) {
+                A11yWindows.lastEventPkg = pkg
+                A11yWindows.lastEventCls = runCatching { event.className?.toString() }.getOrNull().orEmpty()
+                A11yWindows.lastEventAt = SystemClock.elapsedRealtime()
+            }
+            val moving = type == AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED ||
+                type == AccessibilityEvent.TYPE_VIEW_SCROLLED ||
+                type == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED ||
+                type == AccessibilityEvent.TYPE_WINDOWS_CHANGED
+            // dev-877：SystemUI 状态栏的网速/时钟每秒发 CONTENT_CHANGED，不是背景在动，
+            // 放它进来会把截帧窗口无限续期，静止页面也一直截屏。
+            val sysuiTick = pkg == "com.android.systemui" && type == AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED
+            if (moving && !sysuiTick && pkg != packageName) {
+                // dev-1005：壁纸快照只在尚未加载时补一次；普通页面切换不再触发任何截图
+                if (GlassSnapshot.wallpaperNeeded()) requestShot()
+            }
         }
         A11yWindows.kick()
     }
 
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        // dev-1005：旋屏/分辨率变化后重新按新尺寸读壁纸
+        GlassSnapshot.markWallpaperDirty()
+        requestShot()
+    }
+
     override fun onInterrupt() = Unit
 
+    /**
+     * 截屏回调：窗口模式和整屏模式只差原点。
+     *
+     * 窗口模式拿到的图左上角对应窗的 `bounds.left/top`，不是屏幕 (0,0)，
+     * 所以要把原点一起交给 [GlassSnapshot]，采样和抹除都靠它对齐。
+     */
+    /**
+     * dev-841：字色兜底的截图回调 —— 只算亮度，不喂 GlassSnapshot。
+     */
+    private fun toneShotCallback(): TakeScreenshotCallback =
+        object : TakeScreenshotCallback {
+            override fun onSuccess(result: ScreenshotResult) {
+                val hb = result.hardwareBuffer
+                val soft = runCatching {
+                    val hw = Bitmap.wrapHardwareBuffer(hb, result.colorSpace)
+                    hw?.copy(Bitmap.Config.ARGB_8888, false)
+                }.getOrNull()
+                runCatching { hb.close() }
+                if (soft == null) {
+                    ToneSignal.noteShotError("wrap失败")
+                    return
+                }
+                val light = runCatching { sampleToneLight(soft) }.getOrNull()
+                runCatching { soft.recycle() }
+                if (light == null) {
+                    ToneSignal.noteShotError("采样为空")
+                    return
+                }
+                ToneSignal.setShot(light)
+                // 宿主那边也要这个值（宿主画的大胶囊同样要翻字色）：直连推一份，不走广播
+                runCatching { HostBigDirect.pushTone(light) }
+                // dev-955：这一拍的来路/明暗/用时进链路诊断，便于分辨是建行前补拍还是轮询
+                runCatching {
+                    val cost = SystemClock.elapsedRealtime() - lastToneShotAt
+                    IslandTapDiag.recordEvent(
+                        this@LiveWindowA11yService, "TONE", "字色补拍",
+                        lastToneShotOrigin.ifBlank { "-" },
+                        "明暗=${if (light) "浅" else "深"} 用时=${cost}ms"
+                    )
+                }
+            }
+
+            override fun onFailure(errorCode: Int) {
+                ToneSignal.noteShotError("err=$errorCode")
+                runCatching {
+                    IslandTapDiag.recordEvent(
+                        this@LiveWindowA11yService, "TONE", "字色补拍失败",
+                        lastToneShotOrigin.ifBlank { "-" }, "err=$errorCode"
+                    )
+                }
+            }
+        }
+
+    /**
+     * dev-841：5×3 个点的平均亮度 → 浅底 true / 深底 false。
+     * 优先量无障碍窗口表认出来的胶囊矩形；没有就取屏幕顶部中间一条（胶囊默认就在那）。
+     */
+    private fun sampleToneLight(bmp: Bitmap): Boolean? {
+        val w = bmp.width
+        val h = bmp.height
+        if (w < 8 || h < 8) return null
+        val r = runCatching { A11yWindows.capsuleRects.firstOrNull() }.getOrNull()
+        val l: Int
+        val t: Int
+        val rr: Int
+        val bb: Int
+        if (r != null && r.width() > 4 && r.height() > 4) {
+            l = r.left.coerceIn(0, w - 1)
+            t = r.top.coerceIn(0, h - 1)
+            rr = r.right.coerceIn(l + 1, w)
+            bb = r.bottom.coerceIn(t + 1, h)
+        } else {
+            l = (w * 0.25f).toInt()
+            rr = (w * 0.75f).toInt().coerceIn(l + 1, w)
+            t = 0
+            bb = (h * 0.05f).toInt().coerceIn(8, h)
+        }
+        var sum = 0.0
+        var n = 0
+        for (yi in 0 until 3) {
+            val y = (t + (bb - t) * (yi + 0.5f) / 3f).toInt().coerceIn(t, bb - 1)
+            for (xi in 0 until 5) {
+                val x = (l + (rr - l) * (xi + 0.5f) / 5f).toInt().coerceIn(l, rr - 1)
+                val c = bmp.getPixel(x, y)
+                sum += (
+                    0.299 * ((c ushr 16) and 255) +
+                        0.587 * ((c ushr 8) and 255) +
+                        0.114 * (c and 255)
+                    ) / 255.0
+                n++
+            }
+        }
+        if (n == 0) return null
+        return (sum / n) > 0.5
+    }
+
+    private fun shotCallback(
+        windowMode: Boolean,
+        preRects: List<Rect>,
+        homeLayer: Boolean = false,
+        saveHomeBase: Boolean = false,
+        homeSeedSeq: Long = -1L
+    ): TakeScreenshotCallback =
+        object : TakeScreenshotCallback {
+            override fun onSuccess(result: ScreenshotResult) {
+                val bmp = runCatching {
+                    Bitmap.wrapHardwareBuffer(result.hardwareBuffer, result.colorSpace)
+                }.getOrNull()
+                runCatching { result.hardwareBuffer.close() }
+                if (bmp == null) {
+                    shotError = "wrap 失败"
+                    finishShot()
+                    return
+                }
+                val b = if (windowMode) appWindowBounds else null
+                shotCount++
+                shotError = ""
+                if (windowMode) {
+                    if (slowGapMs > 360L) {
+                        shotOkStreak++
+                        if (shotOkStreak >= 3) {
+                            slowGapMs = 360L
+                            shotOkStreak = 0
+                        }
+                    } else {
+                        shotOkStreak = 0
+                    }
+                }
+                lastGrabMode = when {
+                    windowMode && homeLayer -> "桌窗 ${b?.width()}x${b?.height()}"
+                    windowMode -> "窗 ${b?.width()}x${b?.height()}"
+                    saveHomeBase -> "整屏(存桌面底图)"
+                    else -> "整屏"
+                }
+                val coverW = if (windowMode) {
+                    (b?.width() ?: 0).takeIf { it > 0 }
+                        ?: applicationContext.resources.displayMetrics.widthPixels
+                } else {
+                    applicationContext.resources.displayMetrics.widthPixels
+                }
+                GlassSnapshot.publishA11y(
+                    applicationContext, bmp,
+                    ox = b?.left ?: 0,
+                    oy = b?.top ?: 0,
+                    windowMode = windowMode,
+                    coverW = coverW,
+                    rectsOverride = preRects,
+                    homeLayer = homeLayer,
+                    saveHomeBase = saveHomeBase,
+                    homeSeedSeq = homeSeedSeq,
+                    onDone = {
+                        recordGrab("成 $lastGrabMode 底图=" + (if (GlassSnapshot.homeBaseReady()) "有" else "无") +
+                            " 末帧=" + GlassSnapshot.lastFinishDiag)
+                        finishShot()
+                    }
+                )
+            }
+
+            override fun onFailure(errorCode: Int) {
+                recordGrab("败 窗=$windowMode err=$errorCode")
+                if (windowMode && errorCode == 3) {
+                    // ERROR_TAKE_SCREENSHOT_INTERVAL_TIME_SHORT：系统限流还在（钩子没生效/被覆盖）
+                    fastBlocked = true
+                    shotOkStreak = 0
+                    slowGapMs = when {
+                        slowGapMs < 500L -> 500L
+                        else -> (slowGapMs + 100L).coerceAtMost(1000L)
+                    }
+                    shotError = "窗限流→${slowGapMs}ms"
+                    finishShot()
+                    return
+                }
+                // 窗口模式失败就退回整屏，别让这一拍直接空掉
+                if (windowMode) {
+                    shotError = "窗err=$errorCode"
+                    val fallbackRects = GlassSnapshot.captureObscurerRects()
+                    val fallbackSeq = GlassSnapshot.capsuleMoveSeq
+                    val ok = runCatching {
+                        takeScreenshot(
+                            Display.DEFAULT_DISPLAY, mainExecutor,
+                            shotCallback(
+                                windowMode = false, preRects = fallbackRects,
+                                homeLayer = false, saveHomeBase = homeLayer || saveHomeBase,
+                                homeSeedSeq = fallbackSeq
+                            )
+                        )
+                        true
+                    }.getOrDefault(false)
+                    if (!ok) finishShot()
+                } else {
+                    shotError = "err=$errorCode"
+                    if (errorCode == 3) {
+                        fastBlocked = true
+                        shotOkStreak = 0
+                        slowGapMs = when {
+                            slowGapMs < 500L -> 500L
+                            else -> (slowGapMs + 100L).coerceAtMost(1000L)
+                        }
+                    }
+                    finishShot()
+                }
+            }
+        }
+
+    /** 只在「有胶囊正在画」的时候截，收起后自动停；节拍贴着系统 333ms 限速跑满（dev-891） */
+    private fun startShotLoop() {
+        val t = Thread {
+            while (alive) {
+                try {
+                    val wait = if (GlassSnapshot.needsFrames()) {
+                        // dev-892：窗口帧走钩子解除限流后的快节拍（目标 ~8-10fps）；
+                        // 还在等回调/发布时短等，上一拍失败（比如被限流）稍等。
+                        if (shotInFlight && SystemClock.elapsedRealtime() - shotStartedAt > 1800L) {
+                            finishShot()
+                        }
+                        when {
+                            shotInFlight -> 14L
+                            requestShot() -> 40L
+                            fastBlocked -> 90L
+                            else -> 20L
+                        }
+                    } else 240L
+                    Thread.sleep(wait)
+                } catch (ie: InterruptedException) {
+                    return@Thread
+                } catch (_: Throwable) {
+                    // 单次异常不退出循环
+                }
+            }
+        }
+        t.isDaemon = true
+        t.name = "glass-a11y-shot"
+        t.start()
+    }
+
+    /**
+     * 截一张整屏丢给 [GlassSnapshot]。
+     *
+     * 走无障碍而不是 MediaProjection：没有录屏授权弹窗、没有常驻录屏指示，
+     * 系统限速约 3fps，对玻璃背景这种慢变化的内容够用。
+     * 拍到的当然也包含我们自己，交给 `punchOut` 按矩形抹掉。
+     */
+    private fun isHomePackage(pkg: String?): Boolean {
+        if (pkg.isNullOrEmpty()) return false
+        val home = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_HOME)
+        // Android 11+ 包可见性：Manifest 里必须声明 HOME intent query，否则第三方桌面
+        // （如用户本机的 Niagara / bitpit.launcher）查不到，会被当成普通 App 窗直接截图，
+        // 而桌面窗的壁纸层是透明的，整屏底图就缺壁纸，玻璃看起来没有桌面快照。
+        val resolved = runCatching {
+            packageManager.resolveActivity(home, android.content.pm.PackageManager.MATCH_DEFAULT_ONLY)
+                ?.activityInfo?.packageName
+        }.getOrNull()
+        if (resolved == pkg) return true
+        val homes = runCatching {
+            packageManager.queryIntentActivities(home, android.content.pm.PackageManager.MATCH_DEFAULT_ONLY)
+        }.getOrNull().orEmpty()
+        if (homes.any { it.activityInfo?.packageName == pkg }) return true
+        val all = runCatching { packageManager.queryIntentActivities(home, 0) }.getOrNull().orEmpty()
+        if (all.any { it.activityInfo?.packageName == pkg }) return true
+        // 兜底：部分 ROM 的 HOME 查询仍被裁掉，按包名特征认桌面启动器
+        val low = pkg.lowercase()
+        if (low.contains("launcher") || low.contains(".home")) return true
+        // dev-997：包名拿不到时按窗口标题兜底
+        val t = runCatching { A11yWindows.appWindowTitle }.getOrNull().orEmpty().lowercase()
+        return t.contains("launcher") || t.contains("桌面")
+    }
+
+    private fun grab() {
+        // dev-885：前景是普通 App 窗（含本 App 设置页）时优先只截那扇应用窗 —— 图里天然
+        // 没有我们的胶囊，也就没有「抹掉的旧胶囊」和「截屏时延」造成的拖影。
+        // dev-890：桌面也优先截桌面窗（launcher 窗层，不含我们的胶囊），并叠在整屏壁纸
+        // 底图上（homeBase）：壁纸区由底图补，时钟/小组件/图标来自当前桌面窗帧，胶囊
+        // 身后的桌面内容完整可见，桌面时间不再被向外采样拉错位，拖拽时也不受整屏抹除延迟影响。
+        // 桌面底图还没准备好时，先拍一帧整屏并顺便把底图存下来（只此一拍），下一拍起走桌面窗。
+        // dev-997：collectAppWindow 收集时已按包名/窗口标题/桌面应用名三路判定，避免 w.root 为空漏认
+        val homePkg = A11yWindows.appWindowIsHome || (appWindowPkg.isNotEmpty() && isHomePackage(appWindowPkg))
+        val stripActive = GlassSnapshot.stripFresh(3_000L)
+        // dev-1005：非 root / 无条带时统一用桌面壁纸快照（桌面、App 一律可用）；
+        // 这里不再调用 takeScreenshot，壁纸读取失败也不回退整屏，只记录失败原因。
+        if (!stripActive) {
+            if (!GlassSnapshot.wallpaperNeeded()) {
+                lastShotAt = 0L
+                finishShot()
+                return
+            }
+            recordGrab("选 壁纸 前景=" + appWindowPkg.ifEmpty { "-" } + "/" +
+                A11yWindows.appWindowTitle.ifEmpty { "-" } + "/home=" + A11yWindows.appWindowIsHome)
+            Thread {
+                val tryLoad = runCatching { loadDesktopWallpaperBitmap(applicationContext) }
+                val wp = tryLoad.getOrNull()
+                if (wp != null) {
+                    // 字色跟壁纸走：先按壁纸采样一份全局明暗信号
+                    val toneLight = runCatching { sampleToneLight(wp) }.getOrNull()
+                    if (toneLight != null) {
+                        ToneSignal.setShot(toneLight)
+                        runCatching { HostBigDirect.pushTone(toneLight) }
+                    }
+                    shotCount++
+                    shotError = ""
+                    lastGrabMode = "壁纸 ${wp.width}x${wp.height}"
+                    GlassSnapshot.publishA11y(
+                        applicationContext, wp,
+                        takeOwnership = true,
+                        sourceTag = "桌面壁纸",
+                        rectsOverride = emptyList(),
+                        desktopFrame = true,
+                        cleanFrame = true,
+                        onDone = {
+                            recordGrab("成 壁纸 底图=" + (if (GlassSnapshot.homeBaseReady()) "有" else "无") +
+                                " 末帧=" + GlassSnapshot.lastFinishDiag)
+                            finishShot()
+                        }
+                    )
+                } else {
+                    val why = tryLoad.exceptionOrNull()?.let {
+                        it.javaClass.simpleName + ":" + (it.message ?: "").take(60)
+                    } ?: "null"
+                    shotError = "壁纸读取失败($why)"
+                    GlassSnapshot.noteWallpaperFailed(shotError)
+                    recordGrab("壁纸读取失败($why)→无折射（非root不抓屏）")
+                    finishShot()
+                }
+            }.apply { isDaemon = true; name = "bc-wallpaper" }.start()
+            return
+        }
+        val homeReady = GlassSnapshot.homeBaseReady()
+        // dev-894：胶囊位置变过（capsuleMoveSeq != homeSavedSeq）且已经停稳后，
+        // 强制重拍一张整屏底图。旧底图里可能留着上一位置的胶囊像素或扁平补丁，
+        // 重建时旧位置已空出来，能一起清掉；拖拽过程中 homeSettled=false，不打断窗口帧。
+        val needHomeRebuild = homePkg && homeReady && GlassSnapshot.motionSettled() &&
+            GlassSnapshot.capsuleMoveSeq != GlassSnapshot.homeSavedSeq
+        val homeUsable = !homePkg || (homeReady && !needHomeRebuild)
+        // dev-999/1001：非 root / 无系统条带时统一整屏 takeScreenshot + 请求时刻 punchOut，
+        // 且只在桌面抓一张干净壁纸帧；root 钩子条带在流时才保留窗口帧快路径。
+        val wantWindow = stripActive && Build.VERSION.SDK_INT >= 34 && appWindowId > 0 && homeUsable &&
+            ((appWindowPkg.isNotEmpty()) || IslandPrefs.captureMode(this) == IslandPrefs.CAPTURE_WINDOW)
+        recordGrab("选 条带=$stripActive 桌=$homePkg 底=" + (if (homeReady) "有" else "无") + " 重建=$needHomeRebuild 窗=$wantWindow 前景=" +
+            appWindowPkg.ifEmpty { "-" } + "/" + A11yWindows.appWindowTitle.ifEmpty { "-" } + "/home=" + A11yWindows.appWindowIsHome)
+        if (wantWindow) {
+            val id = appWindowId
+            val ok = runCatching {
+                takeScreenshotOfWindow(
+                    id, mainExecutor,
+                    shotCallback(windowMode = true, preRects = emptyList(), homeLayer = homePkg)
+                )
+                true
+            }.getOrDefault(false)
+            if (ok) return
+        }
+        // 整屏：抹除矩形和序号都必须在「发起截屏」这一刻取好（回调里再取已经晚了几百毫秒）
+        val preRects = GlassSnapshot.captureObscurerRects()
+        val seedSeq = GlassSnapshot.capsuleMoveSeq
+        runCatching {
+            takeScreenshot(
+                Display.DEFAULT_DISPLAY, mainExecutor,
+                shotCallback(windowMode = false, preRects = preRects, saveHomeBase = homePkg,
+                    homeSeedSeq = seedSeq)
+            )
+        }.onFailure {
+            shotError = it.message ?: it.javaClass.simpleName
+            finishShot()
+        }
+    }
+
+    /**
+     * dev-1002：读取系统桌面壁纸，按当前屏幕比例居中裁切填满。
+     * WallpaperManager 给的是完整壁纸图，不含桌面图标/时间，也不含我们的胶囊浮窗，
+     * 作为折射底图最干净；静态壁纸直接绘制到屏幕尺寸 ARGB_8888。
+     */
+    private fun loadDesktopWallpaperBitmap(ctx: Context): Bitmap? {
+        // dev-1004：resources.displayMetrics 在该机返回 1080x2247（不含系统栏），
+        // 壁纸帧必须和整屏 1080x2400 坐标一致，用 maximumWindowMetrics 取完整屏幕尺寸。
+        val dm = ctx.resources.displayMetrics
+        var w = dm.widthPixels
+        var h = dm.heightPixels
+        if (Build.VERSION.SDK_INT >= 30) {
+            runCatching {
+                val b = ctx.getSystemService(WindowManager::class.java).maximumWindowMetrics.bounds
+                if (b.width() > 1 && b.height() > 1) { w = b.width(); h = b.height() }
+            }
+        }
+        if (w <= 1 || h <= 1) return null
+        if (Build.VERSION.SDK_INT >= 30 && !runCatching { Environment.isExternalStorageManager() }.getOrDefault(false)) {
+            throw IllegalStateException("未授予所有文件访问权限")
+        }
+        val wm = WallpaperManager.getInstance(ctx)
+        val d = runCatching { wm.getDrawable(WallpaperManager.FLAG_SYSTEM) }.getOrNull()
+            ?: runCatching { wm.drawable }.getOrNull()
+            ?: return null
+        val iw = d.intrinsicWidth
+        val ih = d.intrinsicHeight
+        val out = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+        val cv = Canvas(out)
+        cv.drawColor(Color.BLACK)
+        if (iw > 0 && ih > 0) {
+            val sc = maxOf(w.toFloat() / iw, h.toFloat() / ih)
+            val dx = (w - iw * sc) / 2f
+            val dy = (h - ih * sc) / 2f
+            cv.save()
+            cv.translate(dx, dy)
+            cv.scale(sc, sc)
+            d.setBounds(0, 0, iw, ih)
+            d.draw(cv)
+            cv.restore()
+        } else {
+            d.setBounds(0, 0, w, h)
+            d.draw(cv)
+        }
+        return out
+    }
+
     override fun onUnbind(intent: Intent?): Boolean {
+        alive = false
+        inst = null
         A11yWindows.detach("服务已关闭")
         return super.onUnbind(intent)
     }
 
     override fun onDestroy() {
+        alive = false
+        inst = null
+        runCatching { wallpaperListener?.let { WallpaperManager.getInstance(applicationContext).removeOnColorsChangedListener(it) } }
+        wallpaperListener = null
         A11yWindows.detach("服务已销毁")
         super.onDestroy()
     }
@@ -104,6 +741,149 @@ object A11yWindows {
     @Volatile
     var lastDump: String = "还没跑"
         private set
+
+    /**
+     * 我们自己那些「胶囊窗」的屏幕矩形。
+     *
+     * 给 [GlassSnapshot] 截屏抹除用：注入行的窗在别的进程，App 这边拿不到它的 View，
+     * 但无障碍窗口表能给出精确像素框 —— 抹掉它们，玻璃才不会把旁边的胶囊透进来。
+     * 判据只认「系统层、不通栏、矮、贴顶」，状态栏（通栏）和导航栏（靠下）都排掉。
+     */
+    @Volatile
+    var capsuleRects: List<Rect> = emptyList()
+        private set
+
+    /**
+     * 当前前景应用窗（桌面 / App 主体）的 id 和屏幕矩形。
+     *
+     * `takeScreenshotOfWindow` 只截这扇，天然不含我们自己的胶囊 —— 拿到的就是真实背景，
+     * 不用再抹、也不用镜像补，玻璃底下是真的。取不到就退回整屏截图。
+     */
+    @Volatile
+    var appWindowId: Int = -1
+        private set
+
+    @Volatile
+    var appWindowBounds: Rect? = null
+        private set
+
+    /** dev-885：前景应用窗的包名（用来区分普通 App 和桌面；桌面不走窗口截图） */
+    @Volatile
+    var appWindowPkg: String = ""
+        private set
+
+    /** dev-997：前景应用窗标题（Flyme/Android 16 上 w.root 可能为 null，靠标题兜底认桌面） */
+    @Volatile
+    var appWindowTitle: String = ""
+        private set
+
+    /** dev-997：当前前景应用窗是否桌面（在 collect 时算好，避免 grab 时 w.root 已失效） */
+    @Volatile
+    var appWindowIsHome: Boolean = false
+
+    /** dev-1006：无障碍事件里最近见到的真实前景 App（给 GameGuard App 侧自判游戏用） */
+    @Volatile var lastEventPkg: String = ""
+    @Volatile var lastEventCls: String = ""
+    @Volatile var lastEventAt: Long = 0L
+
+    /** 当前设备所有桌面包（HOME 解析 + HOME 查询 + getHomeActivities） */
+    private fun homePackages(): Set<String> {
+        val pm = service?.packageManager ?: return emptySet()
+        val out = LinkedHashSet<String>()
+        val home = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_HOME)
+        runCatching {
+            pm.resolveActivity(home, android.content.pm.PackageManager.MATCH_DEFAULT_ONLY)
+                ?.activityInfo?.packageName
+        }.getOrNull()?.let { out.add(it) }
+        runCatching {
+            pm.queryIntentActivities(home, android.content.pm.PackageManager.MATCH_DEFAULT_ONLY)
+        }.getOrNull().orEmpty().forEach { it.activityInfo?.packageName?.let(out::add) }
+        runCatching { pm.queryIntentActivities(home, 0) }.getOrNull().orEmpty()
+            .forEach { it.activityInfo?.packageName?.let(out::add) }
+        return out
+    }
+
+    private fun homeLabels(): List<String> {
+        val pm = service?.packageManager ?: return emptyList()
+        return homePackages().mapNotNull { p ->
+            runCatching {
+                val ai = pm.getApplicationInfo(p, 0)
+                pm.getApplicationLabel(ai).toString().trim().lowercase()
+            }.getOrNull()
+        }.filter { it.isNotEmpty() }
+    }
+
+    private fun isHomeWindow(pkg: String, title: String): Boolean {
+        if (pkg.isNotEmpty() && (homePackages().contains(pkg) || pkg.lowercase().let { it.contains("launcher") || it.contains(".home") })) return true
+        val t = title.trim().lowercase()
+        if (t.isEmpty()) return false
+        if (t.contains("launcher") || t.contains("桌面") || t == "home") return true
+        return homeLabels().any { t == it || t.contains(it) || it.contains(t) }
+    }
+
+    /** 从窗口表里挑「覆盖大半个屏幕的应用窗」，列表本身就是 Z 序（上层在前） */
+    private fun collectAppWindow(list: List<AccessibilityWindowInfo>, dm: DisplayMetrics) {
+        val sw = dm.widthPixels
+        val sh = dm.heightPixels
+        for (w in list) {
+            if (w.type != AccessibilityWindowInfo.TYPE_APPLICATION) continue
+            val r = runCatching { Rect().also { w.getBoundsInScreen(it) } }.getOrNull() ?: continue
+            if (r.width() < sw - 40) continue
+            if (r.height() < (sh * 0.6f).toInt()) continue
+            appWindowId = w.id
+            appWindowBounds = r
+            appWindowPkg = runCatching { w.root?.packageName?.toString() }.getOrNull().orEmpty()
+            appWindowTitle = runCatching { w.title?.toString() }.getOrNull().orEmpty()
+            val wasHome = appWindowIsHome
+            appWindowIsHome = isHomeWindow(appWindowPkg, appWindowTitle)
+            if (wasHome != appWindowIsHome) {
+                GlassSnapshot.noteDesktopForeground(appWindowIsHome)
+                if (GlassSnapshot.wallpaperNeeded()) LiveWindowA11yService.requestShot()
+            }
+            return
+        }
+        val wasHome = appWindowIsHome
+        appWindowId = -1
+        appWindowBounds = null
+        appWindowPkg = ""
+        appWindowTitle = ""
+        appWindowIsHome = false
+        if (wasHome) GlassSnapshot.noteDesktopForeground(false)
+    }
+
+    private fun collectCapsuleRects(list: List<AccessibilityWindowInfo>, dm: DisplayMetrics) {
+        val sw = dm.widthPixels
+        val out = ArrayList<Rect>(8)
+        val me = service?.packageName
+        for (w in list) {
+            val r = runCatching { Rect().also { w.getBoundsInScreen(it) } }.getOrNull() ?: continue
+            if (r.width() <= 0 || r.height() <= 0) continue
+            if (r.width() >= sw - 40) continue   // 通栏 → 状态栏/输入法，不是胶囊
+            if (r.height() > 300) continue       // 太高 → 系统弹层
+            if (r.width() < 120) continue
+            val pkg = runCatching { w.root?.packageName?.toString() }.getOrNull().orEmpty()
+            val mine = pkg.isNotEmpty() && pkg == me
+            val sysui = pkg == "com.android.systemui" || pkg == "com.flyme.systemuitools"
+            // dev-879：能进「截图跳过」的自家窗在截图里本来就不存在，不能再抹它的矩形
+            if (mine && SkipScreenshot.okCount > 0) continue
+            // dev-893：原只把 top≤400 的 TYPE_SYSTEM 窗当胶囊，多行大胶囊被拖到屏幕中部后
+            // （或宿主胶囊本身就在中部）就漏抹，整屏桌面底图会把旧胶囊像素存进去，之后
+            // 桌面窗帧叠在底图上不断带出前一次快照的留影。改为只要「胶囊尺寸」
+            // （不通栏、宽≥120、高≤300）就认，位置不限；SystemUI 的宿主胶囊窗同样纳入。
+            val systemType = w.type == AccessibilityWindowInfo.TYPE_SYSTEM
+            val overlayType = w.type == AccessibilityWindowInfo.TYPE_APPLICATION ||
+                w.type == android.view.WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY ||
+                w.type == android.view.WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY
+            if (systemType || mine || sysui || (pkg.isEmpty() && overlayType)) {
+                out.add(r)
+            }
+        }
+        val prev = capsuleRects
+        if (prev.size != out.size || prev.indices.any { prev[it] != out[it] }) {
+            if (out.isNotEmpty() || prev.isNotEmpty()) GlassSnapshot.noteCapsulesMoved()
+        }
+        capsuleRects = out
+    }
 
     @Volatile
     var lastExtra: Int = -1
@@ -403,6 +1183,8 @@ object A11yWindows {
         val dm = s.resources.displayMetrics
 
         val list = runCatching { s.windows }.getOrNull().orEmpty()
+        runCatching { collectCapsuleRects(list, dm) }
+        runCatching { collectAppWindow(list, dm) }
         val hits = ArrayList<String>(4)
         val all = ArrayList<String>(list.size)
         var best = 0

@@ -15,6 +15,12 @@ import java.lang.reflect.Method
 class HookParam(val thisObject: Any?, val args: Array<Any?>?) {
     var result: Any? = null
     var resultSet: Boolean = false
+
+    /**
+     * dev-956：原方法抛异常时的兜底。设了它，异常不会再往上抛，
+     * 而是用这里返回的值当作本次调用的结果（宿主给本包 RemoteViews 兜底用）。
+     */
+    var catchHandler: ((Throwable) -> Any?)? = null
 }
 
 object Hooks {

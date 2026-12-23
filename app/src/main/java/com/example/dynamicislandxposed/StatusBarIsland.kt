@@ -64,7 +64,7 @@ object StatusBarIsland {
     private var outWm: WindowManager? = null
     private var outParams: WindowManager.LayoutParams? = null
     private var attachedFull = false
-    private var background: GradientDrawable? = null
+    private var background: android.graphics.drawable.Drawable? = null
 
     /** 花下方那截「溢出状态栏窗口」的透明触摸窗（2038，只负责把点击转回来） */
     private var touchPad: View? = null
@@ -108,8 +108,14 @@ object StatusBarIsland {
     @Volatile
     private var gameHidden = false
 
+    /** 最近一次铺到花上的图标个数（诊断用：环空就是没图标可画） */
+    @Volatile private var lastIconsN = 0
+
     /** 上一次广播出去的「是不是视频场景」 */
     private var lastVideoFlag = false
+
+    /** dev-1032：root/Shizuku 下拉临时唤出到点隐藏的定时器 */
+    private var guardPeekExpire: Runnable? = null
 
     /** 上一次广播抑制状态的时间：隐藏期间当心跳补发，App 半路起来也能对上口径 */
     private var lastSuppressAt = 0L
@@ -139,6 +145,24 @@ object StatusBarIsland {
         gameLoop = r
         handler.postDelayed(r, 900L)
     }
+    /**
+     * dev-1032：root/Shizuku 可用时下拉状态栏临时显示胶囊盒 [durationMs]。
+     * 只给花放行，[GameGuard.isSuppressed] 仍为真，所以自动大胶囊/视频 30% 口径不变。
+     */
+    fun onGuardPeek(durationMs: Long) {
+        val ms = durationMs.coerceIn(500L, 15_000L)
+        GameGuard.armRootPeek(ms)
+        guardPeekExpire?.let { handler.removeCallbacks(it) }
+        val r = Runnable {
+            guardPeekExpire = null
+            showFlowerIfNeeded()
+        }
+        guardPeekExpire = r
+        handler.postDelayed(r, ms + 40L)
+        showFlowerIfNeeded()
+        Log.d(TAG, "guard peek show ms=$ms badge=$badge media=$mediaLive extra=$extraRow")
+    }
+
     private var hideRunnable: Runnable? = null
     /** 当前这条胶囊是不是位置页的预览（预览不可点，也不能一直压着花） */
     private var previewShowing = false
@@ -178,6 +202,11 @@ object StatusBarIsland {
     fun setConfig(snapshot: IslandPrefs.Snapshot) {
         config = snapshot
         CapsuleSwipe.animationsEnabled = snapshot.animationsEnabled
+        // dev-939：配置变化时重挂注入小胶囊材质，保持大小胶囊配色/样式同步
+        capsule?.let { pill ->
+            applyPillMaterial(pill)
+            GlassStyle.applyTextContrast(pill)
+        }
         showFlowerIfNeeded()
     }
 
@@ -196,6 +225,20 @@ object StatusBarIsland {
         // 同一个窗口里的 StatusBarWindowView / PhoneStatusBarView 会各触发一次 hook，
         // 按实例比会来回摘挂；按 rootView 比，同一扇窗只挂一次。
         return container.parent === statusBarView || container.rootView === statusBarView.rootView
+    }
+
+    private fun applyPillMaterial(pill: FrameLayout) {
+        val ctx = pill.context ?: return
+        GlassStyle.markSmallCapsule(pill)
+        pill.background = GlassStyle.windowPill(
+            pill,
+            dp(ctx, EXPANDED_HEIGHT_DP) / 2f,
+            blurBacked = false,
+            trackSnapshot = true,
+            useStrip = true,
+            small = true
+        )
+        background = pill.background
     }
 
     fun attach(statusBarView: ViewGroup): Boolean {
@@ -237,18 +280,13 @@ object StatusBarIsland {
 
         val pill = FrameLayout(ctx).apply {
             visibility = View.GONE
-            // 底色跟磨砂设置走（浓度/明度/底色），不再写死 95% 黑：注入兜底这条窗挂不
-            // 上自己的模糊，画一整块黑板在浅色背景上最扎眼；深色档仍会自动回白字。
-            background = GradientDrawable().apply {
-                setColor(GlassStyle.solidTint(ctx))
-                cornerRadius = dp(ctx, EXPANDED_HEIGHT_DP) / 2f
-                setStroke(dp(ctx, 1), Color.parseColor("#26FFFFFF"))
-            }.also { background = it }
+            // dev-939（§19.90）：状态栏注入小胶囊也走统一的小胶囊材质（GlassPillDrawable /
+            // StylePlateDrawable），不再是一块手写的 GradientDrawable 纯色；小胶囊 +8% 明度提亮。
             layoutParams = FrameLayout.LayoutParams(
                 dp(ctx, 240), dp(ctx, EXPANDED_HEIGHT_DP), Gravity.TOP or Gravity.CENTER_HORIZONTAL
             )
+            applyPillMaterial(this)
         }
-        background = pill.background as GradientDrawable
 
         val icon = ImageView(ctx).apply {
             layoutParams = FrameLayout.LayoutParams(dp(ctx, 32), dp(ctx, 32), Gravity.START or Gravity.CENTER_VERTICAL)
@@ -527,6 +565,67 @@ object StatusBarIsland {
         flower?.invalidate()
     }
 
+    /** 只有下载 / VPN 行：badge=0、没在播，也要把应用盘露出来 */
+    @Volatile
+    private var extraRow = false
+
+    fun setExtraRow(present: Boolean) {
+        if (extraRow == present) return
+        extraRow = present
+        if (present) {
+            // 清 badge 时会把图标环清空，这里补回来
+            flower?.setAppIcons(IslandSystemUiHost.iconDrawables(flower?.context ?: return))
+        }
+        showFlowerIfNeeded()
+    }
+
+    /** 诊断：注入花现在到底画没画、画在哪、几个图标 —— 真正的花是独立悬浮窗 */
+    fun diagText(): String {
+        // 宿主进程里的快照状态：透镜折射要它，App 那边看不到宿主的对象，只能这里带回去
+        val snap = if (GlassSnapshot.ready()) "就绪" else "待抓"
+        val box = outBox
+        val p = outParams
+        val why = when {
+            (gameHidden || GameGuard.isSuppressed()) && !GameGuard.rootPeekActive() -> "游戏助手压制"
+            GameGuard.rootPeekActive() -> "root下拉临时唤出"
+            box == null -> "没建独立窗"
+            p == null -> "没有窗参"
+            box.visibility != android.view.View.VISIBLE -> "窗被隐藏"
+            p.width <= 0 || p.height <= 0 -> "窗尺寸为0"
+            badge <= 0 && !mediaLive && !extraRow -> "角标0且无音乐且无单行"
+            else -> "应在屏"
+        }
+        val pos = if (box != null && p != null) "${p.x},${p.y} ${p.width}x${p.height}" else "-"
+        return "快照=$snap ready=$isReady 独立窗=${when {
+            box == null -> "没建"
+            box.visibility == android.view.View.VISIBLE -> "在"
+            else -> "隐藏"
+        }} 位=$pos 图标=${lastIconsN}个 角标=$badge 在播=$mediaLive 单行=$extraRow " +
+            "样式=${when {
+                badge > 0 && mediaLive -> "混合"
+                badge > 0 -> "消息"
+                mediaLive -> "唱片"
+                else -> "无"
+            }} 因=$why " +
+            // 这一段说的是**本进程**（状态栏注入所在的进程）自己的玻璃绘制情况。
+            // 注入行就是在这里画的，跟宿主 App 那份计数是两套，不能混着看。
+            "本进程 行绘=${GlassPillDrawable.rowDrawCount}" +
+            " 窗绘=${GlassPillDrawable.winDrawCount}" +
+            "(${"%.0f".format(GlassPillDrawable.winLastW)}x${"%.0f".format(GlassPillDrawable.winLastH)})" +
+            " 板绘=${GlassPillDrawable.plateDrawCount}" +
+            " 总绘=${GlassPillDrawable.anyDrawCount}" +
+            "(${"%.0f".format(GlassPillDrawable.anyLastW)}x${"%.0f".format(GlassPillDrawable.anyLastH)}" +
+            ":${GlassPillDrawable.anyLastTag})" +
+            " 无图=${GlassPillDrawable.anySnapMissing}" +
+            " 近=" + synchronized(GlassPillDrawable.recent) {
+                GlassPillDrawable.recent.joinToString("<")
+            } + " off=" + GlassPillDrawable.anyLastTag + ":" +
+                "%.0f".format(GlassPillDrawable.anyLastW) + "x" +
+                "%.0f".format(GlassPillDrawable.anyLastH) +
+            " 缺图=${GlassPillDrawable.rowSnapMissing} " +
+            "参=${GlassGpu.lastUniforms.ifBlank { "-" }}"
+    }
+
     fun setMediaLive(live: Boolean) {
         mediaLive = live
         showFlowerIfNeeded()
@@ -536,7 +635,7 @@ object StatusBarIsland {
         badge = count.coerceIn(0, 99)
         if (disabled) return
         flower?.setBadge(badge)
-        if (badge == 0) flower?.setAppIcons(emptyList())
+        if (badge == 0 && !extraRow) flower?.setAppIcons(emptyList())
         showFlowerIfNeeded()
     }
 
@@ -616,7 +715,7 @@ object StatusBarIsland {
     private fun showFlowerIfNeeded() {
         val box = flowerHit ?: return
         // 大胶囊在屏也不藏（2026-12-09 统一口径）：原来这里 hostBigCovered 就整组 GONE
-        if (gameHidden || GameGuard.isSuppressed()) {
+        if ((gameHidden || GameGuard.isSuppressed()) && !GameGuard.rootPeekActive()) {
             box.visibility = View.GONE
             flower?.stopSpin()
             removeOverlayFlower()
@@ -634,7 +733,7 @@ object StatusBarIsland {
         }
         // 注入层是唯一画花的人（宿主那扇 2038 窗口在状态栏下面，画花也点不到）：
         // badge>0 是消息花，badge=0 且播放器收着是唱片花，两者都没有才隐藏。
-        if (badge <= 0 && !mediaLive) {
+        if (badge <= 0 && !mediaLive && !extraRow) {
             box.visibility = View.GONE
             flower?.stopSpin()
             removeOverlayFlower()
@@ -1092,6 +1191,7 @@ object StatusBarIsland {
         // 旧图超过 2 分钟也重捞一次，避免花上挂着上一首的封面
         if (mediaLive && NowArt.stale(120_000L)) runCatching { NowArt.pullFromSystem(ctx) }
         val fl = outFlower ?: return
+        lastIconsN = icons.size
         fl.layoutParams = FrameLayout.LayoutParams(flowerW, flowerH, Gravity.CENTER)
         fl.setBadge(badge)
         fl.setMediaActive(mediaLive)

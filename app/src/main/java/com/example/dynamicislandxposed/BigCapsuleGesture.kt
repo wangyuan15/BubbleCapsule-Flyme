@@ -34,13 +34,34 @@ internal class BigCapsuleGesture(
     var swipeFired = false
         private set
 
+    /** dev-842：按下那根手指的 pointerId。dx/dy 只拿这根手指的坐标算，别的手指不算数 */
+    var pointerId = -1
+        private set
+
     fun down(event: MotionEvent) {
+        pointerId = event.getPointerId(0)
         downX = event.rawX
         downY = event.rawY
         moved = false
         horizontal = false
         vertical = false
         swipeFired = false
+    }
+
+    /** 主指针在当前事件里的下标；-1 = 主指针已经不在这串事件里（已抬起） */
+    fun activeIndex(event: MotionEvent): Int =
+        if (pointerId < 0) 0 else event.findPointerIndex(pointerId)
+
+    private fun rawXOf(event: MotionEvent): Float {
+        val i = activeIndex(event)
+        if (i <= 0 || android.os.Build.VERSION.SDK_INT < 29) return event.rawX
+        return event.getRawX(i)
+    }
+
+    private fun rawYOf(event: MotionEvent): Float {
+        val i = activeIndex(event)
+        if (i <= 0 || android.os.Build.VERSION.SDK_INT < 29) return event.rawY
+        return event.getRawY(i)
     }
 
     /**
@@ -58,9 +79,9 @@ internal class BigCapsuleGesture(
         return moved
     }
 
-    fun dx(event: MotionEvent): Float = event.rawX - downX
+    fun dx(event: MotionEvent): Float = rawXOf(event) - downX
 
-    fun dy(event: MotionEvent): Float = event.rawY - downY
+    fun dy(event: MotionEvent): Float = rawYOf(event) - downY
 
     fun markSwipeFired() {
         swipeFired = true

@@ -40,43 +40,68 @@ class IslandNotificationListener : NotificationListenerService() {
                 record("撤通知跳过：监听器没连着")
                 return false
             }
-            // 先拿到 sbn：撤委托推送（魅族推送服务代发）时只给 key 撤不掉，
-            // 还得按「key 里的原包名」「真正发通知的包名」各撤一次
-            val sbn = runCatching { svc.activeNotifications?.firstOrNull { it.key == key } }.getOrNull()
-            val keyPkg = key.split("|").getOrNull(1)?.takeIf { it.isNotBlank() }
-            val tag = sbn?.tag ?: key.split("|").getOrNull(3)?.takeIf { it != "null" }
-            val id = sbn?.id ?: key.split("|").getOrNull(2)?.toIntOrNull() ?: 0
-            var ok = false
-            // ① 按 key 撤（普通通知这条路就够）
-            ok = runCatching { svc.cancelNotification(key) }.isSuccess || ok
-            // ② 按「key 里的包名 + tag + id」撤（委托推送的原应用注册名）
-            if (keyPkg != null) {
-                ok = runCatching { svc.cancelNotification(keyPkg, tag, id) }.isSuccess || ok
+            val sbn0 = runCatching { svc.activeNotifications?.firstOrNull { it.key == key } }.getOrNull()
+            // Android 的 key 是 pkg|id|tag|userId：包名在第 0 段。
+            // 旧代码把第 1 段（其实是个数字 id）当包名、第 3 段（userId）当 tag，
+            // 补撤那两路等于拿错的 tag/id 一直白撤 —— 这里只认 sbn 自己的真值
+            val pkg = sbn0?.packageName ?: key.substringBefore("|").takeIf { it.isNotBlank() } ?: return false
+            val tag = sbn0?.tag
+            val id = sbn0?.id ?: key.split("|").getOrNull(1)?.toIntOrNull() ?: 0
+            val ongoing = sbn0 != null &&
+                (sbn0.notification.flags and android.app.Notification.FLAG_ONGOING_EVENT) != 0
+            val clearable = sbn0?.isClearable ?: true
+            val groupKey = sbn0?.groupKey
+            // 撤掉后又被推送服务重推 vs 根本撤不掉：只有 postTime 能区分。
+            // 前者要「压制重推」，后者只能换路子（root / 放弃），别混成一句「撤不掉」
+            val basePost = sbn0?.postTime ?: 0L
+            var fired = 0
+
+            fun findNow(): android.service.notification.StatusBarNotification? = runCatching {
+                svc.activeNotifications?.firstOrNull { it.key == key }
+            }.getOrNull()
+
+            fun kill(round: String) {
+                fired++
+                // ① key ② 发件包+tag+id ③ 同组summary（有的推送是「子条撤了、组头还挂着」）
+                runCatching { svc.cancelNotification(key) }
+                runCatching { svc.cancelNotification(pkg, tag, id) }
+                if (groupKey != null) runCatching { svc.cancelNotification(groupKey) }
+                record(
+                    "撤通知[$round] key=$key 包=$pkg tag=$tag id=$id 组=${groupKey ?: "-"} " +
+                        "常驻=$ongoing 可清=$clearable"
+                )
             }
-            // ③ 按「真正发通知的包名」撤（com.meizu.cloud 这类推送服务）
-            val postPkg = sbn?.packageName
-            if (postPkg != null && postPkg != keyPkg) {
-                ok = runCatching { svc.cancelNotification(postPkg, tag, id) }.isSuccess || ok
-            }
-            record("撤通知：key 撤=${ok} 原包=${keyPkg ?: "-"} 发件包=${postPkg ?: "-"}")
-            // 600ms 后确认还在不在：cancelNotification 对不存在/没权限的条目是静默空操作，
-            // 不抛异常，只能回查。还在就再补一次（有的推送会立刻重发）
-            svc.uiHandler.postDelayed({
-                val alive = runCatching {
-                    svc.activeNotifications?.any { it.key == key } == true
-                }.getOrDefault(false)
-                if (alive) {
-                    runCatching { svc.cancelNotification(key) }
-                    if (keyPkg != null) runCatching { svc.cancelNotification(keyPkg, tag, id) }
-                    if (postPkg != null && postPkg != keyPkg) {
-                        runCatching { svc.cancelNotification(postPkg, tag, id) }
+
+            kill("首次")
+            lastCancelInfo = "撤中 包=$pkg 常驻=$ongoing 可清=$clearable"
+            // cancelNotification 对不存在/没权限/常驻条目是静默空操作，只能回查。
+            // 三次复查：还在就补撤，最后一次仍活着就明确写「撤不掉」，别再假装成功
+            longArrayOf(300L, 900L, 2200L).forEachIndexed { i, ms ->
+                svc.uiHandler.postDelayed({
+                    val now = findNow()
+                    if (now == null) {
+                        lastCancelInfo = "已消失(${ms}ms复查) 包=$pkg 撤${fired}次"
+                        record("撤通知复查[$ms ms]：已从通知栏消失")
+                        return@postDelayed
                     }
-                    record("撤通知复查：600ms 还在，已补撤一次")
-                } else {
-                    record("撤通知复查：已从通知栏消失")
-                }
-            }, 600L)
-            return ok
+                    val reposted = basePost != 0L && now.postTime != basePost
+                    if (reposted && i >= 1) {
+                        // 撤掉后又被重推：postTime 会变。再撤一次也没用，得靠短时压制
+                        lastCancelInfo = "重发(postTime 变了) 包=$pkg 撤${fired}次 组=${groupKey != null}"
+                        record("撤通知复查[$ms ms]：撤掉后同 key 又被重推（postTime=$basePost→${now.postTime}）")
+                        kill("重发再撤")
+                        return@postDelayed
+                    }
+                    if (i < 2) {
+                        kill("补撤${i + 1}")
+                        lastCancelInfo = "仍在→补撤${i + 1} 包=$pkg 常驻=$ongoing 可清=$clearable"
+                    } else {
+                        lastCancelInfo = "仍在(撤不掉) 包=$pkg 常驻=$ongoing 可清=$clearable 组=${groupKey != null}"
+                        record("撤通知失败：三次复查都还在且 postTime 没变，可能常驻/不可清/系统不允许第三方撤")
+                    }
+                }, ms)
+            }
+            return true
         }
 
         /** 诊断用：监听器是否真的连着，最近一条通知走到了哪一步 */
@@ -86,6 +111,11 @@ class IslandNotificationListener : NotificationListenerService() {
 
         @Volatile
         var lastEvent = "（还没有收到通知）"
+            private set
+
+        /** 最近一次撤通知的结果（诊断用一句话） */
+        @Volatile
+        var lastCancelInfo: String = "（还没撤过）"
             private set
 
         fun debugInfo(): String = lastEvent
@@ -176,6 +206,31 @@ class IslandNotificationListener : NotificationListenerService() {
             return svc.mediaIsland?.hasWindow() == true
         }
 
+        /**
+         * dev-961：App 自判兜底（宿主信号没到时）—— 有没有「视频名单里的 App」的会话正在播？
+         * 返回包名，没有返回 null。权限同 getActiveSessions（通知使用权，本类就是监听器）。
+         * 不依赖 NotificationListenerService 连没连上：静态查一次即可。
+         */
+        fun playingVideoSessionPackage(context: Context): String? = runCatching {
+            val mgr = context.getSystemService(Context.MEDIA_SESSION_SERVICE) as MediaSessionManager
+            val sessions = mgr.getActiveSessions(
+                ComponentName(context, IslandNotificationListener::class.java)
+            )
+            sessions.firstOrNull { c ->
+                c.packageName != context.packageName &&
+                    GameGuard.isVideoPackage(context, c.packageName, null) &&
+                    isPlayingState(c.playbackState?.state)
+            }?.packageName
+        }.getOrNull()
+
+        /** 和实例里 isPlaying 同一口径：PLAYING / BUFFERING / CONNECTING */
+        private fun isPlayingState(state: Int?): Boolean {
+            val s = state ?: PlaybackState.STATE_NONE
+            return s == PlaybackState.STATE_PLAYING ||
+                s == PlaybackState.STATE_BUFFERING ||
+                s == PlaybackState.STATE_CONNECTING
+        }
+
         /** 点掉/换下一条时收起大胶囊面板里的消息行（监听器没连上也要能找到服务建的面板） */
         fun hideMessageOnMedia() {
             BigCapsulePanelHost.peek()?.hideMessage()
@@ -258,29 +313,19 @@ class IslandNotificationListener : NotificationListenerService() {
     /** 标题+正文 → 最近是谁发的（包名, 时间）：丢弃「真实应用已发过、推送服务又转一份」的副本 */
     private val recentContentPoster = HashMap<String, Pair<String, Long>>()
 
-    private var configReceiver: android.content.BroadcastReceiver? = null
+    private var configHook: (() -> Unit)? = null
 
     private fun registerConfigReceiver() {
-        if (configReceiver != null) return
-        val receiver = object : android.content.BroadcastReceiver() {
-            override fun onReceive(ctx: Context?, intent: Intent?) {
-                if (intent?.action != IslandBridge.ACTION_CONFIG) return
-                val snapshot = IslandPrefs.load(this@IslandNotificationListener)
-                CapsuleSwipe.animationsEnabled = snapshot.animationsEnabled
-                mediaIsland?.applySnapshot(snapshot)
-            }
+        if (configHook != null) return
+        // dev-853：改为进程内回调。CONFIG 广播现在只发 SystemUI 宿主（见 IslandBridge.updateConfig），
+        // 本进程不再注册 ACTION_CONFIG 接收器（同一条大广播投回自己会撑爆 binder 异步缓冲）
+        val h: () -> Unit = {
+            val snapshot = IslandPrefs.load(this@IslandNotificationListener)
+            CapsuleSwipe.animationsEnabled = snapshot.animationsEnabled
+            mediaIsland?.applySnapshot(snapshot)
         }
-        configReceiver = receiver
-        val filter = android.content.IntentFilter().apply {
-            addAction(IslandBridge.ACTION_CONFIG)
-        }
-        runCatching {
-            if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.TIRAMISU) {
-                registerReceiver(receiver, filter, RECEIVER_EXPORTED)
-            } else {
-                registerReceiver(receiver, filter)
-            }
-        }.onFailure { Log.d(TAG, "config receiver failed: ${it.message}") }
+        configHook = h
+        runCatching { IslandBridge.addLocalConfigHook(h) }
     }
 
     override fun onCreate() {
@@ -301,6 +346,8 @@ class IslandNotificationListener : NotificationListenerService() {
         // 而监听器往往先一步被系统叫醒，这时候队列还是空的 —— 下面「有消息就别让音乐抢镜」
         // 和花朵角标都会判成 0。restore() 里已有内容时直接返回，重复调用无副作用。
         runCatching { IslandInbox.restore(this) }
+        // dev-927：旧版本可能把 VPN 常驻状态通知误收进收纳队列，连上后先清一次残留胶囊
+        runCatching { purgeVpnInboxOnConnect() }
         record("监听器已连接")
         refreshLiveReserve()
         if (sessionWatcher == null) registerSessionWatcher()
@@ -324,8 +371,8 @@ class IslandNotificationListener : NotificationListenerService() {
     }
 
     override fun onDestroy() {
-        configReceiver?.let { runCatching { unregisterReceiver(it) } }
-        configReceiver = null
+        configHook?.let { h -> runCatching { IslandBridge.removeLocalConfigHook(h) } }
+        configHook = null
         unregisterSessionWatcher()
         unwatchAll()
         AmapLinkNav.onUpdate = null
@@ -390,6 +437,41 @@ class IslandNotificationListener : NotificationListenerService() {
             }, 800L)
         }
 
+        // VPN / 代理：常驻通知被撤 = 断开连接。很多 VPN「先撤再发」刷新同一条，
+        // 1.5 秒内又回来就不算断开，避免连着的时候闪一次「已断开」。
+        // dev-927：即使旧版本没登记过 vpnSignature，VPN 包名被撤也要走这条确认，
+        // 否则之前在收纳队列里的旧 VPN 胶囊永远清不掉。
+        val vpnKey = sbn?.key.orEmpty()
+        val vpnRemoved = (vpnKey.isNotEmpty() && vpnSignature.containsKey(vpnKey)) ||
+            IslandInbox.isVpnLikePkg(pkg)
+        if (vpnRemoved) {
+            val trackKey = vpnKey.ifEmpty { "pkg:$pkg" }
+            val stamp = SystemClock.elapsedRealtime()
+            vpnGoneAt[trackKey] = stamp
+            uiHandler.postDelayed({
+                if (vpnGoneAt[trackKey] == stamp) {
+                    vpnGoneAt.remove(trackKey)
+                    if (vpnKey.isNotEmpty()) vpnSignature.remove(vpnKey)
+                    // 先撤再发且新通知仍处于连接中：不误收刚挂回去的状态行
+                    if (activeVpnConnected(pkg)) return@postDelayed
+                    val label = runCatching {
+                        val pm = packageManager
+                        pm.getApplicationLabel(pm.getApplicationInfo(pkg, 0)).toString()
+                    }.getOrDefault(pkg)
+                    runCatching {
+                        startService(
+                            Intent(this, IslandOverlayService::class.java).apply {
+                                action = IslandOverlayService.ACTION_VPN_GONE
+                                putExtra(IslandOverlayService.EXTRA_PKG, pkg)
+                                putExtra(IslandOverlayService.EXTRA_TITLE, label)
+                            }
+                        )
+                    }
+                    record("$pkg VPN 断开，收掉状态行并清理收纳残留")
+                }
+            }, 1500L)
+        }
+
         // 只做一件事：如果是音乐通知被撤，把音乐岛收掉。消息收纳一律不动——
         // 微信/QQ 大量「先撤再发」刷新同一条通知，一删就会把刚收进来的消息抹掉，
         // 表现就是「闪两下就没了」。收纳条目只在用户点大胶囊或滑走时才清。
@@ -423,6 +505,9 @@ class IslandNotificationListener : NotificationListenerService() {
 
     override fun onNotificationPosted(sbn: StatusBarNotification?) {
         sbn ?: return
+        // 留一份原通知对象：RemoteInput / Action 不能落盘也不能跨进程，
+        // 用户点「回复」时只认这一份（先撤再发很常见，所以 removed 时不做清理，靠 8 条上限淘汰）
+        runCatching { IslandReply.remember(sbn.key, sbn.notification) }
         runCatching { handle(sbn) }.onFailure { Log.d(TAG, "listener handle failed: ${it.message}") }
         refreshLiveReserve()
     }
@@ -506,6 +591,8 @@ class IslandNotificationListener : NotificationListenerService() {
         val sessions = runCatching {
             val mgr = getSystemService(Context.MEDIA_SESSION_SERVICE) as MediaSessionManager
             mgr.getActiveSessions(ComponentName(this, IslandNotificationListener::class.java))
+        }.onFailure {
+            record("点花：取播放器会话失败 ${it.javaClass.simpleName}:${it.message.orEmpty().take(50)}")
         }.getOrNull().orEmpty().filter { it.packageName != packageName }
         // 用户点花就是想看到播放器：暂停着也该放回来，所以优先在播的，其次任何还活着的会话
         val ctrl: MediaController = sessions.firstOrNull { isPlaying(it) }
@@ -516,6 +603,10 @@ class IslandNotificationListener : NotificationListenerService() {
                 if (sessions.isNotEmpty()) {
                     record("点花：${sessions.first().packageName} 会话在但暂停，按口径不展开音乐岛")
                 }
+                IslandTapDiag.recordEvent(
+                    this, "SHOW", "音乐盘", "监听器",
+                    "点花未展开播放器：sessions=${sessions.joinToString { it.packageName }.ifBlank { "无" }}"
+                )
                 return false
             }
         val island = mediaIsland ?: BigCapsulePanelHost.obtain(this).also { mediaIsland = it }
@@ -523,9 +614,25 @@ class IslandNotificationListener : NotificationListenerService() {
         val snapshot = IslandPrefs.load(this)
         // 现查一次这个播放器的通知：标题、歌词、封面基本都在里面，比缓存的更新
         val notif = freshNotification(ctrl.packageName)
-        val ok = island.showBest(ctrl, notif, ctrl.packageName, snapshot, force = true)
-        if (!ok) record("点花后音乐岛仍未能显示（建窗失败？）")
-        island.bindIfPossible(ctrl)
+        val ok = runCatching {
+            island.showBest(ctrl, notif, ctrl.packageName, snapshot, force = true)
+        }.onFailure {
+            record("点花：音乐岛展开异常 ${it.javaClass.simpleName}:${it.message.orEmpty().take(60)}")
+            runCatching {
+                IslandTapDiag.recordEvent(
+                    this, "RENDER", "大胶囊面板", "MediaIslandView",
+                    "点花展开异常：${it.javaClass.simpleName}:${it.message.orEmpty().take(60)}"
+                )
+            }
+        }.getOrDefault(false)
+        if (!ok) {
+            record("点花后音乐岛仍未能显示（建窗失败？）")
+            IslandTapDiag.recordEvent(
+                this, "SHOW", "音乐盘", "监听器",
+                "点花展开播放器失败 pkg=${ctrl.packageName} 有通知=${notif != null} sessions=${sessions.joinToString { it.packageName }}"
+            )
+        }
+        runCatching { island.bindIfPossible(ctrl) }
         return ok
     }
 
@@ -557,6 +664,15 @@ class IslandNotificationListener : NotificationListenerService() {
         val current = mediaIsland?.currentPackage()
         val others = controllers.filter { it.packageName != packageName }
         val playing = others.firstOrNull { isPlaying(it) }
+        // dev-960：横屏游戏 / 横屏视频守护期间不自动弹音乐岛。
+        // 守护口径是「整套收起」；视频场景只放行「新消息大胶囊 30% 透明」（dev-32）。
+        // 以前这里没有门：视频 App 自己的 MediaSession（B 站等）在播就被当成音乐在播 →
+        // showFromSession → ensureWindow 的 dim 分支放行 → 视频顶上多一块 30% 半透音乐胶囊。
+        // 用户主动点花走 restoreMediaIfPlaying（force），不经过这里，照常能展开。
+        if (GameGuard.isSuppressed()) {
+            record("横屏守护中，音乐盘不自动弹")
+            return
+        }
         // 没有任何会话在播、队列也空：花没有存在理由。
         // 之前只判 active==null，可暂停的会话仍然在活跃列表里，于是「队列 0 条 + 暂停」
         // 会一直留一朵唱片花（截图里那种）。
@@ -704,7 +820,7 @@ class IslandNotificationListener : NotificationListenerService() {
         override fun run() {
             if (!connected) { polling = false; return }
             if (!IslandPrefs.moduleEnabled(this@IslandNotificationListener)) {
-                pollHandler.postDelayed(this, 1200L)
+                pollHandler.postDelayed(this, 5000L)
                 return
             }
             runCatching {
@@ -745,9 +861,20 @@ class IslandNotificationListener : NotificationListenerService() {
                 } else {
                     // 没有在播的会话：清掉记忆，下次真开播还能补一次
                     autoShownSession = ""
+                    // dev-840：音乐停了就把频谱采集停掉。
+                    // 以前 SpectrumTap 只在播放时 start、从没 stop —— 只要听过一次书，
+                    // 它就 48kHz 采全局输出一直挂到重启，是 6% 耗电里最大的一项。
+                    if (SpectrumTap.running) runCatching { SpectrumTap.stop() }
                 }
             }
-            pollHandler.postDelayed(this, 1200L)
+            // dev-841：字色信号 —— 截图为主。截图旧了/没有就补拍一张（只量亮度，不进玻璃流水线）
+            runCatching {
+                if (ToneSignal.wantShot() && LiveWindowA11yService.alive) {
+                    LiveWindowA11yService.requestToneShot()
+                }
+            }
+            // dev-840：轮询只是兜底（会话回调才是主路），1.2s 一次太勤，改 5s
+            pollHandler.postDelayed(this, 5000L)
         }
     }
 
@@ -787,7 +914,9 @@ class IslandNotificationListener : NotificationListenerService() {
         }
         // 胶囊磨砂：趁面板还没弹出来先抓一张背景快照（面板弹出来后再抓会把自己拍进去）
         // 实测已确认系统真模糊可用时不必抓：那时候胶囊走窗级模糊，快照纯属白起一次 su
-        if (GlassStyle.enabled(this) && BlurProbe.state != BlurProbe.WORKS) {
+        if (GlassStyle.glassPath(this) &&
+            (GlassStyle.lensOn(this) || BlurProbe.state != BlurProbe.WORKS)
+        ) {
             runCatching { GlassSnapshot.ensureFresh(this) }
         }
 
@@ -953,6 +1082,12 @@ class IslandNotificationListener : NotificationListenerService() {
         val looksMedia = MediaIslandView.isMedia(notification)
         val sessionMedia = if (looksMedia) false else hasActiveMediaSession(pkg)
         if (looksMedia || sessionMedia) {
+            // dev-960：横屏游戏 / 横屏视频守护期间不自动弹音乐岛（媒体通知不算新消息，
+            // 视频场景也不该因此弹 30% 半透音乐胶囊）。消息照旧入队，退出守护后照常。
+            if (GameGuard.isSuppressed()) {
+                record("$pkg 媒体通知在横屏守护中，音乐岛不自动弹")
+                return
+            }
             // 音乐固定自绘：实况通道只留给高德导航
             // 媒体不看通知白名单：QQ 音乐 / 番茄畅听这类只挂会话的也要能拉起胶囊
             record("$pkg 走音乐岛（媒体通知=$looksMedia，有会话=$sessionMedia）")
@@ -987,11 +1122,34 @@ class IslandNotificationListener : NotificationListenerService() {
             return
         }
 
+        // VPN / 代理前置识别：按包名 + 常驻/速率特征认，断连后的「未连接」和
+        // 刚连上那一条（可能还没带速率）都不能掉进普通消息收纳，否则收纳里就会
+        // 永远挂着一枚旧 VPN 胶囊，面板轮播时像残影一样飘来飘去。
+        val vpnRawText = notification.extras
+            ?.getCharSequence(Notification.EXTRA_TEXT)?.toString().orEmpty()
+        val vpnTitle = notification.extras
+            ?.getCharSequence(Notification.EXTRA_TITLE)?.toString().orEmpty().trim()
+        val knownVpn = vpnSignature.containsKey(sbn.key.orEmpty())
+        val vpnLooking = IslandInbox.isVpnLikePkg(pkg) && (
+            isPersistent(notification) ||
+                notification.category == Notification.CATEGORY_SERVICE ||
+                RATE_HITS.containsMatchIn(vpnRawText)
+            )
+        if (knownVpn || vpnLooking) {
+            if (handleVpnState(sbn, pkg, vpnTitle, vpnRawText)) return
+        }
+
         // 常驻通知（VPN / 代理 / 前台服务 / 电池守护）默认不接管：
         // 这类通知不会消失、也不是「一条消息」，进胶囊就是一行永远挂着。
         // 带真进度的常驻（传输、安装）照旧放行，后面 isProgressNotification 再判。
         val handleOngoing = IslandPrefs.handleOngoing(this)
         if (!handleOngoing && isPersistent(notification) && !hasStructuredProgress(notification)) {
+            // VPN / 代理的常驻状态通知：正文基本只有速率（0 B/s↑ 7.44 KB/s↓）。
+            // 以前一律丢，现在只按「状态变化」弹一次大胶囊——不收进队列，
+            // 所以不会在收纳里挂一行永远不消失，也不会被每秒的速率刷新顶回来。
+            if (RATE_HITS.containsMatchIn(vpnRawText) && rateOnly(vpnRawText)) {
+                if (handleVpnState(sbn, pkg, vpnTitle, vpnRawText)) return
+            }
             record("$pkg 是常驻通知（前台服务/ongoing），按设置不接管")
             return
         }
@@ -1055,10 +1213,11 @@ class IslandNotificationListener : NotificationListenerService() {
         // 每秒刷一次，但不是新消息。同一条通知 15 秒内再来就不重复弹，
         // 否则胶囊会被它一秒顶一次。
         val rateHits = RATE_HITS.findAll(cleanText).count()
-        if (rateHits >= 1 && rateOnly(cleanText)) {
+        if ((rateHits >= 1 && rateOnly(cleanText)) || vpnSignature.containsKey(sbn.key.orEmpty())) {
             // 纯速率状态通知（VPN / 代理：正文只剩「0 B/s↑ 7.44 KB/s↓」）：
-            // 不是消息，一条都不接管。它在状态栏原生位置照样看得见，
-            // 进胶囊只会每秒顶一次（21:41 那条 v2vpn 就是这样被收了 ×10）。
+            // 只按状态变化弹一次大胶囊，不收进队列（收进去就是一行永远挂着，
+            // 还会被每秒的速率刷新顶回来——21:41 那条 v2vpn 就被收了 ×10）。
+            if (handleVpnState(sbn, pkg, title, cleanText)) return
             record("$pkg 纯速率状态通知，不接管")
             return
         }
@@ -1331,6 +1490,166 @@ class IslandNotificationListener : NotificationListenerService() {
      * 正文除了速率什么都没有：去掉「x B/s」、数字和箭头/分隔符后剩不下字。
      * 「正在下载 1.2MB/s」这种带动词的不会被误判（下载那条早在更前面就接走了）。
      */
+    /** VPN / 代理状态通知的「状态指纹」：key -> 剥掉速率后的标题+正文 */
+    private val vpnSignature = HashMap<String, String>()
+    private val vpnGoneAt = HashMap<String, Long>()
+    private val vpnLastPop = HashMap<String, Long>()
+
+    /**
+     * VPN / 代理的常驻状态通知：只在状态真变了（连上、换服务器、协议变化）时弹一次大胶囊。
+     * 速率每秒刷新但指纹不变，所以不会一秒弹一次；弹出后不进收纳队列，不常驻小胶囊。
+     *
+     * @return true = 已交给 VPN 通道处理，调用方不要再走消息收纳
+     */
+    /** 断开的文案特征（各家的写法都收进来，宁可多认几个词也别漏） */
+    private val VPN_OFF_WORDS = listOf(
+        "未连接", "已断开", "未开启", "连接已断开", "已停止", "未运行", "已关闭", "已停用"
+    )
+
+    /** 当前系统里这个 VPN 包还有没有「已连接/连接中」的活通知（先撤再发时避免误收） */
+    private fun activeVpnConnected(pkg: String): Boolean {
+        val list = runCatching { activeNotifications }.getOrNull() ?: return false
+        return list.any { sbn ->
+            if (sbn.packageName != pkg) return@any false
+            val n = sbn.notification
+            val ex = n.extras
+            val text = ex?.getCharSequence(Notification.EXTRA_TEXT)?.toString().orEmpty()
+            val title = ex?.getCharSequence(Notification.EXTRA_TITLE)?.toString().orEmpty()
+            val off = VPN_OFF_WORDS.any { text.contains(it) || title.contains(it) }
+            !off && (RATE_HITS.containsMatchIn(text) || isPersistent(n) ||
+                n.category == Notification.CATEGORY_SERVICE)
+        }
+    }
+
+    /** 连上监听器时清掉旧版本误收进收纳队列的 VPN 状态胶囊 */
+    private fun purgeVpnInboxOnConnect() {
+        val pkgs = IslandInbox.vpnLikePackages()
+        if (pkgs.isEmpty()) return
+        pkgs.forEach { pkg ->
+            val keepRow = activeVpnConnected(pkg)
+            runCatching {
+                startService(
+                    Intent(this, IslandOverlayService::class.java).apply {
+                        action = IslandOverlayService.ACTION_VPN_GONE
+                        putExtra(IslandOverlayService.EXTRA_PKG, pkg)
+                        putExtra(IslandOverlayService.EXTRA_VPN_KEEP_ROW, keepRow)
+                    }
+                )
+            }
+        }
+        record("启动清理 VPN 收纳残留=${pkgs.joinToString(",")}")
+    }
+
+    private fun handleVpnState(
+        sbn: StatusBarNotification,
+        pkg: String,
+        title: String,
+        text: String
+    ): Boolean {
+        val key = sbn.key.orEmpty()
+        if (key.isEmpty()) return false
+        val sig = vpnFingerprint(title, text)
+        // 「断开」不一定撤通知：V2VPN / Clash 这类断开后常把同一条常驻通知改成
+        // 「未连接 / 已断开」，通知一直在、只是文案变了。光靠 onNotificationRemoved
+        // 永远等不到，表现就是「VPN 断了，胶囊还挂着」。
+        if (VPN_OFF_WORDS.any { text.contains(it) } || VPN_OFF_WORDS.any { title.contains(it) }) {
+            vpnSignature[key] = sig
+            vpnGoneAt.remove(key)
+            vpnLastPop.remove(key)
+            dispatchVpnGone(pkg, title, text)
+            record("$pkg VPN 文案显示已断开，收掉状态行")
+            return true
+        }
+        val old = vpnSignature[key]
+        vpnSignature[key] = sig
+        vpnGoneAt.remove(key)
+        if (vpnSignature.size > 16) vpnSignature.clear()
+        // 指纹只用来判「这条要不要推」：速率/时长每变一次就推一次，让行里的数字跟着走；
+        // 指纹没变（同一份文案重复贴）就不发，省一次跨进程。
+        // 会不会把胶囊反复顶出来由下载行的状态机管：收起来以后只更新留存，不再自己弹。
+        if (old == sig) return true
+        dispatchVpnCapsule(
+            title.ifBlank { "VPN" },
+            vpnLine2(text),             // 只留 ↑ 上行 / ↓ 下行两条速率，够短不会被省略号吞
+            pkg,
+            key,
+            runCatching { sbn.notification.contentIntent }.getOrNull()
+        )
+        record("$pkg VPN 状态推给大胶囊行")
+        return true
+    }
+
+    /**
+     * VPN 状态指纹：速率、连接时长、百分比、裸数字全部剥掉，只留「连没连上、连的哪」。
+     * 以前只剥速率，V2VPN 正文里还带 00:12:33 这种时长，每秒变一次指纹，
+     * 结果大胶囊被自己的倒计时一秒顶一次——表现就是「一直自己弹出」。
+     */
+    /**
+     * 第二行文案：只拼「↑ 上行   ↓ 下行」两条速率。
+     * V2VPN 原文是「代理 · ↑ 0 B/s ↓ 7.44 KB/s · 00:12:33」这种长句，塞进一行会被
+     * 省略号吃掉，只剩「↑ ↓...」——看起来就是上下行都没数据。
+     * 符号在前（↑ 0 B/s）和符号在后（0 B/s ↑）两种写法都认。
+     */
+    private fun dispatchVpnGone(pkg: String, title: String, text: String) {
+        runCatching {
+            startService(
+                Intent(this, IslandOverlayService::class.java).apply {
+                    action = IslandOverlayService.ACTION_VPN_GONE
+                    putExtra(IslandOverlayService.EXTRA_PKG, pkg)
+                    putExtra(IslandOverlayService.EXTRA_TITLE, title)
+                    putExtra(IslandOverlayService.EXTRA_TEXT, text)
+                }
+            )
+        }
+    }
+
+    private fun vpnLine2(text: String): String {
+        fun pick(sym: String): String? {
+            Regex("$sym\\s*(\\d+(?:\\.\\d+)?\\s*[KMGT]?B/s)")
+                .find(text)?.let { return it.groupValues[1].replace(" ", "") }
+            Regex("(\\d+(?:\\.\\d+)?\\s*[KMGT]?B/s)\\s*$sym")
+                .find(text)?.let { return it.groupValues[1].replace(" ", "") }
+            return null
+        }
+        val up = pick("↑")
+        val down = pick("↓")
+        return when {
+            up != null && down != null -> "↑ $up   ↓ $down"
+            up != null -> "↑ $up"
+            down != null -> "↓ $down"
+            else -> text
+        }
+    }
+
+    private fun vpnFingerprint(title: String, text: String): String {
+        var t = RATE_HITS.replace(text, " ")
+        t = Regex("\\d{1,2}:\\d{2}(:\\d{2})?").replace(t, " ")
+        t = Regex("\\d+(?:\\.\\d+)?\\s*%").replace(t, " ")
+        t = Regex("[0-9↑↓]").replace(t, " ")
+        t = Regex("[\\s·•\\-—–/|:：,，.。()（）\\[\\]→←]+").replace(t, " ")
+        return title.trim() + "|" + t.trim()
+    }
+
+    /** 走正常大胶囊链路，但带 no-inbox 标记：只弹不收纳（收起时长与大胶囊一致） */
+    private fun dispatchVpnCapsule(
+        title: String,
+        text: String,
+        pkg: String,
+        key: String?,
+        pi: android.app.PendingIntent? = null
+    ) {
+        val intent = Intent(this, IslandOverlayService::class.java).apply {
+            action = IslandOverlayService.ACTION_VPN_STATE
+            putExtra(IslandOverlayService.EXTRA_TITLE, title)
+            putExtra(IslandOverlayService.EXTRA_TEXT, text)
+            putExtra(IslandOverlayService.EXTRA_PKG, pkg)
+            // 点了直接进 VPN：下载行/消息行的 onOpen 走同一个 IslandLaunch
+            if (pi != null) putExtra(IslandOverlayService.EXTRA_PENDING_INTENT, pi)
+            if (!key.isNullOrEmpty()) putExtra(IslandOverlayService.EXTRA_NOTIF_KEY, key)
+        }
+        runCatching { startService(intent) }
+    }
+
     private fun rateOnly(text: String): Boolean {
         if (text.isEmpty() || !RATE_HITS.containsMatchIn(text)) return false
         val rest = RATE_HITS.replace(text, "")

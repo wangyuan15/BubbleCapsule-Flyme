@@ -97,9 +97,10 @@ object CapsuleTest {
     }
 
     /** 清掉测试塞进去的消息，真实通知不动 */
-    fun clearSeed(context: Context) {
+    fun clearSeed(context: Context): Int {
         runCatching { IslandInbox.removeTagged(TAG) }
         IslandInbox.persist(context)
+        return IslandInbox.size
     }
 
     fun newBigMessage(context: Context): IslandMessage {

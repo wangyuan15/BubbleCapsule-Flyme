@@ -91,6 +91,17 @@ object IslandPrefs {
 
     /** SystemUI 宿主状态：最近回执时间与实际窗口类型（0 = 未应答） */
     const val KEY_HOST_ACK_AT = "host_ack_at"
+
+    /**
+     * 玻璃快照模式。
+     * - [CAPTURE_FULL] 整屏（默认）：dev-722 那条路，`takeScreenshot` 拿全屏，
+     *   再把自己那几行窗镜像抹掉。坐标从屏幕原点算，简单不易错。
+     * - [CAPTURE_WINDOW] 只截前景应用窗（dev-782 起）：图里天然没有我们，不用抹，
+     *   但原点要跟着窗走，采样偏移是历史 bug 高发区。
+     */
+    const val KEY_CAPTURE_MODE = "glass_capture_mode"
+    const val CAPTURE_FULL = 0
+    const val CAPTURE_WINDOW = 1
     const val KEY_HOST_WINDOW_TYPE = "host_window_type"
     /** 宿主自报的活跃窗口数（0 = 它其实没在画） */
     const val KEY_HOST_WINDOWS = "host_windows"
@@ -203,6 +214,13 @@ object IslandPrefs {
     /** 撤回胶囊开关：清空/划掉后弹 3 秒「点这里撤回」，关掉则删除即最终（默认开） */
     const val KEY_UNDO_CAPSULE = "undo_capsule"
 
+    /** 诊断默认精简：只留能定位问题的那十几行，完整版在诊断页切回来（默认开） */
+    const val KEY_DIAG_BRIEF = "diag_brief"
+
+    fun diagBrief(context: Context): Boolean =
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .getBoolean(KEY_DIAG_BRIEF, true)
+
     /**
      * 大胶囊 UI 注入：真行（通话/音乐/下载/消息）交给 SystemUI 宿主在状态栏一层画，
      * App 只留一扇不可见、不吃触摸的「量位窗」维护状态与几何。默认关，要先在测试台验收。
@@ -255,7 +273,7 @@ object IslandPrefs {
         val mediaSwipe: Boolean = true,
         val flowerInCutout: Boolean = false,
         val animationsEnabled: Boolean = true,
-        val clearNotifOnDismiss: Boolean = false,
+        val clearNotifOnDismiss: Boolean = true,
         val undoCapsule: Boolean = true,
         /** 承载模式：0 自动 / 1 UI / 2 API / 3 APP，见 [CARRIER_AUTO] */
         val carrierMode: Int = CARRIER_AUTO,
@@ -293,8 +311,14 @@ object IslandPrefs {
     /**
      * 宿主是否真的在画：窗口类型 >2000（系统窗口）、回执 10 分钟内、且自报活窗数 > 0。
      * 只看「接管状态栏」开关不算数——开了开关但注入失败时，屏幕上一朵花都不会有。
+     *
+     * dev-959（§19.111）：先过 §18.10 的统一口径「UI 注入这一级在不在」——
+     * 接管状态栏 && (模式=自动 || 强制UI)。关掉「接管状态栏」/ 切到强制 API、强制 App 后，
+     * 宿主已经 destroy 停心跳，但 App 手里的旧回执最长 10 分钟内仍新鲜；只认回执的话
+     * 花的让位判断会把本地花窗拆掉、又因为开关关了不通知宿主 → 胶囊盒（含音乐岛）两头落空。
      */
     fun hostInjected(context: Context): Boolean {
+        if (!uiCarrierAllowed(context)) return false
         val sp = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         val type = sp.getInt(KEY_HOST_WINDOW_TYPE, 0)
         if (type <= 2000 && type != 9999) return false
@@ -304,6 +328,18 @@ object IslandPrefs {
         // 这条判死的后果很严重：App 会以为宿主没在画，自己去画 2038 的花 —— 那朵花在状态栏下面，点不动。
         if (type == 9999) return true
         return sp.getInt(KEY_HOST_WINDOWS, 0) > 0
+    }
+
+    /**
+     * dev-959：清掉 App 手里的宿主旧回执。关「接管状态栏」/ 切换承载模式时调用，
+     * 不让 10 分钟有效期内的旧回执继续冒充「宿主还在画」。
+     */
+    fun clearHostReceipt(context: Context) {
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).edit()
+            .putInt(KEY_HOST_WINDOW_TYPE, 0)
+            .putLong(KEY_HOST_ACK_AT, 0L)
+            .putInt(KEY_HOST_WINDOWS, 0)
+            .apply()
     }
 
     fun hostFlowerVisible(context: Context): Boolean =
@@ -329,6 +365,18 @@ object IslandPrefs {
     }
 
     fun load(context: Context): Snapshot {
+        // dev-948：system_server 里的宿主组件可能拿到 packageName=android 的 Context。
+        // 它没有自己的 data 目录，直接 getSharedPreferences 会抛
+        // "No data directory found for package android" 并杀死 system_server。
+        // 这类上下文（或任何读配置异常）一律退回默认快照，绝不向外抛。
+        if (context.packageName == "android") return defaultSnapshot()
+        return runCatching { loadUnsafe(context) }.getOrElse { defaultSnapshot() }
+    }
+
+    private fun defaultSnapshot(): Snapshot =
+        Snapshot(DEFAULT_Y_DP, DEFAULT_X_DP, DEFAULT_WIDTH_PERCENT)
+
+    private fun loadUnsafe(context: Context): Snapshot {
         val sp = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         val mode = sp.getInt(KEY_CARRIER_MODE, CARRIER_AUTO)
         val hostOn = (mode == CARRIER_AUTO || mode == CARRIER_UI) && systemUiHost(context)
@@ -357,7 +405,7 @@ object IslandPrefs {
             mediaSwipe = sp.getBoolean(KEY_MEDIA_SWIPE, true),
             flowerInCutout = sp.getBoolean(KEY_FLOWER_CUTOUT, false),
             animationsEnabled = sp.getBoolean(KEY_ANIMATIONS_ENABLED, true),
-            clearNotifOnDismiss = sp.getBoolean(KEY_CLEAR_NOTIF, false),
+            clearNotifOnDismiss = sp.getBoolean(KEY_CLEAR_NOTIF, true),
             undoCapsule = sp.getBoolean(KEY_UNDO_CAPSULE, true),
             hostBigInject = hostOn
         )
@@ -465,6 +513,17 @@ object IslandPrefs {
         if (RomCompat.isHarmonyOS) return false
         return context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
             .getBoolean(KEY_SYSTEM_UI_HOST, true)
+    }
+
+    /** 玻璃快照模式，见 [KEY_CAPTURE_MODE]；默认整屏 */
+    fun captureMode(context: Context): Int =
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .getInt(KEY_CAPTURE_MODE, CAPTURE_FULL)
+
+    fun setCaptureMode(context: Context, mode: Int) {
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).edit()
+            .putInt(KEY_CAPTURE_MODE, mode.coerceIn(CAPTURE_FULL, CAPTURE_WINDOW))
+            .apply()
     }
 
     /** 承载模式：0 自动 / 1 强制 UI / 2 强制 API / 3 强制 App 自绘 */

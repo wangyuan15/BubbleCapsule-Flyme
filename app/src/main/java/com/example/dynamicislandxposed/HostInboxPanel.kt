@@ -160,6 +160,7 @@ internal object HostInboxPanel {
             p.contentRoot(), rows,
             RowBlurRegions.PANEL_RADIUS_SCALE, RowBlurRegions.PANEL_RADIUS_MAX_DP
         )
+        p.setSystemRegionBlur(r.startsWith("已下发"))
         // 宿主进程的日志/prefs App 读不到：把结果广播回去落盘，诊断页直接看
         IslandBridge.hostBlurProbe(context, "逐行区域（${rows.size} 行）：$r ｜ 面板${p.realBlurState()}")
 
@@ -173,6 +174,7 @@ internal object HostInboxPanel {
                 val now = p.rowViews()
                 if (now.isEmpty()) return@postDelayed
                 val again = RowBlurRegions.applyOn(p.contentRoot(), now, RowBlurRegions.PANEL_RADIUS_SCALE, RowBlurRegions.PANEL_RADIUS_MAX_DP)
+                p.setSystemRegionBlur(again.startsWith("已下发"))
                 if (again != lastResult) {
                     lastResult = again
                     IslandBridge.hostBlurProbe(context, "逐行区域(补${120 + tick * 120}ms)：$again ｜ 面板${p.realBlurState()}")
@@ -183,7 +185,10 @@ internal object HostInboxPanel {
         p.watchRowLayout {
             if (!p.isShowing() || p.rowsMoving()) return@watchRowLayout
             val now = p.rowViews()
-            if (now.isNotEmpty()) RowBlurRegions.applyOn(p.contentRoot(), now, RowBlurRegions.PANEL_RADIUS_SCALE, RowBlurRegions.PANEL_RADIUS_MAX_DP)
+            if (now.isNotEmpty()) {
+                val res = RowBlurRegions.applyOn(p.contentRoot(), now, RowBlurRegions.PANEL_RADIUS_SCALE, RowBlurRegions.PANEL_RADIUS_MAX_DP)
+                p.setSystemRegionBlur(res.startsWith("已下发"))
+            }
         }
     }
 
@@ -238,19 +243,22 @@ internal object HostInboxPanel {
     private var lastFollowY = -1
     private var lastFollowW = -1
 
-    /** 宿主大胶囊换位/换高后，面板按真实底边跟过去；没有宿主大胶囊时不动。 */
-    fun followHostCapsule() {
-        val ctx = appCtx ?: return
-        val p = panel ?: return
+    /**
+     * 宿主大胶囊换位/换高后，面板按真实底边跟过去；没有宿主大胶囊时不动。
+     * @return true = 面板确实在往下让位（宿主大胶囊的新行要等这段让位走完再左入）
+     */
+    fun followHostCapsule(): Boolean {
+        val ctx = appCtx ?: return false
+        val p = panel ?: return false
         // 已经在退场的小面板不再接受几何更新：
         // 18:40:37.293 小面板带着 3 行开始退（delay=180ms），同一时间大胶囊从 3 行收到 1 行。
         // 旧代码把新底边（406+8）塞给它，它一边淡出一边往上钻，
         // 正好穿过还在 934 底边的大胶囊——用户看到的就是「大小胶囊叠在一起」。
-        if (p.isHiding()) return
+        if (p.isHiding() || !p.isShowing()) return false
         val hostBottom = hostCapsuleBottom()
-        if (hostBottom < 0) return
+        if (hostBottom < 0) return false
         val bottom = if (hostBottom > 0) hostBottom else CarrierState.appBigBottom()
-        if (bottom <= 0) return
+        if (bottom <= 0) return false
         val hostWidth = IslandSystemUiHost.capsuleWidthPx()
         val width = when {
             hostWidth > 0 -> hostWidth
@@ -258,12 +266,12 @@ internal object HostInboxPanel {
             else -> CarrierState.appBigWidth()
         }
         val y = bottom + dp(ctx, 8)
+        // 同一个落点（同一底边、同一宽度）不重复启动动画：否则 ackFirstFrame 的 publish
+        // 会在让位动画中途把它 cancel 重跑，大胶囊按旧时长起跑又撞上还没让完的面板。
+        if (y == lastFollowY && width == lastFollowW) return false
+        val moved = p.hostYNow() != y
         p.setHostGeometry(y, width)
         p.applyHostGeometry()
-        // 同一个落点（同一底边、同一宽度）不用每帧都回传：拖动中会被每帧调一次，
-        // 以前一次拖动能刷出几百条 follow 事件，日志看不见别的、还白占 IPC
-        val dragging = HostBigCapsule.isDragging()
-        if (y == lastFollowY && width == lastFollowW) return
         lastFollowY = y
         lastFollowW = width
         publishCarrier(p, true)
@@ -271,10 +279,12 @@ internal object HostInboxPanel {
         runCatching {
             IslandBridge.hostBigEvent(
                 ctx, 0, "panel",
-                "follow y=$y src=${if (hostBottom > 0) "宿主大胶囊" else "App"} dragging=$dragging"
+                "follow y=$y src=${if (hostBottom > 0) "宿主大胶囊" else "App"} dragging=${HostBigCapsule.isDragging()}"
             )
         }
+        return moved
     }
+
 
     private fun hostCapsuleBottom(): Int {
         // 大胶囊正被竖向拖动（窗口跟手中）：它的底边此刻是手指位置，不是落位点。

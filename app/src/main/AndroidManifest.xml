@@ -8,14 +8,33 @@
             <action android:name="android.intent.action.MAIN" />
             <category android:name="android.intent.category.LAUNCHER" />
         </intent>
+        <!-- dev-996：桌面底图判定需要识别非默认系统桌面（如 Niagara / bitpit.launcher） -->
+        <intent>
+            <action android:name="android.intent.action.MAIN" />
+            <category android:name="android.intent.category.HOME" />
+        </intent>
     </queries>
 
     <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
+    <!-- dev-1003：Android 14+ 直读系统桌面壁纸需要「所有文件访问权限」（WallpaperManager.getDrawable 限制） -->
+    <uses-permission android:name="android.permission.MANAGE_EXTERNAL_STORAGE" tools:ignore="ScopedStorage" />
+    <!-- 实时背景：MediaProjection 前台服务（Android 14 起必须声明类型） -->
+    <uses-permission android:name="android.permission.INTERNET" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <!-- dev-839：勿扰模式访问权限（Flyme 叫「模式访问权限」）：让 app 出现在系统那个列表里，可由用户手动开启 -->
+    <uses-permission android:name="android.permission.ACCESS_NOTIFICATION_POLICY" />
+    <!-- dev-819：常驻悬浮层改前台服务。普通后台服务在 Android 8+ 退台随时被回收，
+         之前的「点一下就死」就是它 —— 堆只 5MB、主线程 0 卡顿、没有任何内存回收事件，
+         属于被系统当普通后台进程清掉。 -->
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <!-- 通话胶囊里的「听筒/扬声器」切换：普通权限，装包即授权 -->
     <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS" />
+    <!-- Shizuku v11+ 的 API 客户端标识：没有这条，Shizuku 服务端不会把 binder 推给本 App -->
+    <uses-permission android:name="moe.shizuku.manager.permission.API_V23" />
 
     <application
+        android:name=".App"
         android:allowBackup="true"
         android:icon="@drawable/ic_island"
         android:roundIcon="@drawable/ic_island"
@@ -72,22 +91,82 @@
                 android:resource="@xml/accessibility_live_window" />
         </service>
 
+        <!-- dev-835：纯保活，不读内容不截屏（见 xml/keeper_a11y.xml） -->
+        <service
+            android:name=".KeeperA11yService"
+            android:exported="true"
+            android:label="气泡胶囊·保活"
+            android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE">
+            <intent-filter>
+                <action android:name="android.accessibilityservice.AccessibilityService" />
+            </intent-filter>
+            <meta-data
+                android:name="android.accessibilityservice"
+                android:resource="@xml/keeper_a11y" />
+        </service>
+
         <activity
             android:name=".IslandPositionActivity"
             android:exported="false"
             android:label="气泡胶囊位置" />
+
+        <activity
+            android:name=".PeekCapsuleActivity"
+            android:exported="true"
+            android:theme="@android:style/Theme.NoDisplay" />
+
+        <!-- 桌面/小窗/游戏助手能看到的入口：点一下临时呼出胶囊 -->
+        <activity-alias
+            android:name=".PeekCapsuleShortcut"
+            android:targetActivity=".PeekCapsuleActivity"
+            android:exported="true"
+            android:label="呼出胶囊"
+            android:icon="@drawable/ic_island">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity-alias>
+
+        <activity
+            android:name=".ReplyActivity"
+            android:exported="false"
+            android:theme="@android:style/Theme.Translucent.NoTitleBar"
+            android:windowSoftInputMode="stateVisible|adjustResize" />
 
         <provider
             android:name=".CapsuleClockProvider"
             android:authorities="${applicationId}.capsuletimer"
             android:exported="true" />
 
+        <!-- Shizuku：借 shell 身份抓帧，绕开无障碍截图 333ms 节流 -->
+        <!-- dev-812：跑在 `:shizuku` 独立进程。Shizuku 推 binder 时若这里抛异常，
+             只会带走这个进程，主进程照常启动，崩溃栈也能落盘带回来。 -->
+        <provider
+            android:name="rikka.shizuku.ShizukuProvider"
+            android:authorities="${applicationId}.shizuku"
+            android:multiprocess="false"
+            android:enabled="true"
+            android:exported="true"
+            android:permission="android.permission.INTERACT_ACROSS_USERS_FULL" />
+
         <service
             android:name=".IslandOverlayService"
             android:enabled="true"
-            android:exported="true" />
+            android:exported="true"
+            android:foregroundServiceType="specialUse">
+            <property
+                android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                android:value="持续在桌面显示胶囊与花朵悬浮层" />
+        </service>
 
-        <!-- 实况通知上的按钮回调（自己发自己的广播，不导出） -->
+        <!-- 实时背景帧源：MediaProjection 拿 30fps 屏幕内容，经 loopback 传给宿主采样 -->
+        <!-- 液态玻璃实验台：独立 Activity，不注入 SystemUI，先在安全环境里把 GPU 折射调好 -->
+        <activity
+            android:name=".GlassLabActivity"
+            android:exported="false"
+            android:theme="@android:style/Theme.DeviceDefault.NoActionBar" />
+<!-- 实况通知上的按钮回调（自己发自己的广播，不导出） -->
         <receiver
             android:name=".MediaCommandReceiver"
             android:exported="false" />

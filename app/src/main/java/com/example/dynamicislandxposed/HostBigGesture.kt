@@ -35,6 +35,11 @@ internal object HostBigGesture {
     @Volatile private var touching = false
     fun isTouching(): Boolean = touching
 
+    /** 当前手势落在哪一扇行窗上：dismiss 时能准确释放那一扇，别让漏掉的 UP 卡住整组计时 */
+    @Volatile private var touchingPanel: java.lang.ref.WeakReference<HostRowWindow>? = null
+    fun isTouching(panel: HostRowWindow): Boolean =
+        touching && (touchingPanel?.get() === panel || touchingPanel?.get() == null)
+
     /** 每扇行窗自己的手势状态（按下点、接管标记、暂停标记） */
     private class St(val gesture: BigCapsuleGesture) {
         var claimed = false
@@ -99,6 +104,7 @@ internal object HostBigGesture {
                 st.claimed = false
                 st.paused = false
                 touching = true
+                touchingPanel = java.lang.ref.WeakReference(panel)
                 // 一按下就先让 App 停表：等到越过 slop 才停，跨进程在路上慢一步，
                 // 到点的那一下可能已经排进队了。一律重发一对 DOWN/UP，不看旧标记，
                 // 否则上一次漏了 UP 会让整组永久停在「已暂停（按住中）」。
@@ -141,7 +147,10 @@ internal object HostBigGesture {
             }
 
             MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
-                touching = false
+                if (touchingPanel?.get() === panel || touchingPanel?.get() == null) {
+                    touching = false
+                    touchingPanel = null
+                }
                 if (!st.claimed) {
                     // 只是点一下没划起来：DOWN 时停的表要在这里恢复，否则整组永远不到点
                     if (st.paused) {
@@ -173,8 +182,9 @@ internal object HostBigGesture {
                         "${CapsuleSwipe.upDismissPx(density).toInt()}"
                 )
                 if (!cancel && horizontalReached) {
-                    // 左右滑都算「收掉当前这一行」，方向只用于日志；退场是原地淡出，不是右出
+                    // 左右滑都算「收起当前这一行」，方向只用于日志；退场统一原地淡出，不是右出
                     panel.markGestureExit(row, fadeUp = false)
+                    panel.startFadeExit()
                     emit(key, if (dx > 0f) "swipe_right" else "swipe_left")
                 } else if (!cancel && upReached) {
                     // 先登记「这行是被上滑划走的」：宿主补位时会按上浮淡出退场，不再右出；
@@ -186,9 +196,6 @@ internal object HostBigGesture {
                 // 划走的行由 App 回快照重排；没过的在这里回弹。两条都先把本地几何归零
                 val root = panel.gestureRoot()
                 if (!cancel && (upReached || horizontalReached)) {
-                    if (horizontalReached) {
-                        row.animate().alpha(0f).setDuration(120).start()
-                    }
                     root.animate().alpha(1f).translationX(0f).setDuration(120).start()
                 } else {
                     root.animate().translationX(0f).alpha(1f).setDuration(180).start()
@@ -201,6 +208,24 @@ internal object HostBigGesture {
             }
         }
         return false
+    }
+
+    /**
+     * 行窗被摘掉时兜底：手指按下后窗口若先被收起/重建，系统不会再补 ACTION_UP/CANCEL，
+     * 全局 touching 和这扇窗的 pausedByTouch 就会一直挂着，整组计时永远不再自动回缩。
+     * 这里按「松手」释放这一扇并清掉全局手势标记。
+     */
+    fun onPanelDismissed(panel: HostRowWindow) {
+        val st = states.remove(panel)
+        val wasPaused = st?.paused == true || panel.isPausedByTouch()
+        if (st != null) st.paused = false
+        if (touchingPanel?.get() === panel || touchingPanel?.get() == null) {
+            touching = false
+            touchingPanel = null
+        }
+        if (wasPaused) {
+            runCatching { panel.resumeGroupByTouch() }
+        }
     }
 
     /** 接管后把子按钮的按下态清掉：它们收不到后续 UP/CANCEL，会一直亮着 */

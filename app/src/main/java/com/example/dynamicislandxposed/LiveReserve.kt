@@ -296,6 +296,254 @@ object LiveReserve {
     private fun shadeOn(): Boolean = cardRowShade == 1
 
     /**
+     * dev-960：状态栏/通知面板此刻是不是被下拉展开（ty2040 面板窗在屏）。
+     * 和实况卡片让位读的是同一份状态（SystemUI 进程 LiveCardProbe 的 shadeVis）。
+     * dev-963：放行判据带 2.5s 新鲜期——探针在屏期间每 500ms 推心跳续命（下拉停着时一直为真）；
+     * 收起翻转必推（scanShadeRow / shadeTick 都会推）；信号断更或卡在旧值 → 过期自动不再放行。
+     * 下方 cardGone 等读 cardRowShade 的持久语义不受影响（它们直接读 cardRowShade）。
+     */
+    fun shadeExpanded(): Boolean =
+        cardRowShade == 1 &&
+            android.os.SystemClock.elapsedRealtime() - cardRowShadeAt < 2500L
+
+    // ---------------------------------------------------------------- dev-964：非 root 的「状态栏出来」信号
+    //
+    // 两个来源取 OR（都带 2.5s 新鲜期）：
+    //   · statusBarShown：App 侧 WindowInsets 探针（StatusBarProbe，非 root 也走）报的 statusBars 可见；
+    //   · sbProbeShown：root 时 SystemUI 探针（LiveCardProbe）报的 ty2000 状态栏窗可见。
+    // 全屏沉浸态下拉状态栏条 / 通知面板时任一为真 → topPulled() → 守护放行显示胶囊盒。
+
+    @Volatile
+    private var statusBarShown = false
+
+    @Volatile
+    private var statusBarAt = 0L
+
+    @Volatile
+    private var sbProbeShown = false
+
+    @Volatile
+    private var sbProbeAt = 0L
+
+    // dev-968：把「横屏那段到底有没有见过状态栏可见 / top 翻转」留下来，退出横屏后诊断也看得到
+    @Volatile private var statusOnCount = 0
+    @Volatile private var statusOffCount = 0
+    @Volatile private var lastStatusOnElapsed = 0L
+    @Volatile private var lastStatusOffElapsed = 0L
+    @Volatile private var topFlipCount = 0
+    @Volatile private var lastTopFlipElapsed = 0L
+    @Volatile private var lastTopFlipOn = false
+
+    private fun wallText(at: Long): String {
+        if (at <= 0L) return "-"
+        val wall = System.currentTimeMillis() - android.os.SystemClock.elapsedRealtime() + at
+        return java.text.SimpleDateFormat("HH:mm:ss", java.util.Locale.getDefault())
+            .format(java.util.Date(wall))
+    }
+
+    fun onStatusBarVisible(visible: Boolean) {
+        val before = topPulled()
+        val was = statusBarShown
+        val now = android.os.SystemClock.elapsedRealtime()
+        statusBarShown = visible
+        statusBarAt = now
+        if (visible && !was) {
+            statusOnCount++
+            lastStatusOnElapsed = now
+        } else if (!visible && was) {
+            statusOffCount++
+            lastStatusOffElapsed = now
+        }
+        val after = topPulled()
+        if (before != after) {
+            topFlipCount++
+            lastTopFlipElapsed = now
+            lastTopFlipOn = after
+            onTopPulledFlip(after)
+        }
+    }
+
+    fun onSbProbeVisible(visible: Boolean) {
+        val before = topPulled()
+        sbProbeShown = visible
+        sbProbeAt = android.os.SystemClock.elapsedRealtime()
+        val after = topPulled()
+        if (before != after) {
+            topFlipCount++
+            lastTopFlipElapsed = sbProbeAt
+            lastTopFlipOn = after
+            onTopPulledFlip(after)
+        }
+    }
+
+    // ---------------- dev-969/971/973：下拉状态栏触发「可展示后显示胶囊盒 5 秒再自动隐藏」窗口 ----------------
+    // 口径（§19.126，dev-978 修订）：状态栏条本身不算遮挡——只有通知面板完全展开或大胶囊在屏才暂停；
+    //   · topPulled() 由假翻真（一次下拉动作）→ 进入「待展」态；
+    //   · 只有「状态栏已收起(topPulled=false) 且 大胶囊不在屏」→ 才开始完整 5000ms 倒计时并刷新显示；
+    //   · 倒计时中任意时刻被状态栏盖住或大胶囊让位 → 暂停扣时，条件恢复后续扣剩余；
+    //   · 待展/暂停期间再次下拉 → 不叠加、不重置剩余；
+    //   · 5000ms 可展示时间耗尽 → 关窗并通知隐藏；之后要先收起再下拉才会再次触发。
+    private const val PULL_WINDOW_MS = 5000L
+    // dev-983：状态栏可见/收起翻转后先等 500ms 稳定，再开始 5 秒倒计时并首次显示，
+    // 避开下拉切换动画瞬间 Flyme 不提交 2038 可见性（仅首次起算前等，计时中翻转不暂停）
+    private const val TOP_PULL_SETTLE_MS = 500L
+    @Volatile private var pullWindowPending = false
+    @Volatile private var pullWindowCounting = false
+    @Volatile private var pullWindowPaused = false
+    @Volatile private var pullWindowRemainMs = 0L
+    @Volatile private var pullWindowLastTick = 0L
+    @Volatile private var pullWindowTriggers = 0
+    @Volatile private var lastPullWindowStart = 0L
+    private val pullWindowHandler = android.os.Handler(android.os.Looper.getMainLooper())
+
+    private fun bigCapsuleOnScreen(): Boolean =
+        runCatching { BigCapsulePanelHost.peek()?.hasWindow() == true }.getOrDefault(false)
+
+    /** dev-978/dev-982：状态栏条可见不算遮挡；仅通知面板完全展开或大胶囊在屏时不可展示 */
+    private fun pullDisplayable(): Boolean =
+        !shadeExpanded() && !sbProbeVisible() && !bigCapsuleOnScreen()
+
+    /** dev-983：距最近一次状态栏下拉/收起翻转是否已稳定（首次起算前等 500ms，避开切换动画） */
+    private fun topPullSettled(): Boolean {
+        val at = lastTopFlipElapsed
+        return at <= 0L ||
+            android.os.SystemClock.elapsedRealtime() - at >= TOP_PULL_SETTLE_MS
+    }
+
+    private val pullWindowTick = object : Runnable {
+        override fun run() {
+            if (!pullWindowPending) return
+            val now = android.os.SystemClock.elapsedRealtime()
+            val dt = if (pullWindowLastTick > 0L) (now - pullWindowLastTick).coerceAtLeast(0L) else 0L
+            pullWindowLastTick = now
+            if (!pullDisplayable()) {
+                // 通知面板完全展开或大胶囊让位：不扣时；dev-977 同时通知守隐（同窗切透明，不撤窗）
+                if (pullWindowCounting && !pullWindowPaused) {
+                    pullWindowPaused = true
+                }
+            } else if (!pullWindowCounting) {
+                // dev-983：首次可展示还要等状态栏状态稳定 500ms，避免下拉切换瞬间送显失败
+                if (topPullSettled()) {
+                    // 第一次满足「真正可展示」：完整 5 秒从这一刻起算，刷花显示
+                    pullWindowCounting = true
+                    pullWindowPaused = false
+                    pullWindowRemainMs = PULL_WINDOW_MS
+                }
+            } else if (pullWindowPaused) {
+                // 从暂停恢复，本拍不扣，下一拍开始扣；通知恢复显示（同窗切回可见）
+                pullWindowPaused = false
+            } else {
+                pullWindowRemainMs -= dt
+                if (pullWindowRemainMs <= 0L) {
+                    expirePullWindow()
+                    return
+                }
+            }
+            pullWindowHandler.postDelayed(this, 100L)
+        }
+    }
+
+    private fun armPullWindow(now: Long) {
+        pullWindowPending = true
+        pullWindowCounting = false
+        pullWindowPaused = false
+        pullWindowRemainMs = PULL_WINDOW_MS
+        pullWindowLastTick = now
+        pullWindowTriggers++
+        lastPullWindowStart = now
+        pullWindowHandler.removeCallbacks(pullWindowTick)
+        pullWindowHandler.postDelayed(pullWindowTick, 100L)
+        runCatching { onPullWindowArmed?.invoke() }
+    }
+
+    private fun expirePullWindow() {
+        if (!pullWindowPending) return
+        pullWindowPending = false
+        pullWindowCounting = false
+        pullWindowPaused = false
+        pullWindowRemainMs = 0L
+        pullWindowLastTick = 0L
+        pullWindowHandler.removeCallbacks(pullWindowTick)
+    }
+
+    private fun onTopPulledFlip(nowOn: Boolean) {
+        val now = android.os.SystemClock.elapsedRealtime()
+        if (nowOn && !pullWindowPending) {
+            // 新一次下拉触发：进入待展态；dev-978 状态栏条本身可展示，除非面板完全展开/大胶囊在屏
+            armPullWindow(now)
+        }
+        // 已有窗再次下拉：不重置、不叠加；ticker 视作不可展示自动暂停扣时
+        // 实际 topPulled 翻转（下拉/收起）都要就地重排花窗避让
+        runCatching { onTopPulledChanged?.invoke(nowOn) }
+    }
+
+    /** dev-970：最近一次下拉触发时刻（wall 毫秒，给诊断筛该时段链路用；没触发过返回 0） */
+    fun lastPullWallMs(): Long =
+        if (lastPullWindowStart > 0L)
+            System.currentTimeMillis() - android.os.SystemClock.elapsedRealtime() + lastPullWindowStart
+        else 0L
+
+    /** dev-969/971/973：5 秒窗诊断文本 */
+    fun pullWindowDiag(): String {
+        val state = when {
+            !pullWindowPending -> "关"
+            !pullWindowCounting -> {
+                val shadeOpen = shadeExpanded() || sbProbeVisible()
+                val waitStable = !topPullSettled()
+                val why = when {
+                    shadeOpen && waitStable -> "等通知面板收起+状态栏稳定"
+                    shadeOpen -> "等通知面板收起"
+                    bigCapsuleOnScreen() -> "等大胶囊收起"
+                    waitStable -> "等状态栏稳定"
+                    else -> "待启"
+                }
+                "待展($why)"
+            }
+            pullWindowPaused || !pullDisplayable() -> "暂停(剩${(pullWindowRemainMs.coerceAtLeast(0L) + 999) / 1000}s)"
+            else -> "计时(剩${(pullWindowRemainMs.coerceAtLeast(0L) + 999) / 1000}s)"
+        }
+        return "$state 触发=${pullWindowTriggers}次" +
+            (if (lastPullWindowStart > 0L) " 最近=${wallText(lastPullWindowStart)}" else "")
+    }
+
+    /** dev-968：探针统计（诊断用）——可见命中共几次、最近一次何时；topPulled 翻转次数与最近一次 */
+    fun statusBarStatsText(): String =
+        "可见命中=${statusOnCount}次/关=${statusOffCount}次" +
+            (if (lastStatusOnElapsed > 0L) " 最近可见=${wallText(lastStatusOnElapsed)}" else "") +
+            (if (lastStatusOffElapsed > 0L) " 最近关=${wallText(lastStatusOffElapsed)}" else "") +
+            " ｜ top翻转=${topFlipCount}次" +
+            (if (lastTopFlipElapsed > 0L)
+                " 最近=${wallText(lastTopFlipElapsed)}(${if (lastTopFlipOn) "放行" else "收起"})"
+            else "")
+
+    private fun freshAt(at: Long): Boolean =
+        at > 0L && android.os.SystemClock.elapsedRealtime() - at < 2500L
+
+    fun statusBarVisible(): Boolean = statusBarShown && freshAt(statusBarAt)
+
+    fun sbProbeVisible(): Boolean = sbProbeShown && freshAt(sbProbeAt)
+
+    fun statusBarAgoMs(): Long =
+        if (statusBarAt > 0L) android.os.SystemClock.elapsedRealtime() - statusBarAt else -1L
+
+    /** 守护中「顶部被下拉」的统一放行信号：通知面板 2040 在屏 ‖ 状态栏可见（Insets / 探针） */
+    fun topPulled(): Boolean = shadeExpanded() || statusBarVisible() || sbProbeVisible()
+
+    /**
+     * dev-965：放行只来自「状态栏条（Insets 探针）可见」，没有 2040 面板、没有 root 状态栏窗探针。
+     * 此时非 root 的 App 花窗（2038）会被系统状态栏窗压住 → DockBus 用它决定把花窗下移到条下方避让。
+     */
+    fun statusBarOnly(): Boolean = statusBarVisible() && !shadeExpanded() && !sbProbeVisible()
+
+    /** dev-973：下拉触发「5 秒窗待展」时回调（诊断记录用，不负责显示） */
+    @Volatile
+    var onPullWindowArmed: (() -> Unit)? = null
+
+    /** dev-969：topPulled 实际翻转（下拉/收起）时回调，用于花窗避让就地重排 */
+    @Volatile
+    var onTopPulledChanged: ((Boolean) -> Unit)? = null
+
+    /**
      * 卡到底还在不在屏上 —— 唯一负责回答这个问题的函数。
      * 面板窗的可见性是硬信号：副本重建时窗「在屏 行=无」，真收起时窗「不在屏 行=无」。
      * 栏窗高只能当旁证（它撑到 2400 是胶囊动画容器撑的，不是卡），行扫不到更不能当收起。
@@ -445,11 +693,21 @@ object LiveReserve {
 
     fun onCardRow(bottom: Int, barH: Int = 0, shade: Int = -1, shadeOffAt: Long = 0L) {
         if (shade >= 0) {
+            val before = topPulled()
             cardRowShade = shade
             cardRowShadeAt = android.os.SystemClock.elapsedRealtime()
             // 窗没了 = 这一局彻底结束，下一张卡要从头认展开态
             if (shade == 0) { rowSawFull = false; rowShrunkAt = 0L; collapsedRound = false }
             if (shadeOffAt > 0L) probeShadeOffAt = shadeOffAt
+            // dev-960：面板窗在屏态翻转（下拉 / 收起）→ 通知 App 侧（守护中按它落花 / 收花）
+            // dev-964：统一成 topPulled() 的前后对比（状态栏可见 / 探针任一来源翻转都算）
+            val after = topPulled()
+            if (before != after) {
+                topFlipCount++
+                lastTopFlipElapsed = android.os.SystemClock.elapsedRealtime()
+                lastTopFlipOn = after
+                onTopPulledFlip(after)
+            }
         }
         if (barH > 0) {
             cardRowBarH = barH
@@ -1482,6 +1740,35 @@ object LiveReserve {
         // 硬顶：这一整块曾经涨到 8 万字，手机端粘不全还看不出重点。核心项排在最前，
         // 超了就截尾巴并标出总字数，不静默丢。
         return if (blk.length <= 4000) blk else blk.take(4000) + "…[共${blk.length}字，已截断]"
+    }
+
+    /**
+     * 精简诊断：只留定位让位问题必看的两行 —— 行底/采用值，以及卡片探针的关键段。
+     * 用户长期抱怨完整诊断太长（复制一次两三千字），默认走这一条；完整版在诊断页切。
+     */
+    fun briefDiag(context: Context): String {
+        val full = heightDiag(context)
+        val first = full.lineSequence().firstOrNull { it.startsWith("行底：") }.orEmpty()
+        val probe = full.lineSequence().firstOrNull { it.startsWith("卡片探针：") }.orEmpty()
+        // 探针一行十几段，只留前 8 段：探针版本 / 胶囊View / 组视 / 495底 / 卡行 / 行频 / 行态 / 栏窗高
+        val probeShort = probe.split("｜").take(8).joinToString("｜").trim()
+        return buildString {
+            if (first.isNotBlank()) appendLine(first)
+            if (probeShort.isNotBlank()) appendLine(probeShort)
+            // dev-905：精简诊断也带上 system_server 抓窗状态（构建号 + 抓窗源/成败/失败注），
+            // 否则条带=无时看不到到底是旧 system_server、待机还是 fallback 抛错
+            append("系统框架：" + wmStripBrief())
+        }
+    }
+
+    /** dev-905：精简版 system_server 抓窗摘要（wm note 的 候选= 之前那段） */
+    fun wmStripBrief(): String {
+        if (!wmProbeAlive) return "没装载（作用域里没勾「系统框架」或没重启手机）"
+        if (wmNoteAt <= 0L) return "已装载，心跳还没来"
+        val end = wmNote.indexOf(" 候选=")
+        val part = if (end > 0) wmNote.substring(0, end) else wmNote.take(220)
+        val age = (android.os.SystemClock.elapsedRealtime() - wmNoteAt) / 1000.0
+        return "$part（%.1fs 前）".format(age)
     }
 
     /**

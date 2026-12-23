@@ -7,6 +7,7 @@ import android.app.Dialog
 import android.content.Context
 import android.graphics.PixelFormat
 import android.os.Build
+import android.os.SystemClock
 import android.view.Gravity
 import android.view.MotionEvent
 import android.view.View
@@ -27,6 +28,19 @@ import android.widget.FrameLayout
  * 按住/松手通过 [show] 的 onTouchDown/onTouchUp 交给 MediaIslandView 的整组计时。
  */
 open class RowWindowCore(private val context: Context) {
+
+    /**
+     * dev-832：把自己登记进「在屏行窗」名单。
+     *
+     * 以前设置页拖滑杆能立刻看到变化，不是因为那段代码做对了，
+     * 而是因为抓帧循环每 0.65s 触发一次全量重绘，把新参数顺带刷了出来。
+     * 抓帧停掉之后这条"巧合"没了 —— 滑杆只写 pref，屏上的胶囊一动不动，
+     * 看起来就是「调了没反应」。所以这里补一条真正的刷新通路。
+     */
+    init {
+        @Suppress("LeakingThis")
+        runCatching { allRows.add(this) }
+    }
 
     /**
      * 这扇窗在日志里怎么称呼自己（大胶囊的行 / 小面板的行）。
@@ -82,20 +96,16 @@ open class RowWindowCore(private val context: Context) {
         return a.y + a.height
     }
 
-    /** 入场 alpha 曲线：和 CapsuleAnimator.rowEnter 同一条 0.12 → 0.72 → 1 */
-    private fun enterCurve(f: Float): Float = CapsuleAnimator.enterAlpha(f)
-
     /** 退场 alpha 曲线：和 CapsuleAnimator.rowsOutRight / rowSwipeOut 同一条 1 → 0.7 → 0.16 → 0 */
-    /** 退场曲线统一走 CapsuleAnimator.exitAlpha：前 30% 不淡，先动后淡 */
-    private fun exitCurve(f: Float): Float = CapsuleAnimator.exitAlpha(f)
-
     /** 诊断：独立窗几何 / 透明度 / 背景类，用来和主窗核对材质口径是否一致 */
     fun diag(): String {
         val w = dialog?.window ?: return "消息窗=无"
         val a = w.attributes
         val bg = w.decorView.background?.javaClass?.simpleName ?: "无"
         val rootAttached = host?.isAttachedToWindow == true
-        return "消息窗=(${a.x},${a.y}) ${a.width}x${a.height} a=${"%.2f".format(a.alpha)} type=${a.type} flags=0x${Integer.toHexString(a.flags)} root=$rootAttached 背景=$bg"
+        val touchDiag = host?.let { IslandTouchRegion.regionDiag(it) } ?: "无host"
+        val decorAlpha = runCatching { w.decorView.alpha }.getOrDefault(1f)
+        return "消息窗=(${a.x},${a.y}) ${a.width}x${a.height} a=${"%.2f".format(a.alpha)}/d=${"%.2f".format(decorAlpha)} type=${a.type} flags=0x${Integer.toHexString(a.flags)} root=$rootAttached 背景=$bg 内容=$touchDiag"
     }
 
     /**
@@ -149,7 +159,7 @@ open class RowWindowCore(private val context: Context) {
         // 只有磨砂整个关掉时才给行一块纯色，因为此时窗背景是透明的。
         row.background = null
         if (!glassOn) {
-            GlassStyle.applyPillBackground(row, cornerPx, blurBacked = false)
+            GlassStyle.applyPillBackground(row, cornerPx, blurBacked = false, useStrip = true)
         }
 
         // 和主窗同一条判据：只有「磨砂开 + 系统跨窗模糊真的启用 + 主窗实测有效」才走窗级真模糊。
@@ -167,9 +177,17 @@ open class RowWindowCore(private val context: Context) {
             gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
             x = p.x
             this.y = y
-            alpha = p.alpha
+            alpha = if (forcedHidden) 0f else p.alpha
             horizontalMargin = p.horizontalMargin
             verticalMargin = p.verticalMargin
+            // dev-1022：和主窗同一套「不因系统栏让出窗口框架」口径；主窗 p 显式 fitInsetsTypes=0，
+            // 拆窗以前用构造默认值（systemBars），横屏时可能被系统按挖孔/系统栏再 inset 一次。
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                runCatching { fitInsetsTypes = p.fitInsetsTypes; fitInsetsSides = p.fitInsetsSides }
+            }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                runCatching { layoutInDisplayCutoutMode = p.layoutInDisplayCutoutMode }
+            }
         }
         val opened = openPillWindow(
             context, lp, content, cornerPx,
@@ -183,17 +201,33 @@ open class RowWindowCore(private val context: Context) {
             if (w != null) {
                 baseX = w.attributes.x
                 baseY = w.attributes.y
-                baseAlpha = w.attributes.alpha
+                // forcedHidden 时窗上写的是 0，恢复可见该回到主窗原本的基准透明度
+                baseAlpha = if (forcedHidden && p.alpha > 0f) p.alpha else w.attributes.alpha
             }
             dialog = dlg
             host = content
             this.row = row
+            // dev-826：先试着让这扇窗在系统截图里直接不存在。
+            // 成了就完全不用抹（也就不存在「从邻居取色」的重影）；不成再退回登记矩形。
+            content.post {
+                if (SkipScreenshot.apply(content)) clearSelfRect() else syncSelfRect(lp)
+            }
             attachTouch(
                 content, row, onTap, onSwipeUp, onSwipeHorizontal, buttonHit,
                 onTouchDown, onTouchUp, swipeEnabled, onGroupDrag, onGroupDragEnd
             )
             // 独立窗同样按胶囊形状收触摸（两侧透明区不挡下面应用），口径和主窗一致
             IslandTouchRegion.attach(content)
+            // dev-1025：在 Window.Callback 层留痕。若这里都没有 DOWN，说明输入系统没把事件路由给本窗，
+            // 问题在遮挡/触摸区域/系统分发，而不是 onTap 或手势判定。
+            runCatching {
+                w?.let { win ->
+                    val cb = win.callback
+                    if (cb != null && cb !is TouchDispatchCallback) {
+                        win.callback = TouchDispatchCallback(cb, tagLabel, context)
+                    }
+                }
+            }
             IslandTapDiag.recordEvent(
                 context, "GLASS", tagLabel, "RowWindowCore",
                 "realBlur=${opened.realBlur} cross=${opened.crossBlur} " +
@@ -237,8 +271,29 @@ open class RowWindowCore(private val context: Context) {
         // 自己正在入场：这段时间窗口的 x / alpha 归动画管，外面的「抄主窗 x」必须让路，
         // 否则整窗入场时每帧被抄一次，320ms 的滑动会被拍回主窗当前位置。
         selfEntering = true
-        // 多扇拆窗同一次刷里新建（通话 + 下载 + 消息同时拆）时，统一按 80ms 依次左入；
-        // 同一帧一起起跑会看成「整块一起闪进来」，和主窗逐行入场节奏对不上。
+        val w = dialog?.window ?: return
+        val a = w.attributes ?: return
+        enterAnimator?.cancel()
+        enterAnimator = null
+        // 整窗入场期间建出来的拆窗，show() 那一刻主窗 alpha 还是 0，克隆出来的 baseAlpha 是 0：
+        // 直接用它做淡入就是「0 → 0」，看得见窗、看不见东西。这里允许显式给一个基准透明度。
+        val baseAlphaUsed = if (alphaOverride >= 0f) alphaOverride else baseAlpha
+        baseAlpha = baseAlphaUsed
+        // 落点 x 必须由调用方按「当前布局位置」显式给出，并覆盖掉从主窗克隆来的屏外值。
+        val toX = if (toXOverride != Int.MIN_VALUE) toXOverride else a.x
+        baseX = toX
+        // 完整屏外起点：包含 CENTER_HORIZONTAL 的居中偏置，不能只减窗宽 + 16dp，
+        // 否则 1080 屏、880 窗时右缘还会露出 52px，入场第一帧就是一条闪边。
+        val fromX = RowMotion.enterStartX(
+            a.width, context.resources.displayMetrics.widthPixels, toX,
+            dp(CapsuleSwipe.ENTER_FROM_GAP_DP)
+        )
+        // 有延迟的窗也必须当场停在屏外 + alpha=0，不能先落点亮着等 90/180ms；
+        // 同时 baseX 归位到落点，等真正起跑时不要再回写一次落点。
+        a.x = fromX
+        a.alpha = 0f
+        pushWindowAttributes(w, a)
+        invalidateRowGlass()
         if (delayMs > 0) {
             val shown = if (shownDelayMs >= 0) shownDelayMs else delayMs
             host?.postDelayed(
@@ -247,33 +302,6 @@ open class RowWindowCore(private val context: Context) {
             )
             return
         }
-        val w = dialog?.window ?: return
-        val a = w.attributes ?: return
-        enterAnimator?.cancel()
-        // 整窗入场期间建出来的拆窗，show() 那一刻主窗 alpha 还是 0，克隆出来的 baseAlpha 是 0：
-        // 直接用它做淡入就是「0 → 0」，看得见窗、看不见东西。这里允许显式给一个基准透明度。
-        val baseAlphaUsed = if (alphaOverride >= 0f) alphaOverride else baseAlpha
-        // 必须写回字段！以前 baseAlphaUsed 只当局部变量用，字段还是建窗那一刻克隆来的值，
-        // 而拆窗是在主窗整窗入场之前建的、那时主窗 p.alpha 还是 0 —— 于是：
-        //   跟手 alpha = baseAlpha(0) × 任何比例 = 0  → 第一次 MOVE 窗就全透明
-        //   回弹 toAlpha = baseAlpha(0)              → 没过门槛松手胶囊直接不见
-        // 屏上看到的就是「一划就没，没有任何淡出」，而日志里 230ms 的动画跑得好好的（0→0）。
-        baseAlpha = baseAlphaUsed
-        // 落点 x 必须由调用方按「当前布局位置」显式给出。建窗是从主窗 LayoutParams 克隆的，
-        // 主窗整窗入场准备阶段（p.x 已被写成屏外 fromX，但还没真正起跑）克隆出来就是 -1080：
-        // 这扇窗于是「从屏外飞到屏外」，320ms 里一点看不见，动画一结束又被 syncSplitWindowX
-        // 一把拽到主窗 x 上 —— 就是用户看到的「除了音乐岛其他都闪现」。
-        val toX = if (toXOverride != Int.MIN_VALUE) toXOverride else a.x
-        if (a.x != toX) {
-            a.x = toX
-            baseX = toX
-            runCatching { w.attributes = a }
-        }
-        // 从窗口左边界外起跑（整条宽度 + 16dp）：只挪 16dp 的话这 320ms 等于没动
-        val fromX = toX - (a.width + dp(CapsuleSwipe.ENTER_FROM_GAP_DP))
-        a.x = fromX
-        a.alpha = 0f
-        runCatching { w.attributes = a }
         // 时间轴和曲线在 RowMotion 里：和小面板的行窗共用同一份
         enterAnimator = RowMotion.enter(
             fromX = fromX,
@@ -284,6 +312,15 @@ open class RowWindowCore(private val context: Context) {
             onEnd = {
                 enterAnimator = null
                 selfEntering = false
+            },
+            onPerf = { frames, elapsedMs, maxGapMs, canceled ->
+                IslandTapDiag.recordEvent(
+                    context, "PERF", "大胶囊入场", "CapsuleRowWindow",
+                    "行=${rowLabel()} 帧=$frames 时长=${elapsedMs}ms " +
+                        "最大帧隔=${maxGapMs}ms 平均=${if (frames > 1) elapsedMs / (frames - 1) else 0}ms " +
+                        "帧率=${RowMotion.frameRateText(frames, elapsedMs)}fps" +
+                        if (canceled) " 取消=是" else ""
+                )
             }
         )
         enterAnimator?.start()
@@ -308,12 +345,16 @@ open class RowWindowCore(private val context: Context) {
         enterAnimator?.cancel()
         enterAnimator = null
         selfEntering = true
-        val off = toX - (a.width + dp(CapsuleSwipe.ENTER_FROM_GAP_DP))
+        val off = RowMotion.enterStartX(
+            a.width, context.resources.displayMetrics.widthPixels, toX,
+            dp(CapsuleSwipe.ENTER_FROM_GAP_DP)
+        )
         a.x = off
         a.alpha = 0f
         host?.alpha = 1f
-        baseX = off
-        runCatching { w.attributes = a }
+        baseX = toX
+        pushWindowAttributes(w, a)
+        invalidateRowGlass()
     }
 
     /** 把 (x, alpha) 写进这扇窗：动效层只算数值，写窗是各窗自己的事 */
@@ -324,7 +365,8 @@ open class RowWindowCore(private val context: Context) {
         // 每帧都会把 alpha 从 0 拉回 1 —— 屏上就是「App 一枚 + 宿主一枚」两颗一起滑进来
         p.alpha = if (forcedHidden) 0f else alpha.coerceIn(0f, 1f)
         host?.alpha = 1f
-        runCatching { w.attributes = p }
+        pushWindowAttributes(w, p)
+        invalidateRowGlass()
     }
 
     /** 日志里认人用：这扇窗装的是哪一行 */
@@ -345,10 +387,19 @@ open class RowWindowCore(private val context: Context) {
         if (a.x == x) return
         a.x = x
         baseX = x
-        runCatching { w.attributes = a }
+        pushWindowAttributes(w, a)
+        invalidateRowGlass()
     }
 
-    fun windowX(): Int = dialog?.window?.attributes?.x ?: 0
+    /** dev-1022：转屏/改宽度后把拆窗宽度同步成主窗当前宽度（同宽时直接跳过，不触发 relayout） */
+    fun setWindowWidth(width: Int) {
+        val w = dialog?.window ?: return
+        val a = w.attributes ?: return
+        if (width <= 0 || a.width == width) return
+        a.width = width
+        pushWindowAttributes(w, a)
+        invalidateRowGlass()
+    }
 
     /** 当前落位 y（屏幕 px）；没窗返回 Int.MIN_VALUE */
     fun yNow(): Int = dialog?.window?.attributes?.y ?: Int.MIN_VALUE
@@ -359,13 +410,61 @@ open class RowWindowCore(private val context: Context) {
     /** 当前窗口透明度；没窗返回 1（当作不透明，别让调用方误判成「已经淡没了」） */
     fun alphaNow(): Float = if (forcedHidden) 0f else (dialog?.window?.attributes?.alpha ?: 1f)
 
+    /**
+     * dev-825：把这一行窗口在屏幕上的真实矩形报给快照链路（抓帧时要把自己抹掉）。
+     *
+     * 不能靠 View.getLocationOnScreen：这些行是 Dialog/overlay 窗，拖动时动的是窗口，
+     * View 内容不变、onDraw 不一定跑；而且 overlay 窗里读出来的坐标不可靠（实测）。
+     * 这里直接用窗口参数算：gravity = TOP|CENTER_HORIZONTAL，所以 left = (屏宽-窗宽)/2 + x。
+     */
+    private val selfRectKey = Any()
+
+    private fun syncSelfRect(p: WindowManager.LayoutParams) {
+        runCatching {
+            val dm = context.resources.displayMetrics
+            val screenW = dm.widthPixels
+            val screenH = dm.heightPixels
+            val left = (screenW - p.width) / 2 + p.x
+            val right = left + p.width
+            val top = p.y
+            val bottom = p.y + p.height
+            // dev-833：整块在屏外就别登记。
+            // 收起动画会把窗推到 x=-980，那一瞬间记下来的全是废矩形 ——
+            // 诊断里「固定矩形=9 个」有一半是这种，白占名单还越攒越多。
+            if (right <= 0 || left >= screenW || bottom <= 0 || top >= screenH) {
+                GlassSnapshot.clearSelfRect(selfRectKey)
+                return@runCatching
+            }
+            GlassSnapshot.setSelfRect(selfRectKey, left, top, right, bottom)
+        }
+    }
+
+    private fun clearSelfRect() {
+        runCatching { GlassSnapshot.clearSelfRect(selfRectKey) }
+    }
+
+    /** dev-870：窗体平移/改属性后强制玻璃按新屏幕位置重采样（大/小胶囊统一入口） */
+    fun invalidateRowGlass() {
+        // dev-1009：胶囊玻璃挂在窗口背景（decorView）上，逐帧只需重画 decorView。
+        // 以前同时 invalidate host 和 row，等于每帧让整行文字/图标也重新录制显示列表；
+        // 4 扇窗同时动时这部分白白占满主线程。decorView 拿不到时才退回子层重绘。
+        val decor = dialog?.window?.decorView
+        if (decor != null) {
+            runCatching { decor.invalidate() }
+        } else {
+            runCatching { host?.invalidate() }
+            runCatching { row?.invalidate() }
+        }
+    }
+
     fun offsetY(y: Int) {
         val w = dialog?.window ?: return
         val p = w.attributes ?: return
         if (p.y == y) return
         p.y = y
-        runCatching { w.attributes = p }
-        row?.invalidate()
+        pushWindowAttributes(w, p)
+        syncSelfRect(p)
+        invalidateRowGlass()
     }
 
     /** 只动 y：窗口位置跟着主窗让位/回弹 */
@@ -381,9 +480,10 @@ open class RowWindowCore(private val context: Context) {
         if (p.y == y) return
         p.y = y
         baseY = y
-        runCatching { w.attributes = p }
+        pushWindowAttributes(w, p)
+        syncSelfRect(p)
         // 窗挪了，行在屏幕上的位置也跟着变：自绘玻璃必须重采样，否则糊影会粘在原处
-        row?.invalidate()
+        invalidateRowGlass()
         // 重叠自检：把这次落位的真实 y/高报进去（只观测，不改位置）
         CapsuleOverlapProbe.report("大胶囊", tagLabel, y, heightNow())
         // 回读校验：通话刚摘窗那一拍，系统正在重新布局这批窗，写入偶尔不生效
@@ -425,8 +525,8 @@ open class RowWindowCore(private val context: Context) {
             }
             a2.y = targetY
             baseY = targetY
-            runCatching { w2.attributes = a2 }
-            row?.invalidate()
+            pushWindowAttributes(w2, a2)
+            invalidateRowGlass()
             retryMoveY(targetY, token, attempt + 1)
         }, 16L * attempt)
     }
@@ -453,8 +553,9 @@ open class RowWindowCore(private val context: Context) {
                 val f = a.animatedValue as Float
                 val p = w.attributes ?: return@addUpdateListener
                 p.y = (fromY - upPx * f).toInt()
-                p.alpha = (fromA * (1f - f)).coerceIn(0f, 1f)
-                runCatching { w.attributes = p }
+                p.alpha = if (forcedHidden) 0f else (fromA * (1f - f)).coerceIn(0f, 1f)
+                pushWindowAttributes(w, p)
+                invalidateRowGlass()
             }
             addListener(object : AnimatorListenerAdapter() {
                 override fun onAnimationEnd(animation: Animator) {
@@ -467,13 +568,7 @@ open class RowWindowCore(private val context: Context) {
         anim.start()
     }
 
-    /**
-     * 横滑收起：**原地淡出**，不做右出位移。
-     *
-     * 用户口径（12-07）：所有胶囊的左右划 / 上划都是淡出效果，不接右出动画；
-     * 右出（230ms + 60ms 错峰）只留给整组自动收起。
-     * 曲线和 fadeUpOut 同一条（默认 AccelerateDecelerate，230ms），只是不挪 y。
-     */
+    /** 横滑收起：停在当前位移原地纯 alpha 淡出（不接右出动画） */
     fun fadeOut(onEnd: () -> Unit) {
         val w = dialog?.window ?: run { onEnd(); return }
         val a = w.attributes ?: run { onEnd(); return }
@@ -486,34 +581,31 @@ open class RowWindowCore(private val context: Context) {
         moveAnimator = null
         moveTargetY = -1
         upAnimator?.cancel()
+        upAnimator = null
         if (!CapsuleAnimator.ENABLED || fromA <= 0.01f) {
             a.alpha = 0f
-            host?.alpha = 1f
-            runCatching { w.attributes = a }
+            pushWindowAttributes(w, a)
+            invalidateRowGlass()
             onEnd()
             return
         }
-        val anim = ValueAnimator.ofFloat(fromA, 0f).apply {
-            duration = CapsuleSwipe.COLLAPSE_MS
+        val anim = ValueAnimator.ofFloat(0f, 1f).apply {
+            duration = CapsuleSwipe.EXIT_MS
             addUpdateListener { va ->
+                val f = (va.animatedValue as Float).coerceIn(0f, 1f)
                 val p = w.attributes ?: return@addUpdateListener
-                p.alpha = (va.animatedValue as Float).coerceIn(0f, 1f)
-                host?.alpha = 1f
-                runCatching { w.attributes = p }
+                p.alpha = if (forcedHidden) 0f else (fromA * (1f - f)).coerceIn(0f, 1f)
+                pushWindowAttributes(w, p)
+                invalidateRowGlass()
             }
             addListener(object : AnimatorListenerAdapter() {
                 override fun onAnimationEnd(animation: Animator) {
-                    upAnimator = null
-                    val p = w.attributes
-                    if (p != null) {
-                        p.alpha = 0f
-                        runCatching { w.attributes = p }
-                    }
+                    backAnimator = null
                     onEnd()
                 }
             })
         }
-        upAnimator = anim
+        backAnimator = anim
         anim.start()
     }
 
@@ -541,8 +633,9 @@ open class RowWindowCore(private val context: Context) {
             interpolator = android.view.animation.AccelerateInterpolator(1.4f)
             addUpdateListener { va ->
                 val p = w.attributes ?: return@addUpdateListener
-                p.alpha = (va.animatedValue as Float).coerceIn(0f, 1f)
-                runCatching { w.attributes = p }
+                p.alpha = if (forcedHidden) 0f else (va.animatedValue as Float).coerceIn(0f, 1f)
+                pushWindowAttributes(w, p)
+                invalidateRowGlass()
             }
             addListener(object : AnimatorListenerAdapter() {
                 override fun onAnimationEnd(animation: Animator) {
@@ -573,10 +666,11 @@ open class RowWindowCore(private val context: Context) {
             addUpdateListener { a ->
                 val yy = (a.animatedValue as Float).toInt()
                 val p = w.attributes ?: return@addUpdateListener
+                if (p.y == yy) return@addUpdateListener
                 p.y = yy
                 baseY = yy
-                runCatching { w.attributes = p }
-                row?.invalidate()
+                pushWindowAttributes(w, p)
+                invalidateRowGlass()
             }
             addListener(object : AnimatorListenerAdapter() {
                 override fun onAnimationEnd(animation: Animator) {
@@ -602,17 +696,59 @@ open class RowWindowCore(private val context: Context) {
         // 只靠 setAlpha(0) 会被下一帧还原成 1——18:01 那次拆窗右出起点 alpha=1 就是这么来的
         a.alpha = if (forcedHidden) 0f else (baseAlpha * alpha).coerceIn(0f, 1f)
         host?.alpha = 1f
-        runCatching { w.attributes = a }
-        row?.invalidate()
+        pushWindowAttributes(w, a)
+        invalidateRowGlass()
+    }
+
+    /**
+     * dev-1027 §19.184：正常显示态不再把场景透明度写到 WindowManager alpha。
+     * Flyme 12 上横屏窗口 alpha=0.3 后输入事件不路由；应用内 decor alpha 只影响绘制，
+     * 不改变窗口触摸区域。宿主强制隐藏仍走窗口表面 alpha=0 + NOT_TOUCHABLE。
+     */
+    private fun pushWindowAttributes(
+        w: android.view.Window,
+        p: android.view.WindowManager.LayoutParams
+    ) {
+        val logicalAlpha = p.alpha.coerceIn(0f, 1f)
+        if (forcedHidden) {
+            w.decorView.alpha = 1f
+            IslandLayout.applyWindowBackgroundScale(w, context)
+            IslandLayout.applyBackgroundScale(row, context)
+            p.alpha = 0f
+            runCatching { w.attributes = p }
+            return
+        }
+        // dev-1029 §19.186：横屏拆窗也按内容 70% / 背景 30% 分层，窗口表面 alpha 保持 1。
+        w.decorView.alpha = IslandLayout.foregroundAlpha(context, logicalAlpha)
+        IslandLayout.applyWindowBackgroundScale(w, context)
+        IslandLayout.applyBackgroundScale(row, context)
+        p.alpha = 1f
+        runCatching { w.attributes = p }
+        // p 常是调用方持有的 attributes 副本；保留逻辑 alpha，供动画归一化和诊断继续读取。
+        p.alpha = logicalAlpha
     }
 
     fun setAlpha(a: Float) {
         val w = dialog?.window ?: return
         val p = w.attributes ?: return
         val want = if (forcedHidden) 0f else a
-        if (p.alpha == want) return
+        val wantDecor = if (forcedHidden) 1f else IslandLayout.foregroundAlpha(context, want)
+        if (p.alpha == want && kotlin.math.abs(w.decorView.alpha - wantDecor) < 0.001f) return
         p.alpha = want
-        runCatching { w.attributes = p }
+        pushWindowAttributes(w, p)
+        invalidateRowGlass()
+    }
+
+    /** 场景基准透明度（横屏视频 30%）变化：同步修改 baseAlpha，避免跟手/回弹又跳回 1 */
+    fun setBaseAlpha(a: Float) {
+        val want = a.coerceIn(0f, 1f)
+        if (baseAlpha == want) return
+        baseAlpha = want
+        val w = dialog?.window ?: return
+        val p = w.attributes ?: return
+        p.alpha = if (forcedHidden) 0f else baseAlpha
+        pushWindowAttributes(w, p)
+        invalidateRowGlass()
     }
 
     /**
@@ -636,12 +772,20 @@ open class RowWindowCore(private val context: Context) {
             enterAnimator?.cancel()
             enterAnimator = null
             selfEntering = false
+            backAnimator?.cancel()
+            backAnimator = null
+            upAnimator?.cancel()
+            upAnimator = null
+            moveAnimator?.cancel()
+            moveAnimator = null
+            moveTargetY = -1
             p.x = baseX
         }
         p.alpha = if (on) 0f else baseAlpha
         val flag = android.view.WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
         p.flags = if (on) p.flags or flag else p.flags and flag.inv()
-        runCatching { w.attributes = p }
+        pushWindowAttributes(w, p)
+        invalidateRowGlass()
     }
 
     fun setTouchable(on: Boolean) {
@@ -651,7 +795,8 @@ open class RowWindowCore(private val context: Context) {
         val want = if (on) p.flags and flag.inv() else p.flags or flag
         if (want == p.flags) return
         p.flags = want
-        runCatching { w.attributes = p }
+        pushWindowAttributes(w, p)
+        invalidateRowGlass()
     }
 
     /**
@@ -667,11 +812,20 @@ open class RowWindowCore(private val context: Context) {
         }
         backAnimator?.cancel()
         backAnimator = null
+        // 和大胶囊行窗同口径：右出前先停掉还在跑的入场/上移/纵移，避免两条动画同时
+        // 往同一扇窗写 x / alpha，起飞第一帧被旧动画拉回去（视觉上就是一次小跳）。
+        enterAnimator?.cancel()
+        enterAnimator = null
+        moveAnimator?.cancel()
+        moveAnimator = null
+        upAnimator?.cancel()
+        upAnimator = null
         if (!CapsuleAnimator.ENABLED) {
             a.x = context.resources.displayMetrics.widthPixels
             a.alpha = 0f
             host?.alpha = 0f
-            runCatching { w.attributes = a }
+            pushWindowAttributes(w, a)
+            invalidateRowGlass()
             // 不在这里撤窗：交给随后的 hide() 统一摘（退场途中可能被新消息撤销，
             // 提前撤窗会把这一行摘出窗，撤销后主窗就留一条空槽）
             onEnd()
@@ -696,52 +850,17 @@ open class RowWindowCore(private val context: Context) {
             onEnd = {
                 backAnimator = null
                 onEnd()
+            },
+            onPerf = { frames, elapsedMs, maxGapMs, canceled ->
+                IslandTapDiag.recordEvent(
+                    context, "PERF", "大胶囊退场", "CapsuleRowWindow",
+                    "行=${rowLabel()} 延迟=${delayMs}ms 帧=$frames 时长=${elapsedMs}ms " +
+                        "最大帧隔=${maxGapMs}ms 平均=${if (frames > 1) elapsedMs / (frames - 1) else 0}ms " +
+                        "帧率=${RowMotion.frameRateText(frames, elapsedMs)}fps" +
+                        if (canceled) " 取消=是" else ""
+                )
             }
         )
-        backAnimator?.start()
-    }
-
-    /**
-     * 单行横滑划走：从手指带到的位置继续飞出屏右缘。
-     * 和 CapsuleAnimator.rowSwipeOut 同一条（Accelerate(1.15) + 三段 alpha × 当前透明度），
-     * 不再「松手即摘窗」硬切。
-     */
-    fun swipeOut(onEnd: () -> Unit) {
-        val w = dialog?.window ?: run { onEnd(); return }
-        val a = w.attributes ?: run { onEnd(); return }
-        backAnimator?.cancel()
-        backAnimator = null
-        enterAnimator?.cancel()
-        enterAnimator = null
-        val fromX = a.x
-        val fromA = a.alpha.coerceIn(0f, 1f)
-        val toX = context.resources.displayMetrics.widthPixels.toFloat()
-        if (!CapsuleAnimator.ENABLED) {
-            a.x = toX.toInt()
-            a.alpha = 0f
-            runCatching { w.attributes = a }
-            onEnd()
-            return
-        }
-        backAnimator = ValueAnimator.ofFloat(0f, 1f).apply {
-            duration = CapsuleSwipe.EXIT_MS
-            interpolator = android.view.animation.AccelerateInterpolator(1.15f)
-            addUpdateListener { anim ->
-                val f = (anim.animatedValue as Float).coerceIn(0f, 1f)
-                a.x = (fromX + (toX - fromX) * f).toInt()
-                a.alpha = (fromA * exitCurve(f)).coerceIn(0f, 1f)
-                host?.alpha = 1f
-                runCatching { w.attributes = a }
-            }
-            addListener(object : AnimatorListenerAdapter() {
-                override fun onAnimationEnd(animation: Animator) {
-                    backAnimator = null
-                    a.alpha = 0f
-                    runCatching { w.attributes = a }
-                    onEnd()
-                }
-            })
-        }
         backAnimator?.start()
     }
 
@@ -753,9 +872,11 @@ open class RowWindowCore(private val context: Context) {
         val a = w.attributes ?: return
         a.x = baseX
         a.y = baseY
-        a.alpha = baseAlpha
+        // 宿主接管期拆窗是强制隐身态：撤销退场也必须保持透明，不能把 alpha 还原成 1 露出来
+        a.alpha = if (forcedHidden) 0f else baseAlpha
         host?.alpha = 1f
-        runCatching { w.attributes = a }
+        pushWindowAttributes(w, a)
+        invalidateRowGlass()
     }
 
     /** 设置里改了亮度/磨砂、或系统模糊通道中途变脸：把窗背景 + 行背景按当前判定重刷 */
@@ -763,22 +884,34 @@ open class RowWindowCore(private val context: Context) {
         val w = dialog?.window ?: return
         val h = host ?: return
         val cornerPx = rowHPx() / 2f
-        // 行背景跟着一起刷：真模糊时行透明，回退快照时必须补上，否则拆窗行只剩一层窗玻璃
+        val glassOn = GlassStyle.enabled(context)
+        // 与 show() 同一口径：磨砂开着时材质只给窗背景一层，行必须透明，
+        // 否则「窗快照玻璃 + 行快照玻璃」两层叠色，同组行会一行深一行浅。
         row?.let { r ->
-            if (windowBlurBacked) r.background = null
-            else GlassStyle.applyPillBackground(r, cornerPx, blurBacked = false)
+            if (glassOn) r.background = null
+            else GlassStyle.applyPillBackground(r, cornerPx, blurBacked = false, useStrip = true)
+            IslandLayout.applyBackgroundScale(r, context)
             r.invalidate()
         }
         runCatching {
             w.setBackgroundDrawable(
-                if (GlassStyle.enabled(context))
+                if (glassOn)
                     GlassStyle.windowPill(
                         h, cornerPx,
                         blurBacked = windowBlurBacked,
-                        trackSnapshot = !windowBlurBacked
+                        trackSnapshot = !windowBlurBacked,
+                        useStrip = true,
+                        posProvider = GlassStyle.windowPillPosProvider(h, w)
                     )
                 else android.graphics.drawable.ColorDrawable(android.graphics.Color.TRANSPARENT)
             )
+            IslandLayout.applyWindowBackgroundScale(w, context)
+            // 模糊半径滑杆也走这条：改了要立刻按新半径糊，别等胶囊下次弹出
+            if (windowBlurBacked && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                val px = (GlassStyle.radiusDp(context) * context.resources.displayMetrics.density).toInt()
+                runCatching { w.setBackgroundBlurRadius(px) }
+            }
+            h.invalidate()
         }
     }
 
@@ -813,7 +946,8 @@ open class RowWindowCore(private val context: Context) {
                 val w = dialog?.window ?: return@runCatching
                 val a = w.attributes ?: return@runCatching
                 a.alpha = 0f
-                w.attributes = a
+                pushWindowAttributes(w, a)
+                invalidateRowGlass()
             }
             return
         }
@@ -839,6 +973,8 @@ open class RowWindowCore(private val context: Context) {
 
     /** 无条件撤窗（show 复用实例前用）：不能用会推迟的那条路，否则旧窗留成透明幽灵 */
     private fun forceDismiss() {
+        // 窗口没了就把登记撤掉，否则快照会一直抹一块已经不存在的地方
+        clearSelfRect()
         releaseTimerIfHeld()
         upAnimator?.cancel()
         upAnimator = null
@@ -871,9 +1007,9 @@ open class RowWindowCore(private val context: Context) {
             p = a,
             toX = toX,
             toY = toY,
-            toAlpha = baseAlpha.coerceIn(0f, 1f),
+            toAlpha = (if (forcedHidden) 0f else baseAlpha).coerceIn(0f, 1f),
             horizontal = horizontal,
-            onFrame = { row?.invalidate() },
+            onFrame = { invalidateRowGlass() },
             onEnd = { backAnimator = null }
         )
         backAnimator?.start()
@@ -898,6 +1034,14 @@ open class RowWindowCore(private val context: Context) {
         // 按住任意一行下划：整组（主窗 + 所有拆窗行 + 小面板）一起走。
         // 以前这里只改自己那扇窗的 y，其余行按槽位留在原地 —— 四颗胶囊被拖成一串散开的珠子。
         var groupDragStarted = false
+        // dev-842：多指/换手时不能拿别的手指的坐标当滑动；主指针抬起即作废本轮手势
+        var abortedByPointer = false
+        var moveLogged = false
+        // dev-1007：拆窗行自己跟手时也按 VSYNC 合并，一帧最多写一次窗口位置
+        val moveCoalescer = VsyncCoalescer()
+        var moveEventCount = 0
+        var downAt = 0L
+        var touchTrace = ""
         val density = context.resources.displayMetrics.density
         val slop = ViewConfiguration.get(context).scaledTouchSlop
         val gesture = BigCapsuleGesture(density, slop.toFloat())
@@ -934,26 +1078,68 @@ open class RowWindowCore(private val context: Context) {
                         onTouchDown?.invoke()
                     }
                     gesture.down(e)
+                    abortedByPointer = false
+                    moveLogged = false
+                    moveCoalescer.cancel()
+                    moveCoalescer.resetStats()
+                    moveEventCount = 0
+                    downAt = SystemClock.uptimeMillis()
                     baseX = attr.x
                     baseY = attr.y
                     DockBus.panelGroupDrag?.invoke(0)
+                    val rawDownX = e.rawX.toInt()
+                    val rawDownY = e.rawY.toInt()
+                    touchTrace = "DOWN raw=($rawDownX,$rawDownY) local=(${e.x.toInt()},${e.y.toInt()}) " +
+                        "win=(${attr.x},${attr.y}) a=${"%.2f".format(attr.alpha)}"
                     IslandTapDiag.recordEvent(
                         context, "TOUCH", tagLabel, "RowWindowCore",
                         "DOWN (${e.rawX.toInt()},${e.rawY.toInt()}) base=${"%.2f".format(baseAlpha)} " +
-                            "win=${"%.2f".format(attr.alpha)}"
+                            "win=${"%.2f".format(attr.alpha)}" +
+                            if (e.pointerCount > 1) " 指=${e.pointerCount}" else ""
                     )
+                    IslandTapDiag.noteTouch(context, tagLabel, touchTrace)
                 }
                 MotionEvent.ACTION_MOVE -> {
+                    if (abortedByPointer) return@setOnTouchListener true
                     if (!gesture.move(e)) return@setOnTouchListener true
                     val dx = gesture.dx(e)
                     val dy = gesture.dy(e)
+                    if (!moveLogged) {
+                        moveLogged = true
+                        touchTrace += " → MOVE raw=(${e.rawX.toInt()},${e.rawY.toInt()}) " +
+                            "local=(${e.x.toInt()},${e.y.toInt()}) win=(${attr.x},${attr.y}) " +
+                            "dx=${dx.toInt()} dy=${dy.toInt()}"
+                        IslandTapDiag.noteTouch(context, tagLabel, touchTrace)
+                        IslandTapDiag.recordEvent(
+                            context, "TOUCH", tagLabel, "RowWindowCore",
+                            "MOVE起手 raw=(${e.rawX.toInt()},${e.rawY.toInt()}) " +
+                                "dx=${dx.toInt()} dy=${dy.toInt()} 指=${e.pointerCount} " +
+                                "t=${SystemClock.uptimeMillis() - downAt}ms"
+                        )
+                    }
+                    moveEventCount++
                     if (gesture.horizontal || dy < 0f) {
                         // 横滑 / 上滑：窗体跟手平移 + 淡出。比例和门槛的唯一出处是 RowGesture，
                         // 主窗、拆窗、小面板共用同一份（以前三处各乘一遍，改一处漏两处）。
                         // 透明度压在**窗口**这一层：只淡 content 的话，窗玻璃会钉在屏上。
-                        RowGesture.followWindow(
-                            attr, baseX, baseY, baseAlpha, gesture.horizontal, dx, dy, density
-                        )
+                        val tx = if (gesture.horizontal) (baseX + dx).toInt() else attr.x
+                        val ty = if (gesture.horizontal) attr.y
+                        else (baseY + CapsuleSwipe.upOffset(dy)).toInt()
+                        val ta = if (gesture.horizontal) {
+                            (baseAlpha * RowGesture.followAlpha(true, density, dx)).coerceIn(0f, 1f)
+                        } else {
+                            baseAlpha
+                        }
+                        moveCoalescer.schedule {
+                            if (dialog?.window !== w) return@schedule
+                            val pNow = w.attributes ?: return@schedule
+                            if (pNow.x == tx && pNow.y == ty && pNow.alpha == ta) return@schedule
+                            pNow.x = tx
+                            pNow.y = ty
+                            pNow.alpha = ta
+                            pushWindowAttributes(w, pNow)
+                            invalidateRowGlass()
+                        }
                     } else {
                         // 下划：0.7 阻尼跟随（和主窗同一口径），整组一起下移；不淡出。
                         // 交给宿主统一挪主窗 p.y，再靠 followSplit 把每扇拆窗按槽位带走，
@@ -964,14 +1150,74 @@ open class RowWindowCore(private val context: Context) {
                             content.alpha = 1f
                             return@setOnTouchListener true
                         }
-                        attr.y = (baseY + CapsuleSwipe.downOffset(dy)).toInt()
-                        attr.alpha = baseAlpha
-                        DockBus.panelGroupDrag?.invoke(attr.y - baseY)
+                        val ty = (baseY + CapsuleSwipe.downOffset(dy)).toInt()
+                        val delta = ty - baseY
+                        moveCoalescer.schedule {
+                            if (dialog?.window !== w) return@schedule
+                            val pNow = w.attributes ?: return@schedule
+                            if (pNow.y != ty) {
+                                pNow.y = ty
+                                pNow.alpha = baseAlpha
+                                pushWindowAttributes(w, pNow)
+                                invalidateRowGlass()
+                            }
+                            DockBus.panelGroupDrag?.invoke(delta)
+                        }
                     }
                     content.alpha = 1f
-                    runCatching { w.attributes = attr }
+                }
+                MotionEvent.ACTION_POINTER_DOWN -> {
+                    IslandTapDiag.recordEvent(
+                        context, "TOUCH", tagLabel, "RowWindowCore",
+                        "POINTER_DOWN 多指=${e.pointerCount} 主id=${gesture.pointerId}（忽略）"
+                    )
+                }
+                MotionEvent.ACTION_POINTER_UP -> {
+                    val upId = e.getPointerId(e.actionIndex)
+                    if (upId == gesture.pointerId) {
+                        // dev-842：按下那根手指先抬起 → 这一轮手势作废。
+                        // 以前落到后面的 MOVE/UP 分支：pointer 0 换成剩下那根手指，
+                        // dx/dy 一次跳几百像素，被当成上滑 →「点一下胶囊就关了」。
+                        abortedByPointer = true
+                        touching = false
+                        if (timerHeld) {
+                            timerHeld = false
+                            val up = timerUp
+                            timerUp = null
+                            up?.invoke()
+                        }
+                        DockBus.panelGroupRelease?.invoke()
+                        moveCoalescer.flush()
+                        if (gesture.moved) springBack(baseX, baseY, gesture.horizontal)
+                        IslandTapDiag.recordEvent(
+                            context, "TOUCH", tagLabel, "RowWindowCore",
+                            "POINTER_UP 主指针抬起→本轮手势作废 剩${e.pointerCount - 1}指 " +
+                                "moved=${gesture.moved} dx=${gesture.dx(e).toInt()} dy=${gesture.dy(e).toInt()}"
+                        )
+                    } else {
+                        IslandTapDiag.recordEvent(
+                            context, "TOUCH", tagLabel, "RowWindowCore",
+                            "POINTER_UP 副指抬起 id=$upId（忽略）"
+                        )
+                    }
                 }
                 MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                    if (abortedByPointer) {
+                        // 主指针那一下已经作废并收过尾：剩下的 UP 只清标记，不判 TAP 也不判 SWIPE
+                        abortedByPointer = false
+                        touching = false
+                        moveCoalescer.cancel()
+                        content.post { finishPendingDismiss() }
+                        return@setOnTouchListener true
+                    }
+                    moveCoalescer.flush()
+                    if (moveEventCount > 0) {
+                        IslandTapDiag.recordEvent(
+                            context, "PERF", "拆窗拖动", "RowWindowCore",
+                            "触点=$moveEventCount 提交帧=${moveCoalescer.appliedCount} " +
+                                "最大帧隔=${moveCoalescer.maxIntervalMs}ms"
+                        )
+                    }
                     if (timerHeld) {
                         timerHeld = false
                         val up = timerUp
@@ -987,9 +1233,18 @@ open class RowWindowCore(private val context: Context) {
                     IslandTapDiag.recordEvent(
                         context, "TOUCH", tagLabel, "RowWindowCore",
                         // alpha 放最前面：这行在状态栏里会被按宽度截断，放末尾等于没打
-                        "${if (cancel) "CANCEL" else "UP"} a=${"%.2f".format(attr.alpha)} " +
-                            "dx=${dx.toInt()} dy=${dy.toInt()} moved=${gesture.moved}" +
+                        "${if (cancel) "CANCEL" else "UP"} a=${"%.2f".format(w.attributes?.alpha ?: 0f)} " +
+                            "dx=${dx.toInt()} dy=${dy.toInt()} moved=${gesture.moved} " +
+                            "t=${SystemClock.uptimeMillis() - downAt}ms" +
                             if (phantom && cancel) "（手势被系统中断）" else ""
+                    )
+                    IslandTapDiag.noteTouch(
+                        context,
+                        tagLabel,
+                        "$touchTrace → ${if (cancel) "CANCEL" else "UP"} " +
+                            "raw=(${e.rawX.toInt()},${e.rawY.toInt()}) local=(${e.x.toInt()},${e.y.toInt()}) " +
+                            "win=(${attr.x},${attr.y}) dx=${dx.toInt()} dy=${dy.toInt()} " +
+                            "moved=${gesture.moved} t=${SystemClock.uptimeMillis() - downAt}ms"
                     )
                     touching = false
                     DockBus.panelGroupRelease?.invoke()
@@ -1030,6 +1285,7 @@ open class RowWindowCore(private val context: Context) {
                         IslandTapDiag.recordEvent(
                             context, "TAP", tagLabel, "RowWindowCore", "点按打开应用"
                         )
+                        IslandTapDiag.noteTouch(context, tagLabel, "TAP 点按打开应用｜$touchTrace")
                         onTap?.invoke()
                     }
                     // 推迟到这一轮事件分发之后再真撤窗：在 UP 回调里同步 dismiss，
@@ -1044,6 +1300,36 @@ open class RowWindowCore(private val context: Context) {
 
     private fun dp(v: Int): Int = (v * context.resources.displayMetrics.density).toInt()
 
+    /** dev-1025：只记录 Window 层是否收到输入，不消费、不改变原有分发。 */
+    private class TouchDispatchCallback(
+        private val delegate: Window.Callback,
+        private val label: String,
+        context: Context
+    ) : Window.Callback by delegate {
+
+        private val appContext: Context = context.applicationContext ?: context
+
+        override fun dispatchTouchEvent(event: MotionEvent?): Boolean {
+            if (event != null) {
+                val action = when (event.actionMasked) {
+                    MotionEvent.ACTION_DOWN -> "DOWN"
+                    MotionEvent.ACTION_UP -> "UP"
+                    MotionEvent.ACTION_CANCEL -> "CANCEL"
+                    else -> null
+                }
+                if (action != null) {
+                    runCatching {
+                        IslandTapDiag.noteTouch(
+                            appContext, label,
+                            "WIN $action raw=(${event.rawX.toInt()},${event.rawY.toInt()})"
+                        )
+                    }
+                }
+            }
+            return delegate.dispatchTouchEvent(event)
+        }
+    }
+
     /** 一扇已经铺好材质的胶囊窗 */
     class PillWindow(
         val dialog: Dialog,
@@ -1053,6 +1339,16 @@ open class RowWindowCore(private val context: Context) {
     )
 
     companion object {
+        /** 在屏的行窗（弱引用，窗关了自动掉，不会把 Activity 拖住） */
+        private val allRows: MutableSet<RowWindowCore> =
+            java.util.Collections.newSetFromMap(java.util.WeakHashMap<RowWindowCore, Boolean>())
+
+        /** 设置页改完参数立刻让所有在屏胶囊重画一遍 */
+        fun refreshAll() {
+            val snapshot = allRows.toList()
+            snapshot.forEach { runCatching { it.refreshBackground() } }
+        }
+
         /**
          * 建一扇「胶囊窗」：Dialog 承载 + 窗级背景 Drawable + 真实时模糊半径。
          *
@@ -1069,7 +1365,8 @@ open class RowWindowCore(private val context: Context) {
             params: WindowManager.LayoutParams,
             content: View,
             cornerPx: Float,
-            wantBlur: Boolean
+            wantBlur: Boolean,
+            livePosProvider: (() -> IntArray)? = null
         ): PillWindow? {
             val glassOn = GlassStyle.enabled(context)
             val density = context.resources.displayMetrics.density
@@ -1089,15 +1386,25 @@ open class RowWindowCore(private val context: Context) {
                 w.clearFlags(WindowManager.LayoutParams.FLAG_DIM_BEHIND)
                 w.setDimAmount(0f)
                 w.setGravity(Gravity.TOP or Gravity.CENTER_HORIZONTAL)
+                val posProvider = livePosProvider ?: GlassStyle.windowPillPosProvider(content, w)
                 w.setBackgroundDrawable(
                     if (glassOn) GlassStyle.windowPill(
                         content, cornerPx,
                         blurBacked = realBlur,
-                        trackSnapshot = !realBlur
+                        trackSnapshot = !realBlur,
+                        useStrip = true,
+                        posProvider = posProvider
                     ) else android.graphics.drawable.ColorDrawable(android.graphics.Color.TRANSPARENT)
                 )
                 dlg.setContentView(content)
+                // dev-1027：首帧也把逻辑 alpha 放到 decor，WMS 窗口表面 alpha 保持 1。
+                // dev-1029 §19.186：横屏拆窗首帧同样按内容 70% / 玻璃 30% 分层。
+                val initialAlpha = params.alpha
+                w.decorView.alpha = IslandLayout.foregroundAlpha(context, initialAlpha)
+                IslandLayout.applyWindowBackgroundScale(w, context)
+                params.alpha = 1f
                 w.attributes = params
+                params.alpha = initialAlpha
                 if (realBlur && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
                     // show 前 ViewRootImpl 还没建，NPE 是预期；只看 show 后那一次
                     runCatching { w.setBackgroundBlurRadius(blurPx) }
@@ -1110,8 +1417,12 @@ open class RowWindowCore(private val context: Context) {
                 if (radiusFail != null) {
                     // 半径没设上就别硬撑真模糊：立刻切回快照玻璃
                     w.setBackgroundDrawable(
-                        GlassStyle.windowPill(content, cornerPx, blurBacked = false, trackSnapshot = true)
+                        GlassStyle.windowPill(
+                            content, cornerPx, blurBacked = false, trackSnapshot = true,
+                            useStrip = true, posProvider = posProvider
+                        )
                     )
+                    IslandLayout.applyWindowBackgroundScale(w, context)
                 }
                 PillWindow(dlg, realBlur && radiusFail == null, crossBlur, radiusFail)
             }.getOrElse { null }

@@ -33,16 +33,24 @@ object EntryQueue {
         private set
     @Volatile var queued = false
         private set
+    /** 每一轮新的大胶囊入场收批都换一代：旧动画迟到的 stop 不能把新一轮清掉 */
+    @Volatile var generation: Long = 0L
+        private set
 
     private class Waiter(val cb: (Long) -> Unit)
 
     private val waiters = ArrayList<Waiter>()
 
     /** 收批开始：窗已建好、还没起跑。[rowCount] 是这一批真正在屏的颗数 */
-    fun beginBatch(rowCount: Int = 0) {
+    fun beginBatch(rowCount: Int = 0): Long {
+        generation++
         queued = true
+        running = false
         startedAt = 0L
         rows = rowCount.coerceAtLeast(0)
+        // 不清 waiters：保留下来的旧行窗可能还在等新一轮起跑；已摘掉的行由 !added 过滤，
+        // 超时回调也会自己退出。清了会让仍有效但被复用的行停在屏外没人放行。
+        return generation
     }
 
     /**
@@ -55,13 +63,15 @@ object EntryQueue {
         rows = maxOf(rows, rowCount.coerceAtLeast(0))
     }
 
-    /** 收批结束、主窗真的要飞了 */
-    fun dequeued() {
+    /** 收批结束、主窗真的要飞了；旧批次的 dequeued 不能影响新批次 */
+    fun dequeued(gen: Long = generation) {
+        if (gen != generation) return
         queued = false
     }
 
-    /** 大胶囊这一刻起跑，这一批共 [rowCount] 颗 */
-    fun start(rowCount: Int) {
+    /** 大胶囊这一刻起跑，这一批共 [rowCount] 颗；返回是否仍是当前批次 */
+    fun start(rowCount: Int, gen: Long = generation): Boolean {
+        if (gen != generation) return false
         queued = false
         running = true
         startedAt = SystemClock.uptimeMillis()
@@ -73,11 +83,13 @@ object EntryQueue {
         pending.forEach { runCatching { it.cb(lead) } }
         IslandTapDiag.recordEvent(
             ctx, "ENTRY", "队列", "EntryQueue",
-            "大胶囊起跑 rows=$rows 面板接=${rows * STEP_MS}ms 等待=${pending.size}"
+            "大胶囊起跑 rows=$rows 面板接=${rows * STEP_MS}ms 等待=${pending.size} 代=$generation"
         )
+        return true
     }
 
-    fun stop() {
+    fun stop(gen: Long = -1L) {
+        if (gen >= 0L && gen != generation) return
         running = false
         queued = false
         startedAt = 0L

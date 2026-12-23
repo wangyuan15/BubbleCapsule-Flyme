@@ -175,6 +175,7 @@ object IslandSystemUiHost {
             val c = context
             if (c != null) {
                 ackNow(c)
+                if (!configReceived) maybeRequestConfig(c)
                 heartbeatHandler.postDelayed(this, 2 * 60 * 1000L)
             } else {
                 heartbeatRunning = false
@@ -196,6 +197,18 @@ object IslandSystemUiHost {
         heartbeatHandler.removeCallbacks(heartbeatRunnable)
     }
 
+    @Volatile
+    private var configReqAt = 0L
+
+    /** dev-901：SystemUI 重启后可能错过 App 的 CONFIG 广播；没收到完整配置就重试索要 */
+    internal fun maybeRequestConfig(ctx: Context) {
+        if (configReceived) return
+        val now = android.os.SystemClock.elapsedRealtime()
+        if (now - configReqAt < 1500L) return
+        configReqAt = now
+        runCatching { IslandBridge.requestConfig(ctx.applicationContext ?: ctx) }
+    }
+
     fun ensure(ctx: Context): IslandView {
         island?.let { return it }
         val appCtx = ctx.applicationContext ?: ctx
@@ -206,7 +219,7 @@ object IslandSystemUiHost {
             closeVisibleHostCarriers("宿主到点兜底")
         }
         // 这一进程还没收到过 CONFIG：花/胶囊只能按默认值画（「初始状态没读取设置」就是这个）
-        if (!configReceived) IslandBridge.requestConfig(appCtx)
+        maybeRequestConfig(appCtx)
         val view = IslandView(appCtx, systemWindow = true)
         view.onFlowerTap = {
             // 队列为空也要转发：这时花里装的是播放器，点花应该把音乐岛拉回来，
@@ -327,9 +340,9 @@ object IslandSystemUiHost {
         }
         stamp("pkg=$pkg ok=$ok reason=$reason")
         // 成败都要回执：失败也必须让 App 知道，否则它要白等 600ms
+        // dev-854：回执改走 Provider 直连（sendToApp 内部直连不通才退广播）
         runCatching {
-            ctx.sendBroadcast(Intent(IslandBridge.ACTION_MINI_JUMP_ACK).apply {
-                addFlags(0x01000000)
+            IslandBridge.sendToApp(ctx, Intent(IslandBridge.ACTION_MINI_JUMP_ACK).apply {
                 putExtra(IslandBridge.EXTRA_STARTED, ok)
                 putExtra(IslandBridge.EXTRA_REASON, reason)
                 putExtra(IslandBridge.EXTRA_PKG, pkg)
@@ -402,11 +415,49 @@ object IslandSystemUiHost {
      * 回传状态时带一份宿主手里的图标环：App 队列为空时用它兜底（空图标 → 注入同步到 App），
      * 其它情况 App 自己的图标仍会覆盖这一份（App → 注入那条链不变）。
      */
+    /** 宿主这一拍到底收到/画成什么样，跟着花状态一起回传给 App 进诊断 */
+    @Volatile private var flowerRxDiag: String = "还没收过开花请求"
+
     private fun sendFlowerState(ctx: Context, visible: Boolean) {
         val icons = if (lastIcons.isNotEmpty()) lastIcons
         else runCatching { FlowerIcons.fromPkgs(ctx, lastIconPkgs) }.getOrDefault(emptyList())
-        IslandBridge.hostFlowerState(ctx, visible, lastIconPkgs, icons)
+        // 宿主这一侧的真实状态：走的是 GPU 还是条带兜底、有没有图、采样倍率对不对。
+        // 这些值只在宿主进程里成立，App 那边的 "GPU=就绪" 说的是另一个进程，不能拿来判断。
+        val drawDiag = "折=" + (GlassPillDrawable.lastPath.ifBlank { "-" }) +
+            " " + GlassGpu.diagText() +
+            " snap=" + (GlassSnapshot.sharp != null) +
+            " snapOn=" + runCatching { GlassStyle.snapshotEnabled(ctx) }.getOrDefault(false) +
+            " 玻璃帧:" + HostBigCapsule.glassChannelDiag() +
+            " 磨砂层=" + GlassPillDrawable.lastFrostedMode.ifBlank { "-" } +
+            " 板膜=" + GlassPillDrawable.lastPlateFrostedMode.ifBlank { "-" } +
+            " 行膜=" + GlassPillDrawable.lastBigRowFrostedMode.ifBlank { "-" } +
+            " 行板绘=" + GlassPillDrawable.bigRowDrawCount +
+            "(" + "%.0f".format(GlassPillDrawable.bigRowLastW) + "x" + "%.0f".format(GlassPillDrawable.bigRowLastH) + ")" +
+            " 系统区域=" + HostRowWindow.systemActiveCount +
+            " 行区域=" + HostRowWindow.lastRegionDiag.take(90) +
+            " s=" + "%.3f".format(GlassSnapshot.scale) +
+            " o=" + GlassSnapshot.originX + "," + GlassSnapshot.originY +
+            " gp=" + runCatching { GlassStyle.gpuRaw(ctx) }.getOrDefault("?") +
+            " cls=" + runCatching { GlassStyle.classicGlass(ctx) }.getOrDefault(false) +
+            " lens=" + runCatching { GlassStyle.lensOn(ctx) }.getOrDefault(false) +
+            " 大:" + GlassGpu.lastUniforms +
+            " 行:" + GlassGpu.lastRowUniforms +
+            " 行绘=" + GlassPillDrawable.rowDrawCount +
+            " 缺图=" + GlassPillDrawable.rowSnapMissing +
+            " 盘=" + GlassStyle.plateKind.ifBlank { "-" } +
+            " 窗绘=" + GlassPillDrawable.winDrawCount +
+            "(" + "%.0f".format(GlassPillDrawable.winLastW) + "x" +
+            "%.0f".format(GlassPillDrawable.winLastH) + ")" +
+            " 窗缺=" + GlassPillDrawable.winSnapMissing +
+            " 板绘=" + GlassPillDrawable.plateDrawCount +
+            " 窗参:" + GlassPillDrawable.winUniforms
+        val diag = "收:$flowerRxDiag ｜ 注模:${HostRowWindow.lastBlurDiag} ｜ $drawDiag ｜ 画:" +
+            (runCatching { StatusBarIsland.diagText() }.getOrElse { "取不到(${it.javaClass.simpleName})" })
+        IslandBridge.hostFlowerState(ctx, visible, lastIconPkgs, icons, diag)
     }
+
+    private fun stamp(): String =
+        java.text.SimpleDateFormat("HH:mm:ss", java.util.Locale.CHINA).format(java.util.Date())
 
     /** 图标环的唯一取法：先 App 下发的位图 → 再按包名自查 → 最后系统默认图标 */
     fun iconDrawables(ctx: Context): List<android.graphics.drawable.Drawable> {
@@ -419,12 +470,19 @@ object IslandSystemUiHost {
         ctx: Context,
         badge: Int,
         mediaDocked: Boolean = false,
-        mediaLive: Boolean = false
+        mediaLive: Boolean = false,
+        extraRows: Boolean = false
     ) {
         if (badge >= 0) lastBadge = badge
+        flowerRxDiag = "${stamp()} badge=$badge docked=$mediaDocked live=$mediaLive extra=$extraRows"
+        // dev-901：每次开花前若还没收到完整配置就再要一次（首次索要可能早于 App 接收器就绪）
+        maybeRequestConfig(ctx)
+        // 这一拍没走直连（广播兜底）说明 sink 还没建：顺手登记一次，下一拍起改走直连
+        runCatching { HostBigCapsule.ensureSink(ctx) }
         // 音乐在播就有音柱要看：在宿主进程（system uid）里试着绑全局输出，
         // 起不来只写诊断，FlowerView 会自己退回节拍动画
         if (mediaLive) runCatching { SpectrumTap.start(ctx) }
+        else if (SpectrumTap.running) runCatching { SpectrumTap.stop() }
         // 这两个是两回事：mediaDocked 只影响点击行为；mediaLive 决定花上有没有唱片层
         if (StatusBarIsland.isReady) StatusBarIsland.setMediaDocked(mediaDocked)
         // badge 清空就顺手把图标环清空：不然盘上会挂着上一轮的应用图标
@@ -473,13 +531,15 @@ object IslandSystemUiHost {
             StatusBarIsland.setBadge(badge)
             StatusBarIsland.setMediaDocked(mediaDocked)
             StatusBarIsland.setMediaLive(mediaLive)
+            // 只有下载 / VPN 行：让注入花按「应用盘」露出来，图标环里是那个应用自己
+            StatusBarIsland.setExtraRow(extraRows)
             // 位置页正在预览胶囊时不能收这扇窗：ACk/心跳会把 App 的通路再走一遍
             // （App 收 ACK 就补发一次 hostFlower），以前这里无条件 hide，
             // 表现出来就是「胶囊刚出现就被收起」，位置根本拖不了。
             island?.let { v ->
                 if (!v.isPreviewShowing()) runCatching { v.hide(animateCollapse = false) }
             }
-            sendFlowerState(ctx, badge > 0 || mediaLive)
+            sendFlowerState(ctx, badge > 0 || mediaLive || extraRows)
             return
         }
         val view = ensure(ctx)
@@ -492,18 +552,45 @@ object IslandSystemUiHost {
         // 保留条件：确实有播放器收在这里才留花；否则队列 0 条就该整朵撤掉
         // keepForMedia 只看「这次有没有把播放器收进来」，不再用 15 分钟时间窗：
         // 那个窗口会让「队列 0 条、音乐早停了」也留着一朵唱片花
-        val ok = view.showFlower(badge.coerceAtLeast(0), keepForMedia = mediaDocked)
+        val ok = view.showFlower(
+            badge.coerceAtLeast(0), keepForMedia = mediaDocked || extraRows
+        )
         sendFlowerState(ctx, ok)
     }
 
     /** App 的位置/花朵配置变更：存快照 + 让岛上的花立刻挪过去 */
+    /**
+     * 直连开花带下来的位置/尺寸：解析成快照并落地。
+     * 宿主进程读不到 App 的 prefs，这几项只能随指令一起过来；缺省沿用当前那份。
+     */
+    fun applySnapshotExtras(intent: android.content.Intent, pkgs: List<String>, icons: List<android.graphics.Bitmap>) {
+        val base = lastSnapshot
+        val snap = IslandPrefs.Snapshot(
+            yDp = intent.getIntExtra(IslandBridge.EXTRA_Y_DP, base.yDp),
+            xDp = intent.getIntExtra(IslandBridge.EXTRA_X_DP, base.xDp),
+            widthPercent = intent.getIntExtra(IslandBridge.EXTRA_WIDTH_PERCENT, base.widthPercent),
+            dockDp = intent.getIntExtra(IslandBridge.EXTRA_DOCK_DP, base.dockDp),
+            dockXDp = IslandBridge.dockXExtra(intent, base.dockXDp),
+            dockYDp = IslandBridge.dockYExtra(intent, base.dockYDp),
+            flowerInCutout = intent.getBooleanExtra(IslandBridge.EXTRA_FLOWER_CUTOUT, base.flowerInCutout),
+            animationsEnabled = intent.getBooleanExtra(IslandBridge.EXTRA_ANIMATIONS_ENABLED, base.animationsEnabled),
+            carrierMode = intent.getIntExtra(IslandBridge.EXTRA_CARRIER_MODE, base.carrierMode),
+            hostBigInject = intent.getBooleanExtra(IslandBridge.EXTRA_HOST_BIG_INJECT, base.hostBigInject),
+            messageDwellMs = intent.getLongExtra(IslandBridge.EXTRA_MESSAGE_DWELL_MS, base.messageDwellMs),
+            mediaCollapseMs = intent.getLongExtra(IslandBridge.EXTRA_MEDIA_COLLAPSE_MS, base.mediaCollapseMs)
+        )
+        updateConfig(snap, pkgs, icons)
+    }
+
     fun updateConfig(
         snapshot: IslandPrefs.Snapshot,
         pkgs: List<String> = emptyList(),
-        icons: List<android.graphics.Bitmap> = emptyList()
+        icons: List<android.graphics.Bitmap> = emptyList(),
+        /** true = 完整 ACTION_CONFIG（含玻璃/快照开关）；false = 只带位置的花指令 */
+        full: Boolean = false
     ) {
         val first = !configReceived
-        configReceived = true
+        if (full) configReceived = true
         lastSnapshot = snapshot
         CapsuleSwipe.animationsEnabled = snapshot.animationsEnabled
         StatusBarIsland.setConfig(snapshot)
@@ -560,6 +647,8 @@ object IslandSystemUiHost {
     }
 
     internal fun applyHostBigSnapshot(ctx: Context, snapshot: HostBigSnapshot) {
+        // dev-948：宿主大胶囊只在 SystemUI 进程画；system_server 的 android 上下文不建窗
+        if (ctx.packageName == "android") return
         if (!snapshot.visible || snapshot.rows.isEmpty()) {
             // App 主动发的空快照：只收，不回告，避免 App 再跑一遍统一收起
             hideHostBig(
@@ -575,6 +664,8 @@ object IslandSystemUiHost {
     }
 
     internal fun showHostBig(ctx: Context, snapshot: HostBigSnapshot): Boolean {
+        // dev-948：system_server 里不建宿主大胶囊、不注册直连 sink，避免双窗与 prefs 崩溃
+        if (ctx.packageName == "android") return false
         // 建窗这一拍把反向通道建起来：成功之后 App 的帧直接投，不再进广播队列
         runCatching { HostBigCapsule.ensureSink(ctx) }
         // 旧单条/注入花必须先让位：否则同一帧会出现「四行大胶囊 + 一朵花/一条单行」。

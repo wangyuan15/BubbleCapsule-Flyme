@@ -62,6 +62,23 @@ class DynamicIslandHook {
         private val SERVER_KEYWORDS = arrayOf("enqueue", "post", "notify", "publish", "show", "dispatch")
 
         private const val MAX_HOOK_PER_CLASS = 8
+
+        /** dev-854：当前存活的宿主 hook 实例（主进程一个）；直连进来的动作用它分发 */
+        @Volatile
+        private var active: DynamicIslandHook? = null
+
+        /**
+         * dev-854：App → 宿主的动作直连入口（HostBigDirect.MSG_ACTION → 这里）。
+         * 跟广播接收器走同一个 [DynamicIslandHook] 实例的 receiver，只是不经过 AMS。
+         * 返回 false = 宿主还没就绪（调用方退广播）。
+         */
+        fun dispatchFromDirect(ctx: Context?, intent: Intent): Boolean {
+            val h = active ?: return false
+            val r = h.bridgeReceiver ?: return false
+            val c = ctx ?: h.appContext
+            h.handler.post { runCatching { r.onReceive(c, intent) } }
+            return true
+        }
     }
 
     private val allowedPackages = CopyOnWriteArraySet(setOf("com.tencent.mm"))
@@ -75,6 +92,10 @@ class DynamicIslandHook {
 
     @Volatile
     private var isReceiverRegistered = false
+
+    /** dev-854：广播接收器实例，直连分发（dispatchFromDirect）直接投给它的 onReceive */
+    @Volatile
+    private var bridgeReceiver: BroadcastReceiver? = null
 
     /** 是否接管常驻通知（前台服务 / ongoing / no-clear） */
     @Volatile
@@ -171,6 +192,7 @@ class DynamicIslandHook {
         // 宿主进程里 GlassStyle 不能去读 App 的 SharedPreferences（读到的是 SystemUI 自己的空配置），
         // 置上这个标记后一律用 App 随 CONFIG 下发的那份
         GlassStyle.hostProcess = true
+        active = this
         var total = 0
         for (name in SYSTEMUI_LISTENER_CLASSES) {
             val clazz = Hooks.findClass(name, cl) ?: continue
@@ -183,6 +205,7 @@ class DynamicIslandHook {
         hookCutout(cl)
         hookStatusBarInject(cl)
         hookClockTap(cl)
+        hookStatusBarTone(cl)
         LiveWindows.install(cl, resolveContext(null))
         // 只读图层探针：实况卡片是 SurfaceControlViewHost 画的，不走 WindowManagerGlobal，
         // 想绕过无障碍直接定位它只能盯图层名。这里只记账，不改任何行为。
@@ -190,6 +213,8 @@ class DynamicIslandHook {
         // 实况卡片直测探针（只读）：卡片是 SurfaceControlViewHost 托管的 View，
         // 挂 setView + OnLayoutChangeListener 就能在同一帧拿到它的真实高度。
         LiveCardProbe.install(cl)
+        // dev-956：本包实况通知的 RemoteViews 兜底（装包瞬间资源取不到不再带崩 SystemUI）
+        RemoteViewsGuard.install(cl)
 
         installHostBootstrap(cl)
     }
@@ -303,6 +328,83 @@ class DynamicIslandHook {
      * 拿控制中心的视图；我们不去改厂商面板，只接状态栏时钟的点击，弹自己的面板，
      * 这样 ROM 换版本也不会把面板结构搞坏。
      */
+    /**
+     * dev-841：状态栏明暗 → 胶囊字色。
+     *
+     * 胶囊就在状态栏/挖孔这一行，和状态栏图标是同一块背景。系统自己就在算
+     * 「此刻图标该黑还是该白」：SystemUI 的 `DarkIconDispatcherImpl.applyDarkIntensity(float)`
+     * 里，darkIntensity→1 = 用深色图标（底下是浅底），→0 = 白图标（深底）。
+     * 钩住这一个方法就能白嫖系统判定，零截图、零耗电。
+     *
+     * Flyme 类名可能不一样：候选名逐个试，没命中也不影响基础功能 ——
+     * App 那边会自动退到「无障碍单次截图」兜底（见 ToneSignal）。
+     */
+    private fun hookStatusBarTone(cl: ClassLoader) {
+        val names = arrayOf(
+            "com.android.systemui.statusbar.phone.DarkIconDispatcherImpl",
+            "com.android.systemui.DarkIconDispatcherImpl",
+            "com.flyme.systemui.statusbar.phone.DarkIconDispatcherImpl",
+            "com.flyme.systemui.DarkIconDispatcherImpl"
+        )
+        var hooked = 0
+        for (name in names) {
+            val c = Hooks.findClass(name, cl) ?: continue
+            val ms = runCatching { c.declaredMethods }.getOrNull()?.filter {
+                it.name == "applyDarkIntensity" && it.parameterTypes.size == 1 &&
+                    (it.parameterTypes[0] == Float::class.javaPrimitiveType ||
+                        it.parameterTypes[0] == java.lang.Float::class.java)
+            }.orEmpty()
+            for (m in ms) {
+                runCatching {
+                    Hooks.hookMethod(m) { p ->
+                        val v = (p.args?.getOrNull(0) as? Number)?.toFloat() ?: return@hookMethod
+                        onStatusBarTone(v > 0.5f)
+                    }
+                    hooked++
+                    ToneSignal.barHookName = name + "#applyDarkIntensity"
+                    log("bar tone hooked: $name#applyDarkIntensity")
+                }.onFailure { log("bar tone hook failed $name: ${it.message}") }
+            }
+        }
+        if (hooked == 0) log("bar tone: DarkIconDispatcherImpl 没找到（Flyme 类名可能不同）")
+    }
+
+    /** 最近一次推给 App 的状态栏明暗：动画期间 applyDarkIntensity 会连续回调，只在翻转时直连推一次 */
+    private var lastBarTone: Boolean? = null
+
+    /** 直连推送线程：binder 调用不能压 SystemUI 主线程（applyDarkIntensity 是主线程回调） */
+    private val tonePushExec by lazy {
+        java.util.concurrent.Executors.newSingleThreadExecutor { r ->
+            Thread(r, "tone-push").apply { isDaemon = true }
+        }
+    }
+
+    private fun onStatusBarTone(light: Boolean) {
+        ToneSignal.setBar(light, "DarkIcon")
+        if (lastBarTone == light) return
+        val c = appContext ?: return
+        lastBarTone = light
+        pushToneToApp(c, light)
+    }
+
+    /** 宿主 → App 直连（CapsuleClockProvider）：推状态栏明暗。不走广播。 */
+    private fun pushToneToApp(c: Context, light: Boolean) {
+        runCatching {
+            tonePushExec.execute {
+                runCatching {
+                    c.contentResolver.call(
+                        CapsuleClockProvider.URI,
+                        CapsuleClockProvider.METHOD_TONE,
+                        null,
+                        android.os.Bundle().apply {
+                            putBoolean(CapsuleClockProvider.EXTRA_TONE_LIGHT, light)
+                        }
+                    )
+                }
+            }
+        }
+    }
+
     private fun hookClockTap(cl: ClassLoader) {
         val clockNames = arrayOf(
             "com.android.systemui.statusbar.policy.Clock",
@@ -505,7 +607,14 @@ class DynamicIslandHook {
         // 窗框探针：system_server 手里有所有进程每一扇窗的真实像素框，
         // 桌面那张实况卡不在 SystemUI、dumpsys 又被 Flyme 裁了，只能从这儿量。
         runCatching { WmFrameProbe.install(cl) }
+        // 折射帧源：system_server 侧 captureLayers 直取整屏条带（缩 0.5），无 340ms 节流。
+        // dev-855 起大胶囊、小胶囊都走这条（App 侧收下后再转发给宿主进程）。
+        runCatching { WmFrameProbe.startGlassStrip() }
             .onFailure { log("wm probe failed: ${it.message}") }
+        // dev-892：解除无障碍截屏 333ms 限流（只对 takeScreenshot* 调用前把限流时间戳清零），
+        // 让 App 用 takeScreenshotOfWindow 走窗口级快照（天然不含胶囊）时能跑到 ~10fps。
+        runCatching { hookScreenshotThrottle(cl) }
+            .onFailure { log("shot throttle hook failed: ${it.message}") }
 
         var total = 0
         for (name in SERVER_CLASSES) {
@@ -514,6 +623,69 @@ class DynamicIslandHook {
             total += hookServerClass(clazz)
         }
         log("server hooks: $total")
+    }
+
+    /**
+     * dev-897：把无障碍截屏的 333ms 间隔限制时间戳在调用前清零。
+     * AOSP 里 takeScreenshot（整屏）看 long `mRequestTakeScreenshotTimestampMs`，
+     * takeScreenshotOfWindow（窗口）看 `mRequestTakeScreenshotOfWindowTimestampMs`，
+     * 后者是 SparseArray<Long>（按 windowId 分桶）—— dev-892 只清了 long 字段，
+     * 所以窗口截图仍被限流（诊断显示 错=窗限流），退回 340ms 慢节拍。
+     * 只 hook 名字含 takeScreenshot 的方法；调用前把 long 时间字段置 0、清空截屏时间戳容器。
+     */
+    private fun hookScreenshotThrottle(cl: ClassLoader) {
+        val names = listOf(
+            "com.android.server.accessibility.AccessibilityServiceConnection",
+            "com.android.server.accessibility.AbstractAccessibilityServiceConnection",
+            "com.android.server.accessibility.AccessibilityManagerService"
+        )
+        var hooked = 0
+        for (name in names) {
+            val c = Hooks.findClass(name, cl) ?: continue
+            val fields = ArrayList<java.lang.reflect.Field>()
+            var cc: Class<*>? = c
+            while (cc != null) {
+                for (f in cc.declaredFields) {
+                    val n = f.name.lowercase()
+                    val isLong = f.type == Long::class.javaPrimitiveType ||
+                        f.type == java.lang.Long::class.java
+                    val isContainer = f.type == android.util.SparseArray::class.java ||
+                        f.type == android.util.LongSparseArray::class.java ||
+                        Map::class.java.isAssignableFrom(f.type)
+                    if ((isLong || isContainer) && n.contains("screenshot")) {
+                        runCatching { f.isAccessible = true; fields.add(f) }
+                    }
+                }
+                cc = cc.superclass
+            }
+            if (fields.isEmpty()) {
+                log("shot throttle: $name 没有 Screenshot 时间字段")
+                continue
+            }
+            val methods = runCatching { c.declaredMethods }.getOrNull().orEmpty()
+            for (m in methods) {
+                if (!m.name.contains("takeScreenshot", ignoreCase = true)) continue
+                val ok = Hooks.hookMethodBefore(m) { param ->
+                    val obj = param.thisObject ?: return@hookMethodBefore
+                    for (f in fields) runCatching {
+                        when {
+                            f.type == Long::class.javaPrimitiveType -> f.setLong(obj, 0L)
+                            f.type == java.lang.Long::class.java -> f.set(obj, 0L)
+                            else -> when (val v = f.get(obj)) {
+                                is android.util.SparseArray<*> -> v.clear()
+                                is android.util.LongSparseArray<*> -> v.clear()
+                                is MutableMap<*, *> -> v.clear()
+                            }
+                        }
+                    }
+                }
+                if (ok) {
+                    hooked++
+                    log("shot throttle hooked: $name#${m.name}")
+                }
+            }
+        }
+        log("shot throttle hooks: $hooked")
     }
 
     private fun hookSystemReady(cl: ClassLoader) {
@@ -775,6 +947,13 @@ class DynamicIslandHook {
             val receiver = object : BroadcastReceiver() {
                 override fun onReceive(ctx: Context?, intent: Intent?) {
                     val action = intent?.action ?: return
+                    // system_server（packageName=android）只负责系统级通话路由，绝不处理宿主 UI 动作：
+                    // 以前全量动作也注册在 system_server，广播兜底会让 system_server 也建一套宿主
+                    // 大胶囊窗口（屏幕上出现两个音乐胶囊），触摸它还会用 package android 的
+                    // Context 读 SharedPreferences，抛 No data directory 直接把 system_server 带走。
+                    if (ctx?.packageName == "android" &&
+                        action != IslandBridge.ACTION_CALL_SPEAKER
+                    ) return
                     if (action == CapsuleCommandBus.ACTION) {
                         handleCapsuleCommand(ctx, intent)
                         return
@@ -853,14 +1032,41 @@ class DynamicIslandHook {
                                         tintOriginal = intent.getBooleanExtra(
                                             IslandBridge.EXTRA_GLASS_TINT_ORIGINAL, false
                                         ),
+                                        tintCustom = intent.getBooleanExtra(
+                                            IslandBridge.EXTRA_GLASS_TINT_CUSTOM, false
+                                        ),
                                         density = intent.getIntExtra(
                                             IslandBridge.EXTRA_GLASS_DENSITY,
                                             GlassStyle.DEFAULT_TINT_DENSITY
+                                        ),
+                                        style = intent.getIntExtra(
+                                            IslandBridge.EXTRA_GLASS_STYLE,
+                                            GlassStyle.DEFAULT_STYLE
+                                        ),
+                                        classic = intent.getBooleanExtra(
+                                            IslandBridge.EXTRA_GLASS_CLASSIC, false
+                                        ),
+                                        gpu = intent.getStringExtra(IslandBridge.EXTRA_GLASS_GPU)
+                                            ?: GlassStyle.GPU_DEFAULT,
+                                        lensOn = intent.getBooleanExtra(
+                                            IslandBridge.EXTRA_GLASS_LENS,
+                                            GlassStyle.DEFAULT_EDGE_LENS
+                                        ),
+                                        snapshotOn = intent.getBooleanExtra(
+                                            IslandBridge.EXTRA_GLASS_SNAPSHOT, false
                                         )
                                     )
                                 }
                             }
-                            handler.post { IslandSystemUiHost.updateConfig(config, pkgs, icons) }
+                            handler.post { IslandSystemUiHost.updateConfig(config, pkgs, icons, full = true) }
+                            // dev-841：App 可能刚重启过（静态状态清零）——把宿主手里最新的
+                            // 状态栏明暗补推一份（直连），不用等下一次明暗变化
+                            runCatching {
+                                ToneSignal.barValue()?.let { light ->
+                                    val c = appContext ?: ctx ?: return@let
+                                    pushToneToApp(c, light)
+                                }
+                            }
                             log("config updated: $config")
                         }
                         IslandBridge.ACTION_PREVIEW -> {
@@ -874,6 +1080,13 @@ class DynamicIslandHook {
                                 null,
                                 preview = true
                             )
+                        }
+                        IslandBridge.ACTION_GUARD_PEEK -> {
+                            val ms = intent.getLongExtra(IslandBridge.EXTRA_GUARD_PEEK_MS, 5000L)
+                            handler.post {
+                                runCatching { StatusBarIsland.onGuardPeek(ms) }
+                                    .onFailure { log("guard peek failed: ${it.message}") }
+                            }
                         }
                         IslandBridge.ACTION_HOST_MODE -> {
                             hostMode = intent.getBooleanExtra(IslandBridge.EXTRA_HOST_ENABLED, false)
@@ -889,9 +1102,39 @@ class DynamicIslandHook {
                                 log("host show skipped: no context")
                             }
                         }
+                        IslandBridge.ACTION_GLASS_SHARE -> {
+                            val bytes = intent.getByteArrayExtra(IslandBridge.EXTRA_GLASS_SHARE_BYTES)
+                            val path = intent.getStringExtra(IslandBridge.EXTRA_GLASS_SHARE_PATH)
+                            val scale = intent.getFloatExtra(IslandBridge.EXTRA_GLASS_SHARE_SCALE, 1f)
+                            val ox = intent.getIntExtra(IslandBridge.EXTRA_GLASS_SHARE_ORIGIN_X, 0)
+                            val oy = intent.getIntExtra(IslandBridge.EXTRA_GLASS_SHARE_ORIGIN_Y, 0)
+                            val gc = ctx ?: appContext ?: currentApp()
+                            if (bytes != null || !path.isNullOrBlank()) {
+                                Thread {
+                                    runCatching {
+                                        if (bytes != null) GlassSnapshot.adoptBitmapBytes(bytes, scale, ox, oy, gc)
+                                        else GlassSnapshot.adoptShared(path!!, scale, ox, oy, gc)
+                                    }.onFailure { log("glass share failed: ${it.message}") }
+                                    handler.post { runCatching { HostBigCapsule.refreshAfterSnapshot() } }
+                                }.apply { isDaemon = true }.start()
+                            }
+                        }
                         IslandBridge.ACTION_HOST_BIG_SNAPSHOT -> {
                             val c = ctx ?: appContext ?: currentApp() ?: return
-                            val snapshot = IslandBridge.readHostBigSnapshot(intent) ?: return
+                            val read = runCatching { IslandBridge.readHostBigSnapshot(intent) }
+                            val snapshot = read.getOrNull()
+                            if (snapshot == null) {
+                                // dev-958：广播快照解析失败以前静默 return，App 侧只看到「没人回」
+                                runCatching {
+                                    IslandBridge.hostBigEvent(
+                                        c, 0L, "diag",
+                                        "广播快照解析失败：" +
+                                            (read.exceptionOrNull()?.let { it.javaClass.simpleName + ":" + it.message.orEmpty().take(30) }
+                                                ?: "readHostBigSnapshot=null")
+                                    )
+                                }
+                                return
+                            }
                             handler.post {
                                 runCatching {
                                     // 走到广播说明直连没建起来（首帧 / App 或宿主刚重启）：
@@ -918,11 +1161,15 @@ class DynamicIslandHook {
                             handler.post {
                                 IslandSystemUiHost.lastIconPkgs = pkgs
                                 runCatching {
-                                    IslandSystemUiHost.updateConfig(config, pkgs, icons)
+                                    // dev-901：ACTION_HOST_FLOWER 只带位置/尺寸，不是完整 CONFIG；
+                                    // 不能把它当成「配置已收到」，否则 SystemUI 重启后永远不再索要
+                                    // 玻璃参数/快照开关，花和折射都按默认值跑。
+                                    IslandSystemUiHost.updateConfig(config, pkgs, icons, full = false)
                                     IslandSystemUiHost.showFlowerOnly(
                                         c, badge,
                                         intent.getBooleanExtra(IslandBridge.EXTRA_MEDIA_DOCKED, false),
-                                        intent.getBooleanExtra(IslandBridge.EXTRA_MEDIA_LIVE, false)
+                                        intent.getBooleanExtra(IslandBridge.EXTRA_MEDIA_LIVE, false),
+                                        intent.getBooleanExtra(IslandBridge.EXTRA_EXTRA_ROWS, false)
                                     )
                                 }
                             }
@@ -1080,7 +1327,13 @@ class DynamicIslandHook {
                 }
             }
 
+            val systemServerReceiver = context.packageName == "android"
             val filter = IntentFilter().apply {
+                if (systemServerReceiver) {
+                    // dev-948：system_server 只收系统级通话路由；宿主大/小胶囊与花只在 SystemUI 进程
+                    addAction(IslandBridge.ACTION_CALL_SPEAKER)
+                    return@apply
+                }
                 addAction(IslandBridge.ACTION_UPDATE_PACKAGES)
                 addAction(IslandBridge.ACTION_CONFIG)
                 addAction(IslandBridge.ACTION_PREVIEW)
@@ -1089,6 +1342,7 @@ class DynamicIslandHook {
                 addAction(CapsuleCommandBus.ACTION)
                 addAction(IslandBridge.ACTION_HIDE_PREVIEW)
                 addAction(IslandBridge.ACTION_HOST_MODE)
+                addAction(IslandBridge.ACTION_GUARD_PEEK)
                 addAction(IslandBridge.ACTION_SHOW_TO_HOST)
                 addAction(IslandBridge.ACTION_PING)
                 addAction(IslandBridge.ACTION_MINI_JUMP)
@@ -1103,6 +1357,8 @@ class DynamicIslandHook {
                 addAction(IslandBridge.ACTION_CALL_SPEAKER)
                 addAction(IslandBridge.ACTION_MEDIA_LAYOUT)
                 addAction(IslandBridge.ACTION_SPECTRUM_RESTART)
+                addAction(IslandBridge.ACTION_GLASS_SHARE)
+                addAction(IslandBridge.ACTION_GLASS_LIVE)
             }
             runCatching {
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
@@ -1110,8 +1366,9 @@ class DynamicIslandHook {
                 } else {
                     context.registerReceiver(receiver, filter)
                 }
+                bridgeReceiver = receiver
                 isReceiverRegistered = true
-                log("bridge receiver registered")
+                log("bridge receiver registered systemServer=$systemServerReceiver")
                 runCatching { IslandBridge.pongHost(context, IslandSystemUiHost.windowType(), true) }
             }.onFailure { log("registerReceiver failed: ${it.message}") }
         }
@@ -1148,6 +1405,7 @@ class DynamicIslandHook {
             "｜活窗探测=${BlurSweep.lastLive.ifBlank { "未跑" }}" +
             "｜自检=${java.text.SimpleDateFormat("HH:mm:ss", java.util.Locale.US).format(java.util.Date())}" +
             "｜代码=${BuildConfig.VERSION_CODE}(${BuildConfig.VERSION_NAME})" +
+            "｜构建=${BuildTag.DIAG_BUILD}" +
             "｜进程=${moduleProc()}" +
             "｜模块=${moduleApkDiag()}"
     }

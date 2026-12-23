@@ -36,6 +36,13 @@ internal object CapsuleCountdown {
     /** 按住那一刻的 uptime：用来识别「漏了 UP 的暂停」，超时自动解除 */
     private var pausedAt = 0L
 
+    /**
+     * 暂停自愈看门狗：以前只在「下一次 restartAt/fire」时顺手检查 paused 是否过期，
+     * 但漏 UP 之后往往根本没人再调 restartAt —— 暂停就永远挂着，整组不再自动收起。
+     * 这里在按下（本进程或远端）时就把看门狗挂上，到点主动清暂停并重新排整组计时。
+     */
+    private var resumeWatchdog: Runnable? = null
+
     /** 最近一次「暂停超时被自动解除」的时刻（诊断用；0 = 没发生过） */
     @Volatile
     var lastStuckPauseAt = 0L
@@ -77,6 +84,46 @@ internal object CapsuleCountdown {
     @Volatile
     var lastFireAtHardCap = false
         private set
+
+    private fun cancelResumeWatchdog() {
+        resumeWatchdog?.let { handler.removeCallbacks(it) }
+        resumeWatchdog = null
+    }
+
+    private fun scheduleResumeWatchdog() {
+        if (!paused || pausedAt <= 0L) return
+        cancelResumeWatchdog()
+        val now = SystemClock.uptimeMillis()
+        val due = pausedAt + STALE_PAUSE_MS + 60L
+        val r = Runnable {
+            resumeWatchdog = null
+            if (!paused || pausedAt <= 0L) return@Runnable
+            val now2 = SystemClock.uptimeMillis()
+            val held = now2 - pausedAt
+            if (held < STALE_PAUSE_MS) {
+                // 又被一次新的 touchDown 续过 pausedAt：再等到新时刻
+                scheduleResumeWatchdog()
+                return@Runnable
+            }
+            paused = false
+            pausedAt = 0L
+            lastStuckPauseAt = now2
+            android.util.Log.d(
+                "DynamicIsland",
+                "stale pause watchdog cleared after ${held}ms, capsule timer resumed"
+            )
+            // 当作一次真正松手：整组重新从零数，别让老的 20s 绝对上限把新计时夹到立刻到点
+            groupStartAt = 0L
+            groupBornAt = 0L
+            lastFireAtHardCap = false
+            if (messageAction != null || musicAction != null || panelAction != null || downloadAction != null) {
+                beginEpisode()
+                restart()
+            }
+        }
+        resumeWatchdog = r
+        handler.postAtTime(r, now + (due - now).coerceAtLeast(0L))
+    }
 
     /** 整组的绝对上限：本轮起点 + max(2×停留时长, 6s)，再受整组诞生 + 20s 兜底约束 */
     private fun hardCapMs(): Long {
@@ -228,8 +275,16 @@ internal object CapsuleCountdown {
         sessionDeadlineMs = 0L
         sessionValidUntil = 0L
         groupStartAt = 0L
+        // 绝对硬顶的锚点也必须清掉：只清 groupStartAt 时，groupBornAt 还是上一局的时刻，
+        // 超过 20s 后 hardCapMs() 已经是过去时间，restart() 会把 deadline 夹到 now 立刻 fire ——
+        // 点花展开音乐岛时就会被同一拍收起（表现为「音乐岛刚出来就没了 / 点不出来」）。
+        groupBornAt = 0L
+        lastFireAt = 0L
+        lastFireAtHardCap = false
         lastContentAt = SystemClock.uptimeMillis()
         paused = false
+        pausedAt = 0L
+        cancelResumeWatchdog()
         restart()
     }
 
@@ -294,10 +349,12 @@ internal object CapsuleCountdown {
         sessionDeadlineMs = 0L
         sessionValidUntil = 0L
         cancelTimer()
+        scheduleResumeWatchdog()
     }
 
     /** 手指离开：整组从零重新开始；duration 非空时按这颗胶囊自己的停留时长重置 */
     fun touchUp(duration: Long? = null) {
+        cancelResumeWatchdog()
         if (!paused) return
         if (duration != null) durationMs = duration.coerceIn(1000L, 10_000L)
         paused = false
@@ -320,6 +377,8 @@ internal object CapsuleCountdown {
     /** 另一个进程已经到点收起：本进程也立刻收，避免一边收了另一边还在数 */
     fun remoteCollapse() {
         cancelTimer()
+        cancelResumeWatchdog()
+        pausedAt = 0L
         val m = messageAction
         val mu = musicAction
         val pa = panelAction
@@ -356,10 +415,12 @@ internal object CapsuleCountdown {
         sessionDeadlineMs = 0L
         sessionValidUntil = 0L
         cancelTimer()
+        scheduleResumeWatchdog()
     }
 
     /** 另一个进程松手：本进程也从头重数，并排到同一个绝对时间点 */
     fun remoteTouchUp(duration: Long = CapsuleSwipe.AUTO_COLLAPSE_MS, deadlineMs: Long = 0L) {
+        cancelResumeWatchdog()
         if (!paused) return
         durationMs = duration.coerceIn(1000L, 10_000L)
         paused = false
@@ -393,11 +454,18 @@ internal object CapsuleCountdown {
                 paused = false
                 pausedAt = 0L
                 lastStuckPauseAt = now0
+                cancelResumeWatchdog()
+                // 陈旧暂停解除后当作新的一轮：老 groupBornAt 会把硬顶算成过去时间，导致立刻到点
+                groupStartAt = 0L
+                groupBornAt = 0L
+                lastFireAtHardCap = false
                 android.util.Log.d(
                     "DynamicIsland",
                     "stale pause cleared after ${held}ms, capsule timer resumed"
                 )
             } else {
+                // 没到 12s 也别裸 return：把看门狗挂上，否则这段暂停期间没有任何回调能自愈
+                scheduleResumeWatchdog()
                 return
             }
         }
@@ -466,11 +534,13 @@ internal object CapsuleCountdown {
         groupBornAt = 0L
         lastContentAt = 0L
         lastFireAt = 0L
+        cancelResumeWatchdog()
         cancelTimer()
     }
 
     private fun fire() {
         runnable = null
+        cancelResumeWatchdog()
         // 手指还按着（本进程或宿主进程）就不许到点收：21:40 日志里宿主拖动到一半
         // 整组照样到点，大胶囊和小面板在手指底下被收走，看起来像「拖动带出一堆行」。
         // 松手后 touchUp/remoteTouchUp 会从零重排，这里直接作废本次到点。
@@ -482,6 +552,7 @@ internal object CapsuleCountdown {
         }
         if (paused) {
             nextFireAt = 0L
+            scheduleResumeWatchdog()
             return
         }
         val now = SystemClock.uptimeMillis()

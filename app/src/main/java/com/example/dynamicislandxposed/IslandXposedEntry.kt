@@ -22,7 +22,16 @@ class IslandXposedEntry : XposedModule() {
                     val p = HookParam(chain.thisObject, args)
                     before?.invoke(p)
                     if (p.resultSet) return p.result
-                    val result = chain.proceed(args)
+                    // dev-956：设了 catchHandler 的钩子自己决定异常怎么兜；没设就照旧往上抛
+                    val result = try {
+                        chain.proceed(args)
+                    } catch (t: Throwable) {
+                        val handler = p.catchHandler ?: throw t
+                        handler(t).also {
+                            p.result = it
+                            p.resultSet = true
+                        }
+                    }
                     p.result = result
                     p.resultSet = true
                     after?.invoke(p)

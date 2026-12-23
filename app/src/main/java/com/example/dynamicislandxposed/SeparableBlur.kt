@@ -20,16 +20,50 @@ import android.graphics.Bitmap
  */
 object SeparableBlur {
 
+    /**
+     * dev-820：复用两遍模糊要用的两块 IntArray。
+     *
+     * 1080×2400 时每块 10MB，原来每次模糊都 new 两块 —— 8.8fps 下就是 180MB/s 的
+     * 纯垃圾分配，主线程被 GC 拖住、native 内存一路涨到被系统强杀。
+     * 尺寸不变就一直用同一对，分配降到 0。
+     */
+    private var cachedPix: IntArray? = null
+    private var cachedTmp: IntArray? = null
+    private var cachedSize = 0
+
     fun blur(src: Bitmap, radius: Int): Bitmap {
         if (radius < 1) return src
+        val out = src.copy(Bitmap.Config.ARGB_8888, true)
+        if (src.width < 2 || src.height < 2) return out
+        return blurInto(src, radius, out)
+    }
+
+    /**
+     * 带目标缓冲的模糊：结果写进 [out]，不新分配 Bitmap。
+     *
+     * @param out 必须与 [src] 同尺寸、可变
+     */
+    @Synchronized
+    fun blurInto(src: Bitmap, radius: Int, out: Bitmap): Bitmap {
         val w = src.width
         val h = src.height
-        if (w < 2 || h < 2) return src
-
-        val out = src.copy(Bitmap.Config.ARGB_8888, true)
-        val pix = IntArray(w * h)
-        out.getPixels(pix, 0, w, 0, 0, w, h)
-        val tmp = IntArray(w * h)
+        if (radius < 1 || w < 2 || h < 2) {
+            android.graphics.Canvas(out).drawBitmap(
+                src, null, android.graphics.Rect(0, 0, out.width, out.height), null
+            )
+            return out
+        }
+        val n = w * h
+        var pix = cachedPix
+        var tmp = cachedTmp
+        if (pix == null || tmp == null || cachedSize != n) {
+            pix = IntArray(n)
+            tmp = IntArray(n)
+            cachedPix = pix
+            cachedTmp = tmp
+            cachedSize = n
+        }
+        src.getPixels(pix, 0, w, 0, 0, w, h)
 
         // 横向：每一行独立开一个滑动窗口，写到 tmp
         for (y in 0 until h) {

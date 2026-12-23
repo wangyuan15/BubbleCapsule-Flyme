@@ -38,6 +38,39 @@ internal object NowArt {
         stampAt = 0L
     }
 
+    /**
+     * dev-993：安全读取 MediaMetadata 里的封面。
+     * Android 16 上有的应用把 Icon 塞进 METADATA_KEY_ALBUM_ART/ART，Kotlin 的
+     * MediaMetadata.getBitmap() 在取值处 checkcast Bitmap 会抛 ClassCastException；
+     * 先无类型读底层 Bundle 判断 Bitmap/Icon，失败再退回带 try/catch 的 getBitmap。
+     */
+    fun metaBitmap(context: Context?, meta: MediaMetadata?, key: String): Bitmap? {
+        if (meta == null) return null
+        val raw = runCatching {
+            val f = MediaMetadata::class.java.getDeclaredField("mMetadata")
+            f.isAccessible = true
+            (f.get(meta) as? android.os.Bundle)?.get(key)
+        }.getOrNull()
+        when (raw) {
+            is Bitmap -> return raw
+            is android.graphics.drawable.Icon -> return context?.let { iconToBitmap(it, raw) }
+        }
+        return runCatching { meta.getBitmap(key) }.getOrNull()
+    }
+
+    private fun iconToBitmap(context: Context, icon: android.graphics.drawable.Icon): Bitmap? = runCatching {
+        val d = icon.loadDrawable(context) ?: return@runCatching null
+        val iw = d.intrinsicWidth.takeIf { it > 0 } ?: 192
+        val ih = d.intrinsicHeight.takeIf { it > 0 } ?: 192
+        val scale = minOf(1f, 512f / maxOf(iw, ih).coerceAtLeast(1))
+        val w = maxOf(1, (iw * scale).toInt())
+        val h = maxOf(1, (ih * scale).toInt())
+        val bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+        d.setBounds(0, 0, w, h)
+        d.draw(android.graphics.Canvas(bmp))
+        bmp
+    }.getOrNull()
+
     /** 缓存封面是否已陈旧：空图视为陈旧；有图但超过 olderThanMs 没更新也算 */
     fun stale(olderThanMs: Long): Boolean {
         val b = bitmap ?: return true
@@ -57,8 +90,8 @@ internal object NowArt {
             val st = c.playbackState ?: continue
             if (st.state != PlaybackState.STATE_PLAYING) continue
             val meta = c.metadata ?: continue
-            val art = meta.getBitmap(MediaMetadata.METADATA_KEY_ALBUM_ART)
-                ?: meta.getBitmap(MediaMetadata.METADATA_KEY_ART)
+            val art = metaBitmap(context, meta, MediaMetadata.METADATA_KEY_ALBUM_ART)
+                ?: metaBitmap(context, meta, MediaMetadata.METADATA_KEY_ART)
                 ?: continue
             val soft = if (art.config == Bitmap.Config.HARDWARE) {
                 runCatching { art.copy(Bitmap.Config.ARGB_8888, false) }.getOrNull() ?: continue

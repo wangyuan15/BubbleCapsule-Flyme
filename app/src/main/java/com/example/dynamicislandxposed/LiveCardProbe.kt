@@ -1168,14 +1168,13 @@ internal object LiveCardProbe {
     private fun scanCardViews() {
         val sb = StringBuilder()
         runCatching {
-            val cls = Class.forName("android.view.WindowManagerGlobal")
-            val inst = cls.getMethod("getInstance").invoke(null)
-            val fv = cls.getDeclaredField("mViews").apply { isAccessible = true }
-            val fp = cls.getDeclaredField("mParams").apply { isAccessible = true }
+            val inst = WmReflect.instance ?: return@runCatching
+            val fv = WmReflect.viewsField ?: return@runCatching
+            val fp = WmReflect.paramsField ?: return@runCatching
             @Suppress("UNCHECKED_CAST")
-            val views = fv.get(inst) as ArrayList<View>
+            val views = fv.get(inst) as? ArrayList<View> ?: return@runCatching
             @Suppress("UNCHECKED_CAST")
-            val ps = fp.get(inst) as ArrayList<android.view.WindowManager.LayoutParams>
+            val ps = fp.get(inst) as? ArrayList<android.view.WindowManager.LayoutParams> ?: return@runCatching
             for (i in views.indices) {
                 val root = views[i] ?: continue
                 if (!root.isAttachedToWindow || root.width <= 0) continue
@@ -1234,6 +1233,10 @@ internal object LiveCardProbe {
     @Volatile
     private var shadeVisible = false
 
+    /** dev-964：状态栏窗（ty2000）此刻是否可见（root 侧探针，全屏下拉状态栏条时亮） */
+    @Volatile
+    private var sbVisible = false
+
     /** 实况胶囊在屏幕上的中心：自动点开时用，别再写死坐标 */
     @Volatile
     private var pillCx = 0
@@ -1274,6 +1277,8 @@ internal object LiveCardProbe {
                 // 通知面板窗(ty2040)自己还在不在屏：副本重建时「在屏 行=无」，
                 // 真收起时「不在屏 行=无」—— 这才是唯一能分清两者的信号。
                 putBoolean("shadeVis", shadeVisible)
+                // dev-964：状态栏窗可见（root 侧）——App 侧与 Insets 探针取 OR
+                putBoolean("sbVis", sbVisible)
                 putLong("shadeOffAt", shadeOffAt)
                 // 缓存行已经连续读不到多久：>0 就是「卡正在缩成小胶囊」，App 据此秒回位
                 putLong("rowGoneMs", if (rowGoneAt > 0L)
@@ -1305,6 +1310,9 @@ internal object LiveCardProbe {
 
     private var shadeTickRunning = false
     private var lastShadeOnAt = 0L
+
+    /** dev-963：面板窗在屏期间的心跳推送时刻（App 的 shadeExpanded 带 2.5s 新鲜期，靠它续命） */
+    private var shadeBeatAt = 0L
 
     /** 面板窗由「在屏」变「不在屏」的那一刻：用来量收起检测有多快 */
     private var shadeOffAt = 0L
@@ -1352,7 +1360,7 @@ internal object LiveCardProbe {
     private var wmgParamsF: java.lang.reflect.Field? = null
 
     /** 返回 (面板窗2040是否在屏, 状态栏窗2000高度)。后者才是屏幕上「有没有卡」的真相 */
-    private fun readShadeBar(): Pair<Boolean, Int> {
+    private fun readShadeBar(): Triple<Boolean, Int, Boolean> {
         if (wmgInst == null) {
             val cls = Class.forName("android.view.WindowManagerGlobal")
             wmgInst = cls.getMethod("getInstance").invoke(null)
@@ -1365,15 +1373,20 @@ internal object LiveCardProbe {
         val ps = wmgParamsF!!.get(wmgInst) as ArrayList<android.view.WindowManager.LayoutParams>
         var shade = false
         var barH = 0
+        var sbShown = false
         for (i in views.indices) {
             val root = views[i] ?: continue
             if (!root.isAttachedToWindow) continue
             when (ps.getOrNull(i)?.type ?: 0) {
                 2040 -> shade = root.isShown
-                2000 -> barH = root.height
+                // dev-964：状态栏窗（ty2000）在不在屏——全屏沉浸态下拉出状态栏条时亮
+                2000 -> {
+                    barH = root.height
+                    sbShown = root.isShown
+                }
             }
         }
-        return shade to barH
+        return Triple(shade, barH, sbShown)
     }
 
     private val shadeTick = object : Runnable {
@@ -1382,11 +1395,32 @@ internal object LiveCardProbe {
             if (r == null) { shadeTickRunning = false; return }
             val vis = r.first
             val bh = r.second
+            val sb = r.third
             var dirty = false
             if (vis != shadeVisible) {
                 shadeVisible = vis
-                if (vis) lastShadeOnAt = android.os.SystemClock.uptimeMillis()
-                else shadeOffAt = android.os.SystemClock.uptimeMillis()
+                if (vis) {
+                    lastShadeOnAt = android.os.SystemClock.uptimeMillis()
+                    shadeBeatAt = lastShadeOnAt
+                } else {
+                    shadeOffAt = android.os.SystemClock.uptimeMillis()
+                }
+                dirty = true
+            }
+            // dev-964：状态栏窗可见（全屏里下拉出状态栏条）翻转也要推；在屏期间同样 500ms 心跳续命
+            if (sb != sbVisible) {
+                sbVisible = sb
+                if (sb) {
+                    lastShadeOnAt = android.os.SystemClock.uptimeMillis()
+                    shadeBeatAt = lastShadeOnAt
+                }
+                dirty = true
+            }
+            // dev-963：面板窗在屏期间每 500ms 补一拍心跳推出去：App 侧 shadeExpanded() 带 2.5s 新鲜期，
+            // 下拉停着时靠心跳续命；探针失联 / 不再推 → App 侧自动不再放行（守护里花不留台）。
+            // dev-964：状态栏窗在屏（sb）同样续命。
+            if ((vis || sb) && android.os.SystemClock.uptimeMillis() - shadeBeatAt >= 500L) {
+                shadeBeatAt = android.os.SystemClock.uptimeMillis()
                 dirty = true
             }
             // 2000 栏窗高度变化也要立刻推：它从 2400 落回 84 才是「屏幕上卡没了」
@@ -1434,9 +1468,9 @@ internal object LiveCardProbe {
                 rowShrunkAt = 0L
             }
             if (dirty && role == "bar") runCatching { pushRow() }
-            if (vis || bh > 200) lastShadeOnAt = android.os.SystemClock.uptimeMillis()
+            if (vis || sb || bh > 200) lastShadeOnAt = android.os.SystemClock.uptimeMillis()
             // 窗在屏就一直快判；刚收起后 2.5 秒内继续跑，跨过副本重建的闪烁
-            if (vis || bh > 200 || android.os.SystemClock.uptimeMillis() - lastShadeOnAt < 2500L) {
+            if (vis || sb || bh > 200 || android.os.SystemClock.uptimeMillis() - lastShadeOnAt < 2500L) {
                 mainHandler.postDelayed(this, 60L)
             } else {
                 shadeTickRunning = false
@@ -1456,6 +1490,7 @@ internal object LiveCardProbe {
         var rowBottom = 0
         var rowTopSeen = Int.MAX_VALUE
         var shadeVis = false
+        var sbShown = false
         runCatching {
             val cls = Class.forName("android.view.WindowManagerGlobal")
             val inst = cls.getMethod("getInstance").invoke(null)
@@ -1472,7 +1507,11 @@ internal object LiveCardProbe {
                 if (ty == 2040 && root.isShown) shadeVis = true
                 // 屏幕上的卡挂在状态栏窗里：卡在屏时它从 84 长到 2400/495，收起才回落。
                 // 2040 那份行是副本，每秒重建但屏幕不动，不能拿它判「卡在不在」。
-                if (ty == 2000) barRootH = root.height
+                if (ty == 2000) {
+                    barRootH = root.height
+                    // dev-964：状态栏窗可见（全屏沉浸态下拉出状态栏条）
+                    if (root.isShown) sbShown = true
+                }
                 val wp = IntArray(2)
                 runCatching { root.getLocationOnScreen(wp) }
                 val hits = StringBuilder()
@@ -1514,8 +1553,24 @@ internal object LiveCardProbe {
                 if (sb.length > 400) break
             }
         }
+        // dev-963：稳态扫描先看到翻转也要推给 App。以前这里只改 shadeVisible 不推，
+        // shadeTick 再比就认为「没变」→ App 的 cardRowShade 卡在旧值（守护放行门一直开着 → 全屏不隐藏胶囊盒）。
+        val wasShadeVis = shadeVisible
         shadeVisible = shadeVis
-        if (shadeVis || rowBottom > 0 || barRootH > 200) startShadeTick()
+        if (shadeVis != wasShadeVis) {
+            if (shadeVis) lastShadeOnAt = android.os.SystemClock.uptimeMillis()
+            else shadeOffAt = android.os.SystemClock.uptimeMillis()
+            shadeBeatAt = android.os.SystemClock.uptimeMillis()
+            if (role == "bar") runCatching { pushRow() }
+        }
+        // dev-964：状态栏窗可见性翻转同样立刻推 + 起快判
+        if (sbShown != sbVisible) {
+            sbVisible = sbShown
+            if (sbShown) lastShadeOnAt = android.os.SystemClock.uptimeMillis()
+            shadeBeatAt = android.os.SystemClock.uptimeMillis()
+            if (role == "bar") runCatching { pushRow() }
+        }
+        if (shadeVis || sbShown || rowBottom > 0 || barRootH > 200) startShadeTick()
         val nowR = android.os.SystemClock.uptimeMillis()
         if (rowBottom > 0) {
             // 布局坐标本来就稳，不需要再攒 300ms；直接把最新值记下来
@@ -1720,7 +1775,7 @@ internal object LiveCardProbe {
             runCatching { snapshotCardState() }
             if (role == "bar") runCatching { scanShadeRow() }
             if (role == "bar" && !fastRunning && rowBottomNow > 0 &&
-                android.os.SystemClock.uptimeMillis() - fastLastRunAt > 4000L
+                android.os.SystemClock.uptimeMillis() - fastLastRunAt > 30000L
             ) {
                 fastRunning = true
                 fastStartAt = android.os.SystemClock.uptimeMillis()
@@ -1728,11 +1783,12 @@ internal object LiveCardProbe {
                 fastTicks.clear()
                 fastHandler.post(fastTick)
             }
-            mainHandler.postDelayed(this, 400L)
+            // 400→1200ms：这轮扫描要遍历整棵 2040 窗的 View 树，400ms 一次就是在跟绘制抢主线程
+            mainHandler.postDelayed(this, 1200L)
         }
     }
 
-    // ── 行高频采样：一看到行就自动跑 5 秒 × 100ms ──
+    // ── 行高频采样：一看到行就自动跑 4 秒 × 250ms（dev-734 起降频，原来 12 秒 × 100ms 常驻） ──
     // 目的：把「一个重建周期多长、其中完全无行几拍、有行但 alpha 很低几拍」量清楚。
     // 只观测，不写 rowBottomNow / cardRowAt，绝不干扰让位链。
     private val fastHandler = android.os.Handler(android.os.Looper.getMainLooper())
@@ -1741,11 +1797,40 @@ internal object LiveCardProbe {
     private var fastStartAt = 0L
     private var fastLastRunAt = 0L
     private var fastReport = "还没跑（要有行出现）"
-    private val FAST_MS = 12000L
+    private val FAST_MS = 4000L
 
     fun rowFastText(): String = fastReport
 
     /** 宽松扫描：alpha 门槛放到 0.01，只看不写 */
+
+    /**
+     * WindowManagerGlobal 的反射句柄缓存。
+     *
+     * dev-734：`scanRowLoose` 每 100ms 跑一次，原来每次都 `Class.forName` + `getMethod` +
+     * 两次 `getDeclaredField`（共 4 次反射查找），单这一项就够把 SystemUI 主线程压到 5fps。
+     * 句柄是稳定的（WindowManagerGlobal 是单例，mViews 列表对象也一直是同一个），缓存到静态即可。
+     */
+    private object WmReflect {
+        val instance: Any? by lazy {
+            runCatching {
+                val cls = Class.forName("android.view.WindowManagerGlobal")
+                cls.getMethod("getInstance").invoke(null)
+            }.getOrNull()
+        }
+        val viewsField: java.lang.reflect.Field? by lazy {
+            runCatching {
+                Class.forName("android.view.WindowManagerGlobal")
+                    .getDeclaredField("mViews").apply { isAccessible = true }
+            }.getOrNull()
+        }
+        val paramsField: java.lang.reflect.Field? by lazy {
+            runCatching {
+                Class.forName("android.view.WindowManagerGlobal")
+                    .getDeclaredField("mParams").apply { isAccessible = true }
+            }.getOrNull()
+        }
+    }
+
     private fun scanRowLoose(): Pair<Int, Float> {
         var usableBottom = 0
         var alphaMax = 0f
@@ -1808,7 +1893,7 @@ internal object LiveCardProbe {
                 fastRunning = false
                 fastReport = analyzeFast()
             } else {
-                fastHandler.postDelayed(this, 100L)
+                fastHandler.postDelayed(this, 250L)
             }
         }
     }
@@ -2604,6 +2689,7 @@ internal object LiveCardProbe {
                         putInt("card2005", card2005Bottom())
                         putInt("rowBottom", rowBottomNow)
                         putBoolean("shadeVis", shadeVisible)
+                        putBoolean("sbVis", sbVisible)
                         putInt("pillX", pillCx)
                         putInt("pillY", pillCy)
                         // 自己这个进程里「屏幕上部的文字」：卡片不在 SystemUI 的视图里，

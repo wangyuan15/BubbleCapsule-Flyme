@@ -77,10 +77,12 @@ class CapsuleClockProvider : ContentProvider() {
                 }
                 @Suppress("DEPRECATION")
                 val sink = extras?.getParcelable(HostBigDirect.EXTRA_SINK) as? android.os.Messenger
-                val ok = HostBigDirect.install(sink)
+                val pid = android.os.Binder.getCallingPid()
+                // dev-949：按宿主进程（uid:pid）替换旧 sink，避免同一宿主重复注册把直连变成多发
+                val ok = HostBigDirect.install(sink, "$uid:$pid")
                 IslandTapDiag.recordEvent(
                     ctx, "CMD", "直连", "CapsuleClockProvider",
-                    "画布注册=$ok uid=$uid"
+                    "画布注册=$ok uid=$uid pid=$pid"
                 )
                 return Bundle().apply { putBoolean("ok", ok) }
             }
@@ -185,6 +187,11 @@ class CapsuleClockProvider : ContentProvider() {
                     val hpx = extras?.getInt("hostPx", -1) ?: -1
                     if (hpx >= 0) main.post { LiveReserve.onHostSidePx(hpx) }
                     if (rb > 0 || bh > 0 || sv >= 0) main.post { LiveReserve.onCardRow(rb, bh, sv, off) }
+                    // dev-964：root 侧状态栏窗（ty2000）可见性 → App 侧 topPulled() 的 OR 来源之一
+                    if (extras?.containsKey("sbVis") == true) {
+                        val sbv = extras.getBoolean("sbVis")
+                        main.post { LiveReserve.onSbProbeVisible(sbv) }
+                    }
                     val gone = extras?.getLong("rowGoneMs", 0L) ?: 0L
                     if (gone > 0L) main.post { LiveReserve.onRowGone(gone) }
                     return Bundle().apply { putBoolean("ok", true) }
@@ -193,12 +200,48 @@ class CapsuleClockProvider : ContentProvider() {
                     main.post { LiveReserve.onCardProbeHello() }
                     return Bundle().apply { putBoolean("ok", true) }
                 }
+                if (role == "glass_query") {
+                    return Bundle().apply {
+                        putBoolean("ok", true)
+                        putInt("strip_scale_pct", GlassStyle.stripScalePct(ctx))
+                        // dev-937：把背景快照开关透传给 system_server 条带循环，关了立刻停抓
+                        putBoolean(
+                            "snapshot_enabled",
+                            runCatching { GlassStyle.snapshotEnabled(ctx) }.getOrDefault(false)
+                        )
+                    }
+                }
+                if (role == "glass_strip") {
+                    val fd = runCatching {
+                        @Suppress("DEPRECATION")
+                        extras?.getParcelable<android.os.ParcelFileDescriptor>("fd")
+                    }.getOrNull()
+                    if (fd != null) {
+                        val w = extras?.getInt("sw", 0) ?: 0
+                        val h = extras?.getInt("sh", 0) ?: 0
+                        val ox = extras?.getInt("ox", 0) ?: 0
+                        val oy = extras?.getInt("oy", 0) ?: 0
+                        val sc = extras?.getFloat("scale", 0.5f) ?: 0.5f
+                        GlassSnapshot.adoptStrip(fd, w, h, ox, oy, sc, ctx)
+                    }
+                    return Bundle().apply { putBoolean("ok", true) }
+                }
                 if (role == "wm_hello") {
                     main.post { LiveReserve.onWmProbeHello() }
                     return Bundle().apply { putBoolean("ok", true) }
                 }
-                extras?.getString("note")?.let { n -> main.post { LiveReserve.onWmNote(n) } }
+                // dev-906：只有 system_server 的 wm 探针才能写 wmNote。以前无条件把 note 写进
+// LiveReserve.onWmNote，com.flyme.systemuitools / Aicy 的 card 探针每 500ms 一次
+// 把 system_server 的抓窗诊断整行盖掉，导致诊断里永远看不到「抓窗=… 注=失败…」
+                if (role == "wm") {
+                    extras?.getString("note")?.let { n -> main.post { LiveReserve.onWmNote(n) } }
+                }
                 extras?.getBoolean("shade", false)?.let { sv -> main.post { LiveReserve.onWmShade(sv) } }
+                // dev-964：publish(role=bar) 心跳里若带状态栏窗可见性也转过去（row 分支已单独处理）
+                if (role != "row" && extras?.containsKey("sbVis") == true) {
+                    val sbv = extras.getBoolean("sbVis")
+                    main.post { LiveReserve.onSbProbeVisible(sbv) }
+                }
                 // 2005 卡窗底边：测试台上探针每 500ms 心跳带一次，App 用它判断「卡还在屏」
                 extras?.getInt("card2005", -1)?.takeIf { it >= 0 }?.let { b5 ->
                     main.post { LiveReserve.onCard2005(b5) }
@@ -262,6 +305,13 @@ class CapsuleClockProvider : ContentProvider() {
                 val dump = extras?.getString(EXTRA_LIVE_DUMP).orEmpty()
                 main.post { LiveReserve.onHostLiveState(extra, source, dump) }
             }
+            // dev-841：宿主 → App 直连推「状态栏明暗」（字色信号）。
+            // 不改广播：后台广播会被排队/吞掉，binder 进来就落地。
+            METHOD_TONE -> {
+                val light = extras?.getBoolean(EXTRA_TONE_LIGHT, false) ?: false
+                ToneSignal.setBar(light, "宿主直连")
+                return Bundle().apply { putBoolean("ok", true) }
+            }
             METHOD_EVENT -> {
                 val event = extras?.getInt(EXTRA_EVENT, 0) ?: 0
                 val duration = extras?.getLong(EXTRA_DURATION, 3000L) ?: 3000L
@@ -275,6 +325,26 @@ class CapsuleClockProvider : ContentProvider() {
                         IslandBridge.CAPSULE_EVENT_COLLAPSE -> CapsuleCountdown.remoteCollapse()
                     }
                 }
+            }
+            // dev-854：宿主 → App 的所有动作（同 action + 同 extras）走这条 binder 直连，
+            // 由 IslandOverlayService 的 ack 分发入口执行（跟广播接收器同一个函数）；广播只做兜底。
+            METHOD_ACTION -> {
+                val uid = android.os.Binder.getCallingUid()
+                val mine = android.os.Process.myUid()
+                val ctx = context ?: return Bundle.EMPTY
+                val pkgs = runCatching { ctx.packageManager.getPackagesForUid(uid) }
+                    .getOrNull().orEmpty()
+                val allowed = uid == mine || uid == 0 || uid == 1000 ||
+                    pkgs.any { it == "com.android.systemui" || it == "android" }
+                if (!allowed) return Bundle.EMPTY
+                val ex = extras
+                val action = ex?.getString(EXTRA_ACTION).orEmpty()
+                if (ex == null || action.isEmpty()) return Bundle().apply { putBoolean("ok", false) }
+                val intent = android.content.Intent(action).apply { putExtras(ex) }
+                // 调用方已经过 allowed 校验（系统/自己）：按「可信系统来源」投递
+                // （handleAckIntent 的 MINI_JUMP_ACK 分支按 sentFromUid==1000 放行）
+                val ok = IslandOverlayService.dispatchHostAction(intent, 1000)
+                return Bundle().apply { putBoolean("ok", ok) }
             }
         }
         return Bundle.EMPTY
@@ -325,9 +395,15 @@ class CapsuleClockProvider : ContentProvider() {
         const val METHOD_HOST_BIG_EVENT = "host_big_event"
         const val METHOD_PANEL_GROUP_DRAG = "panel_group_drag"
         const val METHOD_PANEL_GROUP_RELEASE = "panel_group_release"
+        /** dev-841：宿主 → App 直连推状态栏明暗（字色信号），不走广播 */
+        const val METHOD_TONE = "tone"
+        const val EXTRA_TONE_LIGHT = "tone_light"
         const val EXTRA_EVENT = "event"
         const val EXTRA_DURATION = "duration"
         const val EXTRA_DEADLINE = "deadline"
+        /** dev-854：宿主 → App 任意动作直连（同 action + 同 extras） */
+        const val METHOD_ACTION = "action"
+        const val EXTRA_ACTION = "__bridge_action"
 
         val URI: Uri = Uri.parse("content://$AUTHORITY")
     }

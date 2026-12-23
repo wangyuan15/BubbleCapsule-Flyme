@@ -27,6 +27,19 @@ object RootShell {
         text.trim().isNotEmpty()
     }.getOrDefault(false)
 
+    @Volatile private var cachedSu: Boolean? = null
+
+    /** 进程内缓存一次探测结果：字色/绘制热路径上不能反复起 shell 查 su。 */
+    fun cachedSuAvailable(): Boolean {
+        cachedSu?.let { return it }
+        synchronized(this) {
+            cachedSu?.let { return it }
+            val v = suAvailable()
+            cachedSu = v
+            return v
+        }
+    }
+
     /** 自检：直接输出 uid 与 shell 环境，用来看 root 到底通没通。 */
     fun selfCheck(): Result {
         val r = run("id -u; echo \"PATH=\$PATH\"; echo \"SHELL=\$0\"", 12_000L)

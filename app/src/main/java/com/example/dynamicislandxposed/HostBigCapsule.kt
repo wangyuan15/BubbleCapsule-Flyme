@@ -26,7 +26,9 @@ internal data class HostBigSnapshot(
      */
     val enterAtUptimeMs: Long = 0L,
     /** 位置/尺寸调整页的示例：配置每变一格就立刻落到新位，不走 220ms 补位动画 */
-    val adjust: Boolean = false
+    val adjust: Boolean = false,
+    /** 横屏视频守护：整组大胶囊按 30% 呈现但保持可点击 */
+    val dim: Boolean = false
 )
 
 internal data class HostBigRowState(
@@ -145,7 +147,57 @@ internal object HostBigCapsule {
 
     fun invalidateSink() { sink = null }
 
+    /** dev-899：低延时帧通道的宿主侧解码队列（单线程 + 最新帧覆盖） */
+    private class GlassPacket(
+        val bytes: ByteArray, val scale: Float, val ox: Int, val oy: Int, val ctx: Context
+    )
+    private val glassLock = Any()
+    private var glassPending: GlassPacket? = null
+    private var glassWorkerRunning = false
+    private var hostGlassDecoded = 0L
+    private var hostGlassDropped = 0L
+
+    private fun enqueueGlass(bytes: ByteArray, scale: Float, ox: Int, oy: Int, ctx: Context) {
+        synchronized(glassLock) {
+            if (glassPending != null) hostGlassDropped++
+            glassPending = GlassPacket(bytes, scale, ox, oy, ctx)
+            if (glassWorkerRunning) return
+            glassWorkerRunning = true
+        }
+        Thread {
+            while (true) {
+                val p = synchronized(glassLock) {
+                    val x = glassPending
+                    glassPending = null
+                    if (x == null) glassWorkerRunning = false
+                    x
+                } ?: return@Thread
+                val ok = runCatching {
+                    GlassSnapshot.adoptBitmapBytes(p.bytes, p.scale, p.ox, p.oy, p.ctx)
+                    true
+                }.getOrDefault(false)
+                if (ok) {
+                    hostGlassDecoded++
+                    handler.post { runCatching { refreshAfterSnapshot() } }
+                }
+            }
+        }.apply { isDaemon = true; name = "bc-host-glass"; priority = Thread.MIN_PRIORITY }.start()
+    }
+
+    fun glassChannelDiag(): String = synchronized(glassLock) {
+        val a = GlassSnapshot.ageMs()
+        val age = if (a >= 0L) "${a}ms" else "-"
+        "收=$hostGlassDecoded 丢=$hostGlassDropped 帧龄=$age " + GlassSnapshot.stripDiag()
+    }
+
+    /** 快照到货：让在屏各行重画一帧（玻璃要换成有折射的那张） */
+    fun refreshAfterSnapshot() {
+        windows.values.forEach { w -> runCatching { w.refreshGlass() } }
+    }
+
     fun ensureSink(ctx: Context) {
+        // dev-948：system_server 的 android 上下文没有数据目录，也不该承载宿主窗口/直连 sink
+        if (ctx.packageName == "android") return
         if (sink != null) return
         val h = android.os.Handler(android.os.Looper.getMainLooper()) { msg ->
             if (msg.what == HostBigDirect.MSG_COMMAND) {
@@ -162,15 +214,127 @@ internal object HostBigCapsule {
                 }
                 return@Handler true
             }
+            if (msg.what == HostBigDirect.MSG_FLOWER) {
+                val d = msg.data
+                if (d != null) {
+                    val badge = d.getInt(HostBigDirect.KEY_FLOWER_BADGE, -1)
+                    val docked = d.getBoolean(HostBigDirect.KEY_FLOWER_DOCKED, false)
+                    val live = d.getBoolean(HostBigDirect.KEY_FLOWER_LIVE, false)
+                    val extra = d.getBoolean(HostBigDirect.KEY_FLOWER_EXTRA, false)
+                    val pkgs = runCatching {
+                        @Suppress("DEPRECATION")
+                        d.getStringArray(IslandBridge.EXTRA_TOP_PKGS)?.toList().orEmpty()
+                    }.getOrDefault(emptyList())
+                    val icons = runCatching {
+                        @Suppress("DEPRECATION")
+                        d.getParcelableArrayList<android.graphics.Bitmap>(IslandBridge.EXTRA_TOP_ICONS)
+                            .orEmpty()
+                    }.getOrDefault(emptyList())
+                    handler.post {
+                        runCatching {
+                            // 位置/尺寸和开花是同一条消息带下来的：先落地配置，再开花，
+                            // 免得花先按旧位置画一帧再跳过去
+                            val intent = android.content.Intent().putExtras(d)
+                            IslandSystemUiHost.applySnapshotExtras(intent, pkgs, icons)
+                            IslandSystemUiHost.showFlowerOnly(ctx, badge, docked, live, extra)
+                        }
+                    }
+                }
+                return@Handler true
+            }
+            if (msg.what == HostBigDirect.MSG_TONE) {
+                val light = msg.data?.getBoolean(HostBigDirect.KEY_TONE_LIGHT, false) ?: false
+                handler.post { runCatching { ToneSignal.setShot(light) } }
+                return@Handler true
+            }
+            if (msg.what == HostBigDirect.MSG_ACTION) {
+                // dev-854：App → 宿主的动作直连：还原成 Intent，交给广播接收器同一套分发
+                val d = msg.data
+                val action = d?.getString(HostBigDirect.KEY_ACTION).orEmpty()
+                if (d != null && action.isNotEmpty()) {
+                    val intent = android.content.Intent(action).putExtras(d)
+                    val ok = runCatching { DynamicIslandHook.dispatchFromDirect(ctx, intent) }
+                        .getOrDefault(false)
+                    if (!ok) {
+                        // 宿主还没挂好接收器（极早期）→ 退广播兜底，别把这一条吞了
+                        runCatching {
+                            intent.addFlags(0x01000000)
+                            intent.setPackage(ctx.packageName)
+                            ctx.sendBroadcast(intent)
+                        }
+                    }
+                }
+                return@Handler true
+            }
+            if (msg.what == HostBigDirect.MSG_GLASS_FRAME) {
+                val d = msg.data
+                val bytes = d?.getByteArray(HostBigDirect.KEY_GLASS_BYTES)
+                if (bytes != null) {
+                    val sc = d.getFloat(HostBigDirect.KEY_GLASS_SCALE, 1f)
+                    val ox = d.getInt(HostBigDirect.KEY_GLASS_OX)
+                    val oy = d.getInt(HostBigDirect.KEY_GLASS_OY)
+                    // dev-899：低延时帧通道。以前每来一帧就新建一个线程解码，
+                    // 高频推帧时线程堆叠、旧帧还会后解完把新帧盖回去。
+                    // 改成单个解码线程 + 只保留最新一帧（中间帧直接丢）。
+                    enqueueGlass(bytes, sc, ox, oy, ctx.applicationContext ?: ctx)
+                }
+                return@Handler true
+            }
+            // dev-855：条带帧（管道 fd）→ 宿主进程的 GlassSnapshot.strip，宿主这边的大/小胶囊折射都用它
+            if (msg.what == HostBigDirect.MSG_STRIP) {
+                val d = msg.data
+                if (d != null) {
+                    val fd = runCatching {
+                        @Suppress("DEPRECATION")
+                        d.getParcelable<android.os.ParcelFileDescriptor>(HostBigDirect.KEY_STRIP_FD)
+                    }.getOrNull()
+                    if (fd != null) {
+                        // dev-943：system_server 注入侧的 Context 是 package=android，没有 CE 数据目录；
+                        // 配置读取异常必须在这里兜住，绝不能让 RuntimeException 逃出主线程 Handler
+                        // 把 system_server 带走（12-18 11:00 软重启就是 adoptStrip→snapshotEnabled 抛的）。
+                        runCatching {
+                            GlassSnapshot.adoptStrip(
+                                fd,
+                                d.getInt(HostBigDirect.KEY_STRIP_W),
+                                d.getInt(HostBigDirect.KEY_STRIP_H),
+                                d.getInt(HostBigDirect.KEY_STRIP_OX),
+                                d.getInt(HostBigDirect.KEY_STRIP_OY),
+                                d.getFloat(HostBigDirect.KEY_STRIP_SCALE, 0.5f),
+                                ctx.applicationContext ?: ctx
+                            )
+                        }.onFailure { runCatching { fd.close() } }
+                    }
+                }
+                return@Handler true
+            }
             if (msg.what == HostBigDirect.MSG_SNAPSHOT) {
                 val data = msg.data
                 if (data != null) {
-                    val snap = runCatching {
+                    val read = runCatching {
                         IslandBridge.readHostBigSnapshot(android.content.Intent().putExtras(data))
-                    }.getOrNull()
+                    }
+                    val snap = read.getOrNull()
                     if (snap != null) {
                         handler.post {
-                            runCatching { IslandSystemUiHost.applyHostBigSnapshot(ctx, snap) }
+                            // dev-958：处理失败不再静默吞掉——回传一条失败诊断到 App 链路
+                            runCatching { IslandSystemUiHost.applyHostBigSnapshot(ctx, snap) }.onFailure { e ->
+                                runCatching {
+                                    IslandBridge.hostBigEvent(
+                                        ctx, snap.revision, "diag",
+                                        "直连快照处理失败：${e.javaClass.simpleName}:${e.message.orEmpty().take(40)}"
+                                    )
+                                }
+                            }
+                        }
+                    } else {
+                        // dev-958：解析失败以前静默 return，App 侧只看见「发了没人回」
+                        runCatching {
+                            IslandBridge.hostBigEvent(
+                                ctx, 0L, "diag",
+                                "直连快照解析失败：" +
+                                    (read.exceptionOrNull()?.let { it.javaClass.simpleName + ":" + it.message.orEmpty().take(30) }
+                                        ?: "readHostBigSnapshot=null")
+                            )
                         }
                     }
                 }
@@ -178,15 +342,26 @@ internal object HostBigCapsule {
             true
         }
         val m = android.os.Messenger(h)
-        val ret = runCatching {
+        val call = runCatching {
             ctx.contentResolver.call(
                 CapsuleClockProvider.URI,
                 CapsuleClockProvider.METHOD_REGISTER_SINK,
                 null,
                 Bundle().apply { putParcelable(HostBigDirect.EXTRA_SINK, m) }
             )
-        }.getOrNull()
+        }
+        val ret = call.getOrNull()
         if (ret?.getBoolean("ok") == true) sink = m
+        else {
+            // dev-958：注册没成功以前完全静默（ret=null/ok=false 都没有痕迹）
+            runCatching {
+                IslandBridge.hostBigEvent(
+                    ctx, 0L, "diag",
+                    "直连sink注册未成功：" + (call.exceptionOrNull()?.let { it.javaClass.simpleName + ":" + it.message.orEmpty().take(30) }
+                        ?: if (ret == null) "call返回null(App未起?)" else "ok=false")
+                )
+            }
+        }
     }
 
     fun isShowing(): Boolean = windows.values.any { it.isAttached() }
@@ -216,8 +391,18 @@ internal object HostBigCapsule {
     }
 
     fun show(ctx: Context, snapshot: HostBigSnapshot): Boolean {
+        // dev-948：宿主大胶囊只能由 SystemUI 画，system_server 拿 android Context 一律拒绝
+        if (ctx.packageName == "android") return false
+        // 透镜开 = 要真实时背景：宿主作为客户端连 App 的帧通道（App 持有 MediaProjection）。
+        // 没开投影时连不上，客户端会自己退避重试，不会拖慢主流程。
         cancelPendingHide()
-        if (!snapshot.visible || snapshot.rows.isEmpty()) {
+        // dev-922：宿主侧再兜一层——App 偶发发来的空消息行（只有占位圆、无标题/副标题）
+        // 不能单独撑起一颗空白大胶囊
+        if (!snapshot.visible || snapshot.rows.isEmpty() ||
+            snapshot.rows.all {
+                it.type == "message" && it.title.isBlank() && it.subtitle.isBlank() && it.pkg.isBlank()
+            }
+        ) {
             hide(ctx, "空快照", snapshot.exitFade)
             return false
         }
@@ -236,11 +421,23 @@ internal object HostBigCapsule {
 
         val order = snapshot.rows.map { it.key }
         val views = ArrayList<View>(order.size)
-        snapshot.rows.forEach { state ->
+        // 建行当场定字色：此刻行还没排版（width=0），但目标矩形是算得出来的，
+        // 拿它直接采样，胶囊飞过去的路上字色就已经是对的。
+        val screenW = appCtx.resources.displayMetrics.widthPixels
+        val rowLeft = ((screenW - capsuleWidth) / 2f).toInt()
+        val rowH = (CapsuleSwipe.ROW_H_DP * density()).toInt()
+        snapshot.rows.forEachIndexed { i, state ->
+            val blurB = windows[state.key]?.blurBacked == true
             val v = rowViews[state.key]
-                ?: HostBigRowFactory.create(appCtx, state) { key, event -> emit(key, event) }
+                ?: HostBigRowFactory.create(appCtx, state, blurB) { key, event -> emit(key, event) }
                     .also { rowViews[state.key] = it }
-            HostBigRowFactory.bind(v, state) { key, event -> emit(key, event) }
+            HostBigRowFactory.bind(v, state, blurB) { key, event -> emit(key, event) }
+            val rowTop = topY + i * step()
+            runCatching {
+                GlassStyle.applyTextContrastFor(
+                    v, rowLeft, rowTop, rowLeft + capsuleWidth, rowTop + rowH
+                )
+            }
             views += v
         }
         val firstShow = lastOrder.isEmpty() || windows.values.none { it.isAttached() }
@@ -254,10 +451,23 @@ internal object HostBigCapsule {
         }
         val orderedWin = ArrayList<HostRowWindow>(order.size)
         order.forEachIndexed { i, key ->
-            val w = windows[key] ?: HostRowWindow(appCtx)
+            // dev-927：同一 key 还在右出就复用原窗并取消旧退场；否则新建窗会抢走同一个
+            // 行 View，旧退场动画继续拖着它跑，屏上就多出一枚飘来飘去的残影胶囊。
+            val oldExiting = exiting.remove(key)
+            val w = windows[key]
+                ?: oldExiting?.takeIf { it.isAttached() }?.also {
+                    it.cancelExit()
+                    it.row?.let { v -> gestureExit.remove(v) }
+                }
+                ?: run {
+                    oldExiting?.let { runCatching { it.dismiss() } }
+                    HostRowWindow(appCtx)
+                }
             // 先同步宽度再挂行：横竖屏切换后同一行 View 会被复用，attach 不会重跑
             w.setCapsuleWidth(capsuleWidth)
+            w.setDim(snapshot.dim)
             if (w.row !== views[i]) w.attach(views[i], key, capsuleWidth)
+            else w.applyBackdrop()   // bind 会重设背景（丢 posProvider），复用窗重新钉回带坐标的玻璃底
             orderedWin += w
         }
         // 被删掉的行窗：补位期间还留在屏上右出
@@ -282,20 +492,36 @@ internal object HostBigCapsule {
             w.place(topY + i * step(), animate = retained && !snapshot.adjust, delayMs = backfillDelay)
         }
         // 旧状态栏注入那颗如果先一步冒出来（窗口还没建好时的兜底），这里收掉，
-        // 只留窗口这一颗；花（胶囊盒）不动。
-        if (firstShow) runCatching { StatusBarIsland.hide() }
+        // 只留窗口这一颗；花（胶囊盒）不动。每拍都清：注入兜底若在宿主窗口之后
+        // 才冒头，会变成同一消息的第二个胶囊在屏上叠着飘。
+        runCatching { StatusBarIsland.hide() }
         scheduleDeadline(appCtx, snapshot)
         val enterCount = if (firstShow) order.size else order.count { it !in lastOrder }
+        // dev-944：大胶囊窗已按新底边落位，立刻让小面板往下让位；新行先停在屏外，
+        // 等让位让出纵向带之后再左入，避免「大胶囊左入」和「下方小胶囊」撞在一起。
+        val panelYielded = if (enterCount > 0) runCatching {
+            if (HostInboxPanel.isShowing()) HostInboxPanel.followHostCapsule() else false
+        }.getOrDefault(false) else false
+        val yieldLead = if (panelYielded) CapsuleSwipe.yieldClearMs(frame()?.height ?: 0) else 0L
+        // App 那边整窗入场已经跑了多久：交接时从这一段续上，别从屏外重飞一遍
+        val elapsed = if (snapshot.enterAtUptimeMs > 0L) {
+            android.os.SystemClock.uptimeMillis() - snapshot.enterAtUptimeMs
+        } else 0L
+        val maxEnterDelay = if (firstShow) {
+            (yieldLead + (orderedWin.size - 1).coerceAtLeast(0) * CapsuleSwipe.CASCADE_STAGGER_MS - elapsed)
+                .coerceAtLeast(0L)
+        } else if (enterCount > 0) {
+            (yieldLead + (enterCount - 1).coerceAtLeast(0) * CapsuleSwipe.CASCADE_STAGGER_MS)
+                .coerceAtLeast(0L)
+        } else 0L
         if (firstShow) {
-            // App 那边整窗入场已经跑了多久：交接时从这一段续上，别从屏外重飞一遍
-            val elapsed = if (snapshot.enterAtUptimeMs > 0L) {
-                android.os.SystemClock.uptimeMillis() - snapshot.enterAtUptimeMs
-            } else 0L
-            orderedWin.forEachIndexed { i, w -> w.enter(i * CapsuleSwipe.CASCADE_STAGGER_MS - elapsed) }
+            orderedWin.forEachIndexed { i, w ->
+                w.enter(yieldLead + i * CapsuleSwipe.CASCADE_STAGGER_MS - elapsed)
+            }
         } else {
             var k = 0
             orderedWin.forEachIndexed { i, w ->
-                if (order[i] !in lastOrder) w.enter(k++ * CapsuleSwipe.CASCADE_STAGGER_MS)
+                if (order[i] !in lastOrder) w.enter(yieldLead + k++ * CapsuleSwipe.CASCADE_STAGGER_MS)
             }
             removed.forEachIndexed { idx, (key, w) ->
                 val v = w.row
@@ -303,20 +529,20 @@ internal object HostBigCapsule {
                     // 手势已经把它淡掉了：不再右出，等淡出播完再摘
                     w.finishGestureExit {
                         w.dismiss()
-                        exiting.remove(key)
+                        if (exiting[key] === w) exiting.remove(key)
                         if (key !in windows) rowViews.remove(key)
                     }
                 } else {
                     w.exitRight(idx * CapsuleSwipe.EXIT_STEP_MS) {
                         w.dismiss()
-                        exiting.remove(key)
+                        if (exiting[key] === w) exiting.remove(key)
                         if (key !in windows) rowViews.remove(key)
                     }
                 }
             }
         }
         val settleMs = maxOf(
-            CapsuleSwipe.ENTER_MS + (enterCount - 1).coerceAtLeast(0) * CapsuleSwipe.CASCADE_STAGGER_MS,
+            CapsuleSwipe.ENTER_MS + maxEnterDelay,
             CapsuleSwipe.Y_SHIFT_MS,
             CapsuleSwipe.EXIT_STEP_MS * (removed.size - 1).coerceAtLeast(0) + CapsuleSwipe.EXIT_MS
         )
@@ -373,8 +599,15 @@ internal object HostBigCapsule {
         runCatching {
             IslandBridge.hostBigAck(
                 ctx, snapshot.revision, true, windows.size, frame(), "host_big", "shown",
-                blur = "行区域=" + RowBlurRegions.lastResult.take(30) + "｜" +
-                    (windows.values.firstOrNull()?.realBlurState() ?: "").substringBefore("（")
+                blur = (windows.values.firstOrNull()?.diagTail() ?: "-") +
+                    "｜行区域=" + RowBlurRegions.lastResult.take(30) + "｜" +
+                    (windows.values.firstOrNull()?.realBlurState() ?: "").substringBefore("（") +
+                    "｜折=${GlassPillDrawable.lastPath.ifBlank { "-" }} " +
+                    GlassGpu.diagText() +
+                    " snap=${GlassSnapshot.sharp != null} s=${"%.3f".format(GlassSnapshot.scale)}" +
+                    " o=${GlassSnapshot.originX},${GlassSnapshot.originY}" +
+                    " gp=" + runCatching { GlassStyle.gpuRaw(ctx) }.getOrDefault("?") +
+                    " " + GlassGpu.lastUniforms
             )
         }
     }
@@ -382,9 +615,9 @@ internal object HostBigCapsule {
     fun refreshMaterials() {
         val ctx = context ?: return
         windows.values.forEach { w ->
-            w.row?.let { row ->
-                row.background = GlassStyle.capsulePlate(row)
-                GlassStyle.applyTextContrast(row)
+            w.row?.let {
+                w.applyWindowBlur()
+                w.applyBackdrop()
             }
             w.syncRegions(force = true)
         }
@@ -417,17 +650,31 @@ internal object HostBigCapsule {
         }
         deadlineRunnable?.let(handler::removeCallbacks)
         deadlineRunnable = null
-        val all = (windows.values.toList() + exiting.values.toList()).distinct()
+        // 把 windows 和 exiting 合成一份待退场表：退场中的窗继续留在 exiting 里，
+        // 直到动画结束回调摘窗；这样新快照突然回来时还能取消退场、复用原窗。
+        val all = LinkedHashMap<String, HostRowWindow>()
+        windows.forEach { (k, w) -> if (w.isAttached()) all[k] = w }
+        exiting.forEach { (k, w) -> if (w.isAttached() && k !in all) all[k] = w }
         val old = frame() ?: lastFrame
-        all.forEachIndexed { i, w ->
+        windows.clear()
+        exiting.clear()
+        all.forEach { (k, w) -> exiting[k] = w }
+        all.entries.forEachIndexed { i, (key, w) ->
             val v = w.row
+            val done = {
+                w.dismiss()
+                if (exiting[key] === w) exiting.remove(key)
+                if (key !in windows) rowViews.remove(key)
+            }
             if (v != null && gestureExit.remove(v) != null) {
-                w.finishGestureExit { w.dismiss() }
+                w.finishGestureExit(done)
+            } else if (v == null) {
+                done()
             } else if (fade) {
-                w.exitFade { w.dismiss() }
+                w.exitFade(done)
             } else {
                 // 整组收起：自上而下依次右出（60ms 错峰），全部右出完窗再摘
-                w.exitRight(i * CapsuleSwipe.EXIT_STEP_MS) { w.dismiss() }
+                w.exitRight(i * CapsuleSwipe.EXIT_STEP_MS, done)
             }
         }
         if (old != null) {
@@ -443,8 +690,6 @@ internal object HostBigCapsule {
         lastFrame = null
         lastSnapshot = null
         lastOrder = emptyList()
-        windows.clear()
-        exiting.clear()
         // 行 View 留着：下一局直接复用，首帧不用再 inflate（和 App 自绘的行常驻同一思路）
         ackedRevision = -1L
         dragging = false
@@ -579,6 +824,11 @@ internal object HostBigCapsule {
     }
 
     private fun publish(ctx: Context, visible: Boolean) {
+        // 通知行是在宿主 App 进程里画的，它得自己注册一次直连接收端，
+        // 才能收到 App 推来的玻璃快照（MSG_GLASS_FRAME）。
+        // 以前只有 IslandSystemUiHost 调 ensureSink，SystemUI 那条链有图，
+        // 宿主 App 这条链永远空 -> 行胶囊只能画纯色板，怎么调参都不折。
+        runCatching { ensureSink(ctx) }
         if (visible && windows.values.none { it.isAttached() }) return
         val f = frame() ?: return
         lastFrame = f

@@ -3,7 +3,6 @@ package com.example.dynamicislandxposed
 import android.content.Context
 import android.graphics.Color
 import android.graphics.PixelFormat
-import android.graphics.drawable.GradientDrawable
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
@@ -61,11 +60,14 @@ class ControlPanelView(private val context: Context, private val systemWindow: B
         val column = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(16), dp(14), dp(16), dp(14))
-            background = GradientDrawable().apply {
-                setColor(Color.parseColor("#F20A0A0C"))
-                cornerRadius = dp(24).toFloat()
-                setStroke(dp(1), Color.parseColor("#26FFFFFF"))
-            }
+            // 统一走 GlassStyle 窗口材质：颜色/浓度/描边跟随当前胶囊样式，不再写死黑底
+            background = GlassStyle.windowPill(
+                this,
+                radiusPx = dp(24).toFloat(),
+                blurBacked = false,
+                trackSnapshot = true,
+                useStrip = true
+            )
             layoutParams = LinearLayout.LayoutParams(cardWidth, LinearLayout.LayoutParams.WRAP_CONTENT)
         }
 
@@ -152,6 +154,7 @@ class ControlPanelView(private val context: Context, private val systemWindow: B
         root = column
         params = p
         column.alpha = 1f
+        applyContrast(column)
         // 出场统一"左入"：窗口 alpha 从 0 起、同时从左侧 16dp 滑到落点
         // （以前只有 alpha，整块卡片凭空浮出来，和胶囊那几块的入场完全不是一套）
         val gapPx = cardWidth + dp(CapsuleSwipe.ENTER_FROM_GAP_DP)
@@ -181,7 +184,7 @@ class ControlPanelView(private val context: Context, private val systemWindow: B
         handler.postDelayed(autoHide, 12000L)
     }
 
-    /** 关闭：只做淡出，位移和缩放的过渡都去掉，避免收尾那一下闪 */
+    /** 关闭：原地纯 alpha 淡出，不做右出/位移 */
     fun hide() {
         handler.removeCallbacks(autoHide)
         val view = root ?: return
@@ -193,15 +196,9 @@ class ControlPanelView(private val context: Context, private val systemWindow: B
             runCatching { wm.removeView(view) }
             return
         }
-        // 出场统一"右出"：整窗滑到屏右外 + 先动后淡（exitAlpha），230ms。
-        // 以前是 160ms 纯 alpha 淡出，和大胶囊/小胶囊的右出完全不是一套。
-        val screenW = view.context.resources.displayMetrics.widthPixels
-        fadeAnimator = CapsuleAnimator.bulletOut(
+        fadeAnimator = CapsuleAnimator.fadeOut(
             view = view,
-            p = p,
-            fromX = p.x,
-            toX = p.x + screenW,
-            onFrame = { runCatching { wm.updateViewLayout(view, p) } },
+            fromAlpha = view.alpha,
             onEnd = { runCatching { wm.removeView(view) } }
         )
         fadeAnimator?.start()
@@ -210,6 +207,10 @@ class ControlPanelView(private val context: Context, private val systemWindow: B
     fun destroy() = hide()
 
     // ---------------------------------------------------------------- 内部
+
+    private fun applyContrast(column: LinearLayout) {
+        column.post { runCatching { GlassStyle.applyTextContrast(column) } }
+    }
 
     private fun rebuildMessages() {
         val column = messageColumn ?: return
@@ -222,6 +223,7 @@ class ControlPanelView(private val context: Context, private val systemWindow: B
                 textSize = 12f
                 setPadding(dp(2), dp(4), 0, dp(4))
             })
+            root?.let { applyContrast(it) }
             return
         }
         for (group in groups.take(4)) {
@@ -279,6 +281,7 @@ class ControlPanelView(private val context: Context, private val systemWindow: B
             row.addView(count)
             column.addView(row)
         }
+        root?.let { applyContrast(it) }
     }
 
     private fun switchRow(label: String, key: String, checked: Boolean): View {

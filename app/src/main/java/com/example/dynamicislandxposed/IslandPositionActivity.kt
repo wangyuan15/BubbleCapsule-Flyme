@@ -56,9 +56,10 @@ class IslandPositionActivity : AppCompatActivity() {
         snapshot = IslandPrefs.load(this)
         section = intent?.getStringExtra(EXTRA_SECTION) ?: SECTION_FLOWER
 
+        // 预览胶囊是真实悬浮窗，浮在这页上；纯白底上任何一档玻璃都只是一块灰，
+        // 所以页面顶部铺一条「壁纸样张」渐变带，四档才看得出浓淡和高光（dev-723）。
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setBackgroundColor(0xFFF4F5F9.toInt())
         }
 
         val header = LinearLayout(this).apply {
@@ -104,6 +105,8 @@ class IslandPositionActivity : AppCompatActivity() {
         setContentView(ScrollView(this).apply {
             addView(root)
             isVerticalScrollBarEnabled = false
+            // 底板挂在这里而不是 root：胶囊是屏幕坐标悬浮窗，滚动时背景不跟着走，对齐更稳
+            background = PreviewBackdropDrawable()
         })
     }
 

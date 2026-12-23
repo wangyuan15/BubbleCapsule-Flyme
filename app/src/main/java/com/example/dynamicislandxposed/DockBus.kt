@@ -29,6 +29,8 @@ object DockBus {
     private var flower: FlowerView? = null
     private var params: WindowManager.LayoutParams? = null
     private var systemWindow = false
+    /** 宿主回传的「注入花收/画」诊断，诊断页直接读；宿主没回就是空串 */
+    @Volatile var hostFlowerDiag: String = ""
     private var badge = 0
 
     private var previewView: View? = null
@@ -73,7 +75,26 @@ object DockBus {
      * bigPanelBottomPx 只在窗口改高时刷新，窗口被让位、下滑、转场时是旧值，
      * 小面板照旧值落位就会压在大胶囊上，所以落位时直接问窗口拿实时值。
      */
-    var liveBigBottomPx: () -> Int = { 0 }
+    private val liveBigViews: MutableSet<MediaIslandView> =
+        java.util.Collections.newSetFromMap(java.util.WeakHashMap<MediaIslandView, Boolean>())
+
+    fun registerLiveBig(view: MediaIslandView) {
+        liveBigViews.add(view)
+    }
+
+    fun unregisterLiveBig(view: MediaIslandView) {
+        liveBigViews.remove(view)
+    }
+
+    var liveBigBottomPx: () -> Int = {
+        var bottom = 0
+        val snapshot = synchronized(liveBigViews) { liveBigViews.toList() }
+        for (v in snapshot) {
+            val b = runCatching { v.visibleBottomPx() }.getOrDefault(0)
+            if (b > bottom) bottom = b
+        }
+        bottom
+    }
 
     /** 大胶囊里正在显示下载行 / 通话行：这两行是自动常驻，不参与 3s 回缩 */
     @Volatile
@@ -256,6 +277,146 @@ object DockBus {
     /** 花是不是画在 DockBus 自己这扇小窗里（岛窗承载时为 false，那一份由岛窗自己收） */
     fun hasOwnWindow(): Boolean = container != null
 
+    /** dev-984：守护守隐态（窗口表面从创建起常驻可见，只隐藏内层花视图；根视图/窗口参数全程不动） */
+    @Volatile
+    private var guardHidden = false
+
+    /** dev-984：包住花的内层容器；守隐只切它的 visibility，根视图 hitBox 始终 VISIBLE */
+    private var flowerBox: FrameLayout? = null
+    private var guardTouchRegionHooked = false
+    @Volatile private var recreatingWindow = false
+    @Volatile private var guardTouchRegionHits = 0
+    @Volatile private var guardTouchRegionMode = "默认"
+
+    fun isGuardHidden(): Boolean = guardHidden
+
+    /** 窗存在且实际可见（守隐时不算在屏） */
+    fun hasVisibleWindow(): Boolean = container != null && !guardHidden
+
+    /**
+     * 守护口径：横屏/全屏守护期间花默认一直隐藏；
+     * dev-1032 例外：root/Shizuku 可用且下拉状态栏的 5 秒临时唤出窗内允许显示。
+     */
+    private fun shouldGuardHide(): Boolean {
+        if (adjustMode) return false
+        if (GameGuard.rootPeekActive()) return false
+        return GameGuard.isSuppressed()
+    }
+
+    /** 按当前守护/5 秒窗条件切换守隐；dev-988 从守隐恢复显示时重建一扇全新花窗 */
+    fun applyGuardVisibility() {
+        val hide = shouldGuardHide()
+        if (!recreatingWindow && !hide && guardHidden && container != null &&
+            !suppressed && !adjustMode
+        ) {
+            rebuildVisibleWindow("守护显示重建花窗")
+            return
+        }
+        setGuardHidden(hide)
+    }
+
+    /** dev-988：旧花窗守隐后恢复不画，撤掉旧窗并用当前状态新建一扇全新可见窗 */
+    private fun rebuildVisibleWindow(reason: String) {
+        if (recreatingWindow) return
+        val ctx = lastCtx ?: return
+        val b = badge
+        val useSystem = systemWindow
+        recreatingWindow = true
+        try {
+            IslandTapDiag.recordEvent(ctx, "FLOWER", "花", "DockBus",
+                "显示恢复：重建花窗（撤旧窗后新建，badge=$b，reason=$reason）")
+            removeOwnWindow(reason)
+            dock(ctx, IslandPrefs.load(ctx).dockDp, b, useSystem)
+        } finally {
+            recreatingWindow = false
+        }
+    }
+
+    private fun setGuardHidden(hide: Boolean) {
+        val c = container
+        val box = flowerBox
+        if (c == null) {
+            guardHidden = hide
+            return
+        }
+        if (hide) {
+            if (guardHidden) return
+            guardHidden = true
+            // dev-984：窗口/根视图/窗口参数全程不动，只隐藏内层花视图并清空触摸区
+            box?.visibility = android.view.View.INVISIBLE
+            runCatching { c.requestLayout() }
+            flower?.stopSpin()
+            FlowerCarrier.update(flowerCarrierKey, false)
+            IslandTapDiag.recordEvent(
+                lastCtx, "FLOWER", "花", "DockBus",
+                "守隐：仅内层花视图不可见（根/窗面常驻 VISIBLE，不撤窗不改参数，y=${params?.y ?: 0}）"
+            )
+            return
+        }
+        if (!guardHidden) {
+            // 兜底：状态已是显示态但内层被意外隐藏时修回来
+            if (box != null && box.visibility != android.view.View.VISIBLE) {
+                box.visibility = android.view.View.VISIBLE
+                runCatching { c.requestLayout() }
+            }
+            return
+        }
+        guardHidden = false
+        c.visibility = android.view.View.VISIBLE
+        box?.visibility = android.view.View.VISIBLE
+        layoutFlowerNoGuard()
+        runCatching {
+            c.requestLayout()
+            c.invalidate()
+            flower?.requestLayout()
+            flower?.invalidate()
+            c.postInvalidateOnAnimation()
+        }
+        flower?.startSpin()
+        FlowerCarrier.update(flowerCarrierKey, true)
+        IslandTapDiag.recordEvent(
+            lastCtx, "FLOWER", "花", "DockBus",
+            "守隐解除：仅恢复内层花视图（窗面全程常驻，y=${params?.y ?: 0}，已请求重绘）"
+        )
+    }
+
+    /** dev-984：挂在根视图上的触摸区回调；守隐时空区域让触摸穿透，显示时恢复整窗可点（不动窗口参数） */
+    private fun installGuardTouchRegion(root: View) {
+        if (Build.VERSION.SDK_INT < 30) return
+        if (guardTouchRegionHooked) return
+        val ok = runCatching {
+            val cls = Class.forName("android.view.ViewTreeObserver\$OnComputeInternalInsetsListener")
+            val proxy = java.lang.reflect.Proxy.newProxyInstance(cls.classLoader, arrayOf(cls)) { _, m, args ->
+                if (m != null && m.name == "onComputeInternalInsets" && !args.isNullOrEmpty()) {
+                    runCatching { fillGuardTouchRegion(root, args[0]) }
+                }
+                null
+            }
+            val vto = root.viewTreeObserver
+            vto.javaClass.getMethod("addOnComputeInternalInsetsListener", cls).invoke(vto, proxy)
+            true
+        }.getOrDefault(false)
+        guardTouchRegionHooked = ok
+        // dev-985：挂上监听后补一次遍历，让首帧就按当前守隐状态下发触摸区
+        root.post { runCatching { root.requestLayout() } }
+    }
+
+    private fun fillGuardTouchRegion(root: View, info: Any) {
+        val ic = info.javaClass
+        guardTouchRegionHits++
+        if (guardHidden) {
+            // dev-985：只有守隐时才显式置空触摸区；取不到 Region 就不改，宁可挡住也不误伤可点
+            val region = ic.getMethod("getTouchableRegion").invoke(info) as? android.graphics.Region ?: return
+            region.setEmpty()
+            ic.getMethod("setTouchableInsets", Int::class.javaPrimitiveType).invoke(info, 3)
+            guardTouchRegionMode = "守隐空区"
+        } else {
+            // dev-985：显示态恢复系统默认「整窗可点」；不再自行填 Region，避免反射异常时留成空区域
+            ic.getMethod("setTouchableInsets", Int::class.javaPrimitiveType).invoke(info, 0)
+            guardTouchRegionMode = "整窗可点"
+        }
+    }
+
     /**
      * 位置页正在「直接拖这朵真花」。
      * 这时候花是给人当标尺看的，不接点击（否则它会吃掉调整页顶部那几个按钮的触摸），
@@ -267,7 +428,28 @@ object DockBus {
     /** 这朵花是调整页临时开出来的（本来没有消息也没在播）：退出页面要收回去 */
     private var adjustTemp = false
 
+    /**
+     * dev-957：位置页「胶囊盒」预览态。
+     * 进「胶囊盒」位置页时统一按「音乐胶囊盒」（96dp 唱片胶囊）画一枚样张——
+     * 不管当前有没有消息 / 在不在播，都看得见这枚样张；坐标还是这扇真实花窗按
+     * FlowerSlot 实时重排（拖滑杆就地挪），退出页面还原真实形态。
+     */
+    @Volatile
+    private var adjustPill = false
+
+    /** 这朵花当前按哪种形态画：真在播 或 位置页样张 → 音乐胶囊盒，否则圆形花 */
+    private fun pillForm(): Boolean = musicLive || adjustPill
+
+    /** 进入调整模式的时刻：调整页被异常打断时用它做超时自愈 */
+    private var adjustAt = 0L
+
     fun isAdjusting(): Boolean = adjustMode
+
+    /** 花窗此刻能不能吃到触摸：点花没反应时先看这一项，能区分「窗不可点」和「点了没人接」 */
+    fun flowerTouchable(): Boolean {
+        val p = params ?: return false
+        return p.flags and WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE == 0
+    }
 
     /** 展开层（大胶囊 / 小面板）在屏期间把花留起来：撤窗但不动 badge / mediaDocked */
     @Volatile
@@ -300,7 +482,35 @@ object DockBus {
         val fv = flower
         val shape = if (fv == null) "无花视图" else
             "${if (fv.isPill) "胶囊" else "圆"}${fv.width}x${fv.height}"
-        return "y=${p.y} x=${p.x} 窗=${p.width}x${p.height} $shape"
+        return "y=${p.y} x=${p.x} 窗=${p.width}x${p.height} $shape 守隐=${if (guardHidden) "是" else "否"}"
+    }
+
+    /** dev-974：花窗可见性体检摘要（给精简诊断用：附着/透明度/visibility/花视图尺寸/reveal 卡住/可点） */
+    fun healthDiag(): String {
+        val c = container ?: return "无窗"
+        val p = params ?: return "无params"
+        val f = flower
+        val ctx = lastCtx
+        val loc = IntArray(2)
+        runCatching { c.getLocationOnScreen(loc) }
+        val dm = ctx?.resources?.displayMetrics
+        val real = if (ctx != null && android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.R) {
+            runCatching {
+                (ctx.getSystemService(Context.WINDOW_SERVICE) as WindowManager).currentWindowMetrics.bounds
+            }.getOrNull()
+        } else null
+        val realText = if (real != null) "${real.width()}x${real.height()}" else "?"
+        return "体检=attach:${c.isAttachedToWindow}" +
+            " 可见:${c.visibility == android.view.View.VISIBLE}" +
+            " 内层:${if (flowerBox?.visibility == android.view.View.VISIBLE) "可见" else "不可见"}" +
+            " 触摸区=$guardTouchRegionMode(${guardTouchRegionHits})" +
+            " α:${"%.2f".format(p.alpha)}/${"%.2f".format(c.alpha)}" +
+            " 花:${f?.width ?: 0}x${f?.height ?: 0}" +
+            " reveal卡:${f?.revealStuck() == true}" +
+            " 可点:${p.flags and WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE == 0}" +
+            " 实际=${loc[0]},${loc[1]} 根=${c.width}x${c.height}" +
+            " 花态=shown:${f?.isShown == true}/vis:${f?.visibility}/α:${"%.2f".format(f?.alpha ?: -1f)}" +
+            " 资源=${dm?.widthPixels ?: 0}x${dm?.heightPixels ?: 0} 实屏=$realText"
     }
 
     /**
@@ -322,6 +532,9 @@ object DockBus {
     fun dock(context: Context, sizeDp: Int, badgeCount: Int, useSystemWindow: Boolean) {
         badge = badgeCount.coerceIn(0, 99)
         lastCtx = context.applicationContext ?: context
+        // dev-976（A/B 回退）：恢复 dev-960 之前口径——横屏/全屏守护不再拦本地花窗，
+        // 也不因 5 秒窗/守护 gate 或 30% 大胶囊而跳过建窗；先验证「不撤窗」能否恢复可见。
+        // 正常流程 ensureWindow 仍先落花再挂胶囊，大胶囊窗口自然叠在花上方。
         // 展开层还在屏上：只记状态，不开窗；收起时 setSuppressed(false) 会来接
         if (suppressed) {
             Log.d(TAG, "skip dock flower: expanded layer holds it, badge=$badge media=$mediaDocked")
@@ -345,7 +558,9 @@ object DockBus {
         // 判据只能是 hostInjected()（含 host_windows > 0）：光开了「接管状态栏」这个开关，
         // 宿主可能根本没注入成功、一扇窗都没建，这时让位就是「收起后没有唱片盘」。
         if (IslandPrefs.hostInjected(ctx)) {
-            if (badge > 0 || mediaDocked) IslandBridge.hostFlower(ctx, badge)
+            if (badge > 0 || mediaDocked || ExtraRowApps.any()) {
+                IslandBridge.hostFlower(ctx, badge, mediaDocked, musicLive, ExtraRowApps.any())
+            }
             Log.d(TAG, "skip dock flower: host owns it")
             IslandTapDiag.recordEvent(ctx, "FLOWER", "花", "DockBus", "落花跳过：宿主接管 badge=$badge")
             return
@@ -358,15 +573,21 @@ object DockBus {
             return
         }
         if (container != null) {
+            // dev-988：从守护守隐切到允许显示时，旧窗复显不可见；重建全新窗口
+            if (!recreatingWindow && guardHidden && !suppressed && !adjustMode && !shouldGuardHide()) {
+                rebuildVisibleWindow("守护显示重建花窗")
+                return
+            }
             flower?.setBadge(badge)
-            flower?.setMediaActive(musicLive)
-            flower?.setPill(musicLive)
+            flower?.setMediaActive(pillForm())
+            flower?.setPill(pillForm())
             // 队列里的应用换了但条数没变时角标不会触发刷新，这里顺手把图标也对齐
             flower?.context?.let { flower?.setAppIcons(appIcons(it)) }
             // 花已经在屏幕上：设置改了（比如位置页拖了「胶囊盒垂直偏移」）也要就地跟上，
             // 以前这里只改角标，花就一直停在旧位置，和新开出来的花不是一个地方 —— 看着就是「花在乱跑」
             reflowForReserve()
-            FlowerCarrier.update(flowerCarrierKey, true)
+            applyGuardVisibility()
+            FlowerCarrier.update(flowerCarrierKey, !guardHidden)
             // 这条以前是静默的：链路里看不到「该落花」却没落花记录，会被误读成花丢了
             IslandTapDiag.recordEvent(lastCtx, "FLOWER", "花", "DockBus", "花已在屏，就地重排 badge=$badge")
             return
@@ -376,7 +597,7 @@ object DockBus {
         val mgr = appCtx.getSystemService(Context.WINDOW_SERVICE) as WindowManager
         val snap = IslandPrefs.load(appCtx)
         // 几何只认 FlowerSlot（和注入侧同一套）：窗口＝热区（≥48dp）、花在窗口正中、贴孔对孔心
-        val pill = musicLive
+        val pill = pillForm()
         val sizePx = FlowerSlot.sizePx(appCtx, snap)
         val visualW = FlowerSlot.visualWidthPx(appCtx, snap, pill)
         // 注入不可用时这扇窗在状态栏下面：四周留 12dp 透明边（花仍居中，位置不变），
@@ -388,16 +609,19 @@ object DockBus {
         val fv = FlowerView(appCtx).apply {
             layoutParams = FrameLayout.LayoutParams(visualW, sizePx, Gravity.CENTER)
             setBadge(badge)
-            setMediaActive(musicLive)
+            setMediaActive(pill)
             setPill(pill)
             setAppIcons(FlowerIcons.drawables(appCtx, FlowerIcons.ringBitmaps(appCtx)))
         }
+        val hideAtAdd = shouldGuardHide()
         // 透明热区：和注入侧一样铺满整扇窗，花居中；不再额外加 12dp 透明边
         val hitBox = FrameLayout(appCtx).apply { isClickable = true }
         val view = FrameLayout(appCtx).apply { background = null }
         view.addView(fv, FrameLayout.LayoutParams(visualW, sizePx, Gravity.CENTER))
         // 花在「热区 + 上下各 12dp」的窗口里居中：花心不动，下面多出 12dp 可点
         hitBox.addView(view, FrameLayout.LayoutParams(visualW, sizePx, Gravity.CENTER))
+        // dev-984：根/窗口必须从 addView 起就保持 VISIBLE；建窗时已在守护中只隐藏内层花视图
+        if (hideAtAdd) view.visibility = android.view.View.INVISIBLE
         view.isClickable = false
         // 点花只有一件事：把胶囊弹出来。这里不再按 badge / mediaDocked / mediaTap 分情况——
         // 那些判据说的是「哪条路给变量赋过值」，不是「现在屏幕上有什么」，
@@ -405,7 +629,14 @@ object DockBus {
         // 具体弹哪一层由服务按真实状态决定（[DockBus.onTap]）。
         hitBox.setOnClickListener {
             Log.d(TAG, "dock flower tapped, badge=$badge musicLive=$musicLive")
-            onTap?.invoke()
+            // 点花是唯一入口：命中与未绑定要分开记，否则「点了没反应」只能靠猜
+            val tap = onTap
+            IslandTapDiag.recordEvent(
+                appCtx, "CLICK", "花", "DockBus",
+                if (tap == null) "命中热区，但 onTap 为空（服务没绑上）"
+                else "命中热区 badge=$badge 音乐=$musicLive"
+            )
+            tap?.invoke()
         }
 
         val p = WindowManager.LayoutParams(
@@ -421,7 +652,9 @@ object DockBus {
             gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
             // 位置统一走 FlowerSlot：贴孔/不贴孔、横竖屏一套口径，且不再叠「实况让位」
             x = g.xOffset(appCtx.resources.displayMetrics.widthPixels)
-            y = g.top - pad
+            // dev-965：非 root 状态栏条下拉时避让到条下方（见 stripAvoidY）
+            y = stripAvoidY(appCtx) ?: (g.top - pad)
+
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
                 runCatching { fitInsetsTypes = 0; fitInsetsSides = 0 }
             }
@@ -451,20 +684,57 @@ object DockBus {
 
         wm = mgr
         container = hitBox
+        flowerBox = view
         flower = fv
         params = p
+        guardHidden = hideAtAdd
+        installGuardTouchRegion(hitBox)
+        // dev-965：记录是否处于状态栏条避让态（诊断 / 后续翻转日志用）
+        if (stripAvoidY(appCtx) != null) {
+            stripShifted = true
+            noteStripShift(appCtx, p.y)
+            IslandTapDiag.recordEvent(
+                appCtx, "FLOWER", "花", "DockBus",
+                "状态栏条避让：花窗下移到 y=${p.y}（条高=${statusBarHeightPx(appCtx)}）"
+            )
+        } else {
+            stripShifted = false
+        }
+        // dev-820：把胶囊盘自己的屏幕矩形登记给快照链路。
+        // 它是黑底实心 + 图标环，不走 GlassPillDrawable，原来抓帧时整块被拍进背景，
+        // 下方胶囊的玻璃折射出来就是「胶囊盘上的应用图标」。
+        runCatching {
+            val screenW = appCtx.resources.displayMetrics.widthPixels
+            val left = (screenW - p.width) / 2 + p.x
+            // dev-826：能进「截图跳过」就不登记抹除矩形，否则等于把真背景抹成邻居色块
+            hitBox.post {
+                if (SkipScreenshot.apply(hitBox)) {
+                    GlassSnapshot.clearSelfRect(this)
+                } else {
+                    GlassSnapshot.setSelfRect(this, left, p.y, left + p.width, p.y + p.height)
+                }
+            }
+        }
         flowerSizePx = sizePx
         systemWindow = useSystemWindow
         ConfigWatch.observe(appCtx, reserveHook)
         registerConfigReceiver(appCtx)
-        fv.startSpin()
+        if (!hideAtAdd) fv.startSpin()
         FlowerCarrier.register(
             flowerCarrierKey, FlowerCarrier.KIND_DOCK, "App花窗", appCtx,
-            visible = true,
+            visible = !guardHidden,
             frame = { currentFrame() },
             dismiss = { removeOwnWindow("FlowerCarrier 统一清退") }
         )
-        hitBox.post { FlowerCarrier.update(flowerCarrierKey, true) }
+        if (hideAtAdd) {
+            IslandTapDiag.recordEvent(
+                appCtx, "FLOWER", "花", "DockBus",
+                "守隐：建窗即仅内层花视图不可见（根/窗面常驻 VISIBLE，y=${p.y}）"
+            )
+        } else {
+            applyGuardVisibility()
+        }
+        hitBox.post { FlowerCarrier.update(flowerCarrierKey, !guardHidden) }
         // 以前这里是 record()（只留最后一句人话），链路里根本看不到落花，
         // 「该落花没落花」和「花丢了」就分不清了。
         IslandTapDiag.recordEvent(
@@ -479,7 +749,7 @@ object DockBus {
     /** 转屏 / 实况变化：统一重排（花不吃实况让位，这里实际只跟转屏和设置） */
     private val reserveHook: () -> Unit = { reflowForReserve() }
 
-    private var configReceiver: android.content.BroadcastReceiver? = null
+    private var configHook: (() -> Unit)? = null
     private var configCtx: Context? = null
     private var flowerSizePx = 0
     private var flowerWidthPx = 0
@@ -489,46 +759,106 @@ object DockBus {
      * 以前花窗只听转屏，位置改了以后老窗还停在旧地方，新开的花却在新位置 —— 就是「花一直乱跑」。
      */
     private fun registerConfigReceiver(appCtx: Context) {
-        if (configReceiver != null) return
-        val r = object : android.content.BroadcastReceiver() {
-            override fun onReceive(c: Context?, intent: Intent?) {
-                if (intent?.action == IslandBridge.ACTION_CONFIG) reflowForReserve()
-            }
-        }
-        runCatching {
-            val filter = android.content.IntentFilter(IslandBridge.ACTION_CONFIG)
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                appCtx.registerReceiver(r, filter, Context.RECEIVER_EXPORTED)
-            } else {
-                appCtx.registerReceiver(r, filter)
-            }
-            configReceiver = r
-            configCtx = appCtx
-        }
+        if (configHook != null) return
+        // dev-853：改为进程内回调。CONFIG 广播现在只发 SystemUI 宿主（见 IslandBridge.updateConfig），
+        // 本进程不再注册 ACTION_CONFIG 接收器（同一条大广播投回自己会撑爆 binder 异步缓冲）
+        val h: () -> Unit = { reflowForReserve() }
+        runCatching { IslandBridge.addLocalConfigHook(h) }
+        configHook = h
+        configCtx = appCtx
     }
 
-    private fun reflowForReserve() {
+    private fun layoutFlowerNoGuard() {
         val c = container ?: return
         val p = params ?: return
         val appCtx = c.context.applicationContext ?: c.context
         val snap = IslandPrefs.load(appCtx)
+        // dev-957：位置页样张也是音乐胶囊盒形态，宽度/窗口跟着走同一条口径
+        val pill = pillForm()
         val visual = FlowerSlot.sizePx(appCtx, snap)
         // 宽度跟着形态走：播放中是 3.2×高的胶囊，暂停/有消息时收回圆形
-        val w = FlowerSlot.visualWidthPx(appCtx, snap, musicLive)
+        val w = FlowerSlot.visualWidthPx(appCtx, snap, pill)
         val pad = dp(appCtx, FlowerSlot.FALLBACK_TOUCH_LOCAL_DP)
-        val g = FlowerSlot.box(appCtx, snap, musicLive, extraBelowPx = pad * 2)
+        val g = FlowerSlot.box(appCtx, snap, pill, extraBelowPx = pad * 2)
+        val sizeChanged = flowerSizePx != visual || flowerWidthPx != w
         flowerSizePx = visual
         flowerWidthPx = w
-        (flower?.parent as? View)?.layoutParams = FrameLayout.LayoutParams(w, visual, Gravity.CENTER)
-        flower?.layoutParams = FrameLayout.LayoutParams(w, visual, Gravity.CENTER)
+        if (sizeChanged) {
+            (flower?.parent as? View)?.layoutParams = FrameLayout.LayoutParams(w, visual, Gravity.CENTER)
+            flower?.layoutParams = FrameLayout.LayoutParams(w, visual, Gravity.CENTER)
+        }
+        var windowChanged = false
         if (p.width != g.w || p.height != g.h) {
             p.width = g.w
             p.height = g.h
+            windowChanged = true
         }
-        p.x = g.xOffset(appCtx.resources.displayMetrics.widthPixels)
-        p.y = g.top - pad
-        runCatching { (wm ?: return).updateViewLayout(c, p) }
-        FlowerCarrier.update(flowerCarrierKey, true)
+        val nx = g.xOffset(appCtx.resources.displayMetrics.widthPixels)
+        if (p.x != nx) { p.x = nx; windowChanged = true }
+        // dev-965：非 root 状态栏条下拉时避让到条下方；收起 / 面板展开 / 退出守护回原位
+        val avoidY = stripAvoidY(appCtx)
+        val ny = avoidY ?: (g.top - pad)
+        if (p.y != ny) { p.y = ny; windowChanged = true }
+        if ((avoidY != null) != stripShifted) {
+            stripShifted = avoidY != null
+            if (avoidY != null) noteStripShift(appCtx, avoidY)
+            IslandTapDiag.recordEvent(
+                appCtx, "FLOWER", "花", "DockBus",
+                if (avoidY != null) "状态栏条避让：花窗下移到 y=$avoidY（条高=${statusBarHeightPx(appCtx)}）"
+                else "状态栏条收起：花窗回到原位 y=${g.top - pad}"
+            )
+        }
+        // dev-984：几何真变了才 updateViewLayout；守隐/显示切换与状态栏翻转不再重推窗口参数
+        if (windowChanged) runCatching { (wm ?: return).updateViewLayout(c, p) }
+        if (sizeChanged) runCatching { c.requestLayout() }
+    }
+
+    private fun reflowForReserve() {
+        layoutFlowerNoGuard()
+        applyGuardVisibility()
+        FlowerCarrier.update(flowerCarrierKey, !guardHidden)
+    }
+
+    /** dev-965：是否处于「状态栏条避让」下移状态（诊断/复位用） */
+    private var stripShifted = false
+
+    // dev-968：避让触发次数 / 最近一次时刻与 y，退出横屏后诊断仍能看到（验证避让到底跑没跑）
+    private var stripCount = 0
+    private var lastStripY = 0
+    private var lastStripBar = 0
+    private var lastStripElapsed = 0L
+
+    private fun noteStripShift(ctx: Context, y: Int) {
+        stripCount++
+        lastStripY = y
+        lastStripBar = statusBarHeightPx(ctx)
+        lastStripElapsed = android.os.SystemClock.elapsedRealtime()
+    }
+
+    fun stripDiag(): String {
+        val t = if (lastStripElapsed > 0L) {
+            val wall = System.currentTimeMillis() - android.os.SystemClock.elapsedRealtime() + lastStripElapsed
+            java.text.SimpleDateFormat("HH:mm:ss", java.util.Locale.getDefault()).format(java.util.Date(wall))
+        } else "-"
+        return "避让触发=${stripCount}次 当前=${if (stripShifted) "下移" else "原位"}" +
+            (if (lastStripElapsed > 0L) " 最近=$t y=$lastStripY(条高=${lastStripBar}px)" else "")
+    }
+
+    /**
+     * dev-965：非 root 时 App 花窗是 TYPE_APPLICATION_OVERLAY（2038），层级在系统状态栏窗之下，
+     * 全屏守护里拉下状态栏条时会被压住看不见。放行仅由状态栏条（Insets 探针）触发时，
+     * 把花窗下移到状态栏条正下方避让（y = 条高 + 8dp），试着从条下面露出来。
+     * 面板展开（2040）/ root 探针 / 非守护 → 返回 null，走原位。
+     */
+    private fun stripAvoidY(ctx: Context): Int? {
+        // dev-982：取消状态栏下拉时下移到 y=106 的避让。dev-981 测试确认花窗在 y=-20 时
+        // 即使状态栏条可见也正常显示；正式版守护下拉 5 秒窗同样保持原位 y=g.top-pad。
+        return null
+    }
+
+    /** dev-965：状态栏条下拉/收起翻转时，若花窗已在屏则就地重排（进避让 / 回原位） */
+    fun reflowForStatusBar() {
+        if (container != null) reflowForReserve()
     }
 
     /** 花窗在屏幕上的真实矩形；还没量到尺寸时返回 null，别把 0x0 当在屏。 */
@@ -561,7 +891,9 @@ object DockBus {
     /** 设置页「预览唱片胶囊」：同一套窗口/几何，只是强制胶囊形态 */
     fun previewPill(context: Context) {
         val appCtx = context.applicationContext ?: context
-        previewPlate(appCtx, IslandPrefs.load(appCtx), pill = true, badge = 0, keepMs = 4000L)
+        // keepMs = 0：不再自己回缩。以前 4 秒就收，看着像「预览胶囊莫名其妙没了」；
+        // 现在留到离开设置页（MainActivity.onPause）为止。
+        previewPlate(appCtx, IslandPrefs.load(appCtx), pill = true, badge = 0, keepMs = 0L)
     }
 
     /** 预览的唯一实现：窗口、几何、图标、形态都跟真机那条路一致 */
@@ -570,7 +902,13 @@ object DockBus {
     private fun previewPlate(context: Context, snap: IslandPrefs.Snapshot, pill: Boolean, badge: Int, keepMs: Long) {
         val appCtx = context.applicationContext ?: context
         val mgr = appCtx.getSystemService(Context.WINDOW_SERVICE) as WindowManager
-        val g = FlowerSlot.box(appCtx, snap, pill)
+        // 竖向偏移的可用范围必须和真机一致：宿主注入只收 ±15dp，
+        // App 本地窗才放宽到 +60dp。以前预览固定按本地窗算，
+        // 于是把「胶囊盒垂直偏移」拖到 +40dp 时，预览能显示、真机却停在 15dp。
+        val g = FlowerSlot.box(
+            appCtx, snap, pill,
+            injected = IslandPrefs.hostInjected(appCtx)
+        )
         val size = FlowerSlot.sizePx(appCtx, snap)
         val visualW = FlowerSlot.visualWidthPx(appCtx, snap, pill)
         val token = ++previewToken
@@ -598,7 +936,9 @@ object DockBus {
             FlowerCarrier.update(previewCarrierKey, true)
             // 拖动滑杆时每 140ms 进来一次：几何原地改，绝不重开窗。
             // 重开窗等于换一块 Surface，旧的那块要等合成器收，连起来就是残影。
-            mainHandler.postDelayed({ if (token == previewToken) removePreview() }, keepMs)
+            if (keepMs > 0L) {
+                mainHandler.postDelayed({ if (token == previewToken) removePreview() }, keepMs)
+            }
             return
         }
         removePreview()
@@ -646,7 +986,9 @@ object DockBus {
             nbox.post { FlowerCarrier.update(previewCarrierKey, true) }
             // 只认最后一次的计时：以前每拖一下都挂一个 2.5 秒的 remove，先到的那次会把
             // 后面新开的预览一起撤掉，看着就是「花闪一下没了」
-            mainHandler.postDelayed({ if (token == previewToken) removePreview() }, keepMs)
+            if (keepMs > 0L) {
+                mainHandler.postDelayed({ if (token == previewToken) removePreview() }, keepMs)
+            }
         }
     }
 
@@ -700,6 +1042,9 @@ object DockBus {
     fun beginAdjust(context: Context) {
         val ctx = context.applicationContext ?: context
         adjustMode = true
+        // dev-957：位置页「胶囊盒」统一画一枚音乐胶囊盒样张（空队列、无音乐也看得见）
+        adjustPill = true
+        adjustAt = android.os.SystemClock.elapsedRealtime()
         // 宿主在画的时候 App 不能开第二朵：那朵会跟着配置广播自己挪，这里只留状态
         if (IslandPrefs.hostInjected(ctx)) return
         if (container == null) adjustTemp = true
@@ -711,11 +1056,17 @@ object DockBus {
     fun endAdjust(context: Context) {
         val wasTemp = adjustTemp
         adjustMode = false
+        adjustPill = false
         adjustTemp = false
+        adjustAt = 0L
         applyAdjustTouchable(true)
         if (wasTemp && IslandInbox.size == 0 && !mediaDocked) {
             remove()
         } else if (container != null) {
+            // dev-957：退出位置页把样张形态还原成真实状态（有消息=圆形花，真在播=音乐胶囊盒）
+            flower?.setBadge(badge)
+            flower?.setMediaActive(musicLive)
+            flower?.setPill(musicLive)
             reflowForReserve()
         }
     }
@@ -754,6 +1105,7 @@ object DockBus {
     fun ensureFlowerVisible(): Boolean {
         val c = container ?: return true
         val p = params ?: return true
+        if (guardHidden) return true
         val ctx = lastCtx ?: return true
         val dm = ctx.resources.displayMetrics
         var bad = false
@@ -800,7 +1152,22 @@ object DockBus {
     }
 
     fun ensureFlowerTouchable(): Boolean {
-        if (adjustMode) return false
+        if (adjustMode) {
+            // 调整页异常退出（被杀 / 滑掉）时 adjustMode 会卡住，花就一直挂着 NOT_TOUCHABLE，
+            // 表现是「花看得见、点不动」。90s 还没人来收就强制复位，正常拖花远用不到这么久。
+            if (android.os.SystemClock.elapsedRealtime() - adjustAt > 90_000L) {
+                adjustMode = false
+                adjustPill = false
+                adjustTemp = false
+                applyAdjustTouchable(true)
+                IslandTapDiag.recordEvent(
+                    lastCtx, "FLOWER", "花", "DockBus", "调整模式超过 90s 未复位，强制恢复可点"
+                )
+            } else {
+                return false
+            }
+        }
+        if (guardHidden) return false
         val c = container ?: return false
         val p = params ?: return false
         if (p.flags and WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE == 0) return false
@@ -845,17 +1212,22 @@ object DockBus {
     /** 只摘掉 DockBus 自己的小花窗口，不动灵动岛那扇窗口。why 会进链路，撤花窗一律留痕 */
     fun removeOwnWindow(why: String = "") {
         FlowerCarrier.unregister(flowerCarrierKey, why.ifBlank { "removeOwnWindow" })
+        // dev-820：窗口没了就把登记撤掉，否则快照会一直抹一块不存在的区域
+        runCatching { GlassSnapshot.clearSelfRect(this) }
         runCatching { ConfigWatch.unobserve(reserveHook) }
-        configReceiver?.let { r -> runCatching { configCtx?.unregisterReceiver(r) } }
-        configReceiver = null
+        configHook?.let { h -> runCatching { IslandBridge.removeLocalConfigHook(h) } }
+        configHook = null
         configCtx = null
         val view = container ?: return
         flower?.stopSpin()
         runCatching { wm?.removeView(view) }
         container = null
+        flowerBox = null
         flower = null
         params = null
         wm = null
+        guardHidden = false
+        guardTouchRegionHooked = false
         IslandTapDiag.recordEvent(
             lastCtx, "REMOVE", "花窗", "DockBus",
             "撤本地花窗 why=${why.ifBlank { "未注明" }} badge=$badge"

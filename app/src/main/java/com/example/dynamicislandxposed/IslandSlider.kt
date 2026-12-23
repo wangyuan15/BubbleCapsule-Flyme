@@ -8,8 +8,9 @@ import android.view.MotionEvent
 import android.view.View
 
 /**
- * Flyme 音量条样式的细滑杆：12dp 圆角轨道 + 白色圆头，填充色与开关同为 Ui.ACCENT。
+ * Flyme 音量条样式的细滑杆：12dp 圆角轨道 + 蓝色圆头。
  * 只有一条，不带任何标题文字；数值由调用方用气泡浮出来。
+ * dev-896：用户要求滑杆统一改蓝色（不再跟开关墨绿同色）。
  */
 class IslandSlider(context: Context) : View(context) {
 
@@ -40,12 +41,13 @@ class IslandSlider(context: Context) : View(context) {
     private val padH = Ui.dp(context, 14).toFloat()
 
     private val bgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = 0xFFEDEFF4.toInt() }
-    private val fgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Ui.ACCENT }
-    private val thumbPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = 0xFFFFFFFF.toInt() }
+    private val sliderBlue = 0xFF2F9BFF.toInt()
+    private val fgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = sliderBlue }
+    private val thumbPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = sliderBlue }
     private val thumbRing = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.STROKE
         strokeWidth = Ui.dp(context, 2).toFloat()
-        color = Ui.ACCENT
+        color = 0xFFFFFFFF.toInt()
     }
     private val rect = RectF()
 

@@ -94,13 +94,8 @@ internal object CapsuleSwipe {
     const val H_FOLLOW_FADE_DP = 160
     const val H_DISMISS_DP = 96
 
-    /** 左右滑：阈值按胶囊宽比例，夹在 48–120dp */
-    const val H_DISMISS_FRACTION = 0.35f
-    const val H_DISMISS_MIN_DP = 48
-    const val H_DISMISS_MAX_DP = 120
     const val H_SWIPE_MS = 280L
     const val H_SPRING_MS = 220L
-    const val H_EXIT_FRACTION = 0.9f
 
     /** 上划没到阈值 / 横滑没到临界点回原位：统一 140ms 平滑归位，不弹过头 */
     const val SPRING_BACK_MS = 140L
@@ -140,4 +135,7 @@ internal object CapsuleSwipe {
 
     /** 下划跟手位移：0.7 阻尼 */
     fun downOffset(dy: Float): Float = dy * DOWN_DAMP
+
+    /** 上划跟手位移：与下划同阻尼，避免 1:1 全速移动时玻璃每帧位移过大发卡 */
+    fun upOffset(dy: Float): Float = dy * DOWN_DAMP
 }

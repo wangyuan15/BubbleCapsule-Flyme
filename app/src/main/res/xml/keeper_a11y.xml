@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  纯保活无障碍服务：只为了让进程被系统长期绑定，不被应用速冻。
+
+  canRetrieveWindowContent=false  读不到任何界面文字
+  canTakeScreenshot=false         截不了屏
+  canPerformGestures 不声明        发不了手势
+  事件只订 typeWindowStateChanged 且代码里不处理，纯挂名
+-->
+<accessibility-service xmlns:android="http://schemas.android.com/apk/res/android"
+    android:accessibilityEventTypes="typeWindowStateChanged"
+    android:accessibilityFeedbackType="feedbackGeneric"
+    android:notificationTimeout="600"
+    android:canRetrieveWindowContent="false"
+    android:canTakeScreenshot="false"
+    android:description="@string/keeper_a11y_desc" />

@@ -100,12 +100,12 @@ internal class CallCapsuleRow(context: Context) : FrameLayout(context) {
                 context.dpExtra(32), context.dpExtra(32)
             ).apply { rightMargin = context.dpExtra(10) }
             scaleType = ImageView.ScaleType.CENTER_CROP
-            background = GradientDrawable().apply {
-                setColor(Color.parseColor("#1FFFFFFF"))
-                cornerRadius = context.dpExtra(16).toFloat()
-            }
             clipToOutline = true
         }
+        GlassStyle.registerToneBackground(
+            icon, darkColor = 0x1FFFFFFF, lightColor = 0x14000000,
+            radiusPx = context.dpExtra(16).toFloat()
+        )
         val texts = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER_VERTICAL
@@ -237,9 +237,15 @@ internal class CallCapsuleRow(context: Context) : FrameLayout(context) {
             scaleType = ImageView.ScaleType.CENTER_INSIDE
             val pad = context.dpExtra(8)
             setPadding(pad, pad, pad, pad)
-            background = GradientDrawable().apply {
-                setColor(Color.parseColor(colorHex))
-                cornerRadius = size / 2f
+            if (colorHex.equals("#33FFFFFF", ignoreCase = true)) {
+                GlassStyle.registerToneBackground(
+                    this, darkColor = 0x33FFFFFF, lightColor = 0x24000000, radiusPx = size / 2f
+                )
+            } else {
+                background = GradientDrawable().apply {
+                    setColor(Color.parseColor(colorHex))
+                    cornerRadius = size / 2f
+                }
             }
             layoutParams = LinearLayout.LayoutParams(size, size).apply {
                 leftMargin = context.dpExtra(4)
@@ -262,9 +268,15 @@ internal class CallCapsuleRow(context: Context) : FrameLayout(context) {
             textSize = 17f
             typeface = Typeface.DEFAULT_BOLD
             gravity = Gravity.CENTER
-            background = GradientDrawable().apply {
-                setColor(Color.parseColor(colorHex))
-                cornerRadius = size / 2f
+            if (colorHex.equals("#33FFFFFF", ignoreCase = true)) {
+                GlassStyle.registerToneBackground(
+                    this, darkColor = 0x33FFFFFF, lightColor = 0x24000000, radiusPx = size / 2f
+                )
+            } else {
+                background = GradientDrawable().apply {
+                    setColor(Color.parseColor(colorHex))
+                    cornerRadius = size / 2f
+                }
             }
             layoutParams = LinearLayout.LayoutParams(size, size).apply {
                 leftMargin = context.dpExtra(4)
@@ -324,12 +336,12 @@ internal class DownloadCapsuleRow(context: Context) : FrameLayout(context) {
                 context.dpExtra(32), context.dpExtra(32)
             ).apply { rightMargin = context.dpExtra(10) }
             scaleType = ImageView.ScaleType.CENTER_CROP
-            background = GradientDrawable().apply {
-                setColor(Color.parseColor("#1FFFFFFF"))
-                cornerRadius = context.dpExtra(16).toFloat()
-            }
             clipToOutline = true
         }
+        GlassStyle.registerToneBackground(
+            icon, darkColor = 0x1FFFFFFF, lightColor = 0x14000000,
+            radiusPx = context.dpExtra(16).toFloat()
+        )
         val texts = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER_VERTICAL
@@ -357,12 +369,12 @@ internal class DownloadCapsuleRow(context: Context) : FrameLayout(context) {
 
         // 底部 2dp 进度条：只铺在行内，左右各留 26dp，和音乐进度条同一视觉
         track = View(context).apply {
-            background = GradientDrawable().apply {
-                setColor(Color.parseColor("#33FFFFFF"))
-                cornerRadius = context.dpExtra(1).toFloat()
-            }
             visibility = View.GONE
         }
+        GlassStyle.registerToneBackground(
+            track, darkColor = 0x33FFFFFF, lightColor = 0x24000000,
+            radiusPx = context.dpExtra(1).toFloat()
+        )
         fill = View(context).apply {
             background = GradientDrawable().apply {
                 setColor(Color.parseColor(ExtraRowStyle.ACCENT))
@@ -444,12 +456,12 @@ internal class NavCapsuleRow(context: Context) : FrameLayout(context) {
                 context.dpExtra(32), context.dpExtra(32)
             ).apply { rightMargin = context.dpExtra(10) }
             scaleType = ImageView.ScaleType.CENTER_CROP
-            background = GradientDrawable().apply {
-                setColor(Color.parseColor("#1FFFFFFF"))
-                cornerRadius = context.dpExtra(16).toFloat()
-            }
             clipToOutline = true
         }
+        GlassStyle.registerToneBackground(
+            icon, darkColor = 0x1FFFFFFF, lightColor = 0x14000000,
+            radiusPx = context.dpExtra(16).toFloat()
+        )
         val texts = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER_VERTICAL
@@ -476,12 +488,12 @@ internal class NavCapsuleRow(context: Context) : FrameLayout(context) {
         addView(inner, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
 
         track = View(context).apply {
-            background = GradientDrawable().apply {
-                setColor(Color.parseColor("#33FFFFFF"))
-                cornerRadius = context.dpExtra(1).toFloat()
-            }
             visibility = View.GONE
         }
+        GlassStyle.registerToneBackground(
+            track, darkColor = 0x33FFFFFF, lightColor = 0x24000000,
+            radiusPx = context.dpExtra(1).toFloat()
+        )
         fill = View(context).apply {
             background = GradientDrawable().apply {
                 setColor(Color.parseColor(ExtraRowStyle.ACCENT))

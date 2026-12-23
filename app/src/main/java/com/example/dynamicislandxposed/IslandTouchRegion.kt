@@ -31,6 +31,9 @@ object IslandTouchRegion {
 
     private val lastApplied = WeakHashMap<View, Region>()
     private val insetsHooked = WeakHashMap<View, Boolean>()
+    private val surfaceHooked = WeakHashMap<View, Boolean>()
+    /** 指定「按哪个子 View 的矩形算可点区」：宿主大胶囊行窗 root 下是带顶部上浮 padding 的 column，需按行本身算 */
+    private val shapeTargets = WeakHashMap<View, View>()
 
     /** 诊断：insets(次数) / surface / 无 */
     @Volatile
@@ -39,6 +42,15 @@ object IslandTouchRegion {
     private var insetsHits = 0
 
     fun attach(root: View) {
+        shapeTargets.remove(root)
+        attachSurface(root)
+        attachInsets(root)
+        root.post { refresh(root) }
+    }
+
+    /** 同样的挂法，但可点区只按 [shapeView] 在 root 内的实际矩形（含 translation）算 */
+    fun attach(root: View, shapeView: View) {
+        shapeTargets[root] = shapeView
         attachSurface(root)
         attachInsets(root)
         root.post { refresh(root) }
@@ -87,6 +99,8 @@ object IslandTouchRegion {
 
     private fun attachSurface(root: View) {
         if (Build.VERSION.SDK_INT < 33) return
+        if (surfaceHooked[root] == true) return
+        surfaceHooked[root] = true
         root.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ -> refreshSurface(root) }
         runCatching {
             root.viewTreeObserver.addOnPreDrawListener(object : ViewTreeObserver.OnPreDrawListener {
@@ -117,6 +131,13 @@ object IslandTouchRegion {
         runCatching { root.requestLayout() }
     }
 
+    /** dev-1025：只读诊断：View 实际尺寸/透明度与最近一次 surface 触摸区域 */
+    fun regionDiag(root: View): String {
+        val b = lastApplied[root]?.bounds
+        return "mode=$mode root=${root.width}x${root.height} a=${"%.2f".format(root.alpha)} " +
+            "vis=${root.visibility} region=${b?.flattenToString() ?: "无"}"
+    }
+
     // ------------------------------------------------------------------ 形状
 
     /**
@@ -130,6 +151,18 @@ object IslandTouchRegion {
         if (w <= 0 || h <= 0) return region
         if (root.visibility != View.VISIBLE || root.alpha <= 0f) return region
 
+        val target = shapeTargets[root]
+        if (target != null) {
+            if (target.visibility != View.VISIBLE || target.alpha <= 0f ||
+                target.width <= 0 || target.height <= 0
+            ) return region
+            val r = boundsIn(root, target)
+            val pad = (root.resources.displayMetrics.density * 2).toInt()
+            r.inset(-pad, -pad)
+            r.intersect(0, 0, w, h)
+            if (!r.isEmpty) region.set(r)
+            return region
+        }
         val union = Rect()
         if (!collect(root, union)) {
             // 安全阀：一个可见子 View 都算不出来时，宁可整窗可点，

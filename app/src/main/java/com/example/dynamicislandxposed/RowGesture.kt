@@ -58,8 +58,10 @@ object RowGesture {
             p.x = (baseX + dx).toInt()
             p.alpha = (baseAlpha * followAlpha(true, density, dx)).coerceIn(0f, 1f)
         } else {
-            p.y = (baseY + dy).toInt()
-            p.alpha = (baseAlpha * followAlpha(false, density, dy)).coerceIn(0f, 1f)
+            // dev-883：上划位移同样套 0.7 阻尼，跟下划一致
+            // dev-884：上拽不压窗口 alpha，玻璃/折射全程显示；淡出交给摘窗（Flyme 窗级模糊不跟 alpha 淡）
+            p.y = (baseY + CapsuleSwipe.upOffset(dy)).toInt()
+            p.alpha = baseAlpha
         }
     }
 

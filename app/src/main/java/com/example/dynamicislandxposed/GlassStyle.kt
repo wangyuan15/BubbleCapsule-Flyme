@@ -5,8 +5,12 @@ import android.graphics.Color
 import android.graphics.drawable.Drawable
 import android.graphics.drawable.GradientDrawable
 import android.os.Build
+import android.os.SystemClock
+import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
+import android.view.Window
+import kotlin.math.roundToInt
 
 /**
  * 「胶囊磨砂」配置。
@@ -20,6 +24,16 @@ import android.view.ViewGroup
  */
 object GlassStyle {
 
+    /**
+     * dev-943：system_server 注入侧拿到的 Context 包名是 "android"，它没有 CE 数据目录，
+     * getSharedPreferences 会抛 "No data directory found for package android" 把 system_server 带走。
+     * 这类进程里配置读取一律安全降级为默认值；正常宿主/App 有自己的 Context 不受影响。
+     */
+    private fun prefs(context: Context): android.content.SharedPreferences? = runCatching {
+        if (context.packageName == "android") null
+        else context.getSharedPreferences(IslandPrefs.PREFS_NAME, Context.MODE_PRIVATE)
+    }.getOrNull()
+
     /** 胶囊底色 / 描边 / 着色层：音乐行、消息行、下载行、通话行同一套 */
     const val BG = "#F20A0A0C"
     const val STROKE = "#26FFFFFF"
@@ -29,6 +43,25 @@ object GlassStyle {
     private const val TINT_BLUR = "#5C0A0A0C"
 
     const val KEY_ENABLED = "window_blur_enabled"
+
+    /** dev-930：背景条带抓帧采样精度（50 / 75 / 100，百分比）。默认 50：性能优先。 */
+    const val KEY_STRIP_SCALE_PCT = "glass_strip_scale_pct"
+
+    fun stripScalePct(context: Context): Int {
+        val v = prefs(context)?.getInt(KEY_STRIP_SCALE_PCT, 50) ?: 50
+        return when {
+            v >= 88 -> 100
+            v >= 63 -> 75
+            else -> 50
+        }
+    }
+
+    /** dev-867：背景快照总开关（默认关：不截屏、不抓帧，胶囊只用窗级模糊+底色） */
+    const val KEY_SNAPSHOT = "glass_snapshot_enabled"
+
+    fun snapshotEnabled(context: Context): Boolean =
+        if (hostProcess && hostGlassReceived) hostSnapshotOn
+        else prefs(context)?.getBoolean(KEY_SNAPSHOT, false) ?: false
     /** 逐行圆角模糊区域：一扇窗里把每行各糊成一枚胶囊（需要宿主进程里的 setBlurRegions） */
     const val KEY_ROW_REGIONS = "row_blur_regions"
     const val KEY_RADIUS_DP = "window_blur_radius_dp"
@@ -41,10 +74,107 @@ object GlassStyle {
     const val KEY_TINT_RGB = "capsule_tint_rgb"
     /** 选「初始」：回到最早那版半透明深色，固定低透明度，不再跟亮度滑杆走 */
     const val KEY_TINT_ORIGINAL = "capsule_tint_original"
+    /** 选「自定义」：允许用户用取色盘写任意 RGB，样式档不再强行覆盖成固定色 */
+    const val KEY_TINT_CUSTOM = "capsule_tint_custom"
+    /** 最近一次自定义 RGB，只用于设置页「自定」色块回显；当前生效颜色仍存 KEY_TINT_RGB */
+    const val KEY_TINT_CUSTOM_RGB = "capsule_tint_custom_rgb"
     const val DEFAULT_TINT_RGB = 0x141416
     const val DEFAULT_BRIGHTNESS = 50
     const val MIN_BRIGHTNESS = 0
     const val MAX_BRIGHTNESS = 100
+
+    /**
+     * 胶囊样式档（2026-12-14 用户要求「先出一个胶囊样式选择」）：
+     * 0=A 通透（最接近系统锁屏那条）、1=B 液态、2=C 奶油、3=D 暗色。
+     * 只管玻璃的质感（填充浓度/描边/高光/内阴影），底色色相仍由「底色明度」滑杆管。
+     */
+    const val KEY_STYLE = "glass_style_preset"
+    const val DEFAULT_STYLE = 0
+    private val STYLE_NAMES = arrayOf("A 通透", "B 液态", "C 奶油", "D 暗色")
+    private val STYLE_FILL_ALPHA = intArrayOf(0x1A, 0x2E, 0x4D, 0x4D)
+
+    /**
+     * dev-939（§19.90）：同一配置下小胶囊比大胶囊亮一档。
+     * 色相、饱和度、浓度/透明度都与大胶囊保持一致，只把底色 RGB 的 HSV 明度 V 乘这个系数（封顶 1.0）。
+     */
+    const val SMALL_BRIGHTEN_FACTOR = 1.08f
+    fun smallBrightenPercent(): Int = ((SMALL_BRIGHTEN_FACTOR - 1f) * 100f).roundToInt()
+
+    private fun brightenForSmall(rgb: Int): Int {
+        val hsv = FloatArray(3)
+        Color.colorToHSV(rgb and 0xFFFFFF, hsv)
+        hsv[2] = (hsv[2] * SMALL_BRIGHTEN_FACTOR).coerceIn(0f, 1f)
+        return Color.HSVToColor(hsv) and 0xFFFFFF
+    }
+
+    private val smallViews: MutableSet<View> =
+        java.util.Collections.newSetFromMap(java.util.WeakHashMap<View, Boolean>())
+
+    /** 标记某枚胶囊属于小胶囊：材质/字色统一走 small 口径（宿主与 App 进程各自记录 View） */
+    fun markSmallCapsule(view: View) {
+        synchronized(smallViews) { smallViews.add(view) }
+    }
+
+    fun isSmallCapsule(view: View?): Boolean {
+        var cur = view
+        while (cur != null) {
+            synchronized(smallViews) { if (smallViews.contains(cur)) return true }
+            cur = cur.parent as? View
+        }
+        return false
+    }
+
+    /** App 进程里的缓存：-1 表示还没读过 prefs（避免每帧读 SharedPreferences） */
+    @Volatile
+    private var appStyleCache = -1
+
+    /** 宿主进程（SystemUI）随 CONFIG 收到的那一档 */
+    @Volatile
+    private var hostStyle = DEFAULT_STYLE
+
+    fun styleName(index: Int): String = STYLE_NAMES[index.coerceIn(0, STYLE_NAMES.size - 1)]
+
+    fun style(context: Context): Int {
+        if (hostProcess && hostGlassReceived) return hostStyle
+        val cached = appStyleCache
+        if (cached >= 0) return cached
+        val v = (prefs(context)?.getInt(KEY_STYLE, DEFAULT_STYLE) ?: DEFAULT_STYLE)
+            .coerceIn(0, STYLE_NAMES.size - 1)
+        appStyleCache = v
+        return v
+    }
+
+    /** 设置里改完立刻生效：清缓存 + 让宿主下一份 CONFIG 换档 */
+    fun setStyle(style: Int) {
+        appStyleCache = style.coerceIn(0, STYLE_NAMES.size - 1)
+    }
+
+    /** 样式档给出的基础浓度（百分比 alpha），再按用户「底色浓度」滑杆整体缩放 */
+    private fun styleBaseAlpha(style: Int): Int =
+        STYLE_FILL_ALPHA[style.coerceIn(0, STYLE_FILL_ALPHA.size - 1)]
+
+    private fun scaledAlpha(context: Context, style: Int, live: Boolean): Int {
+        val d = density(context)
+        val base = styleBaseAlpha(style) * (if (live) 0.85f else 1f)
+        // dev-920：0..55 保持原缩放（默认观感不变）；55..100 继续抬到满 alpha（100%）。
+        val raw = if (d <= DEFAULT_TINT_DENSITY) {
+            base * d / DEFAULT_TINT_DENSITY
+        } else {
+            val t = (d - DEFAULT_TINT_DENSITY) / (100f - DEFAULT_TINT_DENSITY)
+            base + (255f - base) * t
+        }
+        return raw.toInt().coerceIn(6, 255)
+    }
+
+    /** 样式档的描边：A 细白边、B 更亮、C 几乎不要边、D 冷白 */
+    fun strokeColor(context: Context, styleOverride: Int = -1): Int = when (
+        if (styleOverride >= 0) styleOverride.coerceIn(0, STYLE_NAMES.size - 1) else style(context)
+    ) {
+        0 -> 0x26FFFFFF
+        1 -> 0x40FFFFFF
+        2 -> 0x14FFFFFF
+        else -> 0x33FFFFFF
+    }
 
     /** 实时通道：胶囊在屏时每 0.8 秒重拍一次顶部条带（关掉就退回「弹一次拍一张」） */
     const val KEY_LIVE = "glass_live_frames"
@@ -53,8 +183,7 @@ object GlassStyle {
     const val KEY_HW_BLUR = "glass_hw_window_blur"
 
     fun hwBlurOn(context: Context): Boolean =
-        context.getSharedPreferences(IslandPrefs.PREFS_NAME, Context.MODE_PRIVATE)
-            .getBoolean(KEY_HW_BLUR, true)
+        prefs(context)?.getBoolean(KEY_HW_BLUR, true) ?: true
 
     /** 这扇胶囊窗自己就是带背景模糊的 Dialog（由 MediaIslandView.attachWindow 置位） */
     @Volatile
@@ -78,6 +207,143 @@ object GlassStyle {
     /** 默认模糊强度（映射到窗口系统模糊半径 dp） */
     const val DEFAULT_RADIUS_DP = 32
     const val MAX_RADIUS_DP = 60
+
+    /** 滑条口径：1..100 的纯数字，没有「关闭」档（上面已有胶囊磨砂开关） */
+    const val KEY_BLUR_PCT = "window_blur_pct"
+
+    /**
+     * 经典玻璃：回到 v1.05.16 正式版那套（按自己矩形截条带 → 柱面重映射 → sheen/gloss/颗粒）。
+     * 和现在的 AGSL 折射并存，只切渲染路径，不动任何一项既有参数口径。
+     */
+    const val KEY_CLASSIC = "glass_classic"
+
+    // ------------------------------------------------ AGSL 折射的四个手感参数（dev-769）
+    //
+    // 以前全写死在 GlassGpu 里，每次调都要改代码重新打包。现在收进一个打包串：
+    // "厚度% , 折射率x100 , 弯折带宽dp , 边缘提亮% , 硬亮线% , 色散‰"
+    // 默认值就是原来那组常量（43dp / 1.55 / 20dp / 0.22 / 硬亮0.45 / 色散0.020）。
+    const val KEY_GPU = "glass_gpu_params"
+    const val GPU_DEFAULT = "45,145,20,0,100,20"
+    /** 硬亮线滑杆上限：100 = 0.45，对应旧版写死的 2px 硬亮线强度 */
+    const val GPU_HARD_MAX = 0.45f
+    /** 色散滑杆上限 60（‰ → 0.060），和实验台同口径 */
+    const val GPU_DISP_MAX = 60
+
+    /** 厚度上限：滑条 0..100 映射到 0..80dp */
+    const val GPU_THICK_MAX_DP = 80f
+    /** 边缘提亮上限：滑条 0..100 映射到 0..0.50 */
+    const val GPU_FRES_MAX = 0.50f
+
+    class GpuParams(
+        val thickPct: Int,
+        val iorX100: Int,
+        val bandDp: Int,
+        val fresPct: Int,
+        val hardPct: Int = 100,
+        val dispVal: Int = 20
+    ) {
+        val thickDp: Float get() = thickPct / 100f * GPU_THICK_MAX_DP
+        val ior: Float get() = iorX100 / 100f
+        val band: Float get() = bandDp.toFloat()
+        val fres: Float get() = fresPct / 100f * GPU_FRES_MAX
+        /** 2px 硬亮线强度：0..0.45 */
+        val hard: Float get() = hardPct / 100f * GPU_HARD_MAX
+        /** 色散：滑杆 0..60 → 0..0.060 */
+        val disp: Float get() = dispVal / 1000f
+    }
+
+    private fun parseGpu(raw: String?): GpuParams {
+        val d = GPU_DEFAULT.split(",")
+        val p = (raw ?: GPU_DEFAULT).split(",")
+        fun pick(i: Int, lo: Int, hi: Int): Int =
+            (p.getOrNull(i)?.trim()?.toIntOrNull() ?: d[i].toInt()).coerceIn(lo, hi)
+        return GpuParams(
+            pick(0, 0, 100), pick(1, 100, 200), pick(2, 1, 40),
+            pick(3, 0, 100), pick(4, 0, 100), pick(5, 0, GPU_DISP_MAX)
+        )
+    }
+
+    @Volatile
+    private var hostGpuRaw: String = GPU_DEFAULT
+
+    /** dev-1007：折射参数缓存。以前每行每帧都读 prefs + split + parse，拖动多行时热路径很脏 */
+    @Volatile
+    private var gpuCacheRaw: String? = null
+    @Volatile
+    private var gpuCacheParams: GpuParams? = null
+    @Volatile
+    private var gpuCacheHost = false
+    @Volatile
+    private var gpuCacheAt = 0L
+    private const val GPU_APP_CACHE_MS = 64L
+
+    /** 最近一次 capsulePlate / windowPill 给了什么：glass / plate(classic) / plate(无玻璃) */
+    @Volatile
+    var plateKind: String = ""
+        private set
+
+    fun gpuParams(context: Context): GpuParams {
+        val host = hostProcess && hostGlassReceived
+        val cached = gpuCacheParams
+        if (cached != null && gpuCacheHost == host) {
+            if (host) {
+                if (gpuCacheRaw == hostGpuRaw) return cached
+            } else if (SystemClock.elapsedRealtime() - gpuCacheAt < GPU_APP_CACHE_MS) {
+                return cached
+            }
+        }
+        val raw = if (host) hostGpuRaw
+        else prefs(context)?.getString(KEY_GPU, GPU_DEFAULT) ?: GPU_DEFAULT
+        val params = parseGpu(raw)
+        gpuCacheHost = host
+        gpuCacheRaw = raw
+        gpuCacheParams = params
+        gpuCacheAt = SystemClock.elapsedRealtime()
+        return params
+    }
+
+    fun gpuRaw(context: Context): String =
+        if (hostProcess && hostGlassReceived) hostGpuRaw
+        else prefs(context)?.getString(KEY_GPU, GPU_DEFAULT) ?: GPU_DEFAULT
+
+    /** 改其中一项，其余保持；写回打包串 */
+    /** 实验台那套参数一次性铺到本机：只在第一次装到带这个标记的版本时写 */
+    fun ensureLabPreset(context: Context) {
+        val sp = prefs(context) ?: return
+        if (sp.getBoolean(KEY_GPU_PRESET, false)) return
+        sp.edit()
+            .putString(KEY_GPU, GPU_DEFAULT)
+            .putBoolean(KEY_GPU_PRESET, true)
+            .apply()
+    }
+
+    private const val KEY_GPU_PRESET = "glass_gpu_preset_lab1"
+
+    fun saveGpu(
+        sp: android.content.SharedPreferences,
+        thickPct: Int? = null,
+        iorX100: Int? = null,
+        bandDp: Int? = null,
+        fresPct: Int? = null,
+        hardPct: Int? = null,
+        dispVal: Int? = null
+    ) {
+        val cur = parseGpu(sp.getString(KEY_GPU, GPU_DEFAULT))
+        val next = GpuParams(
+            thickPct ?: cur.thickPct,
+            iorX100 ?: cur.iorX100,
+            bandDp ?: cur.bandDp,
+            fresPct ?: cur.fresPct,
+            hardPct ?: cur.hardPct,
+            dispVal ?: cur.dispVal
+        )
+        sp.edit()
+            .putString(
+                KEY_GPU,
+                "${next.thickPct},${next.iorX100},${next.bandDp},${next.fresPct},${next.hardPct},${next.dispVal}"
+            )
+            .apply()
+    }
     const val MIN_RADIUS_DP = 8
 
     /** 先渲染后弹出：等背景快照就绪的时限（毫秒）；超时不再等，按纯色兜底弹出 */
@@ -104,7 +370,21 @@ object GlassStyle {
     @Volatile
     private var hostTintOriginal = false
     @Volatile
+    private var hostTintCustom = false
+    @Volatile
     private var hostRowRegions = true
+    /** 透镜边缘（物理折射）的宿主副本：宿主读不到 App prefs，只能随 CONFIG 带过来 */
+    @Volatile
+    private var hostLensOn = false
+
+    /** 经典玻璃的宿主副本：同 lensOn，宿主读不到 App prefs */
+    @Volatile
+    private var hostClassic = false
+
+    /** 背景快照总开关的宿主副本：宿主读不到 App prefs，不随配置带过来就会恒为 false，
+     *  导致宿主行窗每帧都判「无图」、玻璃折射永远不画（dev-900 修正） */
+    @Volatile
+    private var hostSnapshotOn = false
 
     /** 宿主收到 App 下发的磨砂配置 */
     fun applyHostConfig(
@@ -114,16 +394,41 @@ object GlassStyle {
         rows: Boolean,
         tintRgb: Int = DEFAULT_TINT_RGB,
         tintOriginal: Boolean = false,
-        density: Int = DEFAULT_TINT_DENSITY
+        tintCustom: Boolean = false,
+        density: Int = DEFAULT_TINT_DENSITY,
+        style: Int = DEFAULT_STYLE,
+        lensOn: Boolean = false,
+        classic: Boolean = false,
+        gpu: String = GPU_DEFAULT,
+        snapshotOn: Boolean = false
     ) {
+        val hadCfg = hostGlassReceived
+        val oldForceWhite = !hostClassic && !hostGlassOn && !hostSnapshotOn
+        val oldTone = intArrayOf(hostStyle, hostBrightness, hostTintRgb, hostTintCustom.hashCode(),
+            hostTintOriginal.hashCode(), hostDensity)
+        hostStyle = style.coerceIn(0, STYLE_NAMES.size - 1)
         hostGlassOn = on
-        hostRadiusDp = radiusDp.coerceIn(MIN_RADIUS_DP, MAX_RADIUS_DP)
+        hostRadiusDp = radiusDp.coerceIn(1, MAX_RADIUS_DP)
         hostBrightness = brightness.coerceIn(MIN_BRIGHTNESS, MAX_BRIGHTNESS)
         hostTintRgb = tintRgb and 0xFFFFFF
         hostTintOriginal = tintOriginal
+        hostTintCustom = tintCustom
         hostDensity = density.coerceIn(0, 100)
         hostRowRegions = rows
+        hostLensOn = lensOn
+        hostClassic = classic
+        hostSnapshotOn = snapshotOn
+        hostGpuRaw = gpu
+        // 实时帧不在这里自动接：连不上时会一直重试，还平白多一条后台线程。
+        // 只在用户明确开了「实时背景」后由 HostBigCapsule 按需接（dev-734）。
         hostGlassReceived = true
+        if (!hostSnapshotOn) runCatching { GlassSnapshot.clearFrames() }
+        if (hadCfg) {
+            val newTone = intArrayOf(hostStyle, hostBrightness, hostTintRgb, hostTintCustom.hashCode(),
+                hostTintOriginal.hashCode(), hostDensity)
+            val newForceWhite = !hostClassic && !hostGlassOn && !hostSnapshotOn
+            if (!oldTone.contentEquals(newTone) || oldForceWhite != newForceWhite) forgetAllTone()
+        }
     }
 
     /**
@@ -133,144 +438,561 @@ object GlassStyle {
     fun hostGlassDiag(context: Context): String {
         val en = enabled(context)
         val rgb = "#%06X".format(hostTintRgb and 0xFFFFFF)
-        return "磨砂=$en 收到配置=$hostGlassReceived 宿主开关=$hostGlassOn 浓度=$hostDensity 底色=$rgb"
+        return "磨砂=$en 透镜=${if (hostLensOn) "开" else "关"} 收到配置=$hostGlassReceived " +
+            "宿主开关=$hostGlassOn 浓度=$hostDensity 样式=${styleName(hostStyle)} 底色=$rgb " +
+            "小胶囊提亮=+${smallBrightenPercent()}%"
+    }
+
+    /** 透镜边缘（物理折射）开关：默认开，关掉就是平面玻璃（只着色，不弯折背景） */
+    const val KEY_EDGE_LENS = "glass_edge_lens"
+    const val DEFAULT_EDGE_LENS = false
+
+    fun lensOn(context: Context): Boolean =
+        if (hostProcess && hostGlassReceived) hostLensOn
+        else if (hostProcess) true
+        else prefs(context)?.getBoolean(KEY_EDGE_LENS, DEFAULT_EDGE_LENS) ?: DEFAULT_EDGE_LENS
+
+    /** 这枚胶囊是否要走「玻璃板」而不是纯色板：磨砂开，或者透镜开 */
+    /**
+     * 这段决定注入行画玻璃还是画一块纯色板。
+     *
+     * 坑：宿主是别人的进程，读不到 App 的 SharedPreferences，配置只能靠 CONFIG 广播带过去；
+     * 而后台进程收广播会排队甚至丢。花走的是直连所以能到，配置走广播到不了，
+     * 于是宿主那边 enabled/lensOn 都是自己沙盒里的默认 false，这里返回 false，
+     * 注入行直接退成 StylePlateDrawable —— 一层纯色，连模糊都没有，更谈不上折射。
+     * 用户调多少参数都不会有反应，原因就在这里。
+     *
+     * 所以：注入行没收到配置时，按"要玻璃"处理（这也是用户的默认用法），
+     * 配置到了再按配置走。
+     */
+    fun glassPath(context: Context): Boolean {
+        if (hostProcess && !hostGlassReceived) return true
+        return enabled(context) || lensOn(context)
     }
 
     fun enabled(context: Context): Boolean =
         if (hostProcess && hostGlassReceived) hostGlassOn
-        else context.getSharedPreferences(IslandPrefs.PREFS_NAME, Context.MODE_PRIVATE)
-            .getBoolean(KEY_ENABLED, false)
+        else prefs(context)?.getBoolean(KEY_ENABLED, false) ?: false
 
     /** 逐行区域模糊：默认开；失败会退回整窗模糊，观感上最多是「又变回一块板」 */
     fun rowRegions(context: Context): Boolean =
         if (hostProcess && hostGlassReceived) hostRowRegions
-        else context.getSharedPreferences(IslandPrefs.PREFS_NAME, Context.MODE_PRIVATE)
-            .getBoolean(KEY_ROW_REGIONS, true)
+        else prefs(context)?.getBoolean(KEY_ROW_REGIONS, true) ?: true
+
+    fun classicGlass(context: Context): Boolean =
+        if (hostProcess && hostGlassReceived) hostClassic
+        else prefs(context)?.getBoolean(KEY_CLASSIC, false) ?: false
 
     fun radiusDp(context: Context): Int =
         if (hostProcess && hostGlassReceived) hostRadiusDp
-        else context.getSharedPreferences(IslandPrefs.PREFS_NAME, Context.MODE_PRIVATE)
-            .getInt(KEY_RADIUS_DP, DEFAULT_RADIUS_DP)
-            .coerceIn(MIN_RADIUS_DP, MAX_RADIUS_DP)
+        else {
+            val sp = prefs(context)
+            if (sp == null) DEFAULT_RADIUS_DP
+            else if (sp.contains(KEY_BLUR_PCT)) {
+                val pct = sp.getInt(KEY_BLUR_PCT, 0).coerceIn(0, 100)
+                (pct * MAX_RADIUS_DP / 100f).roundToInt().coerceIn(1, MAX_RADIUS_DP)
+            } else {
+                sp.getInt(KEY_RADIUS_DP, DEFAULT_RADIUS_DP).coerceIn(MIN_RADIUS_DP, MAX_RADIUS_DP)
+            }
+        }
+
+    /** 设置页滑条位置：0..100。老库里存的是 dp，按比例折过来，不改既有换算 */
+    fun blurPercent(context: Context): Int {
+        if (hostProcess && hostGlassReceived) {
+            return (hostRadiusDp * 100f / MAX_RADIUS_DP).roundToInt().coerceIn(1, 100)
+        }
+        val defPct = (DEFAULT_RADIUS_DP * 100f / MAX_RADIUS_DP).roundToInt().coerceIn(1, 100)
+        val sp = prefs(context) ?: return defPct
+        if (sp.contains(KEY_BLUR_PCT)) return sp.getInt(KEY_BLUR_PCT, 1).coerceIn(1, 100)
+        val dp = sp.getInt(KEY_RADIUS_DP, DEFAULT_RADIUS_DP).coerceIn(1, MAX_RADIUS_DP)
+        return (dp * 100f / MAX_RADIUS_DP).roundToInt().coerceIn(1, 100)
+    }
 
     /** 底色色相：只取 RGB，alpha 一律由亮度滑杆叠加 */
     fun tintRgb(context: Context): Int =
         if (hostProcess && hostGlassReceived) hostTintRgb
-        else context.getSharedPreferences(IslandPrefs.PREFS_NAME, Context.MODE_PRIVATE)
-            .getInt(KEY_TINT_RGB, DEFAULT_TINT_RGB) and 0xFFFFFF
+        else (prefs(context)?.getInt(KEY_TINT_RGB, DEFAULT_TINT_RGB) ?: DEFAULT_TINT_RGB) and 0xFFFFFF
 
-    /** 底色浓度：0..100，映射到 25%~60% alpha */
+    /** 底色浓度：0..100（dev-920 起最高可到 100% 不透明；0..55 保持原 25%~44% 手感） */
     fun density(context: Context): Int =
         if (hostProcess && hostGlassReceived) hostDensity
-        else context.getSharedPreferences(IslandPrefs.PREFS_NAME, Context.MODE_PRIVATE)
-            .getInt(KEY_TINT_DENSITY, DEFAULT_TINT_DENSITY)
+        else (prefs(context)?.getInt(KEY_TINT_DENSITY, DEFAULT_TINT_DENSITY) ?: DEFAULT_TINT_DENSITY)
             .coerceIn(0, 100)
 
-    /** 彩色档的实际 alpha：浓度单独控制，封顶 60% */
-    private fun densityAlpha(context: Context): Int =
-        (64 + density(context) * 0.9f).toInt().coerceIn(48, 156)
+    /** 浓度 0..100 → 纯色兜底/底色判定的 alpha：0..55 为 25%~44%，55..100 抬到 100%（255） */
+    private fun densityAlphaOf(v: Int): Int {
+        val d = v.coerceIn(0, 100)
+        val a = if (d <= DEFAULT_TINT_DENSITY) {
+            64f + d * 0.9f
+        } else {
+            val base = 64f + DEFAULT_TINT_DENSITY * 0.9f
+            base + (d - DEFAULT_TINT_DENSITY) / (100f - DEFAULT_TINT_DENSITY) * (255f - base)
+        }
+        return a.toInt().coerceIn(48, 255)
+    }
+
+    /** 彩色档的实际 alpha：浓度单独控制，最高到 100% */
+    /** 给设置页滑杆显示用：把 0..100 的浓度值换算成实际显示的百分比（100 → 100%） */
+    fun densityPercent(v: Int): Int = Math.round(densityAlphaOf(v) * 100f / 255f)
 
     /**
      * 实际用于绘制的底色：亮度改名「明度」后只调 HSV 的 V，浓度只调 alpha。
      * 初始档保持原样，不受两个滑杆影响。
      */
-    fun effectiveTintRgb(context: Context): Int {
+    fun effectiveTintRgb(context: Context, small: Boolean = false): Int {
         val raw = tintRgb(context)
-        if (tintOriginal(context)) return raw
-        val f = 0.6f + brightness(context) / 100f * 0.8f
-        val hsv = FloatArray(3)
-        Color.colorToHSV(raw, hsv)
-        hsv[2] = (hsv[2] * f).coerceIn(0f, 1f)
-        return Color.HSVToColor(hsv) and 0xFFFFFF
+        val rgb = if (tintOriginal(context)) raw else {
+            val f = 0.6f + brightness(context) / 100f * 0.8f
+            val hsv = FloatArray(3)
+            Color.colorToHSV(raw, hsv)
+            hsv[2] = (hsv[2] * f).coerceIn(0f, 1f)
+            Color.HSVToColor(hsv) and 0xFFFFFF
+        }
+        return if (small) brightenForSmall(rgb) else rgb
     }
 
     /** 纯色兜底：以前固定 0xF2（95%）——彩色因此永远像实心漆，现在跟浓度走 */
-    fun solidTint(context: Context): Int {
-        val a = if (tintOriginal(context)) 0x6B else densityAlpha(context)
-        return (a shl 24) or effectiveTintRgb(context)
+    fun solidTint(context: Context, small: Boolean = false): Int {
+        // 纯色兜底/快照/实时/底板统一走同一套样式浓度，不再和样式档基础 alpha 脱节
+        val a = fillAlpha(context, style(context))
+        return (a shl 24) or glassRgb(context, small)
     }
+
+    /** 所有材质路径共用的底色透明度：初始档固定 0x6B，其余按样式档基础 alpha × 浓度滑杆 */
+    private fun fillAlpha(context: Context, style: Int): Int =
+        if (tintOriginal(context)) 0x6B else scaledAlpha(context, style, live = false)
 
     /** 「初始」档：固定用最早那版的旧透明度，不跟亮度滑杆 */
     fun tintOriginal(context: Context): Boolean =
         if (hostProcess && hostGlassReceived) hostTintOriginal
-        else context.getSharedPreferences(IslandPrefs.PREFS_NAME, Context.MODE_PRIVATE)
-            .getBoolean(KEY_TINT_ORIGINAL, false)
+        else prefs(context)?.getBoolean(KEY_TINT_ORIGINAL, false) ?: false
 
-    /** 底色亮度（相对亮度 0..1）：浅底配深字，深底配白字 */
-    private fun luminance(rgb: Int): Double {
-        val r = (rgb ushr 16 and 255) / 255.0
-        val g = (rgb ushr 8 and 255) / 255.0
-        val b = (rgb and 255) / 255.0
-        return 0.299 * r + 0.587 * g + 0.114 * b
+    /** 当前是否使用自定义底色（样式 D 的固定暗色、样式 C 的奶油暖白不再覆盖它） */
+    fun tintCustom(context: Context): Boolean =
+        if (hostProcess && hostGlassReceived) hostTintCustom
+        else prefs(context)?.getBoolean(KEY_TINT_CUSTOM, false) ?: false
+
+    /**
+     * 取色盘 alpha（0..255）→ 现有「底色浓度」滑杆值（0..100）。
+     * 按当前样式档 snapshotted 的缩放曲线反推，保证选完自定义颜色时实际玻璃浓度尽量贴近取色盘。
+     */
+    fun densityForAlpha(context: Context, alpha: Int): Int {
+        val base = styleBaseAlpha(style(context)).toFloat().coerceAtLeast(1f)
+        val a = alpha.coerceIn(6, 255).toFloat()
+        val d = if (a <= base) {
+            a / base * DEFAULT_TINT_DENSITY
+        } else {
+            DEFAULT_TINT_DENSITY +
+                (a - base) / (255f - base) * (100f - DEFAULT_TINT_DENSITY)
+        }
+        return d.roundToInt().coerceIn(0, 100)
     }
 
-    /** 浅底（黄/白）时图标、描边都要换深色 */
-    fun light(context: Context): Boolean = luminance(effectiveTintRgb(context)) > 0.62
+    /**
+     * 浅底（黄/白）时图标、描边都要换深色。
+     *
+     * 底色是半透明的，不能按纯色 RGB 判：白色配 16% 浓度压在深色壁纸上，视觉是暗的，
+     * 但纯白 RGB 亮度 1.0 会被判成「浅底」，于是整屏黑字。这里先把底色按 alpha
+     * 叠到中性灰（0.5）上，得到「玻璃实际看起来的亮度」再判。
+     */
+    fun light(context: Context, small: Boolean = false, styleOverride: Int = -1): Boolean {
+        if (styleOverride < 0 && forceWhiteText(context)) return false
+        val st = if (styleOverride >= 0) styleOverride.coerceIn(0, STYLE_NAMES.size - 1) else style(context)
+        val rgb = glassRgb(context, small, st)
+        val a = fillAlpha(context, st) / 255.0
+        // dev-841：拿得到真实明暗（状态栏信号 / 按需截图）就把「底」按浅=1、深=0 合成，
+        // 按合成后实际亮度判；拿不到才沿用中性灰 0.5 的老口径（阈值 0.62）。
+        val sig = ToneSignal.current()
+        val base = when {
+            sig == null -> 0.5
+            sig -> 1.0
+            else -> 0.0
+        }
+        val r = (rgb ushr 16 and 255) / 255.0 * a + base * (1 - a)
+        val g = (rgb ushr 8 and 255) / 255.0 * a + base * (1 - a)
+        val b = (rgb and 255) / 255.0 * a + base * (1 - a)
+        val lum = 0.299 * r + 0.587 * g + 0.114 * b
+        return if (sig == null) lum > 0.62 else lum > 0.5
+    }
 
-    fun textColor(context: Context): Int =
-        if (light(context)) Color.parseColor("#FF101014") else Color.WHITE
+    /**
+     * dev-935 引入、dev-936 修正：经典玻璃关 + 胶囊磨砂关 + 背景快照关三者同时成立时，
+     * 胶囊底为纯黑，关闭字体自适应，标题/副标题/自绘滚动字幕固定纯白，不再采样快照/状态栏/ToneSignal。
+     * 任一开关打开或经典玻璃打开，恢复原来的字色自适应。
+     */
+    fun forceWhiteText(context: Context): Boolean {
+        if (hostProcess && !hostGlassReceived) return false
+        // C 奶油预设底板是暖乳白，纯黑兜底分支不能继续把字钉成白色
+        if (style(context) == 2 && !tintCustom(context) && !tintOriginal(context)) return false
+        return !classicGlass(context) && !enabled(context) && !snapshotEnabled(context)
+    }
+
+    fun textColor(context: Context, small: Boolean = false): Int =
+        if (forceWhiteText(context) || IslandLayout.isLandscape(context)) Color.WHITE
+        else if (light(context, small)) Color.parseColor("#FF101014") else Color.WHITE
 
     /**
      * 副标题/计数：以前是 60% 白，压在浅色玻璃上等于「跟背景一个色」。
      * 现在按底色明暗给到 92% 以上，再用反色描影把边缘从背景里拎出来。
      */
-    fun subTextColor(context: Context): Int =
-        if (light(context)) Color.parseColor("#F2101214") else Color.parseColor("#F0FFFFFF")
+    fun subTextColor(context: Context, small: Boolean = false): Int =
+        if (forceWhiteText(context) || IslandLayout.isLandscape(context)) Color.WHITE
+        else if (light(context, small)) Color.parseColor("#F2101214") else Color.parseColor("#F0FFFFFF")
+
+    /**
+     * 按**胶囊底下实际的颜色**定字色（dev-750）。
+     *
+     * 以前只按配置底色判一次，白壁纸配薄底时字是白的，等于白压白。
+     * 现在先采快照里这一行的真实颜色，再把用户选的底色 tint 合成上去 ——
+     * 玻璃上看到的是「背景 × (1-a) + tint × a」，只采背景不看 tint 会判错。
+     *
+     * 采样不可用（快照没到 / 还没排版）就退回按配置推导，行为与旧版一致。
+     */
+    /** dev-841：走过 applyTextContrast 的根视图（弱引用）—— 明暗信号一变，按新信号重刷这批 */
+    private val toneRoots: MutableSet<View> =
+        java.util.Collections.newSetFromMap(java.util.WeakHashMap<View, Boolean>())
+    private val toneMain: android.os.Handler by lazy {
+        android.os.Handler(android.os.Looper.getMainLooper())
+    }
+
+    /**
+     * dev-841：明暗信号变了（状态栏切明暗 / 截图量到新值）。
+     * 在屏的字已经按旧信号定过色 —— 把登记过的根视图重刷一遍，
+     * 再让大胶囊重铺一次材质（它自绘的文字不走 TextView，要走自己的刷新）。
+     */
+    fun onToneChanged() {
+        runCatching {
+            toneMain.post {
+                val roots = synchronized(toneRoots) { toneRoots.toList() }
+                for (v in roots) {
+                    runCatching { if (v.isAttachedToWindow) applyTextContrast(v) }
+                }
+                runCatching { BigCapsulePanelHost.peek()?.refreshMaterials() }
+                runCatching { HostBigCapsule.refreshMaterials() }
+            }
+        }
+    }
+
+    /** dev-925：底色/样式/浓度换了一套，旧的字色滞后缓存不能留着（浅→深要 >0.63 才翻） */
+    fun forgetAllTone() {
+        synchronized(toneCache) { toneCache.clear() }
+        synchronized(paintedLight) { paintedLight.clear() }
+        runCatching {
+            val roots = synchronized(toneRoots) { toneRoots.toList() }
+            for (v in roots) {
+                runCatching { forgetTone(v) }
+            }
+        }
+        onToneChanged()
+    }
 
     fun applyTextContrast(view: View) {
-        // 只按配置底色判一次明暗；不再事后采壁纸快照改字色 ——
-        // 一层底色被采样纠正过一遍，整行颜色会跟着壁纸漂，看着就是「脏」。
-        paintTextContrast(view, light(view.context))
+        runCatching { synchronized(toneRoots) { toneRoots.add(view) } }
+        if (forceWhiteText(view.context)) {
+            tonePending.remove(view)
+            paintTextContrast(view, false)
+            return
+        }
+        // 建行那一刻 view 还没量过尺寸，getLocationOnScreen 给的还是 0，
+        // 直接采会判错（白底也可能被判成暗）。等这一帧排版完成、真正画之前再定色，
+        // 用户看到的第一帧就已经是对的颜色，不会先白后黑闪一下。
+        if (!view.isLaidOut || view.width <= 0 || view.height <= 0 || !view.isAttachedToWindow) {
+            val tries = tonePending[view] ?: 0
+            if (tries < 2) {
+                tonePending[view] = tries + 1
+                val vto = view.viewTreeObserver
+                if (vto.isAlive) {
+                    vto.addOnPreDrawListener(object : android.view.ViewTreeObserver.OnPreDrawListener {
+                        override fun onPreDraw(): Boolean {
+                            runCatching { vto.removeOnPreDrawListener(this) }
+                            applyTextContrast(view)
+                            return true
+                        }
+                    })
+                }
+            } else {
+                // 两次都没等到排版（行被立刻回收）：按配置色收尾，不留监听
+                tonePending.remove(view)
+                paintTextContrast(
+                    view,
+                    if (IslandLayout.isLandscape(view.context)) false
+                    else light(view.context, isSmallCapsule(view))
+                )
+            }
+            return
+        }
+        tonePending.remove(view)
+        // dev-899：这块 View 自己位置上的快照采样优先，ToneSignal 只是兜底。
+        // 以前 ToneSignal.current() 有效 30 秒，先拿它会把刚换页面后的旧明暗压过
+        // 快照里的真实背景，行显示后才被 400ms ticker 慢慢纠回来，字色换得很慢。
+        // dev-1024：横屏默认白字，只有拿到真实当前背景帧才按采样翻色。
+        val sampled = sampledBackgroundLight(view)
+        paintTextContrast(
+            view,
+            if (IslandLayout.isLandscape(view.context)) sampled ?: false
+            else sampled ?: ToneSignal.current() ?: light(view.context, isSmallCapsule(view))
+        )
+    }
+
+    /**
+     * 建行当场定色：不依赖 View 是否已排版，用调用方算好的屏幕矩形采样。
+     * 快照没到 / 矩形无效时退回配置色，之后 `GlassPillDrawable` 的版本号检查会再纠正。
+     */
+    fun applyTextContrastFor(view: View, left: Int, top: Int, right: Int, bottom: Int) {
+        synchronized(toneRoots) { toneRoots.add(view) }
+        tonePending.remove(view)
+        if (forceWhiteText(view.context)) {
+            paintTextContrast(view, false)
+            return
+        }
+        val small = isSmallCapsule(view)
+        val sampled = runCatching {
+            sampledLightFor(view.context, view, left, top, right, bottom, small)
+        }.getOrNull()
+        // dev-899：建行当场优先用这一行屏幕矩形的快照采样；ToneSignal 只在没有快照时兜底
+        paintTextContrast(
+            view,
+            if (IslandLayout.isLandscape(view.context)) sampled ?: false
+            else sampled ?: ToneSignal.current() ?: light(view.context, small)
+        )
+    }
+
+    /** 还没排版就被要求定色的行：记着重试次数，避免无限注册 PreDraw */
+    private val tonePending = java.util.WeakHashMap<View, Int>()
+
+    /** 图标圆底/进度条等自绘底：随所在胶囊判定的明暗自动翻深/浅色 */
+    private data class ToneBgSpec(
+        val view: View,
+        val darkColor: Int,
+        val lightColor: Int,
+        /** <0 画椭圆（头像/图标圆底），>=0 按圆角矩形 */
+        val radiusPx: Float,
+        val strokeWidthPx: Int,
+        val strokeDark: Int,
+        val strokeLight: Int
+    )
+
+    private val toneBgSpecs: MutableMap<View, ToneBgSpec> =
+        java.util.Collections.synchronizedMap(java.util.WeakHashMap<View, ToneBgSpec>())
+
+    private fun inSubtree(v: View, root: View): Boolean {
+        var cur: View? = v
+        while (cur != null) {
+            if (cur === root) return true
+            cur = cur.parent as? View
+        }
+        return false
+    }
+
+    private fun applyToneBg(spec: ToneBgSpec, lightMode: Boolean) {
+        val gd = (spec.view.background as? android.graphics.drawable.GradientDrawable)
+            ?: android.graphics.drawable.GradientDrawable().also { spec.view.background = it }
+        if (spec.radiusPx < 0f) {
+            gd.shape = android.graphics.drawable.GradientDrawable.OVAL
+        } else {
+            gd.shape = android.graphics.drawable.GradientDrawable.RECTANGLE
+            gd.cornerRadius = spec.radiusPx
+        }
+        gd.setColor(if (lightMode) spec.lightColor else spec.darkColor)
+        if (spec.strokeWidthPx > 0) {
+            gd.setStroke(spec.strokeWidthPx, if (lightMode) spec.strokeLight else spec.strokeDark)
+        } else {
+            gd.setStroke(0, 0)
+        }
+    }
+
+    /**
+     * 给图标圆底/进度条/按钮注册随字色明暗翻色的底色：
+     * 深色胶囊用 [darkColor]，浅色奶油/亮底用 [lightColor]。
+     * 注册后每次 applyTextContrast/paintTextContrast 会按同一判定刷新，不会残留写死的白半透明。
+     */
+    fun registerToneBackground(
+        view: View,
+        darkColor: Int,
+        lightColor: Int,
+        radiusPx: Float = -1f,
+        strokeWidthPx: Int = 0,
+        strokeDark: Int = 0,
+        strokeLight: Int = 0
+    ) {
+        val spec = ToneBgSpec(view, darkColor, lightColor, radiusPx, strokeWidthPx, strokeDark, strokeLight)
+        toneBgSpecs[view] = spec
+        val forced = forceWhiteText(view.context)
+        val lightMode = if (forced) false else synchronized(paintedLight) { paintedLight[view] }
+            ?: if (IslandLayout.isLandscape(view.context)) false else light(view.context, isSmallCapsule(view))
+        applyToneBg(spec, lightMode)
+    }
+
+
+    private val toneAwareCallbacks: MutableMap<View, (Boolean) -> Unit> =
+        java.util.Collections.synchronizedMap(java.util.WeakHashMap<View, (Boolean) -> Unit>())
+
+    /** 进度条底色等无法用 GradientDrawable 统一刷新的元素，可注册回调按明暗切换 */
+    fun registerToneAware(view: View, apply: (Boolean) -> Unit) {
+        toneAwareCallbacks[view] = apply
+        val forced = forceWhiteText(view.context)
+        val lightMode = if (forced) false else synchronized(paintedLight) { paintedLight[view] }
+            ?: if (IslandLayout.isLandscape(view.context)) false else light(view.context, isSmallCapsule(view))
+        apply(lightMode)
+    }
+
+    private fun paintToneBackgrounds(root: View, lightMode: Boolean) {
+        val specs = synchronized(toneBgSpecs) { toneBgSpecs.values.toList() }
+        for (spec in specs) {
+            if (inSubtree(spec.view, root)) runCatching { applyToneBg(spec, lightMode) }
+        }
+        val callbacks = synchronized(toneAwareCallbacks) { toneAwareCallbacks.entries.toList() }
+        for ((v, apply) in callbacks) {
+            if (inSubtree(v, root)) runCatching { apply(lightMode) }
+        }
     }
 
     private fun paintTextContrast(view: View, lightBackground: Boolean) {
         // 描影全部取消：深底黑晕、浅底白晕铺在玻璃上都发灰，
         // 一行字看起来像蒙了层脏东西。字色只按明暗切一次，不再叠任何 halo。
-        val title = if (lightBackground) Color.parseColor("#FF101014") else Color.WHITE
-        val sub = if (lightBackground) Color.parseColor("#F2101214") else Color.parseColor("#F0FFFFFF")
+        val forcedWhite = forceWhiteText(view.context)
+        val landscapeWhite = IslandLayout.isLandscape(view.context) && !lightBackground
+        val title = if (forcedWhite || landscapeWhite) Color.WHITE
+            else if (lightBackground) Color.parseColor("#FF101014") else Color.WHITE
+        val sub = if (forcedWhite || landscapeWhite) Color.WHITE
+            else if (lightBackground) Color.parseColor("#F2101214") else Color.parseColor("#F0FFFFFF")
         var titleDone = false
         walkText(view) { tv ->
             tv.setShadowLayer(0f, 0f, 0f, 0)
-            if (!titleDone) {
-                tv.setTextColor(title)
-                titleDone = true
-            } else {
-                tv.setTextColor(sub)
-            }
+            val want = if (!titleDone) title else sub
+            if (tv.currentTextColor != want) tv.setTextColor(want)
+            titleDone = true
+        }
+        // dev-925：自绘图标/自绘文字（播放按钮等）扫不到 TextView，单独记下这一行判定的明暗，
+        // 并让子 View 重画，避免标题翻黑后图标还留在白色。
+        val effectiveLight = if (forcedWhite) false else lightBackground
+        synchronized(paintedLight) { paintedLight[view] = effectiveLight }
+        paintToneBackgrounds(view, effectiveLight)
+        invalidateNonText(view)
+    }
+
+    private val paintedLight = java.util.WeakHashMap<View, Boolean>()
+
+    /** 给自绘元素（播放按钮/自绘文字）用：优先沿用所在行的实际采样判定 */
+    fun resolvedLightFor(view: View): Boolean {
+        if (forceWhiteText(view.context)) return false
+        var cur: View? = view
+        while (cur != null) {
+            synchronized(paintedLight) { paintedLight[cur]?.let { return it } }
+            cur = cur.parent as? View
+        }
+        val sampled = sampledBackgroundLight(view)
+        if (IslandLayout.isLandscape(view.context)) return sampled ?: false
+        return sampled ?: ToneSignal.current() ?: light(view.context, isSmallCapsule(view))
+    }
+
+    private fun invalidateNonText(view: View) {
+        if (view !is android.widget.TextView) view.invalidate()
+        if (view is ViewGroup) {
+            for (i in 0 until view.childCount) invalidateNonText(view.getChildAt(i))
         }
     }
 
+    /** 上次判定的明暗，用来做滞后，避免壁纸一抖字色就黑/白来回跳 */
+    private val toneCache = java.util.WeakHashMap<Any, Boolean>()
+
     /**
-     * 从磨砂快照里量这行胶囊背后的真实明暗。
-     * 不依赖 tint RGB：白壁纸 + 低浓度深色底的实际合成色可能很浅。
-     * 快照不可用 / 还没排版时返回 null，保留配置推导出的颜色。
+     * 背景换了一张：这行 View 的明暗判定作废。
+     *
+     * 滞后阈值是给「同一张背景轻微抖动」用的。背景整个换了还带着旧判定，
+     * 从深色桌面滑到浅色页面时就会出现「该翻黑却一直白」——要等到 lum>0.63 才翻，
+     * 而合成底色之后经常卡在 0.6 附近，永远翻不过来。
+     */
+    fun forgetTone(view: View) {
+        toneCache.remove(view)
+    }
+
+    /**
+     * 量这一行胶囊**合成之后**的明暗。
+     *
+     * 取 5×3 个点就够判断，不要为了一个字色遍历整块像素。
+     * 结果过滞后：浅→深要暗到 0.47 以下才翻，深→浅要亮到 0.63 以上才翻，
+     * 中间这段保持原样，壁纸轻微变化不会让字色闪。
      */
     private fun sampledBackgroundLight(view: View): Boolean? {
-        val bmp = GlassSnapshot.bitmap ?: return null
+        if (forceWhiteText(view.context)) return null
         if (view.width <= 0 || view.height <= 0 || !view.isAttachedToWindow) return null
         val loc = IntArray(2)
         runCatching { view.getLocationOnScreen(loc) }.onFailure { return null }
-        val s = GlassSnapshot.scale.coerceAtLeast(0.0001f)
-        val l = (loc[0] * s).toInt().coerceIn(0, bmp.width - 1)
-        val t = (loc[1] * s).toInt().coerceIn(0, bmp.height - 1)
-        val r = ((loc[0] + view.width) * s).toInt().coerceIn(l + 1, bmp.width)
-        val b = ((loc[1] + view.height) * s).toInt().coerceIn(t + 1, bmp.height)
-        // 只取 5×3 个点：足够判断明暗，不要为了一个字色把整行像素遍历一遍。
-        var sum = 0.0
+        return sampledLightFor(
+            view.context, view,
+            loc[0], loc[1], loc[0] + view.width, loc[1] + view.height,
+            isSmallCapsule(view)
+        )
+    }
+
+    /**
+     * 按一段**屏幕矩形**量合成后的明暗（dev-752）。
+     *
+     * 展开胶囊盒时行还没排版，但目标位置是算得出来的（`topY + i*step`）。
+     * 拿这个矩形直接采样，字色在建行那一刻就定了，动画飞过去的路上不会先白后黑。
+     *
+     * @param key 只用于滞后缓存（同一个 View 记住上次判定），可以传 null
+     */
+    fun sampledLightFor(
+        context: Context,
+        key: Any?,
+        left: Int,
+        top: Int,
+        right: Int,
+        bottom: Int,
+        small: Boolean = false
+    ): Boolean? {
+        // dev-935/936：经典玻璃/磨砂/快照三开关同时关闭时，胶囊纯黑底配固定纯白字，直接短路不采样
+        if (forceWhiteText(context)) return null
+        // dev-925：优先用还在流的条带（宿主也有，5fps），没有/过期才退回玻璃快照 bitmap。
+        // 以前宿主这里 bitmap 经常是空/旧，直接掉到状态栏明暗，浅色自定义胶囊被误判成深底白字。
+        val tf = GlassSnapshot.toneFrame() ?: return null
+        // dev-1024：横屏默认白字；桌面壁纸常驻帧在非桌面场景不是当前背景，不能用来判字色。
+        if (IslandLayout.isLandscape(context) && !tf.actualScene) return null
+        val bmp = tf.bitmap
+        if (right - left < 4 || bottom - top < 4) return null
+        val s = tf.scale.coerceAtLeast(0.0001f)
+        // 快照可能只截了应用窗，原点不在屏幕 (0,0)：不减掉的话字色采样会整体偏一个状态栏
+        val l = ((left - tf.originX) * s).toInt().coerceIn(0, bmp.width - 1)
+        val t = ((top - tf.originY) * s).toInt().coerceIn(0, bmp.height - 1)
+        val r = ((right - tf.originX) * s).toInt().coerceIn(l + 1, bmp.width)
+        val b = ((bottom - tf.originY) * s).toInt().coerceIn(t + 1, bmp.height)
+        var sr = 0.0
+        var sg = 0.0
+        var sb = 0.0
         var n = 0
         for (yi in 0 until 3) {
             val y = (t + (b - t) * (yi + 0.5f) / 3f).toInt().coerceIn(t, b - 1)
             for (xi in 0 until 5) {
                 val x = (l + (r - l) * (xi + 0.5f) / 5f).toInt().coerceIn(l, r - 1)
                 val c = bmp.getPixel(x, y)
-                val rr = (c ushr 16 and 255) / 255.0
-                val gg = (c ushr 8 and 255) / 255.0
-                val bb = (c and 255) / 255.0
-                sum += 0.299 * rr + 0.587 * gg + 0.114 * bb
+                sr += (c ushr 16 and 255) / 255.0
+                sg += (c ushr 8 and 255) / 255.0
+                sb += (c and 255) / 255.0
                 n++
             }
         }
-        return if (n == 0) null else (sum / n) > 0.62
+        if (n == 0) return null
+        // 合成用户的底色：玻璃上真正看到的是这一层，不是裸背景
+        val tint = runCatching { liveTint(context, small) }.getOrElse { 0 }
+        val ta = (tint ushr 24 and 255) / 255.0
+        val tr = (tint ushr 16 and 255) / 255.0
+        val tg = (tint ushr 8 and 255) / 255.0
+        val tb = (tint and 255) / 255.0
+        val cr = (sr / n) * (1.0 - ta) + tr * ta
+        val cg = (sg / n) * (1.0 - ta) + tg * ta
+        val cb = (sb / n) * (1.0 - ta) + tb * ta
+        val lum = 0.299 * cr + 0.587 * cg + 0.114 * cb
+
+        val prev = key?.let { toneCache[it] }
+        val lightNow = when (prev) {
+            null -> lum > 0.55
+            true -> lum > 0.47
+            else -> lum > 0.63
+        }
+        if (key != null) toneCache[key] = lightNow
+        return lightNow
     }
 
     private fun walkText(view: View, out: (android.widget.TextView) -> Unit) {
@@ -280,38 +1002,55 @@ object GlassStyle {
 
     fun brightness(context: Context): Int =
         if (hostProcess && hostGlassReceived) hostBrightness
-        else context.getSharedPreferences(IslandPrefs.PREFS_NAME, Context.MODE_PRIVATE)
-            .getInt(KEY_BRIGHTNESS, DEFAULT_BRIGHTNESS)
+        else (prefs(context)?.getInt(KEY_BRIGHTNESS, DEFAULT_BRIGHTNESS) ?: DEFAULT_BRIGHTNESS)
             .coerceIn(MIN_BRIGHTNESS, MAX_BRIGHTNESS)
 
-    /** 亮度 0..100 → 黑着色层 alpha；越亮黑越薄。dark/light 在 50 档还原现有默认值 */
-    private fun tintAlpha(dark: Int, light: Int, b: Int): Int {
-        val f = b / 100f
-        return (dark + (light - dark) * f).toInt().coerceIn(20, 252)
+    /** 快照/实时玻璃层的实际色相：样式 D 非自定义时固定暗色；小胶囊在此基础上再提亮一档 */
+    private fun glassRgb(context: Context, small: Boolean, styleOverride: Int = -1): Int {
+        val st = if (styleOverride >= 0) styleOverride.coerceIn(0, STYLE_NAMES.size - 1) else style(context)
+        val custom = tintCustom(context)
+        val original = tintOriginal(context)
+        val base = when {
+            !custom && st == 3 -> 0x0A0A0C
+            !custom && !original && st == 2 -> 0xF3EADF
+            else -> effectiveTintRgb(context)
+        }
+        return if (small) brightenForSmall(base) else base
     }
 
     /** 快照兜底层着色（原 TINT 42% 黑，默认档对齐 0x6B） */
-    fun snapshotTint(context: Context): Int {
-        // 初始档固定 0x6B（42%）；彩色档只由浓度控制，封顶 60%，不再跟明度绑
-        val a = if (tintOriginal(context)) 0x6B else densityAlpha(context)
-        return (a shl 24) or effectiveTintRgb(context)
+    fun snapshotTint(context: Context, small: Boolean = false, styleOverride: Int = -1): Int {
+        // 「初始」档仍回到最早的固定 42%；其余一律按样式档 ✕ 浓度滑杆算
+        val st = if (styleOverride >= 0) styleOverride.coerceIn(0, STYLE_NAMES.size - 1) else style(context)
+        val a = fillAlpha(context, st)
+        return (a shl 24) or glassRgb(context, small, st)
     }
 
     /** 窗底/真模糊层薄着色（原 LIVE_TINT 32% 黑，默认档对齐 0x52） */
-    fun liveTint(context: Context): Int {
+    fun liveTint(context: Context, small: Boolean = false, styleOverride: Int = -1): Int {
         // 初始档固定 0x5C（36%）；真模糊底下再薄一点
-        val a = if (tintOriginal(context)) 0x5C else (densityAlpha(context) * 0.85f).toInt()
-        return (a shl 24) or effectiveTintRgb(context)
+        val st = if (styleOverride >= 0) styleOverride.coerceIn(0, STYLE_NAMES.size - 1) else style(context)
+        val a = if (tintOriginal(context)) 0x5C else scaledAlpha(context, st, live = true)
+        return (a shl 24) or glassRgb(context, small, st)
     }
 
+    /** 纯色底板（不做模糊）也用同一套样式浓度：StylePlateDrawable 从这里取底色 */
+    fun solidPlateTint(context: Context, small: Boolean = false, styleOverride: Int = -1): Int =
+        snapshotTint(context, small, styleOverride)
+
     /**
-     * 宿主小面板真模糊层的着色：行矮、模糊区小，同样浓度会比大胶囊显得更「实」，
-     * 再压薄一档让底图透出来，玻璃感才对得上。
+     * 样式档底板的实色（dev-723）：C 奶油走暖乳白 —— 三档都是同一块用户底色只换 alpha，
+     * 在白底页面上四档会长得一模一样，只有 C 换色才认得出「奶油」。
+     * 「初始」档（不选样式）仍沿用老底色，保持回滚口径。
      */
-    fun panelLiveTint(context: Context): Int {
-        val base = liveTint(context)
-        val a = ((base ushr 24) * 0.72f).toInt().coerceIn(0, 255)
-        return (a shl 24) or (base and 0xFFFFFF)
+    fun plateTint(context: Context, small: Boolean = false, styleOverride: Int = -1): Int {
+        val st = if (styleOverride >= 0) styleOverride.coerceIn(0, STYLE_NAMES.size - 1) else style(context)
+        if (st == 2 && !tintOriginal(context) && !tintCustom(context)) {
+            val a = scaledAlpha(context, 2, live = false)
+            val rgb = if (small) brightenForSmall(0xF3EADF) else 0xF3EADF
+            return (a shl 24) or rgb
+        }
+        return solidPlateTint(context, small, st)
     }
 
     /** 真正能不能画磨砂：开关开着 + 已拿到背景快照 */
@@ -321,23 +1060,6 @@ object GlassStyle {
      * 给一行胶囊挂背景：磨砂开着就用 [GlassPillDrawable]（快照没就绪时它自己画纯色兜底，
      * 快照到了自动换成磨砂）；关着就退回纯色圆角 + 描边。音乐/消息/下载/通话四行统一走这里。
      */
-    /**
-     * 窗口级材质：整扇窗只有这一层。
-     *
-     * 行不再各画一块底色 —— 那样「窗一块、行一块」看着像叠了两层。
-     * 单行时这块就是胶囊本身；多行连成一条长胶囊，圆角固定 [radiusPx]，不按 h/2 撑成椭圆。
-     */
-    /**
-     * 窗口只负责「形状」：自身一个像素都不画，只把 outline 设成胶囊圆角。
-     *
-     * 系统模糊区域按背景 Drawable 的 outline 裁切，所以这层还得留着；但着色、玻璃高光、
-     * 颗粒、描边全部交给每一行自己画（[applyPillBackground] 的 blurBacked 分支）。
-     * 这样同一扇窗里 N 行就是 N 枚独立胶囊，深浅由同一套常量算出来，
-     * 不会出现「窗一块、行一块」叠两层，也不会出现两扇窗深浅对不上。
-     */
-    fun windowBlurOutline(radiusPx: Float): android.graphics.drawable.Drawable =
-        BlurOutlineDrawable(radiusPx)
-
     /**
      * 整块轮廓：按传进来的行矩形取**外接矩形**（横向收到胶囊宽度，纵向覆盖首行到末行）。
      *
@@ -432,125 +1154,160 @@ object GlassStyle {
      * 不再让任何一个渲染器自己写死 #0A0A0C。没有快照时走半透明着色 + 高光，
      * 有快照时自动切成磨砂；关掉磨砂则退回纯色圆角 + 描边。
      */
-    fun capsulePlate(host: View): Drawable {
+    fun capsulePlate(
+        host: View,
+        blurBacked: Boolean = false,
+        posProvider: (() -> IntArray)? = null,
+        useStrip: Boolean = false,
+        debugTag: String = "plate",
+        small: Boolean = false
+    ): Drawable {
         val ctx = host.context
         val density = ctx.resources.displayMetrics.density
         val radius = 1000f * density
         val strokeWidth = density.toInt()
-        if (!enabled(ctx)) {
-            return GradientDrawable().apply {
-                setColor(solidTint(ctx))
-                cornerRadius = radius
-                setStroke(strokeWidth, Color.parseColor(STROKE))
-            }
+        // 这里不再用 glassPath 当闸门。
+        //
+        // glassPath = 磨砂开 || 透镜开，两个值在宿主进程里都来自 CONFIG 广播：
+        // 广播晚到 / 丢了，宿主就按自己沙盒里的默认 false 算，于是整行退回
+        // StylePlateDrawable —— 一层纯色，连 GPU 都不会被调用（诊断里 行绘=0）。
+        // 而用户在设置页明明看到「透镜=开」，两边各说各话。
+        //
+        // 现在只有一个开关说了算：经典玻璃。它关着（默认）就走玻璃；
+        // 开了才回 v1.05.16 的条带老算法。
+        val classicNow = runCatching { classicGlass(ctx) }.getOrDefault(false)
+        // dev-939：经典玻璃或（磨砂/透镜都关）的纯色板分支，大小胶囊共用同一条 StylePlateDrawable；
+        // 宿主未收到 CONFIG 前 glassPath 仍返回 true，不会在配置未到时误退化。
+        val plateNow = classicNow || !glassPath(ctx)
+        plateKind = if (plateNow) "plate(classic)" else "glass"
+        if (plateNow) {
+            if (small) markSmallCapsule(host)
+            return StylePlateDrawable(ctx, radius, fixedRadius = true, small = small)
         }
+        if (small) markSmallCapsule(host)
         return GlassPillDrawable(
             host = host,
-            // 没有快照时不要先铺一块实心底：只留一层薄着色，才是玻璃而不是黑板
-            fallbackColor = Color.TRANSPARENT,
-            tintColor = snapshotTint(ctx),
-            liveTintColor = liveTint(ctx),
-            tintProvider = { live -> if (live) liveTint(ctx) else snapshotTint(ctx) },
-            strokeColor = Color.parseColor(STROKE),
+            // dev-939：无快照兜底也走用户的底色（小胶囊提亮版），不再用透明色导致大胶囊退成 95% 纯黑
+            fallbackColor = solidTint(ctx, small),
+            tintColor = snapshotTint(ctx, small),
+            liveTintColor = liveTint(ctx, small),
+            tintProvider = { live -> if (live) liveTint(ctx, small) else snapshotTint(ctx, small) },
+            strokeColor = strokeColor(ctx),
             strokeWidth = strokeWidth,
-            blurBacked = false,
+            blurBacked = blurBacked,
             fixedRadiusPx = radius,
-            trackSnapshot = true
+            trackSnapshot = true,
+            debugTag = debugTag,
+            posProvider = posProvider,
+            useStrip = useStrip
         )
+    }
+
+    /**
+     * dev-1018：行窗/主窗的玻璃采样坐标必须读「实时窗口 attributes」，不能读 rootView.layoutParams。
+     *
+     * Window.setAttributes/updateViewLayout 只更新 Window 内部那份 mWindowAttributes，
+     * DecorView.layoutParams 仍停在建窗时那一份（尤其行窗被大胶囊让位下推 352px 后），
+     * GlassPillDrawable.screenPos() 退回 root.layoutParams 会一直采旧位置——
+     * 现象就是「小胶囊移动了，玻璃里的折射背景停在原地」。
+     */
+    fun windowPillPosProvider(host: View, window: Window?): () -> IntArray {
+        val out = IntArray(2)
+        val loc = IntArray(2)
+        return {
+            val a = window?.attributes
+            if (a == null) {
+                out[0] = 0
+                out[1] = 0
+            } else {
+                val dm = host.resources.displayMetrics
+                val rootW = host.rootView?.width ?: host.width
+                val ww = if (a.width > 0) a.width else rootW
+                val left = when (a.gravity and Gravity.HORIZONTAL_GRAVITY_MASK) {
+                    Gravity.CENTER_HORIZONTAL -> (dm.widthPixels - ww) / 2 + a.x
+                    Gravity.RIGHT -> dm.widthPixels - ww + a.x
+                    else -> a.x
+                }
+                loc[0] = 0
+                loc[1] = 0
+                runCatching { host.getLocationInWindow(loc) }
+                out[0] = left + loc[0]
+                out[1] = a.y + loc[1]
+            }
+            out
+        }
     }
 
     fun windowPill(
         host: View,
         radiusPx: Float,
         blurBacked: Boolean,
-        trackSnapshot: Boolean
+        trackSnapshot: Boolean,
+        contentWidthPx: Float = -1f,
+        /** dev-855：折射帧源优先用 system_server 直取的条带（GlassSnapshot.strip），大/小胶囊统一 */
+        useStrip: Boolean = false,
+        small: Boolean = false,
+        /** dev-1018：实时窗口坐标；窗移动后玻璃采样跟窗走（null 时退回旧 screenPos） */
+        posProvider: (() -> IntArray)? = null
     ): android.graphics.drawable.Drawable {
         val ctx = host.context
         val strokeWidth = ctx.resources.displayMetrics.density.toInt()
-        if (!enabled(ctx)) {
-            return GradientDrawable().apply {
-                setColor(solidTint(ctx))
-                cornerRadius = radiusPx
-                setStroke(strokeWidth, Color.parseColor(STROKE))
-            }
+        val classicNow2 = runCatching { classicGlass(ctx) }.getOrDefault(false)
+        val plateNow = classicNow2 || !glassPath(ctx)
+        plateKind = if (plateNow) "plate(classic)" else "glass"
+        if (small) markSmallCapsule(host)
+        if (plateNow) {
+            return StylePlateDrawable(ctx, radiusPx, fixedRadius = true, small = small)
         }
         return GlassPillDrawable(
             host = host,
-            fallbackColor = solidTint(ctx),
-            tintColor = snapshotTint(ctx),
-            liveTintColor = liveTint(ctx),
-            tintProvider = { live -> if (live) liveTint(ctx) else snapshotTint(ctx) },
-            strokeColor = Color.parseColor(STROKE),
+            fallbackColor = solidTint(ctx, small),
+            tintColor = snapshotTint(ctx, small),
+            liveTintColor = liveTint(ctx, small),
+            tintProvider = { live -> if (live) liveTint(ctx, small) else snapshotTint(ctx, small) },
+            strokeColor = strokeColor(ctx),
             strokeWidth = strokeWidth,
             blurBacked = blurBacked,
             fixedRadiusPx = radiusPx,
-            trackSnapshot = trackSnapshot
+            trackSnapshot = trackSnapshot,
+            debugTag = "win",
+            contentWidthPx = contentWidthPx,
+            posProvider = posProvider,
+            useStrip = useStrip
         )
     }
 
-    /**
-     * 行级材质（dev-54 起的主路）：**挂在行 View 自己身上**，不再挂窗口。
-     *
-     * 这样做的三个好处，正好对应前面几轮的老问题：
-     *  1. 形状由 View 决定，圆角是画出来的，不靠窗口 outline 裁 —— 四角不会再被系统糊成方形；
-     *  2. 多行在同一扇窗里也各自一枚胶囊，中间那道 6dp 的缝天然是透明的，不会粘连；
-     *  3. 行做 translation / alpha 动画时，背景跟它同一个 View，天然一起动、一起淡出。
-     *
-     * 关掉磨砂时返回 null，调用方自己给纯色，别在这里偷偷塞一块黑板。
-     */
-    fun rowPill(host: View, radiusPx: Float): android.graphics.drawable.Drawable? {
-        val ctx = host.context
-        if (!enabled(ctx)) return null
-        return GlassPillDrawable(
-            host = host,
-            fallbackColor = solidTint(ctx),
-            tintColor = snapshotTint(ctx),
-            liveTintColor = liveTint(ctx),
-            tintProvider = { live -> if (live) liveTint(ctx) else snapshotTint(ctx) },
-            strokeColor = Color.parseColor(STROKE),
-            strokeWidth = ctx.resources.displayMetrics.density.toInt(),
-            blurBacked = false,
-            fixedRadiusPx = radiusPx,
-            trackSnapshot = true
-        )
-    }
-
-    fun applyPillBackground(view: View, radiusPx: Float, blurBacked: Boolean = false) {        val ctx = view.context
+    fun applyPillBackground(
+        view: View,
+        radiusPx: Float,
+        blurBacked: Boolean = false,
+        useStrip: Boolean = false,
+        small: Boolean = false,
+        posProvider: (() -> IntArray)? = null,
+        debugTag: String = "row"
+    ) {
+        val ctx = view.context
         val strokeWidth = ctx.resources.displayMetrics.density.toInt()
-        // 关掉 / 没有系统模糊：一块不透明纯色，最简单也最稳
-        if (!enabled(ctx) || !blurBacked) {
-            if (enabled(ctx)) {
-                // 磨砂开着但没有真模糊（Dialog 没建起来）：退回快照磨砂
-                view.background = GlassPillDrawable(
-                    host = view,
-                    fallbackColor = solidTint(ctx),
-                    tintColor = snapshotTint(ctx),
-                    liveTintColor = liveTint(ctx),
-            tintProvider = { live -> if (live) liveTint(ctx) else snapshotTint(ctx) },
-                    strokeColor = Color.parseColor(STROKE),
-                    strokeWidth = strokeWidth,
-                    blurBacked = false
-                )
-                return
-            }
-            view.background = GradientDrawable().apply {
-                setColor(solidTint(ctx))
-                cornerRadius = radiusPx
-                setStroke(strokeWidth, Color.parseColor(STROKE))
-            }
+        if (small) markSmallCapsule(view)
+        // dev-939：经典玻璃或磨砂/透镜都关 → 与 capsulePlate/windowPill 同一块 StylePlateDrawable；
+        // 其余走 GlassPillDrawable（blurBacked 决定系统真模糊薄着色还是快照玻璃）。
+        if (classicGlass(ctx) || !glassPath(ctx)) {
+            view.background = StylePlateDrawable(ctx, radiusPx, fixedRadius = false, small = small)
             return
         }
-        // 真模糊：底下由窗口自己糊，这里只留一层薄着色 + 高光 + 颗粒
         view.background = GlassPillDrawable(
             host = view,
-            fallbackColor = solidTint(ctx),
-            tintColor = snapshotTint(ctx),
-            liveTintColor = liveTint(ctx),
-            tintProvider = { live -> if (live) liveTint(ctx) else snapshotTint(ctx) },
-            strokeColor = Color.parseColor(STROKE),
+            fallbackColor = solidTint(ctx, small),
+            tintColor = snapshotTint(ctx, small),
+            liveTintColor = liveTint(ctx, small),
+            tintProvider = { live -> if (live) liveTint(ctx, small) else snapshotTint(ctx, small) },
+            strokeColor = strokeColor(ctx),
             strokeWidth = strokeWidth,
-            blurBacked = true,
-            trackSnapshot = false
+            blurBacked = blurBacked,
+            trackSnapshot = !blurBacked,
+            useStrip = useStrip,
+            posProvider = posProvider,
+            debugTag = debugTag
         )
     }
 
@@ -562,15 +1319,13 @@ object GlassStyle {
      * （[BlurProbe.state]）和系统跨窗模糊总开关说；当前在屏窗的材质另由诊断页
      * 「当前窗材质」行结合在屏状态给出。
      */
-    fun describe(context: Context): String = when {
+    fun describe(context: Context): String = "样式=${styleName(style(context))}｜小胶囊提亮=+${smallBrightenPercent()}%｜" + when {
         !enabled(context) -> "关"
         BlurProbe.state == BlurProbe.WORKS ->
             "开（上次实测系统真模糊有效，半径 ${radiusDp(context)}dp）"
         BlurProbe.state == BlurProbe.BROKEN ->
             "开，实测无效，本地窗按快照兜底"
         HwBlur.available -> "开（${HwBlur.romName} 窗级模糊，${HwBlur.lastResult}）"
-        HwBlur.available && hwBlurOn(context) ->
-            "开（${HwBlur.romName} 窗级模糊通道，${HwBlur.lastResult}，半径 ${radiusDp(context)}dp）"
         !crossBlurEnabled -> "开，系统跨窗模糊未启用，快照兜底"
         GlassSnapshot.unavailable -> "开，但取不到背景快照，已回退纯色"
         else -> "开，还没实测；当前本地窗按快照兜底"

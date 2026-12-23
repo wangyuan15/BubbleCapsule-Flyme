@@ -100,16 +100,18 @@ class RowContent(context: Context, preset: Preset = Preset.PANEL) : LinearLayout
     }
 
     /** 大胶囊消息行那枚 32dp 圆底图标，返回句柄方便后面换图 */
-    fun capsuleIcon(): ImageView {
+    /** 大胶囊消息行默认 32dp；小胶囊应用图标按调用方传 26dp（圆底/底色不变） */
+    fun capsuleIcon(sizeDp: Int = 32): ImageView {
         val iv = ImageView(context).apply {
-            layoutParams = LayoutParams(dp(32), dp(32)).apply { rightMargin = dp(10) }
-            scaleType = ImageView.ScaleType.CENTER_CROP
-            background = GradientDrawable().apply {
-                setColor(Color.parseColor("#1FFFFFFF"))
-                cornerRadius = dp(32) / 2f
+            layoutParams = LayoutParams(dp(sizeDp), dp(sizeDp)).apply {
+                rightMargin = dp(if (sizeDp >= 32) 10 else 8)
             }
+            scaleType = ImageView.ScaleType.CENTER_CROP
             clipToOutline = true
         }
+        GlassStyle.registerToneBackground(
+            iv, darkColor = 0x1FFFFFFF, lightColor = 0x14000000, radiusPx = dp(sizeDp) / 2f
+        )
         addLeading(iv)
         return iv
     }

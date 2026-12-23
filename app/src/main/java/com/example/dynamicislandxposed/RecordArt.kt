@@ -8,14 +8,14 @@ import java.util.zip.ZipFile
 /**
  * 花心那张黑胶唱片。
  *
- * 直接从模块自己的 APK 里读 assets/record.png，而不是走 R.drawable：
+ * 直接从模块自己的 APK 里读 assets/record.webp，而不是走 R.drawable：
  * 宿主进程（SystemUI）加载的是我们的 dex，它的 Resources 是 SystemUI 自己的，
  * R.drawable 在那边解析不到；但 PackageManager 能拿到模块 APK 的路径，ZipFile 读 assets 两边都通。
  */
 object RecordArt {
 
     private val PKG: String = BuildConfig.APPLICATION_ID
-    private const val ENTRY = "assets/record.png"
+    private const val ENTRY = "assets/record.webp"
     private const val TARGET_PX = 320
 
     @Volatile
@@ -50,7 +50,7 @@ object RecordArt {
             RecordArt::class.java.classLoader?.getResourceAsStream(ENTRY)
                 ?.use { BitmapFactory.decodeStream(it) }
         }.getOrNull() ?: runCatching {
-            context.assets.open("record.png").use { BitmapFactory.decodeStream(it) }
+            context.assets.open("record.webp").use { BitmapFactory.decodeStream(it) }
         }.getOrNull() ?: return null
 
         if (raw.width <= TARGET_PX) return raw

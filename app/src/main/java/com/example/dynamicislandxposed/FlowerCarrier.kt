@@ -115,8 +115,12 @@ internal object FlowerCarrier {
         // 位置页正在拖真花（adjustMode）：这时刷新会把手上那朵收掉，直接不参与。
         if (DockBus.isAdjusting()) return
         val ctx = context.applicationContext ?: context
+        // dev-977：守护中不再 hide() 撤窗；走 show → DockBus.dock/applyGuardVisibility
+        // 同窗切透明+不可点（守隐）。没有内容时才允许 hide() 真正撤窗。
         val count = IslandInbox.size
-        val want = count > 0 || DockBus.mediaDocked || DockBus.musicLive
+        // 只有下载行 / 只有 VPN 行时也算「该有花」：图标环里放它自己的应用图标
+        val extra = ExtraRowApps.any()
+        val want = count > 0 || DockBus.mediaDocked || DockBus.musicLive || extra
         IslandTapDiag.record(
             ctx,
             "画花刷新 reason=$reason 角标=$count 收花=${DockBus.mediaDocked} 在播=${DockBus.musicLive}"
@@ -128,7 +132,9 @@ internal object FlowerCarrier {
             hide(ctx, boundIsland, "无消息且无音乐·$reason")
             return
         }
-        show(ctx, boundIsland, count, DockBus.mediaDocked || DockBus.musicLive)
+        show(ctx, boundIsland, count, DockBus.mediaDocked || DockBus.musicLive || extra)
+        // dev-977：守护中已有花窗只切守隐，不撤窗；窗口缺失时由 DockBus.dock 建好后直接置守隐
+        if (DockBus.hasOwnWindow()) DockBus.applyGuardVisibility()
     }
 
     /** 统一展示入口：宿主接管时只通知宿主；否则优先岛窗，岛窗让位再回落 DockBus。 */
@@ -146,7 +152,9 @@ internal object FlowerCarrier {
             island?.dismissQuietly()
             DockBus.removeOwnWindow("FlowerCarrier 展示交给宿主")
             if (IslandPrefs.systemUiHost(ctx)) {
-                IslandBridge.hostFlower(ctx, badge, DockBus.mediaDocked, DockBus.musicLive)
+                IslandBridge.hostFlower(
+                    ctx, badge, DockBus.mediaDocked, DockBus.musicLive, ExtraRowApps.any()
+                )
             }
             IslandTapDiag.recordEvent(
                 ctx, "FLOWER", "花", "FlowerCarrier",

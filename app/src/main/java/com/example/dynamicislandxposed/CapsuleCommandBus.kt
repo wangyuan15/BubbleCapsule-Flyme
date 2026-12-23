@@ -65,16 +65,6 @@ internal object CapsuleCommandBus {
         val id = commandId.ifBlank {
             "$origin-${SystemClock.uptimeMillis()}-${seq.incrementAndGet()}"
         }
-        // CLOSE 方向是 App→宿主：Messenger 通道建好后直接投，不再等广播排队。
-        // 通道没建起来（首帧 / 宿主重启）才退回广播，和快照同一条兜底规则。
-        if (toSystemUi && command == CMD_CLOSE && HostBigDirect.pushCommand(target, reason, id)) {
-            IslandTapDiag.recordEvent(
-                context, "CMD", "跨进程命令", "CapsuleCommand",
-                "发送 from=$origin ${commandName(command)} target=${targetName(target)} " +
-                    "id=$id reason=$reason via=直连"
-            )
-            return id
-        }
         val intent = Intent(ACTION).apply {
             putExtra(EXTRA_ID, id)
             putExtra(EXTRA_ORIGIN, origin)
@@ -84,13 +74,22 @@ internal object CapsuleCommandBus {
             addFlags(0x01000000) // FLAG_RECEIVER_INCLUDE_BACKGROUND
             setPackage(if (toSystemUi) "com.android.systemui" else IslandBridge.MODULE_PACKAGE)
         }
+        // dev-854：App→宿主的 CLOSE 保留原来的专用命令直连（同帧到）；其余方向/命令不再广播，
+        // 统一走 IslandBridge 的直连入口（宿主→App 走 Provider；直连不通才退广播兜底）。
+        val direct = if (toSystemUi && command == CMD_CLOSE && HostBigDirect.pushCommand(target, reason, id)) {
+            true
+        } else if (toSystemUi) {
+            IslandBridge.sendToHost(context, intent)
+        } else {
+            IslandBridge.sendToApp(context, intent)
+        }
         // 发送侧也记一笔：以前只记接收端，日志里只有 ACK、看不出 CLOSE 是谁发的，
         // 366 的回声抑制是否生效也就无法从 UI 时间线直接验收。
         IslandTapDiag.recordEvent(
             context, "CMD", "跨进程命令", "CapsuleCommand",
-            "发送 from=$origin ${commandName(command)} target=${targetName(target)} id=$id reason=$reason via=广播"
+            "发送 from=$origin ${commandName(command)} target=${targetName(target)} id=$id reason=$reason " +
+                "via=${if (direct) "直连" else "广播"}"
         )
-        runCatching { context.sendBroadcast(intent) }
         return id
     }
 

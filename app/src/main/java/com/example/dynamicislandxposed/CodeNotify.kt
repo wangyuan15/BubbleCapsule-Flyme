@@ -25,6 +25,23 @@ internal object CodeNotify {
         "取件码", "取货码", "提货码", "取餐码", "取票码", "取药码"
     )
     private val DIGITS = Regex("(?<!\\d)(\\d{4,8})(?!\\d)")
+    // dev-1030 §19.187：优先抓验证码关键词前后的数字，避免把正文开头的年份/活动年份
+    // （如「2027年贺岁币…验证码为844327」里的 2027）当成验证码。
+    private val VERIFY_WORD_PATTERN = VERIFY_WORDS
+        .sortedByDescending { it.length }
+        .joinToString("|") { Regex.escape(it) }
+    private val CODE_AFTER_WORD = Regex(
+        "(?:$VERIFY_WORD_PATTERN)[\\s:：=，,]*(?:为|是)?[\\s:：=，,]*[（(【\\[]?\\s*(\\d{4,8})(?!\\d)"
+    )
+    private val CODE_BEFORE_WORD = Regex(
+        "(?<!\\d)(\\d{4,8})(?!\\d)\\s*(?:是|为)?\\s*(?:您的)?\\s*[（(【\\[]?\\s*" +
+            "(?:短信|动态|登录|校验|确认|激活)?\\s*(?:$VERIFY_WORD_PATTERN)"
+    )
+    // 兜底仍保留旧的 4~8 位数字口径，但跳过明显是年份/编号的数字。
+    private val NON_CODE_PREFIX = Regex(
+        "(?:编号|序号|订单号|单号|尾号|卡号|账号|日期|时间|金额|余额|积分|手机号|电话)[：:\\s]*$"
+    )
+    private val DATE_SUFFIX = Regex("^\\s*[年月日]")
     // 柜号形如 8-2-3021；两侧加边界，避免把 2026-12-11 这种日期截成 026-12-11
     private val CABINET = Regex(
         "(?<![\\d\\-])([A-Za-z]?\\d{1,3}[-－—]\\d{1,4}[-－—]\\d{1,4})(?![\\d\\-])"
@@ -43,8 +60,17 @@ internal object CodeNotify {
             return (cab ?: num)?.let { Hit(PICKUP, it) }
         }
         if (VERIFY_WORDS.none { body.contains(it) }) return null
-        val m = DIGITS.find(body) ?: return null
-        return Hit(VERIFY, m.groupValues[1])
+        // dev-1030 §19.187：1) 验证码关键词后紧跟的数字；2) 关键词前紧邻的数字；
+        // 3) 都没有才退回旧的全文首个 4~8 位数字（并跳过年份/编号）。
+        val code = CODE_AFTER_WORD.find(body)?.groupValues?.get(1)
+            ?: CODE_BEFORE_WORD.find(body)?.groupValues?.get(1)
+            ?: DIGITS.findAll(body).firstOrNull { m ->
+                val before = body.substring(0, m.range.first).takeLast(8)
+                val after = body.substring(m.range.last + 1).take(4)
+                !NON_CODE_PREFIX.containsMatchIn(before) && !DATE_SUFFIX.containsMatchIn(after)
+            }?.groupValues?.get(1)
+            ?: return null
+        return Hit(VERIFY, code)
     }
 
     /** 写剪贴板。Android 只限制后台「读」，写是允许的；失败静默（没有剪贴板也要能弹胶囊） */

@@ -138,30 +138,41 @@ internal object CapsuleAnimator {
          * 只淡 view 的话壳会先停在落点、内容后淡进来 —— 屏上就是一层空壳。
          * 传 `windowAlpha = true` 让 p.alpha（整窗，含背景）跟曲线走。
          */
-        windowAlpha: Boolean = false
+        windowAlpha: Boolean = false,
+        /** dev-843：入场帧探针。不为 null 时回报「首帧 / 末帧（取消与否、总帧数）」 */
+        onTrace: ((String) -> Unit)? = null
     ): ValueAnimator {
         if (!ENABLED) {
             p.x = toX
             if (windowAlpha) p.alpha = 1f else view.alpha = 1f
             onFrame()
+            onTrace?.invoke("开关=关 直接落位 x=$toX")
             return instant(onEnd = onEnd)
         }
+        var frames = 0
+        var traceCancelled = false
         return ValueAnimator.ofFloat(0f, 1f).apply {
             duration = CapsuleSwipe.ENTER_MS
             interpolator = DecelerateInterpolator(1.55f)
             addUpdateListener { a ->
                 val f = (a.animatedValue as Float).coerceIn(0f, 1f)
+                frames++
+                if (frames == 1) onTrace?.invoke("首帧 f=${"%.2f".format(f)} x=$fromX→${(fromX + (toX - fromX) * f).toInt()}")
                 p.x = (fromX + (toX - fromX) * f).toInt()
                 // 0.18 → 0.62（30%）→ 0.94（75%）→ 1，壳和内容同一条曲线
                 val a = CapsuleAnimator.enterAlpha(f)
                 if (windowAlpha) p.alpha = a else view.alpha = a
                 onFrame()
             }
-            addListener(endListener {
-                p.x = toX
-                if (windowAlpha) p.alpha = 1f else view.alpha = 1f
-                onFrame()
-                onEnd()
+            addListener(object : AnimatorListenerAdapter() {
+                override fun onAnimationCancel(animation: Animator) { traceCancelled = true }
+                override fun onAnimationEnd(animation: Animator) {
+                    onTrace?.invoke("末帧 ${if (traceCancelled) "取消" else "结束"} 帧=$frames x=${p.x}")
+                    p.x = toX
+                    if (windowAlpha) p.alpha = 1f else view.alpha = 1f
+                    onFrame()
+                    onEnd()
+                }
             })
         }
     }
@@ -291,17 +302,19 @@ internal object CapsuleAnimator {
         fromX: Float,
         sync: RowWindowSync? = null,
         delayMs: Long = 0L,
+        startFraction: Float = 0f,
         onEnd: () -> Unit = {}
     ): ValueAnimator {
-        if (!ENABLED) {
+        val from = startFraction.coerceIn(0f, 1f)
+        if (!ENABLED || from >= 1f) {
             view.translationX = 0f
             view.alpha = 1f
             sync?.apply(0f, 0f, 1f)
             return instant(onEnd = onEnd)
         }
-        return ValueAnimator.ofFloat(0f, 1f).apply {
+        return ValueAnimator.ofFloat(from, 1f).apply {
             startDelay = delayMs
-            duration = CapsuleSwipe.ENTER_MS
+            duration = ((1f - from) * CapsuleSwipe.ENTER_MS).toLong().coerceAtLeast(1L)
             interpolator = DecelerateInterpolator(1.55f)
             addUpdateListener { a ->
                 val f = (a.animatedValue as Float).coerceIn(0f, 1f)

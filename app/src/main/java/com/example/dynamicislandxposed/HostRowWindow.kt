@@ -31,6 +31,22 @@ internal class HostRowWindow(private val context: Context) {
         const val RISE_DP = CapsuleSwipe.ROW_RISE_DP
         /** 行 View 的类型标记，同 InboxPanelView.KIND_BIG */
         private const val KIND_BIG_TAG = 2
+
+        /** 注入行到底有没有吃到系统模糊，进诊断 */
+        @Volatile
+        var lastBlurDiag = "未建行"
+
+        /** overlay 窗（type 2038）在 Flyme 12 上吃不了系统模糊：会全屏糊 + 吃触摸 */
+        private const val OVERLAY_BLUR_WORKS = false
+
+        /** 当前有几扇宿主行窗的 setBlurRegions 处于生效态（诊断用） */
+        @Volatile
+        var systemActiveCount = 0
+            private set
+
+        /** 宿主大胶囊行窗最近一次区域模糊流转（诊断用，摘窗后仍保留） */
+        @Volatile
+        var lastRegionDiag = "无"
     }
 
     private val wm = context.getSystemService(Context.WINDOW_SERVICE) as WindowManager
@@ -49,6 +65,13 @@ internal class HostRowWindow(private val context: Context) {
         override fun dispatchTouchEvent(ev: android.view.MotionEvent): Boolean {
             if (HostBigGesture.dispatch(this@HostRowWindow, ev)) return true
             return super.dispatchTouchEvent(ev)
+        }
+
+        override fun onLayout(changed: Boolean, left: Int, top: Int, right: Int, bottom: Int) {
+            super.onLayout(changed, left, top, right, bottom)
+            // dev-951：全屏展开/收窄时窗口左沿与 root 宽度重排如果跨帧，靠父布局居中会让
+            // 胶囊列跟着旧根宽在屏上左右跳一段。每次布局都按屏幕中心反算列平移，钉死列左沿。
+            anchorColumnToScreen()
         }
     }.apply {
         clipChildren = false
@@ -92,6 +115,17 @@ internal class HostRowWindow(private val context: Context) {
         }
     }
 
+    /** 横屏视频守护：整窗按 30% 呈现但保持可点击（不加 FLAG_NOT_TOUCHABLE） */
+    private var dimAlpha = 1f
+
+    fun setDim(on: Boolean) {
+        val want = if (on) 0.30f else 1f
+        if (dimAlpha == want) return
+        dimAlpha = want
+        params.alpha = want
+        relayout()
+    }
+
     var row: View? = null
         private set
     var key: String = ""
@@ -100,14 +134,21 @@ internal class HostRowWindow(private val context: Context) {
     var baseY = 0
         private set
     private var attached = false
+    /** 入场/右出动画期间窗口临时铺满屏宽；到位后必须收窄回胶囊宽，两侧空白区才不挡触摸 */
+    private var fullScreenWindow = false
     private var dragging = false
     private var pausedByTouch = false
     private var yAnimator: android.animation.ValueAnimator? = null
     private var exitAnimator: android.animation.ValueAnimator? = null
+    /** 退场动画代号：取消/重启动画时不触发旧 onEnd（否则旧回调会把刚接回来的窗 dismiss 掉） */
+    private var exitToken = 0L
     /** 上滑那一遍本地动画（跟手先起跑）：要能被 finishGestureExit 等，不能叠第二段 */
     private var fadeUpAnimator: android.animation.ValueAnimator? = null
     private var fadeUpEnd: (() -> Unit)? = null
     private var preDraw: ViewTreeObserver.OnPreDrawListener? = null
+    /** dev-952：宿主侧入场/收窄几何，随 settle ACK 的 blur 字段回传 App 诊断（宿主本进程日志 App 看不到） */
+    @Volatile private var enterDiag: String = ""
+    @Volatile private var narrowDiag: String = "未收窄"
     private var regionSig = ""
     private var dragLogged = false
 
@@ -161,19 +202,168 @@ internal class HostRowWindow(private val context: Context) {
         root.addView(column, FrameLayout.LayoutParams(
             FrameLayout.LayoutParams.WRAP_CONTENT,
             FrameLayout.LayoutParams.WRAP_CONTENT,
-            Gravity.TOP or Gravity.CENTER_HORIZONTAL
+            Gravity.TOP or Gravity.LEFT
         ))
         val glassOn = GlassStyle.enabled(context)
         val crossBlur = runCatching {
             Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && wm.isCrossWindowBlurEnabled()
         }.getOrElse { false }
         realBlur = glassOn && crossBlur && BlurProbe.state != BlurProbe.BROKEN
+        lastBlurDiag = "真模糊=$realBlur cross=$crossBlur probe=${BlurProbe.state}"
     }
 
-    fun realBlurState(): String = "真模糊=$realBlur｜${GlassStyle.hostGlassDiag(context)}"
+    /**
+     * 窗口背后有没有系统实时模糊（dev-931）。
+     *
+     * OVERLAY_BLUR_WORKS=false 只是为避开 FLAG_BLUR_BEHIND 把整屏糊掉；
+     * 逐行 `SurfaceControl#setBlurRegions` 是另一条路。这里以区域模糊真实回执为准：
+     * 下发成功=true（磨砂开 → 系统磨砂中间 + AGSL 边缘），失败/关闭=false（回落快照玻璃）。
+     */
+    @Volatile private var systemBlurActive = false
+    val blurBacked: Boolean get() = systemBlurActive
+
+    private fun setSystemBlurActive(on: Boolean) {
+        if (systemBlurActive == on) return
+        systemBlurActive = on
+        if (on) systemActiveCount++ else systemActiveCount = (systemActiveCount - 1).coerceAtLeast(0)
+        runCatching { if (row != null) applyBackdrop() }
+    }
+
+    private fun releaseSystemBlur() {
+        if (!systemBlurActive) return
+        systemBlurActive = false
+        systemActiveCount = (systemActiveCount - 1).coerceAtLeast(0)
+    }
+
+    /**
+     * 给 overlay 窗打开系统模糊。
+     *
+     * 2038 这种自建窗拿不到 `Window` 对象，只能走 `LayoutParams`：
+     * `FLAG_BLUR_BEHIND` + `setBlurBehindRadius`。设了不等于一定生效（ROM 会拦），
+     * 所以外面还要 [blurBacked] 一起判，被拦就退回整块快照折射。
+     */
+    fun applyWindowBlur(): Boolean {
+        // dev-764 实测：给 2038 overlay 窗加 FLAG_BLUR_BEHIND，Flyme 12 会把**整个屏幕**
+        // 当成模糊层铺上去——整界面发糊，而且那层把触摸全吃了，桌面都点不动。
+        // 这条路在 overlay 上不成立，只能等换承载方式（Dialog）再说，先整体关掉。
+        if (!OVERLAY_BLUR_WORKS) {
+            lastBlurDiag = "overlay不吃系统模糊(已关)"
+            return false
+        }
+        if (!realBlur) return false
+        val ok = runCatching {
+            val px = (GlassStyle.radiusDp(context) * context.resources.displayMetrics.density)
+                .toInt().coerceIn(1, 120)
+            params.flags = params.flags or WindowManager.LayoutParams.FLAG_BLUR_BEHIND
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) params.setBlurBehindRadius(px)
+            true
+        }.getOrElse { false }
+        if (ok && attached) relayout()
+        lastBlurDiag = "真模糊=$realBlur 设置=$ok"
+        return ok
+    }
+
+    /** 快照到货后让行背景重画（GlassPillDrawable 的缓存条带要按新图重建） */
+    fun refreshGlass() {
+        row?.let { v ->
+            v.background?.invalidateSelf()
+            v.invalidate()
+        }
+        root.invalidate()
+    }
+
+    fun realBlurState(): String =
+        "系统区域=${if (systemBlurActive) "开" else "关"} 行区域=${RowBlurRegions.lastResult.take(48)}" +
+            "｜真模糊=$realBlur｜${GlassStyle.hostGlassDiag(context)}"
+
+    private fun screenWidthPx(): Int = context.resources.displayMetrics.widthPixels
+
+    /**
+     * dev-951：把胶囊列钉在屏幕横向中心。
+     *
+     * 窗口全屏展开 / 收窄时，WM 的窗口左沿和 ViewRoot 的 root 宽度不是同一帧在所有 ROM 上
+     * 一起生效；列继续用 Gravity.CENTER_HORIZONTAL 会在过渡帧按旧根宽居中，屏上就是
+     * 「到位后又横向回跳一截再回中」。这里列固定 TOP|LEFT，每帧按 root 当前在屏左沿反算
+     * translationX，使 列屏幕左沿 = (屏宽 - 列宽)/2 始终成立，不依赖父布局宽度。
+     */
+    private fun anchorColumnToScreen() {
+        val lp = column.layoutParams as? FrameLayout.LayoutParams ?: return
+        val cw = if (lp.width > 0) lp.width else column.width
+        val sw = screenWidthPx()
+        if (cw <= 0 || sw <= 0) return
+        val loc = IntArray(2)
+        runCatching { root.getLocationOnScreen(loc) }.getOrElse { loc[0] = 0 }
+        val tx = ((sw - cw) / 2).toFloat() - loc[0]
+        if (kotlin.math.abs(column.translationX - tx) > 0.5f) column.translationX = tx
+    }
+
+    /** 胶囊自身的宽度（不是临时铺满屏宽的窗口宽） */
+    private fun capsuleWidthPx(): Int {
+        val lp = column.layoutParams as? FrameLayout.LayoutParams
+        val fromLp = lp?.width ?: 0
+        if (fromLp > 0) return fromLp
+        val fromRow = row?.width ?: 0
+        if (fromRow > 0) return fromRow
+        return params.width
+    }
+
+    /**
+     * dev-954：宿主行窗改为「满屏宽常驻」，不再在入场/右出期间铺满、到位再收窄。
+     * 与小面板 / App 大胶囊同一口径：窗口宽不变，两侧触摸由 IslandTouchRegion 按行矩形单独收，
+     * 彻底避开 Flyme 上全屏→胶囊宽 resize 的瞬态横向回跳。
+     */
+    private fun expandWindowFull() {
+        val sw = screenWidthPx()
+        if (sw <= 0) return
+        fullScreenWindow = true
+        if (!attached || params.width == sw) return
+        params.width = sw
+        relayout()
+        invalidateGlassForMove()
+        syncRegions(force = true)
+    }
+
+    /**
+     * dev-913：行背景统一从这里取。refreshMaterials() 以前直接调 capsulePlate 没带 posProvider，
+     * 配置一到就把正确的窗口坐标/上浮补偿覆盖掉，玻璃采样退回到 overlay 下不可靠的
+     * getLocationInWindow 推算（dev-912 诊断出现 off=100,1267）。
+     */
+    fun applyBackdrop() {
+        val v = row ?: return
+        val posOut = IntArray(2)
+        runCatching {
+            v.background = GlassStyle.capsulePlate(
+                v, blurBacked,
+                posProvider = {
+                    // 透明动画期窗口会临时铺满屏宽，不能拿窗口宽当胶囊宽；
+                    // 胶囊始终在屏幕横向居中，再叠加行自己的跟手/入场位移。
+                    val dm = v.resources.displayMetrics
+                    val wpx = capsuleWidthPx().takeIf { it > 0 } ?: dm.widthPixels
+                    val left = (dm.widthPixels - wpx) / 2 + v.translationX.toInt()
+                    // 窗口顶上留了 RISE_DP 的上浮余量（padding），行 View 是从那之下开始的。
+                    // 只报 params.y 会少掉这段，玻璃整体往上采约 70px —— 屏上就是胶囊里
+                    // 重复出现它自己上方那行字的重影。rowTop() 也是这么算的。
+                    posOut[0] = left
+                    posOut[1] = rowTop() + v.translationY.toInt()
+                    posOut
+                },
+                useStrip = true,
+                debugTag = "bigrow"
+            )
+            // dev-925：overlay 窗的 getLocationOnScreen 不可靠，用本窗自己的屏幕矩形采字色；
+            // 这样浅色自定义底色在宿主、App 两边都能同步换深字。
+            val dm = v.resources.displayMetrics
+            val wpx = capsuleWidthPx().takeIf { it > 0 } ?: dm.widthPixels
+            val left = (dm.widthPixels - wpx) / 2 + v.translationX.toInt()
+            val top = rowTop() + v.translationY.toInt()
+            val hpx = if (v.height > 0) v.height else dp(CapsuleSwipe.ROW_H_DP)
+            GlassStyle.applyTextContrastFor(v, left, top, left + wpx, top + hpx)
+        }
+    }
 
     /** 把一行挂进这扇窗。row 的高度按 58dp 固定（和单窗时同一口径） */
     fun attach(view: View, key: String, capsuleWidth: Int) {
+        applyWindowBlur()
         (view.parent as? android.view.ViewGroup)?.removeView(view)
         view.tag = KIND_BIG_TAG
         column.removeAllViews()
@@ -190,21 +380,33 @@ internal class HostRowWindow(private val context: Context) {
         view.scaleY = 1f
         row = view
         this.key = key
+        // dev-932：先挂 row 再 applyBackdrop，否则新窗这里直接 return，背景会退回 bind 里
+        // 没带 posProvider 的那枚，而且要等 syncRegions 第一次成功才补回坐标。
+        applyBackdrop()
         if (!attached) {
             root.alpha = 1f
-            // 窗宽只跟胶囊一样宽，不再铺满屏宽：铺满时整条横带都吃触摸，
-            // 横屏（2400 宽 vs 880 胶囊）两侧各有七百多像素点不动下面的游戏按钮。
-            // 行飞入/右出会被窗边裁一刀，观感和 App 自绘那条路一致（从胶囊边缘滑进来/出去）。
-            params.width = if (capsuleWidth > 0) capsuleWidth else context.resources.displayMetrics.widthPixels
+            // dev-954：窗口常驻满屏宽，行在窗口内左入/右出；两侧透明区不靠缩窗让触摸，
+            // 由 IslandTouchRegion 按 row 的实际矩形下发 touchableRegion（和小面板同一条路）。
+            val sw = screenWidthPx().takeIf { it > 0 } ?: capsuleWidth
+            params.width = sw
+            params.x = 0
             params.height = WindowManager.LayoutParams.WRAP_CONTENT
+            params.alpha = dimAlpha
+            fullScreenWindow = true
             // addView 成功就算挂上：isAttachedToWindow 要等第一帧遍历后才为 true，
             // 用它当标志会让紧接着的回执判定成「没有窗在屏」，App 就一直等不到回执。
             attached = runCatching { wm.addView(root, params) }.isSuccess
-            watchRegions()
-        } else if (capsuleWidth > 0 && params.width != capsuleWidth) {
-            // 胶囊宽度跟着设置变（横竖屏切换 / 改宽度）：窗一起改，别让旧窗宽继续吃触摸
-            params.width = capsuleWidth
-            relayout()
+            if (attached) {
+                watchRegions()
+                IslandTouchRegion.attach(root, view)
+            }
+        } else {
+            val sw = screenWidthPx()
+            if (sw > 0 && params.width != sw) {
+                params.width = sw
+                relayout()
+            }
+            IslandTouchRegion.attach(root, view)
             syncRegions(force = true)
         }
     }
@@ -220,9 +422,14 @@ internal class HostRowWindow(private val context: Context) {
             clp.width = width
             column.layoutParams = clp
         }
-        if (attached && params.width != width) {
-            params.width = width
-            relayout()
+        if (attached) {
+            val sw = screenWidthPx()
+            if (sw > 0 && params.width != sw) {
+                params.width = sw
+                relayout()
+            }
+            anchorColumnToScreen()
+            invalidateGlassForMove()
             syncRegions(force = true)
         }
     }
@@ -244,6 +451,7 @@ internal class HostRowWindow(private val context: Context) {
         if (!animate || !attached || !CapsuleAnimator.ENABLED || params.y == baseY) {
             params.y = baseY
             relayout()
+            invalidateGlassForMove()
             return
         }
         val from = params.y
@@ -254,11 +462,12 @@ internal class HostRowWindow(private val context: Context) {
             addUpdateListener { a ->
                 params.y = (from + (baseY - from) * (a.animatedValue as Float)).toInt()
                 relayout()
+                invalidateGlassForMove()
             }
             addListener(object : android.animation.AnimatorListenerAdapter() {
                 override fun onAnimationEnd(animation: android.animation.Animator) {
                     yAnimator = null
-                    if (!dragging) { params.y = baseY; relayout() }
+                    if (!dragging) { params.y = baseY; relayout(); invalidateGlassForMove() }
                 }
             })
             start()
@@ -289,6 +498,7 @@ internal class HostRowWindow(private val context: Context) {
         params.y = target
         root.alpha = fade
         relayout()
+        invalidateGlassForMove()
         // 同一帧把区域跟着窗口推下去：等 predraw 会晚一帧，快速拖动时就是肉眼可见的滞后
         syncRegions()
     }
@@ -304,6 +514,7 @@ internal class HostRowWindow(private val context: Context) {
             params.y = target
             root.alpha = 1f
             relayout()
+            invalidateGlassForMove()
             syncRegions(force = true)
             regionPushes = 0
             onEnd?.invoke()
@@ -316,11 +527,12 @@ internal class HostRowWindow(private val context: Context) {
                 params.y = (from + (target - from) * f).toInt()
                 root.alpha = fromAlpha + (1f - fromAlpha) * f
                 relayout()
+                invalidateGlassForMove()
             }
             addListener(object : android.animation.AnimatorListenerAdapter() {
                 override fun onAnimationEnd(animation: android.animation.Animator) {
                     yAnimator = null
-                    if (!dragging) { params.y = target; root.alpha = 1f; relayout() }
+                    if (!dragging) { params.y = target; root.alpha = 1f; relayout(); invalidateGlassForMove() }
                     // 落位这一帧再强推一次区域，收尾不会停在半路
                     syncRegions(force = true)
                     runCatching {
@@ -351,47 +563,133 @@ internal class HostRowWindow(private val context: Context) {
             row?.let { it.alpha = 1f; it.translationY = 0f }
         }
         relayout()
+        invalidateGlassForMove()
         syncRegions(force = true)
     }
 
-    /** 入场：整行从左边屏外滑入（行位移，窗口不动） */
+    /** 入场：整行从屏幕左边缘外滑入（全屏宽窗口，到位后收窄回胶囊宽） */
     fun enter(delayMs: Long, onEnd: (() -> Unit)? = null) {
         val v = row ?: return
         root.alpha = 1f
-        val fromX = -(rowWidth() + dp(16)).toFloat()
+        val sw = screenWidthPx()
+        val rowW = rowWidth().takeIf { it > 0 } ?: capsuleWidthPx()
+        val restLeft = ((sw - rowW) / 2).coerceAtLeast(0)
+        // 从真正屏外左边缘起跑：行最终居中在 restLeft，起点右沿要到 -16px 才算完全离开屏幕
+        val fromX = -(restLeft + rowW + dp(16)).toFloat()
+        // dev-951：负延迟表示「App 那边已经跑过这段了」。以前直接 coerce 成 0，
+        // 宿主晚到超过 ENTER_MS 会从屏外重飞一遍（屏上就是到位后又来一次）。
+        // 这里按已过时间换算进度续播；已过期直接落位，不再重播入场。
+        if (delayMs <= -CapsuleSwipe.ENTER_MS) {
+            enterDiag = "已过期直接落位 原延迟=${delayMs}ms"
+            v.translationX = 0f
+            v.translationY = 0f
+            v.alpha = 1f
+            anchorColumnToScreen()
+            invalidateGlassForMove()
+            syncRegions(force = true)
+            runCatching { IslandTouchRegion.refresh(root) }
+            runCatching {
+                IslandTapDiag.recordEvent(
+                    root.context, "ENTRY", "宿主大胶囊", "HostRowWindow",
+                    "入场已过期直接落位 原延迟=${delayMs}ms"
+                )
+            }
+            onEnd?.invoke()
+            return
+        }
+        val startFraction = if (delayMs < 0L) {
+            (-delayMs.toFloat() / CapsuleSwipe.ENTER_MS.toFloat()).coerceIn(0f, 1f)
+        } else 0f
+        val delay = if (delayMs > 0L) delayMs else 0L
+        enterDiag = if (delayMs < 0L) {
+            "续播 原延迟=${delayMs}ms 进度=${"%.2f".format(startFraction)}"
+        } else if (delayMs > 0L) {
+            "延迟=${delayMs}ms"
+        } else {
+            ""
+        }
+        narrowDiag = "无收窄（满屏常驻）"
+        // 窗口从建窗起就是满屏宽，这里只确保宽度没被意外改小；不再做全屏→胶囊宽收窄
+        expandWindowFull()
         // 有延迟时先把行摆到屏外、全透明：rowInX 在 startDelay 里不会写 view，
         // 不这么做那一百多毫秒里行已经站在落点上（alpha=1），看着就是「先出现在终点、再缩回左边飞一遍」。
-        v.translationX = fromX
-        v.alpha = 0f
+        // 续播时首帧直接摆到对应进度，不从 0 闪一下。
+        v.translationX = fromX * (1f - startFraction)
+        v.alpha = if (startFraction > 0f) CapsuleAnimator.enterAlpha(startFraction) else 0f
         beginLive("入场")
+        if (delayMs < 0L) {
+            runCatching {
+                IslandTapDiag.recordEvent(
+                    root.context, "ENTRY", "宿主大胶囊", "HostRowWindow",
+                    "入场续播 原延迟=${delayMs}ms 起播进度=${"%.2f".format(startFraction)}"
+                )
+            }
+        }
         // 起点这一帧先摆一次：上一局残留的区域不清，入场第一帧就是一块糊在终点
         syncRegions(force = true)
-        CapsuleAnimator.rowInX(v, fromX, delayMs = delayMs.coerceAtLeast(0L)) {
+        CapsuleAnimator.rowInX(
+            v, fromX, delayMs = delay, startFraction = startFraction
+        ) {
+            // dev-954：到位后窗口保持满屏宽，不再收窄；触摸区由 IslandTouchRegion 按行矩形跟随
             endLive()
+            runCatching { IslandTouchRegion.refresh(root) }
             onEnd?.invoke()
         }.start()
     }
 
-    /** 退场：整行右出屏外并淡出，结束后摘窗 */
+    /** 退场：整行横跨屏幕右出屏外并淡出，结束后摘窗 */
     fun exitRight(delayMs: Long, onEnd: () -> Unit) {
-        val v = row ?: return
+        val v = row
+        if (v == null) { onEnd(); return }
+        exitToken++
+        val tok = exitToken
         exitAnimator?.cancel()
-        // 窗只有胶囊宽：右出到窗右沿外就够，按屏宽算等于立刻被裁掉、看不出滑动
-        val toX = (params.width + dp(16)).toFloat()
+        val sw = screenWidthPx()
+        val rowW = rowWidth().takeIf { it > 0 } ?: capsuleWidthPx()
+        val restLeft = ((sw - rowW) / 2).coerceAtLeast(0)
+        // 行最终左沿在 restLeft，要一直滑到屏幕右边缘外（左沿 ≥ sw + 16）
+        val toX = (sw + dp(16) - restLeft).toFloat()
+        // 窗口常驻满屏宽，直接行内右出；到位后不缩窗
+        expandWindowFull()
         beginLive("右出")
         syncRegions(force = true)
-        exitAnimator = CapsuleAnimator.rowSwipeOut(v, toX, onEnd = { endLive(); onEnd() })
+        exitAnimator = CapsuleAnimator.rowSwipeOut(v, toX, onEnd = {
+            if (tok == exitToken) {
+                endLive()
+                runCatching { IslandTouchRegion.refresh(root) }
+                onEnd()
+            }
+        })
         exitAnimator?.startDelay = delayMs.coerceAtLeast(0L)
         exitAnimator?.start()
     }
 
-    /** 原地淡出（exitFade 口径） */
+    /** 原地淡出（exitFade / 横滑口径）：不位移、不右出，结束后摘窗 */
     fun exitFade(onEnd: () -> Unit) {
-        val v = row ?: return
-        exitAnimator?.cancel()
+        startFadeExit(onEnd)
+    }
+
+    /** 横滑划走：原地淡出，和上滑同一条 fadeUpRow 曲线（上浮距离 0） */
+    fun startFadeExit(onEnd: (() -> Unit)? = null) {
+        val v = row ?: run { onEnd?.invoke(); return }
+        if (!CapsuleAnimator.ENABLED) {
+            v.alpha = 0f
+            onEnd?.invoke()
+            return
+        }
+        fadeUpAnimator?.cancel()
+        fadeUpNextEnd = null
         beginLive("淡出")
         syncRegions(force = true)
-        exitAnimator = CapsuleAnimator.rowSwipeOut(v, v.translationX, onEnd = { endLive(); onEnd() }).also { it.start() }
+        if (onEnd != null) fadeUpNextEnd = onEnd
+        fadeUpAnimator = CapsuleAnimator.fadeUpRow(v, 0f) {
+            endLive()
+            fadeUpAnimator = null
+            val next = fadeUpNextEnd
+            fadeUpNextEnd = null
+            next?.invoke()
+        }
+        fadeUpAnimator?.start()
     }
 
     /** 上滑跟手：本地先起跑（不等 App 那 24ms 的快照），跑完由 [finishGestureExit] 接摘窗 */
@@ -434,22 +732,57 @@ internal class HostRowWindow(private val context: Context) {
             onEnd()
             return
         }
-        exitAnimator?.cancel()
-        exitAnimator = CapsuleAnimator.rowSwipeOut(v, v.translationX, durationMs = CapsuleSwipe.COLLAPSE_MS, onEnd = onEnd)
-        exitAnimator?.start()
+        startFadeExit(onEnd)
+    }
+
+    /**
+     * dev-927：这一行退场还没播完，新快照又把它要回来了。
+     * 取消旧退场并复位，复用同一扇窗和同一个行 View；不取消的话旧退场的
+     * 动画会继续作用在刚挂回新窗的同一个 View 上，看起来就是旧胶囊在屏上飘来飘去。
+     */
+    fun cancelExit() {
+        exitToken++
+        exitAnimator?.cancel(); exitAnimator = null
+        fadeUpNextEnd = null
+        fadeUpAnimator?.cancel(); fadeUpAnimator = null
+        yAnimator?.cancel(); yAnimator = null
+        liveRegions = false
+        livePushes = 0
+        root.alpha = 1f
+        row?.let {
+            it.translationX = 0f
+            it.translationY = 0f
+            it.alpha = 1f
+            it.scaleX = 1f
+            it.scaleY = 1f
+        }
+        // 右出中途被新快照取消复用：行复位后窗口仍保持满屏常驻，重下发区域与触摸区
+        syncRegions(force = true)
+        runCatching { IslandTouchRegion.refresh(root) }
     }
 
     /** 行自己淡完后的收尾：摘窗 */
     fun dismiss() {
+        // 摘窗前先释放手势暂停：窗口先于 UP 消失时系统不会补 CANCEL，整组计时会永久暂停
+        runCatching { HostBigGesture.onPanelDismissed(this) }
         liveRegions = false
         livePushes = 0
+        exitToken++
         preDraw?.let { runCatching { root.viewTreeObserver.removeOnPreDrawListener(it) } }
         preDraw = null
         yAnimator?.cancel(); yAnimator = null
         exitAnimator?.cancel(); exitAnimator = null
-        fadeUpAnimator?.cancel(); fadeUpAnimator = null
         fadeUpNextEnd = null
-        if (attached) runCatching { wm.removeViewImmediate(root) }
+        fadeUpAnimator?.cancel(); fadeUpAnimator = null
+        if (attached) {
+            runCatching { RowBlurRegions.clearOn(root) }
+            runCatching { wm.removeViewImmediate(root) }
+        }
+        // dev-933：摘窗必须把生效计数退掉，不然收起后在诊断里会一直残留「系统区域=1」，
+        // 复用同一扇窗再 attach 时计数也会累计错。
+        releaseSystemBlur()
+        if (regionsOn) { regionsOn = false }
+        lastBlurDiag = "系统区域=关 行窗已摘"
         attached = false
         row = null
         regionSig = ""
@@ -460,6 +793,23 @@ internal class HostRowWindow(private val context: Context) {
     private fun relayout() {
         if (!attached) return
         runCatching { wm.updateViewLayout(root, params) }
+    }
+
+    /** dev-954：给 settle ACK 透传的短摘要（诊断页 detail 只保留 46 字） */
+    fun diagTail(): String =
+        "入场=${enterDiag.ifEmpty { "正常" }} 无收窄(满屏常驻) x=${params.x} y=${params.y}"
+
+    /**
+     * dev-929：窗纵向移动后必须让行背景重画。
+     * updateViewLayout 只挪 Surface，不会重跑 GlassPillDrawable.draw；背景不重画，
+     * AGSL 着色器里的 uOffset/坐标还是旧位置的，拖动时胶囊就会失去随位置变化的折射
+     *（看起来像「一拽就不折射」）。每帧重画后 posProvider 读到新 params.y，边缘才跟着背景走。
+     */
+    private fun invalidateGlassForMove() {
+        row?.let { v ->
+            v.background?.invalidateSelf()
+            v.invalidate()
+        }
     }
 
     /** 这一窗第一帧真正画出来时回调一次（还没挂上窗就先登记，挂上后首帧触发） */
@@ -493,7 +843,8 @@ internal class HostRowWindow(private val context: Context) {
      */
     fun resumeIfStaleTouch() {
         if (!pausedByTouch) return
-        if (HostBigGesture.isTouching()) return
+        // 只认「这扇窗上真的还按着」；别被别的窗或已经摘掉的窗遗留的全局 touching 卡死
+        if (HostBigGesture.isTouching(this)) return
         val held = android.os.SystemClock.uptimeMillis() - touchPausedAt
         if (touchPausedAt <= 0L || held < 12_000L) return
         IslandTapDiag.recordEvent(
@@ -548,6 +899,7 @@ internal class HostRowWindow(private val context: Context) {
     private fun watchRegions() {
         if (preDraw != null) return
         val l = ViewTreeObserver.OnPreDrawListener {
+            anchorColumnToScreen()
             syncRegions()
             true
         }
@@ -562,6 +914,7 @@ internal class HostRowWindow(private val context: Context) {
                 regionSig = ""
                 if (regionsOn) { regionsOn = false; RowBlurRegions.clearOn(root) }
             }
+            releaseSystemBlur()
             return
         }
         // 窗口位置也算进签名：拖动是整扇窗在动（params.y 每帧变），区域虽是层本地坐标、
@@ -569,7 +922,7 @@ internal class HostRowWindow(private val context: Context) {
         // 模糊块会留在起手处、行已经走了，屏上就是拖影。
         val sig = "${v.translationX.toInt()},${v.translationY.toInt()}," +
             "${(v.alpha * 100).toInt()},${(root.alpha * 100).toInt()}," +
-            "${v.width}x${v.height},${params.x},${params.y}"
+            "${v.width}x${v.height},${params.x},${params.y},${params.width},${root.width}"
         if (!force && !liveRegions && sig == regionSig) return
         val a = (v.alpha * root.alpha).coerceIn(0f, 1f)
         // 磨砂总开关/逐行开关还没就绪（宿主进程刚起、配置还在路上）：这里绝不能把签名记死。
@@ -577,6 +930,9 @@ internal class HostRowWindow(private val context: Context) {
         // 21:17 那局就是窗口出现后空了 650ms，落定那一下才突然糊上。
         if (!GlassStyle.enabled(context) || !GlassStyle.rowRegions(context)) {
             if (regionsOn) { regionsOn = false; RowBlurRegions.clearOn(root) }
+            if (systemBlurActive) { releaseSystemBlur(); runCatching { if (row != null) applyBackdrop() } }
+            lastRegionDiag = "关闭 磨砂关/无逐行区域"
+            lastBlurDiag = "系统区域=关 磨砂关/无逐行区域"
             regionSig = ""
             scheduleRegionRetry()
             return
@@ -584,6 +940,9 @@ internal class HostRowWindow(private val context: Context) {
         // 行几乎全透明时本来就不该糊，签名照记（变化少，不必每帧清）
         if (a < 0.02f) {
             if (regionsOn) { regionsOn = false; RowBlurRegions.clearOn(root) }
+            releaseSystemBlur()
+            lastRegionDiag = "透明暂不糊 a=${"%.2f".format(a)}"
+            lastBlurDiag = "系统区域=关 行透明暂不糊"
             regionSig = sig
             return
         }
@@ -593,9 +952,15 @@ internal class HostRowWindow(private val context: Context) {
         val r = RowBlurRegions.applyOn(root, listOf(v), regionAlpha = a)
         // 下发改失败（窗还没量出尺寸 / SC 取不到）也留空，自己排下一帧接着试
         if (r.startsWith("已下发")) {
+            lastRegionDiag = r.take(90)
+            lastBlurDiag = "系统区域=开 行区域=${r.take(42)}"
+            setSystemBlurActive(true)
             regionSig = sig
             regionRetry = 0
         } else {
+            lastRegionDiag = "失败 ${r.take(90)}"
+            lastBlurDiag = "系统区域=关 行区域=${r.take(42)}"
+            setSystemBlurActive(false)
             regionSig = ""
             scheduleRegionRetry()
         }
@@ -614,6 +979,7 @@ internal class HostRowWindow(private val context: Context) {
         val rise = dp(RISE_DP)
         return "$key 窗y=${params.y} 窗宽=${params.width}(实=${root.width}) 窗高=${params.height}(实=${root.height})" +
             " 行顶=${rowTop()} 行高=${rowHeight()}(实=${v?.height ?: -1})" +
-            " 上浮=${rise}px(${RISE_DP}dp) 行宽=${v?.width ?: -1} 列高=${column.height}"
+            " 上浮=${rise}px(${RISE_DP}dp) 行宽=${v?.width ?: -1} 列高=${column.height}" +
+            " 满屏常驻=${if (params.width == screenWidthPx()) "是" else "否"}"
     }
 }

@@ -20,7 +20,12 @@ import android.widget.TextView
  */
 internal object HostBigRowFactory {
 
-    fun create(context: Context, state: HostBigRowState, onEvent: (String, String) -> Unit): View {
+    fun create(
+        context: Context,
+        state: HostBigRowState,
+        blurBacked: Boolean = false,
+        onEvent: (String, String) -> Unit
+    ): View {
         val row: View = when (state.type) {
             "call" -> CallCapsuleRow(context).apply { visibility = View.VISIBLE }
             "music" -> HostBigMusicRow(context, onEvent)
@@ -29,12 +34,17 @@ internal object HostBigRowFactory {
             else -> HostBigMessageRow(context, onEvent)
         }
         row.clipToOutline = true
-        row.background = GlassStyle.capsulePlate(row)
+        row.background = GlassStyle.capsulePlate(row, blurBacked, useStrip = true)
         row.contentDescription = if (state.title.isBlank()) state.type else state.title
         return row
     }
 
-    fun bind(row: View, state: HostBigRowState, onEvent: (String, String) -> Unit) {
+    fun bind(
+        row: View,
+        state: HostBigRowState,
+        blurBacked: Boolean = false,
+        onEvent: (String, String) -> Unit
+    ) {
         when (row) {
             is CallCapsuleRow -> {
                 // 计时文字只认 App 那边算好的那一份（callTimerText 是唯一出处）
@@ -70,13 +80,14 @@ internal object HostBigRowFactory {
             is HostBigMessageRow -> row.bind(state, onEvent)
         }
         row.clipToOutline = true
-        row.background = GlassStyle.capsulePlate(row)
+        row.background = GlassStyle.capsulePlate(row, blurBacked, useStrip = true)
         row.contentDescription = buildString {
             append(state.type)
             if (state.title.isNotBlank()) append("，").append(state.title)
             if (state.subtitle.isNotBlank()) append("，").append(state.subtitle)
         }
-        GlassStyle.applyTextContrast(row)
+        // dev-925：字色由 HostBigCapsule.show / HostRowWindow.applyBackdrop 按真实屏幕矩形采样后定，
+        // 这里不再用 overlay 下不可靠的 getLocationOnScreen 提前定色（会登记错位的 PreDraw）。
     }
 }
 
@@ -89,10 +100,6 @@ internal class HostBigMusicRow(
     private val art = ImageView(context).apply {
         layoutParams = LinearLayout.LayoutParams(dp(32), dp(32)).apply { rightMargin = dp(10) }
         scaleType = ImageView.ScaleType.CENTER_CROP
-        background = GradientDrawable().apply {
-            setColor(Color.parseColor("#1FFFFFFF"))
-            cornerRadius = dp(16).toFloat()
-        }
         clipToOutline = true
     }
     private val title = TextView(context).apply {
@@ -124,6 +131,9 @@ internal class HostBigMusicRow(
             dp(RowMetrics.ROW_H_DP)
         )
         clipToOutline = true
+        GlassStyle.registerToneBackground(
+            art, darkColor = 0x1FFFFFFF, lightColor = 0x14000000, radiusPx = dp(16).toFloat()
+        )
         val inner = LinearLayout(context).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -147,7 +157,8 @@ internal class HostBigMusicRow(
     }
 
     fun bind(state: HostBigRowState, onEvent: (String, String) -> Unit) {
-        title.text = state.title.ifBlank { state.pkg }
+        // dev-922：标题/包名都空时兜底成「音乐」，绝不显示无字胶囊
+        title.text = state.title.ifBlank { state.pkg.ifBlank { "音乐" } }
         sub.text = state.subtitle
         val artBitmap = state.art
         if (artBitmap != null) {
@@ -172,10 +183,9 @@ internal class HostBigMusicRow(
         layoutParams = LinearLayout.LayoutParams(dp(26), dp(26)).apply {
             leftMargin = dp(6)
         }
-        background = GradientDrawable().apply {
-            setColor(Color.parseColor("#14FFFFFF"))
-            shape = GradientDrawable.OVAL
-        }
+        GlassStyle.registerToneBackground(
+            this, darkColor = 0x14FFFFFF, lightColor = 0x1F000000, radiusPx = -1f
+        )
         isClickable = true
         isFocusable = false
         when (kind) {

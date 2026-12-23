@@ -46,6 +46,15 @@ object IslandInbox {
 
     fun current(): IslandMessage? = items.peekLast()
 
+    /** 诊断：队列里有多少条带原通知 key（带 key 才有回复的可能），打出最近两条的 key 前缀 */
+    fun replyKeyDiag(): String = synchronized(items) {
+        if (items.isEmpty()) return "空"
+        val withKey = items.filter { it.notifKey.isNotBlank() }
+        if (withKey.isEmpty()) return "0/${items.size} 条带key"
+        "${withKey.size}/${items.size} 条带key：" +
+            withKey.takeLast(2).joinToString("，") { "${it.pkg.substringAfterLast('.')}=${it.notifKey.take(16)}" }
+    }
+
     /** 大胶囊只显示最新一条：×N 用这一条所属应用/用户空间的未读数，不把全量未读塞进来 */
     fun countFor(pkg: String, user: Int): Int =
         items.count { it.pkg == pkg && it.user == user }
@@ -169,8 +178,11 @@ object IslandInbox {
         val lastTime: Long,
         val user: Int = 0,
         /** 这个应用下收纳了几个联系人；=1 时应用行直达聊天，不再显示「×1 ›」 */
-        val contacts: Int = 1
+        val contacts: Int = 1,
+        /** 最新一条的原通知 key：应用行也能挂「回复」，单联系人时不用进第二层 */
+        val lastKey: String = ""
     )
+
 
     fun appGroups(): List<AppGroupInfo> {
         val buckets = LinkedHashMap<String, MutableList<IslandMessage>>()
@@ -192,7 +204,8 @@ object IslandInbox {
                     lastTitle = last.title,
                     lastTime = last.time,
                     user = last.user,
-                    contacts = contacts
+                    contacts = contacts,
+                    lastKey = last.notifKey
                 )
             }
             .sortedByDescending { it.lastTime }
@@ -218,6 +231,42 @@ object IslandInbox {
     fun removeApp(pkg: String, user: Int): Int {
         items.removeAll { it.pkg == pkg && it.user == user }
         return items.size
+    }
+
+    /** VPN / 代理类应用包名线索（V2VPN / Clash / WireGuard / v2ray 等） */
+    private val VPN_PKG_HINTS = Regex(
+        "(?i)(vpn|proxy|prox|clash|wireguard|v2ray|shadowsocks|shadowsocksr|nekobox|nekoray|surfboard|tun2socks|clashmeta)"
+    )
+    private val VPN_RATE_HINTS = Regex("\\d+(?:\\.\\d+)?\\s*[KMGT]?B/s", RegexOption.IGNORE_CASE)
+    private val VPN_OFF_HINTS = listOf("未连接", "已断开", "未开启", "已关闭", "已停止", "已停用", "未运行")
+
+    fun isVpnLikePkg(pkg: String): Boolean = VPN_PKG_HINTS.containsMatchIn(pkg)
+
+    private fun looksLikeVpnMessage(m: IslandMessage): Boolean =
+        isVpnLikePkg(m.pkg) || VPN_RATE_HINTS.containsMatchIn(m.text) ||
+            VPN_OFF_HINTS.any { m.title.contains(it) || m.text.contains(it) }
+
+    /** 收纳队列里疑似 VPN/代理状态通知的包名（用于启动时清理旧版本错误收纳的残留胶囊） */
+    fun vpnLikePackages(): List<String> =
+        items.filter { looksLikeVpnMessage(it) }.map { it.pkg }.distinct()
+
+    /**
+     * dev-927：VPN 断开 / 状态刷新时把误收进收纳队列的 VPN 状态胶囊删掉。
+     * 正常消息一律不动；只清 VPN 包名（或带速率/断开文案）的条目。
+     * @return 删掉的条数
+     */
+    fun removeVpnEntries(pkg: String): Int {
+        if (pkg.isBlank()) return 0
+        var removed = 0
+        val iterator = items.iterator()
+        while (iterator.hasNext()) {
+            val m = iterator.next()
+            if (m.pkg == pkg && looksLikeVpnMessage(m)) {
+                iterator.remove()
+                removed++
+            }
+        }
+        return removed
     }
 
     /** 按应用聚合：最新出现的应用排在前面，附带该应用的消息条数 */

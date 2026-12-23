@@ -63,10 +63,8 @@ object LiveMediaCapsule {
         val key = "$title|$artist|$playing|${controller.packageName}"
         if (key == lastKey && posted) return
         lastKey = key
-        val art = runCatching {
-            meta?.getBitmap(MediaMetadata.METADATA_KEY_ALBUM_ART)
-                ?: meta?.getBitmap(MediaMetadata.METADATA_KEY_ART)
-        }.getOrNull()
+        val art = NowArt.metaBitmap(appCtx, meta, MediaMetadata.METADATA_KEY_ALBUM_ART)
+            ?: NowArt.metaBitmap(appCtx, meta, MediaMetadata.METADATA_KEY_ART)
         post(appCtx, controller.packageName, title, artist, art, playing)
     }
 

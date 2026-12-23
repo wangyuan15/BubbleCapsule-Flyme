@@ -58,6 +58,6 @@ internal object CrashLog {
 
     fun clear(context: Context) {
         context.getSharedPreferences(IslandPrefs.PREFS_NAME, Context.MODE_PRIVATE)
-            .edit().remove(KEY_LAST).remove(KEY_AT).commit()
+            .edit().remove(KEY_LAST).remove(KEY_AT).apply()
     }
 }

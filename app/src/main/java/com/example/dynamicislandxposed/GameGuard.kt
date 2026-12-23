@@ -156,10 +156,140 @@ object GameGuard {
         return low.isNotEmpty() && VIDEO_HINTS.any { low.contains(it) }
     }
 
-    fun isSuppressed(): Boolean = local || external
+    /** 手动呼出：游戏里临时解除隐藏的截止时刻（elapsedRealtime） */
+    @Volatile
+    private var peekUntil = 0L
 
-    /** 隐藏的起因是不是横屏视频（App 侧由宿主广播带过来，宿主侧自己判） */
-    fun isVideoScene(): Boolean = videoLocal || videoExternal
+    /** 从游戏助手/快捷方式呼出：临时解除隐藏 [ms] 毫秒，到点自动恢复 */
+    fun peek(ms: Long = 8000L) {
+        peekUntil = android.os.SystemClock.elapsedRealtime() + ms
+    }
+
+    /**
+     * dev-1032：root/Shizuku 下拉临时唤出胶囊盒的独立窗口。
+     *
+     * 与 [peek] 不同，这里**不会**让 [isSuppressed] 变成 false：
+     * 只允许已守隐的花在窗口内显示 5 秒，自动消息弹出/视频 30% 等规则都不变。
+     * App 进程和 SystemUI 宿主进程各有一份，由桥接广播同步。
+     */
+    @Volatile
+    private var rootPeekUntil = 0L
+
+    fun armRootPeek(ms: Long = 5000L) {
+        rootPeekUntil = android.os.SystemClock.elapsedRealtime() + ms.coerceIn(500L, 15_000L)
+    }
+
+    fun rootPeekActive(): Boolean =
+        rootPeekUntil > android.os.SystemClock.elapsedRealtime()
+
+    fun clearRootPeek() {
+        rootPeekUntil = 0L
+    }
+
+    /** root 或已授权 Shizuku 至少有一路可用（与诊断里的 root 可用/Shizuku 授权同口径） */
+    fun privilegedPullAvailable(): Boolean = runCatching {
+        (ShizukuFrames.alive && ShizukuFrames.granted) || RootShell.cachedSuAvailable()
+    }.getOrDefault(false)
+
+    /** dev-1006：App 自判当前是否处于白名单/名单游戏（无障碍前景包名 + 未知横屏全屏窗兜底） */
+    @Volatile
+    private var appGame = false
+    private var appGameExitAt = 0L
+
+    fun isSuppressed(): Boolean {
+        if (android.os.SystemClock.elapsedRealtime() < peekUntil) return false
+        return local || external || appVideo || appGame
+    }
+
+    /** 隐藏的起因是不是横屏视频（App 侧由宿主广播带过来，宿主侧自己判；App 自判兜底也算） */
+    fun isVideoScene(): Boolean = videoLocal || videoExternal || appVideo
+
+    // ---------------------------------------------------------------- dev-961：App 自判兜底
+    //
+    // 宿主（SystemUI）那条判定依赖它拿得到前台包名；宿主一旦没广播（非注入 / 循环没跑 / 权限），
+    // App 不能干等。App 自己用「屏幕旋转角 + 通知使用权拿到的 MediaSession」判横屏视频：
+    //   · 横屏（Display.rotation 90/270）
+    //   · 名单内视频 App 的会话在 PLAYING / BUFFERING / CONNECTING
+    // 零新权限（通知使用权本来就有）。只判视频，不判游戏。
+
+    /** App 进程自判：当前是否处于「横屏视频」守护 */
+    @Volatile
+    private var appVideo = false
+    private var appVideoExitAt = 0L
+
+    /**
+     * App 进程约 1s 调一次。playingVideoPkg 非 null = 已满足「横屏 + 视频 App 会话在播」。
+     * 进入立即生效；退出压 [EXIT_HOLD_MS] 防抖（和宿主侧同一口径）。
+     * @return 现在 App 自判是否在守护
+     */
+    fun evaluateAppVideo(now: Long, playingVideoPkg: String?): Boolean {
+        if (playingVideoPkg != null) {
+            appVideoExitAt = 0L
+            if (!appVideo) {
+                appVideo = true
+                report = "App自判 横屏视频 $playingVideoPkg → 隐藏（不影响画面）"
+            }
+            return true
+        }
+        if (!appVideo) {
+            appVideoExitAt = 0L
+            return false
+        }
+        if (appVideoExitAt == 0L) {
+            appVideoExitAt = now
+            return true
+        }
+        if (now - appVideoExitAt < EXIT_HOLD_MS) return true
+        appVideoExitAt = 0L
+        appVideo = false
+        report = "App自判 横屏视频结束 → 显示"
+        return false
+    }
+
+    /** dev-967：诊断用——App 自判横屏视频守护是否生效 */
+    fun appVideoActive(): Boolean = appVideo
+
+    /**
+     * dev-1006：App 侧自判游戏守护。
+     * 宿主（SystemUI）仍跑旧 dev-962，且其 getRunningTasks 偶尔抓不到游戏（本机 QQ 飞车实测
+     * 宿主最近列表里根本没出现游戏包名）；App 自己用无障碍事件里的前景包名 + 竖/横屏判定补上。
+     * 兜底：横屏下出现“包名/标题都取不到的满屏应用窗”也按游戏藏（不少游戏 SurfaceView 窗拿不到 root）。
+     */
+    fun evaluateAppGame(
+        context: Context,
+        now: Long,
+        pkg: String?,
+        cls: String?,
+        unknownFullscreenLandscape: Boolean
+    ): Boolean {
+        val p = pkg?.trim().orEmpty()
+        val v = if (p.isEmpty()) null else classify(context, p, cls)
+        val byPkg = v?.game == true
+        val byUnknown = !byPkg && unknownFullscreenLandscape && isLandscape(context)
+        val want = enabled(context) && (byPkg || byUnknown)
+        if (want) {
+            appGameExitAt = 0L
+            if (!appGame) {
+                appGame = true
+                val src = if (byPkg) v?.source else "未知全屏窗"
+                report = "App自判 游戏 ${p.ifEmpty { "未知包名" }}［${src ?: "名单"}${shortCls(cls)}］→ 隐藏"
+            }
+            return isSuppressed()
+        }
+        if (!appGame) {
+            appGameExitAt = 0L
+            return isSuppressed()
+        }
+        if (appGameExitAt == 0L) {
+            appGameExitAt = now
+            return isSuppressed()
+        }
+        if (now - appGameExitAt < EXIT_HOLD_MS) return isSuppressed()
+        appGameExitAt = 0L
+        appGame = false
+        report = "App自判 游戏结束 → 显示"
+        return isSuppressed()
+    }
 
     fun setExternal(value: Boolean, video: Boolean = false) {
         external = value
@@ -173,18 +303,16 @@ object GameGuard {
     }
 
     /**
-     * 横屏判定：优先看显示器的实际旋转角，读不到才退回资源方向。
-     * SystemUI 的 configuration 在切方向那一下会慢半拍，旋转角是即时的。
+     * 横屏判定：显示器的实际旋转角或资源方向任一为横屏即算横屏。
+     * dev-989：横屏现场日志曾出现 `横屏=否` 但画面/资源都是横屏，旋转角在部分 Flyme 场景会滞后/报 0；
+     * 这里不再让 ROTATION_0/180 直接否决资源方向，两边取 OR。
      */
     fun isLandscape(context: Context): Boolean {
         val rot = runCatching {
             val dm = context.getSystemService(Context.DISPLAY_SERVICE) as android.hardware.display.DisplayManager
             dm.getDisplay(android.view.Display.DEFAULT_DISPLAY)?.rotation
         }.getOrNull()
-        when (rot) {
-            Surface.ROTATION_90, Surface.ROTATION_270 -> return true
-            Surface.ROTATION_0, Surface.ROTATION_180 -> return false
-        }
+        if (rot == Surface.ROTATION_90 || rot == Surface.ROTATION_270) return true
         return context.resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
     }
 
@@ -329,10 +457,22 @@ object GameGuard {
             if (local) append("宿主判定")
             if (local && external) append("+")
             if (external) append("App判定")
+            if (appVideo) {
+                if (isNotEmpty()) append("+")
+                append("App自判")
+            }
+            if (appGame) {
+                if (isNotEmpty()) append("+")
+                append("App自判游戏")
+            }
         }
         val seen = if (recent.isEmpty()) "" else "｜最近=" + recent.joinToString(",")
         val hid = if (hideCount == 0) "｜还没藏过" else "｜上次隐藏=$lastHideAt（共${hideCount}次）"
         val pool = "｜名单${GameCatalog.BUILTIN.size}条+白名单${whitelist.size}条"
-        return "$base（$report${if (src.isNotEmpty()) "｜$src" else ""}$seen$hid$pool）"
+        val rootPeek = if (rootPeekActive()) {
+            val left = ((rootPeekUntil - android.os.SystemClock.elapsedRealtime()) / 1000L + 1L).coerceAtLeast(1L)
+            "｜root临时唤出剩${left}s"
+        } else ""
+        return "$base（$report${if (src.isNotEmpty()) "｜$src" else ""}$seen$hid$pool$rootPeek）"
     }
 }

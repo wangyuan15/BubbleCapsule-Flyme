@@ -73,7 +73,7 @@ class IslandView(
 
     /** 窗口自己已经缩成顶部那朵花（单窗口方案），此时不再另开小花窗口 */
     private var flowerMode = false
-    private var configReceiver: android.content.BroadcastReceiver? = null
+    private var localConfigHook: (() -> Unit)? = null
     private var configCtx: Context? = null
 
     /** 花朵被点击（由服务决定展示哪一条） */
@@ -645,8 +645,8 @@ class IslandView(
         collapseAnimator?.cancel()
         swipeAnimator?.cancel()
         fadeAnimator?.cancel()
-        configReceiver?.let { r -> runCatching { configCtx?.unregisterReceiver(r) } }
-        configReceiver = null
+        localConfigHook?.let { h -> runCatching { IslandBridge.removeLocalConfigHook(h) } }
+        localConfigHook = null
         configCtx = null
         DockBus.onMusicLiveChanged = null
         cleanupView()
@@ -658,26 +658,19 @@ class IslandView(
      * 花就一直停在旧位置，下一朵新开的却在设置的位置 —— 看着就是「花在乱跑」。
      */
     private fun ensureConfigReceiver() {
-        if (systemWindow || configReceiver != null) return
-        val r = object : android.content.BroadcastReceiver() {
-            override fun onReceive(c: Context?, intent: Intent?) {
-                if (intent?.action != IslandBridge.ACTION_CONFIG) return
-                lastConfig = IslandPrefs.load(context)
-                if (flowerMode) enterFlowerMode(wmParams ?: return)
-                repositionForReserve()
+        if (systemWindow || localConfigHook != null) return
+        // dev-853：改为进程内回调。CONFIG 广播现在只发 SystemUI 宿主（见 IslandBridge.updateConfig）
+        val h: () -> Unit = hook@{
+            lastConfig = IslandPrefs.load(context)
+            if (flowerMode) {
+                val p = wmParams ?: return@hook
+                enterFlowerMode(p)
             }
+            repositionForReserve()
         }
-        val appCtx = context.applicationContext ?: context
-        runCatching {
-            val filter = android.content.IntentFilter(IslandBridge.ACTION_CONFIG)
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                appCtx.registerReceiver(r, filter, Context.RECEIVER_EXPORTED)
-            } else {
-                appCtx.registerReceiver(r, filter)
-            }
-            configReceiver = r
-            configCtx = appCtx
-        }
+        runCatching { IslandBridge.addLocalConfigHook(h) }
+        localConfigHook = h
+        configCtx = context.applicationContext ?: context
     }
 
     // ---------------------------------------------------------------- 显示 / 展开
@@ -1268,7 +1261,7 @@ class IslandView(
             elevation = dp(12).toFloat()
         }
         // 统一底板：不再让宿主岛窗自己写死 #0A0A0C
-        val plateBg = GlassStyle.capsulePlate(container)
+        val plateBg = GlassStyle.capsulePlate(container, useStrip = true)
         container.background = plateBg
         islandPlateGradient = plateBg as? GradientDrawable
 

@@ -62,6 +62,9 @@ object IslandBridge {
     const val EXTRA_GAME_SUPPRESS = "on"
     /** 这次隐藏是不是横屏视频（true 时新消息胶囊照弹，但整窗降到 30% 透明度） */
     const val EXTRA_GAME_SUPPRESS_VIDEO = "suppress_video"
+    /** dev-1032：App → 宿主，root/Shizuku 下拉临时唤出胶囊盒（只显示花，不放行自动消息） */
+    const val ACTION_GUARD_PEEK = "com.example.dynamicislandxposed.GUARD_PEEK"
+    const val EXTRA_GUARD_PEEK_MS = "guard_peek_ms"
     const val EXTRA_MEDIA_EXPANDED = "extra_media_expanded"
 
     /** App ↔ SystemUI：跨进程承载状态（谁在屏、矩形多少）。只同步事实，不做路由。 */
@@ -139,6 +142,16 @@ object IslandBridge {
     /** 小面板第一条该比"现在"晚多少毫秒：宿主进程读不到 App 的 EntryQueue，只能随门板一起带过去 */
     const val EXTRA_PANEL_LEAD = "extra_panel_lead"
 
+    /** App → 宿主：快照落盘路径（宿主拍不到 su 时用它画折射玻璃） */
+    const val ACTION_GLASS_SHARE = "com.example.dynamicislandxposed.GLASS_SHARE"
+
+    /** App → 宿主：实时帧通道开/关（MediaProjection 那边起来或停了） */
+    const val ACTION_GLASS_LIVE = "com.example.dynamicislandxposed.GLASS_LIVE"
+    const val EXTRA_GLASS_SHARE_PATH = "extra_glass_share_path"
+    const val EXTRA_GLASS_SHARE_SCALE = "extra_glass_share_scale"
+
+    const val EXTRA_GLASS_LIVE_ON = "extra_glass_live_on"
+
     /** 宿主大胶囊：App 推完整快照，宿主画单窗四行；点击/按钮/手势回事件 */
     const val ACTION_HOST_BIG_SNAPSHOT = "com.example.dynamicislandxposed.HOST_BIG_SNAPSHOT"
     const val ACTION_HOST_BIG_ACK = "com.example.dynamicislandxposed.HOST_BIG_ACK"
@@ -158,6 +171,7 @@ object IslandBridge {
     const val EXTRA_HOST_BIG_DEADLINE = "extra_host_big_deadline"
     /** 这次收起是手势触发的：宿主按「原地淡出」退场，不做右出 */
     const val EXTRA_HOST_BIG_EXIT_FADE = "extra_host_big_exit_fade"
+    const val EXTRA_HOST_BIG_DIM = "extra_host_big_dim"
     const val EXTRA_HOST_BIG_ENTER_AT = "extra_host_big_enter_at"
     const val EXTRA_HOST_BIG_SHOWN = "extra_host_big_shown"
     const val EXTRA_HOST_BIG_ROW_COUNT = "extra_host_big_row_count"
@@ -178,7 +192,19 @@ object IslandBridge {
     const val EXTRA_GLASS_ROWS = "extra_glass_rows"
     const val EXTRA_GLASS_TINT = "extra_glass_tint"
     const val EXTRA_GLASS_TINT_ORIGINAL = "extra_glass_tint_original"
+    const val EXTRA_GLASS_TINT_CUSTOM = "extra_glass_tint_custom"
     const val EXTRA_GLASS_DENSITY = "extra_glass_density"
+    const val EXTRA_GLASS_STYLE = "extra_glass_style"
+
+    /** 透镜边缘（物理折射）：宿主读不到 App prefs，随 CONFIG 带 */
+    const val EXTRA_GLASS_LENS = "extra_glass_lens"
+
+    /** 经典玻璃（正式版：条带柱面重映射 + 假高光），和 AGSL 折射并存，用开关切 */
+    const val EXTRA_GLASS_CLASSIC = "extra_glass_classic"
+
+    /** 折射手感：厚度/折射率/弯折带/边缘提亮，打包成 "54,155,20,44" */
+    const val EXTRA_GLASS_GPU = "extra_glass_gpu"
+    const val EXTRA_GLASS_SNAPSHOT = "extra_glass_snapshot"
 
     /** App → SystemUI：通知被撤回，删掉对应收纳条目 */
     const val ACTION_REMOVE_MESSAGE = "com.example.dynamicislandxposed.REMOVE_MESSAGE"
@@ -189,8 +215,10 @@ object IslandBridge {
     /** App → SystemUI：请宿主把花朵亮出来（badge<0 表示收掉），音乐收花时没有消息也要有落点 */
     const val ACTION_HOST_FLOWER = "com.example.dynamicislandxposed.HOST_FLOWER"
     const val EXTRA_BADGE = "extra_badge"
+    const val EXTRA_EXTRA_ROWS = "extra_extra_rows"
     /** SystemUI → App：宿主那朵花现在到底有没有画出来（App 靠它判断「有没有落点」） */
     const val ACTION_HOST_FLOWER_STATE = "com.example.dynamicislandxposed.HOST_FLOWER_STATE"
+    const val EXTRA_FLOWER_DIAG = "flower_diag"
     const val EXTRA_HOST_FLOWER = "extra_host_flower"
     /** 小窗回执里带上成功与否和失败原因，App 侧据此决定兜底 */
     const val EXTRA_STARTED = "extra_started"
@@ -349,7 +377,10 @@ object IslandBridge {
             // 3 秒拖长，两个胶囊到点更齐
             putExtra(EXTRA_CAPSULE_DEADLINE, deadline)
         }
-        runCatching { context.sendBroadcast(intent) }
+        // dev-854：宿主 → App 那半边上面已经走 Provider 直连；App → 宿主改走 Messenger 直连，
+        // 宿主没注册 sink 才退广播
+        if (toApp) runCatching { context.sendBroadcast(intent) }
+        else sendToHost(context, intent)
     }
 
     /**
@@ -377,7 +408,7 @@ object IslandBridge {
         val intent = Intent(ACTION_OPEN_PANEL).apply {
             addFlags(0x01000000) // FLAG_RECEIVER_INCLUDE_BACKGROUND
         }
-        runCatching { context.sendBroadcast(intent) }
+        sendToApp(context, intent)
     }
 
     /** SystemUI 宿主里点了花朵：让 App 进程去弹收纳面板（宿主自己不再建面板窗口） */
@@ -398,8 +429,9 @@ object IslandBridge {
             putExtra(EXTRA_FLOWER_TAP_AT, tapAt)
             putExtra(EXTRA_FLOWER_COLLAPSE_MS, durationMs)
         }
-        runCatching { context.sendBroadcast(intent) }
-        // 广播依赖 App 进程活着；再补一条显式 startService，进程被杀了系统也能把它拉起来
+        sendToApp(context, intent)
+        // 广播依赖 App 进程活着；直连不通时 sendToApp 已退广播，再补一条显式 startService，
+        // 进程被杀了系统也能把它拉起来
         runCatching {
             context.startService(Intent().apply {
                 setClassName(MODULE_PACKAGE, "com.example.dynamicislandxposed.IslandOverlayService")
@@ -419,7 +451,7 @@ object IslandBridge {
             putExtra("extra_pkg", pkg)
             if (pending != null) putExtra("extra_pending_intent", pending)
         }
-        runCatching { context.sendBroadcast(intent) }.onFailure {
+        runCatching { sendToHost(context, intent) }.onFailure {
             IslandTapDiag.record(context, "小窗广播发送失败：${it.javaClass.simpleName}:${it.message}")
         }
     }
@@ -432,24 +464,45 @@ object IslandBridge {
         context: Context,
         visible: Boolean,
         pkgs: List<String> = emptyList(),
-        icons: List<android.graphics.Bitmap> = emptyList()
+        icons: List<android.graphics.Bitmap> = emptyList(),
+        diag: String = ""
     ) {
         val intent = Intent(ACTION_HOST_FLOWER_STATE).apply {
             addFlags(0x01000000)
             setPackage(MODULE_PACKAGE)
             putExtra(EXTRA_HOST_FLOWER, visible)
+            if (diag.isNotEmpty()) putExtra(EXTRA_FLOWER_DIAG, diag)
             if (pkgs.isNotEmpty()) putExtra(EXTRA_TOP_PKGS, pkgs.toTypedArray())
             if (icons.isNotEmpty()) putExtra(EXTRA_TOP_ICONS, ArrayList(icons))
         }
-        runCatching { context.sendBroadcast(intent) }
+        sendToApp(context, intent)
     }
 
     fun hostFlower(
         context: Context,
         badge: Int,
         mediaDocked: Boolean = DockBus.mediaDocked,
-        mediaLive: Boolean = DockBus.musicLive
+        mediaLive: Boolean = DockBus.musicLive,
+        extraRows: Boolean = false
     ) {
+        // 直连优先：宿主注册过大胶囊 sink 时，这一句就是同帧到；
+        // 直连没建起来（宿主刚重启 / 从没建过大胶囊窗）才退广播 —— 和快照通道同一个口径。
+        val dna = Bundle().apply {
+            putInt(EXTRA_BADGE, badge)
+            putBoolean(EXTRA_MEDIA_DOCKED, mediaDocked)
+            putBoolean(EXTRA_MEDIA_LIVE, mediaLive)
+            putBoolean(EXTRA_EXTRA_ROWS, extraRows)
+            putStringArray(EXTRA_TOP_PKGS, IslandInbox.groups().take(6).map { it.pkg }.toTypedArray())
+            putParcelableArrayList(EXTRA_TOP_ICONS, ArrayList(FlowerIcons.bitmaps(context)))
+            updateConfigExtras(context, this)
+        }
+        if (HostBigDirect.pushFlower(badge, mediaDocked, mediaLive, extraRows, dna)) {
+            IslandTapDiag.recordEvent(
+                context, "CMD", "直连", "IslandBridge",
+                "开花直连 badge=$badge 单行=$extraRows docked=$mediaDocked live=$mediaLive"
+            )
+            return
+        }
         // 每次请宿主开花前，先把当前位置/尺寸推一遍。宿主进程读不到 App 的 prefs，
         // 一旦它手里是默认配置，花就会按默认位置（摄像头那一片）画出来 —— 就是「小花往摄像头跑」
         runCatching { updateConfig(context, IslandPrefs.load(context)) }
@@ -459,6 +512,8 @@ object IslandBridge {
             putExtra(EXTRA_BADGE, badge)
             putExtra(EXTRA_MEDIA_DOCKED, mediaDocked)
             putExtra(EXTRA_MEDIA_LIVE, mediaLive)
+            // 只有下载 / VPN 行时 badge=0、没在播，宿主凭这一位才知道该把花画出来
+            putExtra(EXTRA_EXTRA_ROWS, extraRows)
             // 位置/尺寸直接塞进这一条广播：宿主不用再发 requestConfig、App 再补发一次，
             // 少两个往返，「花出来得慢」大半就出在那个往返上
             val snap = IslandPrefs.load(context)
@@ -478,13 +533,29 @@ object IslandBridge {
             val artNow = runCatching { scaleArt(NowArt.bitmap) }.getOrNull()
             if (artNow != null) putExtra(EXTRA_ALBUM_ART, artNow)
         }
-        runCatching { context.sendBroadcast(intent) }
+        // dev-854：这里本来就只会在直连失败后走到；改走统一入口（直连再试一次，不成退广播）
+        sendToHost(context, intent)
+    }
+
+    /** 花的位置/尺寸：直连的 Bundle 和广播的 Intent 用同一套 key，宿主只写一份解析 */
+    private fun updateConfigExtras(context: Context, into: Bundle) {
+        val snap = IslandPrefs.load(context)
+        into.putInt(EXTRA_Y_DP, snap.yDp)
+        into.putInt(EXTRA_X_DP, snap.xDp)
+        into.putInt(EXTRA_WIDTH_PERCENT, snap.widthPercent)
+        into.putInt(EXTRA_DOCK_DP, snap.dockDp)
+        into.putInt(EXTRA_DOCK_X_DP, snap.dockXDp.roundToInt())
+        into.putInt(EXTRA_DOCK_Y_DP, snap.dockYDp.roundToInt())
+        into.putInt(EXTRA_DOCK_X_HALF, (snap.dockXDp * 2).roundToInt())
+        into.putInt(EXTRA_DOCK_Y_HALF, (snap.dockYDp * 2).roundToInt())
+        // 承载方式等设置也带上，宿主不必再索要一次配置
+        into.putInt(EXTRA_CARRIER_MODE, snap.carrierMode)
     }
 
     /** 发送白名单 + 常驻通知开关 */
     /** 请求钩子进程切通话路由（听筒/免提） */
     fun callSpeaker(context: Context, on: Boolean) {
-        broadcast(context, Intent(ACTION_CALL_SPEAKER).apply {
+        sendToHost(context, Intent(ACTION_CALL_SPEAKER).apply {
             putExtra(EXTRA_SPEAKER_ON, on)
         })
     }
@@ -495,7 +566,7 @@ object IslandBridge {
         handleOngoing: Boolean,
         blocked: Set<String> = emptySet()
     ) {
-        broadcast(
+        sendToHost(
             context,
             Intent(ACTION_UPDATE_PACKAGES).apply {
                 putStringArrayListExtra(EXTRA_PACKAGE_LIST, ArrayList(packages))
@@ -505,11 +576,35 @@ object IslandBridge {
         )
     }
 
+    // ── dev-853：进程内配置变更回调 ─────────────────────────────────────────
+    // 以前 CONFIG 广播不带包名：本进程注册的动态接收器（DockBus / 监听器 / IslandView）
+    // 也会被系统投回来。这条 Intent 带着 6 个图标 + 封面位图，内联进 Parcel 约 200KB，
+    // 一次广播要往本进程投 3 份 —— 超过进程 binder 异步缓冲（约 512KB），第三条就会
+    // FAILED_TRANSACTION，AMS 随即以「Can't deliver broadcast」把 App 杀掉（10:49 三条 am_kill）。
+    // 现在 CONFIG 只发给 SystemUI 宿主；进程内想知道「配置变了」的直接挂回调。
+    private val localConfigHooks = java.util.concurrent.CopyOnWriteArrayList<() -> Unit>()
+
+    fun addLocalConfigHook(hook: () -> Unit) {
+        if (!localConfigHooks.contains(hook)) localConfigHooks.add(hook)
+    }
+
+    fun removeLocalConfigHook(hook: () -> Unit) {
+        localConfigHooks.remove(hook)
+    }
+
+    /** 进程内派发「配置变了」：直接跑回调，不再绕系统广播回自己 */
+    fun dispatchLocalConfig() {
+        for (h in localConfigHooks.toTypedArray()) runCatching { h() }
+    }
+
     /** 推送位置 / 尺寸配置 */
     fun updateConfig(context: Context, snapshot: IslandPrefs.Snapshot) {
-        broadcast(
+        sendToHost(
             context,
             Intent(ACTION_CONFIG).apply {
+                // dev-853：只发 SystemUI 宿主（宿主读不到 App 的 SharedPreferences）；
+                // 不再让系统把这条大广播投回本进程的动态接收器（见上方 localConfigHooks 注释）
+                setPackage("com.android.systemui")
                 putExtra(EXTRA_Y_DP, snapshot.yDp)
                 putExtra(EXTRA_X_DP, snapshot.xDp)
                 putExtra(EXTRA_WIDTH_PERCENT, snapshot.widthPercent)
@@ -540,9 +635,17 @@ object IslandBridge {
                 putExtra(EXTRA_GLASS_ROWS, GlassStyle.rowRegions(context))
                 putExtra(EXTRA_GLASS_TINT, GlassStyle.tintRgb(context))
                 putExtra(EXTRA_GLASS_TINT_ORIGINAL, GlassStyle.tintOriginal(context))
+                putExtra(EXTRA_GLASS_TINT_CUSTOM, GlassStyle.tintCustom(context))
                 putExtra(EXTRA_GLASS_DENSITY, GlassStyle.density(context))
+                putExtra(EXTRA_GLASS_STYLE, GlassStyle.style(context))
+                putExtra(EXTRA_GLASS_LENS, GlassStyle.lensOn(context))
+                putExtra(EXTRA_GLASS_CLASSIC, GlassStyle.classicGlass(context))
+                putExtra(EXTRA_GLASS_GPU, GlassStyle.gpuRaw(context))
+                putExtra(EXTRA_GLASS_SNAPSHOT, GlassStyle.snapshotEnabled(context))
             }
         )
+        // 进程内「配置变了」：直接派发本进程回调（宿主那份刚发走）
+        dispatchLocalConfig()
     }
 
     /**
@@ -551,16 +654,27 @@ object IslandBridge {
      */
     /** 宿主上滑删了那朵花：通知 App 把收纳队列一起清掉（队列的权威在 App 进程） */
     fun clearInbox(context: Context) {
-        broadcast(
+        sendToApp(
             context,
             Intent(ACTION_CLEAR_INBOX).apply { setPackage(MODULE_PACKAGE) }
+        )
+    }
+
+    /** dev-1032：root/Shizuku 下拉状态栏时，请宿主临时显示守隐的胶囊盒 5 秒 */
+    fun guardPeek(context: Context, durationMs: Long) {
+        sendToHost(
+            context,
+            Intent(ACTION_GUARD_PEEK).apply {
+                setPackage("com.android.systemui")
+                putExtra(EXTRA_GUARD_PEEK_MS, durationMs.coerceIn(500L, 15_000L))
+            }
         )
     }
 
     /** 横屏游戏守护：宿主判定变化时通知 App，让 App 窗口（大面板）一起收 */
     fun notifyGameSuppress(context: Context, on: Boolean, video: Boolean = false) {
         runCatching {
-            broadcast(
+            sendToApp(
                 context,
                 Intent(ACTION_GAME_SUPPRESS).apply {
                     putExtra(EXTRA_GAME_SUPPRESS, on)
@@ -573,11 +687,11 @@ object IslandBridge {
 
     /** 让 SystemUI 里的采集实例重建一次（权限变更后需要重新打开才有数据） */
     fun restartSpectrum(context: Context) {
-        broadcast(context, Intent(ACTION_SPECTRUM_RESTART).apply { setPackage("com.android.systemui") })
+        sendToHost(context, Intent(ACTION_SPECTRUM_RESTART).apply { setPackage("com.android.systemui") })
     }
 
     fun requestConfig(context: Context) {
-        broadcast(
+        sendToApp(
             context,
             Intent(ACTION_REQUEST_CONFIG).apply { setPackage(MODULE_PACKAGE) }
         )
@@ -595,7 +709,7 @@ object IslandBridge {
         seq: Long = 0L,
         badge: Int = -1
     ) {
-        broadcast(
+        sendToHost(
             context,
             Intent(ACTION_SHOW_TO_HOST).apply {
                 if (seq != 0L) putExtra(EXTRA_HOST_SHOW_SEQ, seq)
@@ -626,7 +740,7 @@ object IslandBridge {
 
     /** 把「通知堆叠探测」结果回传给 App（写入诊断） */
     fun stackProbe(context: Context, text: String, best: Boolean = false) {
-        broadcast(
+        sendToApp(
             context,
             Intent(ACTION_STACK_PROBE).apply {
                 putExtra(EXTRA_STACK_PROBE, text)
@@ -637,7 +751,7 @@ object IslandBridge {
 
     /** 宿主窗口级模糊探针结果回传（宿主进程的内存 App 读不到，只能走广播落盘） */
     fun hostBlurProbe(context: Context, text: String) {
-        broadcast(
+        sendToApp(
             context,
             Intent(ACTION_HOST_BLUR_PROBE).apply { putExtra(EXTRA_HOST_BLUR_PROBE, text) }
         )
@@ -645,7 +759,10 @@ object IslandBridge {
 
     /** 任意进程 → 另一进程：同步一帧承载矩形。 */
     fun carrierState(context: Context, snapshot: CarrierSnapshot) {
-        broadcast(context, snapshot.toIntent())
+        val intent = snapshot.toIntent()
+        // dev-854：双向都走直连（App→宿主 Messenger；宿主→App Provider），广播只做兜底
+        if (context.packageName == MODULE_PACKAGE) sendToHost(context, intent)
+        else sendToApp(context, intent)
     }
 
     /** App → 宿主：把这一层的行数据推过去，由宿主进程画面板（只有宿主能逐行下发模糊区域） */
@@ -659,7 +776,7 @@ object IslandBridge {
         widthPx: Int = -1,
         leadMs: Long = 0L
     ) {
-        broadcast(
+        sendToHost(
             context,
             Intent(ACTION_PANEL_SHOW).apply {
                 putExtra(EXTRA_PANEL_LAYER, layer)
@@ -685,7 +802,7 @@ object IslandBridge {
 
     /** App → 宿主：只更新面板 y / 宽度（面板已经画出来之后用） */
     fun panelGeom(context: Context, yPx: Int, widthPx: Int) {
-        broadcast(
+        sendToHost(
             context,
             Intent(ACTION_PANEL_GEOM).apply {
                 putExtra(EXTRA_PANEL_Y, yPx)
@@ -801,7 +918,7 @@ object IslandBridge {
         buildMs: Long = -1L,
         sentAt: Long = 0L
     ) {
-        broadcast(
+        sendToApp(
             context,
             Intent(ACTION_PANEL_ACK).apply {
                 putExtra(EXTRA_PANEL_SHOWN, shown)
@@ -815,7 +932,7 @@ object IslandBridge {
     /** 探测 SystemUI 宿主是否可用（谁应答说明模块进了 SystemUI） */
     /** App 的音乐岛展开/收起：让宿主那边的消息胶囊同步下移/上移 */
     fun mediaLayout(context: Context, expanded: Boolean) {
-        broadcast(
+        sendToHost(
             context,
             Intent(ACTION_MEDIA_LAYOUT).apply {
                 putExtra(EXTRA_MEDIA_EXPANDED, expanded)
@@ -824,7 +941,7 @@ object IslandBridge {
     }
 
     fun pingHost(context: Context, forceCapture: Boolean = false) {
-        broadcast(
+        sendToHost(
             context,
             Intent(ACTION_PING).apply {
                 if (forceCapture) putExtra(EXTRA_FORCE_CAPTURE, true)
@@ -834,7 +951,7 @@ object IslandBridge {
 
     /** SystemUI 回应探测，带上实际用上的窗口类型 */
     fun pongHost(context: Context, windowType: Int, ready: Boolean, diag: String? = null) {
-        broadcast(
+        sendToApp(
             context,
             Intent(ACTION_PONG).apply {
                 putExtra(EXTRA_HOST_WINDOWS, IslandView.liveWindowCount())
@@ -847,7 +964,7 @@ object IslandBridge {
 
     /** 通知被撤回时同步清掉宿主里的收纳条目 */
     fun removeMessage(context: Context, pkg: String, text: String?) {
-        broadcast(
+        sendToHost(
             context,
             Intent(ACTION_REMOVE_MESSAGE).apply {
                 putExtra(EXTRA_PKG, pkg)
@@ -864,7 +981,7 @@ object IslandBridge {
         drawWindowType: Int = 0
     ) {
         if (seq == 0L) return
-        broadcast(
+        sendToApp(
             context,
             Intent(ACTION_HOST_SHOW_ACK).apply {
                 putExtra(EXTRA_HOST_SHOW_SEQ, seq)
@@ -876,7 +993,7 @@ object IslandBridge {
 
     /** SystemUI 侧回执：宿主活着并且已经接过这条消息 */
     fun hostAck(context: Context, liveWindows: Int = IslandView.liveWindowCount(), windowType: Int = 0) {
-        broadcast(
+        sendToApp(
             context,
             Intent(ACTION_HOST_ACK).apply {
                 putExtra(EXTRA_HOST_WINDOWS, liveWindows)
@@ -890,7 +1007,7 @@ object IslandBridge {
 
     /** 同步「接管状态栏 / 隐藏挖孔黑边」开关 */
     fun hostMode(context: Context, enabled: Boolean, hideCutout: Boolean) {
-        broadcast(
+        sendToHost(
             context,
             Intent(ACTION_HOST_MODE).apply {
                 putExtra(EXTRA_HOST_ENABLED, enabled)
@@ -900,7 +1017,7 @@ object IslandBridge {
     }
 
     fun hide(context: Context) {
-        broadcast(context, Intent(ACTION_HIDE))
+        sendToHost(context, Intent(ACTION_HIDE))
     }
 
     fun hideCapsule(context: Context) {
@@ -925,7 +1042,7 @@ object IslandBridge {
 
     /** 只让宿主收掉位置页预览；不影响正在显示的真实消息 */
     fun hidePreview(context: Context) {
-        broadcast(context, Intent(ACTION_HIDE_PREVIEW))
+        sendToHost(context, Intent(ACTION_HIDE_PREVIEW))
     }
 
     /**
@@ -938,7 +1055,57 @@ object IslandBridge {
     private var snapDirect = 0
     private var snapFallback = 0
 
+    /** 给快照抹除用的宿主大胶囊矩形（宿主窗不归本进程注册，只能按它的几何自己算） */
+    internal fun glassShared(context: Context, bytes: ByteArray, scale: Float, ox: Int = 0, oy: Int = 0) {
+        sendToHost(
+            context,
+            Intent(ACTION_GLASS_SHARE).apply {
+                putExtra(EXTRA_GLASS_SHARE_BYTES, bytes)
+                putExtra(EXTRA_GLASS_SHARE_SCALE, scale)
+                putExtra(EXTRA_GLASS_SHARE_ORIGIN_X, ox)
+                putExtra(EXTRA_GLASS_SHARE_ORIGIN_Y, oy)
+            }
+        )
+    }
+
+    const val EXTRA_GLASS_SHARE_BYTES = "extra_glass_share_bytes"
+
+    const val EXTRA_GLASS_SHARE_ORIGIN_X = "extra_glass_share_ox"
+    const val EXTRA_GLASS_SHARE_ORIGIN_Y = "extra_glass_share_oy"
+
+    /**
+     * 告诉宿主「实时帧现在有/没有了」。
+     *
+     * 宿主是另一个进程，看不到 App 的 GlassMirrorService 静态字段；没有这条广播，
+     * 它就只能等大胶囊弹出时才去连（这台机器上大胶囊窗经常没建，于是永远是「帧通道=关」）。
+     */
+    internal fun glassLive(context: Context, on: Boolean) {
+        sendToHost(
+            context,
+            Intent(ACTION_GLASS_LIVE).apply { putExtra(EXTRA_GLASS_LIVE_ON, on) }
+        )
+    }
+
     internal fun hostBigSnapshot(context: Context, snapshot: HostBigSnapshot) {
+        // 抓图前要把宿主那几扇行窗抹掉，否则宿主大胶囊会把自己拍进快照里（玻璃里出现鬼影）
+        runCatching {
+            if (snapshot.visible) {
+                val dm = context.resources.displayMetrics
+                val w = if (snapshot.widthPx > 0) snapshot.widthPx else dm.widthPixels
+                val rowH = (58 * dm.density).toInt()
+                val gap = (6 * dm.density).toInt()
+                val n = snapshot.rows.size.coerceAtLeast(1)
+                val h = rowH * n + gap * (n - 1)
+                val pad = (6 * dm.density).toInt()
+                val left = (dm.widthPixels - w) / 2 - pad
+                val top = snapshot.yPx - pad
+                GlassSnapshot.setExtraRects(
+                    listOf(
+                        android.graphics.Rect(left, top, left + w + pad * 2, top + h + pad * 2)
+                    )
+                )
+            }
+        }
         val extras = hostBigSnapshotExtras(snapshot)
         // 直连优先：宿主建窗时注册过 Messenger，就一帧直接投过去，不进广播队列
         if (HostBigDirect.push(extras)) {
@@ -971,6 +1138,7 @@ object IslandBridge {
             putBoolean(EXTRA_HOST_BIG_MEDIA_LIVE, snapshot.mediaLive)
             putLong(EXTRA_HOST_BIG_DEADLINE, snapshot.deadlineUptimeMs)
             putBoolean(EXTRA_HOST_BIG_EXIT_FADE, snapshot.exitFade)
+            putBoolean(EXTRA_HOST_BIG_DIM, snapshot.dim)
             putLong(EXTRA_HOST_BIG_ENTER_AT, snapshot.enterAtUptimeMs)
         }
     }
@@ -994,6 +1162,7 @@ object IslandBridge {
             mediaLive = intent.getBooleanExtra(EXTRA_HOST_BIG_MEDIA_LIVE, false),
             deadlineUptimeMs = intent.getLongExtra(EXTRA_HOST_BIG_DEADLINE, 0L),
             exitFade = intent.getBooleanExtra(EXTRA_HOST_BIG_EXIT_FADE, false),
+            dim = intent.getBooleanExtra(EXTRA_HOST_BIG_DIM, false),
             enterAtUptimeMs = intent.getLongExtra(EXTRA_HOST_BIG_ENTER_AT, 0L)
         )
     }
@@ -1140,6 +1309,51 @@ object IslandBridge {
                 )
             }
         }
+    }
+
+    /** dev-854：宿主 → App 动作直连线程（binder 调用不能压调用方线程） */
+    private val bridgeToAppExec: java.util.concurrent.ExecutorService by lazy {
+        java.util.concurrent.Executors.newSingleThreadExecutor { r ->
+            Thread(r, "capsule-bridge-to-app").apply { isDaemon = true }
+        }
+    }
+
+    /**
+     * dev-854：App → SystemUI 宿主的动作统一入口。
+     * 先走 HostBigDirect（Messenger 直连）；宿主还没注册 sink（旧宿主/没起）才退广播兜底。
+     * 返回 true = 已经走直连（不用再广播）。
+     */
+    internal fun sendToHost(context: Context, intent: Intent): Boolean {
+        val action = intent.action ?: return false
+        val extras = intent.extras?.let { Bundle(it) } ?: Bundle()
+        if (HostBigDirect.pushAction(action, extras)) return true
+        broadcast(context, intent)
+        return false
+    }
+
+    /**
+     * dev-854：SystemUI 宿主 → App 的动作统一入口。
+     * 先走 CapsuleClockProvider（binder 直连 → IslandOverlayService.handleAckIntent）；
+     * 直连不通（App 进程没起 / 旧版本没有这个 method）才退广播兜底。
+     * 返回 true = 已排进直连（不用再广播）。
+     */
+    internal fun sendToApp(context: Context, intent: Intent): Boolean {
+        val action = intent.action ?: return false
+        val extras = Bundle(intent.extras ?: Bundle())
+        extras.putString(CapsuleClockProvider.EXTRA_ACTION, action)
+        val fallback = Runnable { broadcast(context, intent) }
+        val queued = runCatching {
+            bridgeToAppExec.execute {
+                val ok = runCatching {
+                    context.contentResolver.call(
+                        CapsuleClockProvider.URI, CapsuleClockProvider.METHOD_ACTION, null, extras
+                    )?.getBoolean("ok", false) ?: false
+                }.getOrDefault(false)
+                if (!ok) runCatching { fallback.run() }
+            }
+        }.isSuccess
+        if (!queued) fallback.run()
+        return queued
     }
 
     private fun broadcast(context: Context, intent: Intent) {
