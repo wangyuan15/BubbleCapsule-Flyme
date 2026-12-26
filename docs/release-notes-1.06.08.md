@@ -43,3 +43,31 @@
 - 包名：`io.github.wangyuan15.bubblecapsule`
 - minSdk：26，targetSdk：34
 - 签名：v2/v3
+
+---
+
+## 2026-12-26 修订正式版（dev-1169 基线）
+
+在 12-23 正式版基础上汇总 dev-1036～dev-1169 一轮迭代，版本号仍为 1.06.08（vc608），可直接覆盖安装。
+
+### 详情大卡白卡根治
+- 定位展开前/回收白色卡片的来源：Flyme `AnimatedDialog` 的 `GhostedViewTransitionAnimator` 把 QS 磁贴白色快照 ghost 放进详情 DecorView 的 ViewOverlay（不在 View 树）。
+- 给 ghost 背景（`GhostedViewTransitionAnimatorController$WrappedDrawable`）设置 `#74D9A9E3` 的 SRC_IN 滤色；`ViewGroupOverlay.add(View)` / `ViewOverlay.add(Drawable)` 加入后立即上色，overlay 探针兜底补色。
+- 详情玻璃 / 染底统一 `#74D9A9E3`，与通知卡（`#AAD9A9E3`）同一色系。
+
+### 通知中心与 QS 玻璃
+- 通知卡片背景层 AGSL 玻璃、厚玻璃多层厚边与枕形/梯台造型、贴边窄环消除中部折线、弯折带统一。
+- 拖动/滑动/通知中心↔QS 切换期间玻璃保持并逐帧重采样；系统媒体卡片也走 AGSL 玻璃；实时条带合成悬浮窗/PiP 小窗。
+- 「折射桌面壁纸」改为背景来源选择（低延迟壁纸采样），与透镜算法/字色慢帧解耦。
+- 玻璃质感三选一（透明 / 磨砂 / 纹理），原「胶囊磨砂（中间磨砂层）」开关合并进质感选择；Qyin 液态光感（清透度、按压整颗光晕、指尖冷蓝光晕）。
+- QS 磁贴与滑块玻璃化、字色判定、锁屏/横屏/剪裁兜底；透明档锁屏白闪兜底（无帧遮 / 透明遮）。
+
+### 宿主与音乐岛
+- 修复点花展开时音乐岛胶囊不显示（`BigCapsulePanelHost` 统一取实例、`HostBigMirror` 按 owner 绑定、收窗清镜像武装态）。
+- 宿主独占入场、暂停/停止即收音乐胶囊并同步切应用盒、横屏游戏点花强制唤出音乐岛、截屏调用移出主线程。
+- 音乐大胶囊行/窗/动画/手势/诊断模块化拆分，行为与几何口径不变。
+- 多系统灵动岛样式测试台（纯预览）。
+
+### 稳定性与诊断
+- 修复设置滑杆拖动崩溃、通知卡 alpha 被 `setAlpha` 覆盖、回收后通知玻璃恢复等问题。
+- 诊断新增通知中心玻璃快照、详情形变/白卡像素采样（展后 +60/+150/+260 三拍）、ViewOverlay/ghost 信息等。
