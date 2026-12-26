@@ -92,6 +92,13 @@ object IslandSystemUiHost {
         HostInboxPanel.followHostCapsule()
     }
 
+    /** 无大胶囊时宿主小面板的配置基位（竖屏 = 用户设置的 yDp；横屏按布局换算）。 */
+    fun hostPanelBaseY(context: Context): Int {
+        if (!configReceived) return -1
+        val yDp = IslandLayout.capsuleYDp(context, lastSnapshot.yDp)
+        return (yDp * context.resources.displayMetrics.density).toInt()
+    }
+
     /**
      * 宿主进程的到点统一兜底：窗口态胶囊走淡出/入花，注入态胶囊由 StatusBarIsland 收。
      * 以前两个 closeVisible 各写一遍，宿主侧没有和 App 对称的收口点。
@@ -144,6 +151,7 @@ object IslandSystemUiHost {
             DockBus.remove()
         }
         startInjectionHeartbeat(appCtx)
+        runCatching { HostLockWatcher.ensure(appCtx) }
         Log.d(TAG, "statusbar island callbacks bound")
     }
 
@@ -189,6 +197,8 @@ object IslandSystemUiHost {
         // 立刻回一条：App 可能刚打开页面，正是它读 hostInjected 的时刻
         ackNow(ctx)
         runCatching { HostBigCapsule.prewarm(ctx) }
+        // 预先登记 App→宿主 的画布直连 sink：首帧大胶囊不必再退广播兜底（23:38 首帧广播迟到 700ms+）
+        runCatching { HostBigCapsule.ensureSink(ctx) }
         heartbeatHandler.postDelayed(heartbeatRunnable, 2 * 60 * 1000L)
     }
 
@@ -248,6 +258,7 @@ object IslandSystemUiHost {
         }
         context = appCtx
         island = view
+        runCatching { HostLockWatcher.ensure(appCtx) }
         // 宿主窗口级模糊实测：注入模式下我们没有自己的窗口，先建一扇 1dp 透明窗试
         // setBlurRegions 到底调不调得通（结论回传 App 落盘，诊断页可看）
         runCatching { HostBlurProbe.runOnce(appCtx) }
@@ -426,13 +437,17 @@ object IslandSystemUiHost {
         val drawDiag = "折=" + (GlassPillDrawable.lastPath.ifBlank { "-" }) +
             " " + GlassGpu.diagText() +
             " snap=" + (GlassSnapshot.sharp != null) +
-            " snapOn=" + runCatching { GlassStyle.snapshotEnabled(ctx) }.getOrDefault(false) +
+            " wp=" + runCatching { GlassStyle.wallpaperSourceEnabled(ctx) }.getOrDefault(false) +
+            " 锁=" + runCatching { HostLockWatcher.diag() }.getOrDefault("-") +
+            " live=" + runCatching { GlassStyle.lowLatencyStripEnabled(ctx) }.getOrDefault(false) +
             " 玻璃帧:" + HostBigCapsule.glassChannelDiag() +
             " 磨砂层=" + GlassPillDrawable.lastFrostedMode.ifBlank { "-" } +
             " 板膜=" + GlassPillDrawable.lastPlateFrostedMode.ifBlank { "-" } +
             " 行膜=" + GlassPillDrawable.lastBigRowFrostedMode.ifBlank { "-" } +
             " 行板绘=" + GlassPillDrawable.bigRowDrawCount +
             "(" + "%.0f".format(GlassPillDrawable.bigRowLastW) + "x" + "%.0f".format(GlassPillDrawable.bigRowLastH) + ")" +
+            " 行采=" + GlassPillDrawable.bigRowLastDrawPos + "(" + GlassPillDrawable.bigRowLastPosSrc + ")" +
+            " 行移=" + HostRowWindow.lastMoveDiag +
             " 系统区域=" + HostRowWindow.systemActiveCount +
             " 行区域=" + HostRowWindow.lastRegionDiag.take(90) +
             " s=" + "%.3f".format(GlassSnapshot.scale) +
@@ -601,6 +616,8 @@ object IslandSystemUiHost {
         // 亮度/磨砂等外观配置变更：在屏的大面板按新值重刷一遍背景
         BigCapsulePanelHost.peek()?.refreshMaterials()
         HostBigCapsule.refreshMaterials()
+        // App 每次发 CONFIG 都是活的：顺手刷新画布直连 sink（App 重启/宿主早于 App 启动时把首帧直连接回来）
+        context?.let { runCatching { HostBigCapsule.ensureSink(it, force = true) } }
         // 之前因为没有位置信息而没画的花，配置到手后补上
         if (first) {
             val ctx = context

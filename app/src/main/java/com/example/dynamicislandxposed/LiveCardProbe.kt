@@ -1504,6 +1504,8 @@ internal object LiveCardProbe {
                 val root = views[i] ?: continue
                 if (!root.isAttachedToWindow) continue
                 val ty = ps.getOrNull(i)?.type ?: 0
+                // dev-1071：只读记录通知中心/控制中心皮肤 hook 候选，不参与让位与绘制。
+                runCatching { ShadeSkinProbe.scan(root, ty) }
                 if (ty == 2040 && root.isShown) shadeVis = true
                 // 屏幕上的卡挂在状态栏窗里：卡在屏时它从 84 长到 2400/495，收起才回落。
                 // 2040 那份行是副本，每秒重建但屏幕不动，不能拿它判「卡在不在」。

@@ -14,6 +14,7 @@ import android.graphics.Shader
 import android.os.Build
 import android.os.Bundle
 import android.view.Gravity
+import android.view.MotionEvent
 import android.view.View
 import android.widget.Button
 import android.widget.FrameLayout
@@ -56,7 +57,7 @@ class GlassLabActivity : Activity() {
             textSize = 12f
             setShadowLayer(6f, 0f, 1f, 0xCC000000.toInt())
             setPadding(dp(18), dp(40), dp(18), 0)
-            text = "液态玻璃实验台 · 拖动下面四个滑块看边缘形变"
+            text = "液态玻璃实验台 · 拖动滑块看边缘形变；按住胶囊看指尖光晕"
         }
         root.addView(statusText, FrameLayout.LayoutParams(-1, -2, Gravity.TOP))
 
@@ -75,6 +76,9 @@ class GlassLabActivity : Activity() {
         panel.addView(slider("边缘带宽", 4, 26, 20) { v -> labView.bandDp = v.toFloat() })
         panel.addView(slider("色散", 0, 60, 20) { v -> labView.disp = v / 1000f })
         panel.addView(slider("不透明度", 20, 100, 92) { v -> labView.opacity = v / 100f })
+        // dev-1036 §19.197：Qyin 光感对照（清透度默认 0 = 与 1.06.08 同一弯折强度）
+        panel.addView(slider("清透度", 0, 100, labView.qyinClarity) { v -> labView.qyinClarity = v })
+        panel.addView(slider("光晕强度", 0, 100, labView.qyinShine) { v -> labView.qyinShine = v })
 
         val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
         row.addView(Button(this).apply {
@@ -85,6 +89,15 @@ class GlassLabActivity : Activity() {
             text = "真实尺寸"
             setOnClickListener { applyPreset(23.3f, 48f) }
         }, LinearLayout.LayoutParams(0, -2, 1f))
+        val qyinBtn = Button(this).apply {
+            text = if (labView.qyinOn) "光感：开" else "光感：关"
+            setOnClickListener {
+                labView.qyinOn = !labView.qyinOn
+                text = if (labView.qyinOn) "光感：开" else "光感：关"
+                labView.invalidate()
+            }
+        }
+        row.addView(qyinBtn, LinearLayout.LayoutParams(0, -2, 1f))
         row.addView(Button(this).apply {
             text = "重置"
             setOnClickListener {
@@ -93,6 +106,9 @@ class GlassLabActivity : Activity() {
                 labView.bandDp = 20f
                 labView.disp = 0.020f
                 labView.opacity = 0.92f
+                labView.qyinOn = GlassStyle.DEFAULT_QYIN_ON
+                labView.qyinClarity = GlassStyle.DEFAULT_QYIN_CLARITY
+                labView.qyinShine = GlassStyle.DEFAULT_QYIN_SHINE
                 recreatePanel(this@GlassLabActivity)
             }
         }, LinearLayout.LayoutParams(0, -2, 1f))
@@ -184,6 +200,12 @@ class GlassLabView(context: android.content.Context) : View(context) {
     var bandDp = 20f
     var disp = 0.020f
     var opacity = 0.92f
+    /** dev-1036 §19.197：实验台同样走 Qyin 光感层，默认跟随设置里的当前值 */
+    var qyinOn = GlassStyle.qyinOn(context)
+    var qyinClarity = GlassStyle.qyinClarity(context)
+    var qyinShine = GlassStyle.qyinShine(context)
+    private val qyinFx = QyinGlassFx()
+    private val screenLoc = IntArray(2)
 
     private var backdrop: Bitmap? = null
     private var backdropIndex = 0
@@ -201,6 +223,27 @@ class GlassLabView(context: android.content.Context) : View(context) {
     private val pillPath = Path()
 
     private val density get() = resources.displayMetrics.density
+
+    // dev-1036 §19.197：按住/拖动实验台胶囊时显示指尖光晕；只观察，不拦截父容器事件
+    override fun onTouchEvent(event: MotionEvent): Boolean {
+        GlassTouchGlow.onTouch(event)
+        removeCallbacks(glowTicker)
+        postDelayed(glowTicker, 16L)
+        invalidate()
+        return true
+    }
+
+    private val glowTicker = object : Runnable {
+        override fun run() {
+            invalidate()
+            if (GlassTouchGlow.animating()) postDelayed(this, 16L)
+        }
+    }
+
+    override fun onDetachedFromWindow() {
+        removeCallbacks(glowTicker)
+        super.onDetachedFromWindow()
+    }
 
     override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
         super.onSizeChanged(w, h, oldw, oldh)
@@ -303,10 +346,28 @@ class GlassLabView(context: android.content.Context) : View(context) {
                     fres = 0.30f,
                     fullBand = true,
                     alpha = opacity,
-                    disp = disp
+                    disp = disp,
+                    clarity = if (qyinOn) qyinClarity / 100f else 0f
                 )
             }.getOrDefault(false)
             shaderError = if (ok) null else GlassGpu.lastError.ifBlank { "GlassGpu 不可用" }
+        }
+
+        // dev-1036 §19.197：与真实胶囊同一份 Qyin 光感层 / 指尖光晕
+        if (qyinOn) {
+            qyinFx.drawCoat(canvas, pill, pillPath)
+            if (qyinShine > 0) {
+                val gi = GlassTouchGlow.intensity()
+                if (gi > 0.002f) {
+                    getLocationOnScreen(screenLoc)
+                    qyinFx.drawGlint(
+                        canvas, pill, pillPath,
+                        GlassTouchGlow.pointerX() - screenLoc[0],
+                        GlassTouchGlow.pointerY() - screenLoc[1],
+                        density, gi, qyinShine
+                    )
+                }
+            }
         }
 
         // 描边 + 内侧亮边：让边界明确，便于判断折射范围

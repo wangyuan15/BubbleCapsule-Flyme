@@ -70,6 +70,8 @@ internal object HostBigDirect {
     }
 
     const val KEY_GLASS_BYTES = "g_bytes"
+    /** dev-1117 §19.270：玻璃帧改为只读 fd 走 Bundle，避免 600KB+ JPEG 写满 Binder 缓冲 */
+    const val KEY_GLASS_FD = "g_fd"
     const val KEY_GLASS_W = "g_w"
     const val KEY_GLASS_H = "g_h"
     const val KEY_GLASS_SCALE = "g_scale"
@@ -350,7 +352,15 @@ internal object HostBigDirect {
     @Volatile private var glassLastAt = 0L
     @Volatile private var glassLastGap = 0L
 
-    fun pushGlass(bytes: ByteArray, w: Int, h: Int, scale: Float, ox: Int, oy: Int): Boolean {
+    /**
+     * dev-1117 §19.270：原尺寸壁纸 JPEG 常达 600KB+，之前直接 putByteArray 进 Messenger，
+     * 又同时广播同尺寸字节，Binder 事务缓冲（每进程约 1MB）被并发写满，dmesg 报
+     * `transaction failed 29201/-28, size 609xxx`；AMS 以 Can't deliver broadcast 杀掉
+     * SystemUI，重起后再推又失败，连续 3 次触发 LSPosed 安全模式。
+     * 现在 Bundle 只带只读 ParcelFileDescriptor（fd 不占 Binder 数据缓冲），字节留在 fd 指向的
+     * 临时文件里；宿主解码后关闭 fd。调用方在所有 send 完成后再关闭自己的 fd。
+     */
+    fun pushGlass(fd: android.os.ParcelFileDescriptor, w: Int, h: Int, scale: Float, ox: Int, oy: Int): Boolean {
         if (!alive || sinks.isEmpty()) {
             glassFailCount.incrementAndGet()
             return false
@@ -359,7 +369,7 @@ internal object HostBigDirect {
         for (m in sinks) {
             ok = runCatching {
                 val d = Bundle()
-                d.putByteArray(KEY_GLASS_BYTES, bytes)
+                d.putParcelable(KEY_GLASS_FD, fd)
                 d.putInt(KEY_GLASS_W, w)
                 d.putInt(KEY_GLASS_H, h)
                 d.putFloat(KEY_GLASS_SCALE, scale)

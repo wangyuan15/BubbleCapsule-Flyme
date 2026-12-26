@@ -3390,3 +3390,1591 @@ dev-1003 实测成功读到壁纸（`帧源=桌面壁纸`、`模=桌壁`、`源=
 ### 19.193 正式版 1.06.08（vc608）
 
 **发布口径**：汇总 1.05.16 之后 dev-519～dev-1035 的宿主注入、材质、横屏守护、验证码、媒体兜底、动画竞态、测试台复位与稳定性修复；版本号 `1.06.08`、versionCode `608`，`BuildTag.DIAG_BUILD="1.06.08"`，发布说明见 `docs/release-notes-1.06.08.md`。
+
+### 19.194 dev-1036：Qyin Liquid Glass 选择性移植——液态光感层（默认开）
+
+**来源与许可**：参考 [Qyin24/qyin-liquid-glass](https://github.com/Qyin24/qyin-liquid-glass) 的 `assets/android/core`（MIT，Copyright (c) 2026 Qyin24）中液态玻璃光学与指尖光晕思路；其余 Skill/文档/脚本为 GPL-3.0，未引入。本仓用 Kotlin 独立实现，未复制 Java 源码；声明见 `THIRD_PARTY_NOTICES.md`。
+
+**口径（用户 2026-12-23 选择推荐方案）**：新增独立开关「Qyin 液态光感」，**默认开**，只在现有 AGSL 折射与半圆柱罩层之上叠加光感层；关闭时逐像素回退 1.06.08 原材质。不改变 §19.15/§19.16/§19.17 大/小胶囊统一口径，不改变 §19.21 磨砂/透镜/快照三开关语义，不改变 §19.46/§19.47 的折射位移公式与参数打包串。经典玻璃分支不参与。
+
+- `GlassStyle.KEY_QYIN = "glass_qyin_light"`，默认 `true`；宿主进程通过 `EXTRA_GLASS_QYIN` 随 CONFIG 广播同步。
+- `QyinGlassFx.drawCoat()`：在 `GlassPillDrawable` 的 `drawCylinderGlass()` 之后、描边之前，用胶囊轮廓裁切叠加两束柔光：左上定向主高光（斜向线性渐变，峰值约 16% 白）+ 右下背光侧窄冷反光（峰值约 7% 冷白）。不新增位图，不增加截屏/抓帧。
+- 无快照/无系统模糊时照常叠加光感层；不改变 `fill`、`glass`、`stroke` alpha 口径。
+
+### 19.195 dev-1036：Qyin 清透度（0–100，默认 0）
+
+- `GlassStyle.KEY_QYIN_CLARITY = "glass_qyin_clarity"`，默认 0；`EXTRA_GLASS_QYIN_CLARITY` 同步宿主。
+- `GlassGpu.draw(..., clarity = 0..1)` 新增 `uClarity` uniform；`AGSL` 中 `k = min(kRaw * (1 - 0.20 * clarity), band * 0.55)`，`fresAdd = fres * uFres * (1 - 0.36 * clarity)`；对应 Qyin `clarity` 的 `gain*=1-0.2*clarity / rim*=1-0.36*clarity` 口径，并保留 §19.46 的防折叠上限 `k <= 0.55*band`。
+- clarity=0（默认）时与原公式逐项一致；仅当「Qyin 液态光感」开时生效，关闭时强制传 0。
+- 设置页新增「清透度」滑杆（0–100），实验台新增同项滑杆。
+
+### 19.196 dev-1036：Qyin 指尖光晕（按压/拖动跟随，只加绘制层）
+
+- `GlassStyle.KEY_QYIN_GLINT = "glass_qyin_glint"`（默认 true）与 `KEY_QYIN_SHINE = "glass_qyin_shine"`（0–100，默认 80）；`EXTRA_GLASS_QYIN_GLINT/SHINE` 同步宿主。
+- 新增 `GlassTouchGlow`：全局只读观察触摸，`onTouch` 仅记录屏幕 rawX/rawY 与时间，不返回、不消费、不修改任何事件；按压 140ms 平滑升到 1，抬手/取消 220ms 淡出；淡入/淡出期间按 16ms 重绘已注册的 `GlassPillDrawable`，静止后自动停止。
+- `QyinGlassFx.drawGlint()`：以触点为中心画半径 96dp 的柔和白色径向光晕（0x42FFFFFF→透明），再用胶囊路径裁切；`shine` 为强度倍率，抬手后随强度淡出。
+- 触摸入口仅在现有处理前追加 `GlassTouchGlow.onTouch(event)`：`MediaIslandView` 容器与音乐按钮、`AppRowPanel.RowWindow.onTouch`、`InboxPanelView` 小面板胶囊、`CapsuleRowWindow` 内容与窗口回调、`HostRowWindow.root.dispatchTouchEvent`、`IslandView` 手势入口。点击/横滑/上下滑阈值、命中区、窗口位置与动画时序一律不变。
+
+### 19.197 dev-1036：设置页与液态玻璃实验台入口
+
+- 设置页「胶囊磨砂」区新增：`Qyin 液态光感` 开关、`清透度` 滑杆、`按压光晕` 开关、`光晕强度` 滑杆；onValueChanged 走 `RowWindowCore.refreshAll()` 与 `BigCapsulePanelHost.refreshMaterials()`，松手走 `IslandBridge.updateConfig` → `ACTION_CONFIG` 同步宿主；不并入 `KEY_GPU` 打包串。
+- `液态玻璃实验台（GPU）`：`GlassLabView` 增加 `qyinOn/qyinClarity/qyinShine`（初始取当前设置）、`GlassTouchGlow.onTouch` 触摸观察与 16ms 重绘 ticker，绘制顺序与真实胶囊一致（`GlassGpu.draw(clarity=...)` → `QyinGlassFx.drawCoat/drawGlint` → 描边）；底部新增「清透度」「光晕强度」滑杆和「光感：开/关」切换按钮，「重置」一并恢复 Qyin 默认值。实验台原四个物理滑杆默认值不变。
+
+### 19.198 dev-1036：范围边界与构建
+
+- 不移植 Qyin 的整套 `GlassButton/GlassTabs/GlassSlider/GlassSwitch/GlassFrame` 控件、Canvas `drawBitmapMesh` 主渲染、`GlassStyle.Governor` 自动画质和胶囊缩放弹簧（避免改动命中区、窗口几何与既有 ValueAnimator 时序）。
+- 构建标签 `BuildTag.DIAG_BUILD = "dev-1036"`；版本号维持 `1.06.08 (vc608)`，仅作未发布测试包；规格新增 §19.194–§19.198。
+
+
+### 19.199 dev-1037：Qyin 光感增强（用户确认方案一）
+
+**背景**：dev-1036 真机重启后确认已加载（诊断 `build dev-1036`、`cls=false lens=true`），用户把清透度拉到 100%、光晕强度 100% 仍觉得「没什么变化」；截图里原有罩层高光把 16% 白光感盖住，观感偏乳白。用户选择按方案一增强静态光感与按压光晕。
+
+- `QyinGlassFx.drawCoat()` 主高光峰值由 0x2A（约 16%）提高到 0x4D（约 30%），顶部柔光带加宽（0.10/0.25/0.47 衰减节点），右下冷色反光峰值由 0x1B 提高到 0x33（约 20%）；仍用胶囊轮廓裁切，不改 AGSL 折射位移与三开关。
+- 覆盖 §19.194 中的峰值描述；不新增位图、不增加截屏/抓帧、不改命中区与窗口几何。
+
+### 19.200 dev-1037：清透度默认值改为 55
+
+**用户确认**：清透度默认调到 55；只影响没有手动保存过该滑杆的安装，已手动保存的值（如用户测试时设的 100）不强制覆盖。
+
+- `GlassStyle.DEFAULT_QYIN_CLARITY = 55`；`qyinClarity()` 的 prefs 默认值、`applyHostConfig` 默认值、宿主 `hostQyinClarity` 初始值、`DynamicIslandHook` CONFIG 缺失 extra 回退与 `GlassPillDrawable` 读取失败回退统一使用该常量。
+- 液态玻璃实验台「重置」时 `qyinClarity` 恢复 `DEFAULT_QYIN_CLARITY`（55）；设置页已有滑杆读取当前存储值。
+- 覆盖 §19.195 的默认 0 描述；`clarity=0` 时仍逐项保持旧公式。
+
+### 19.201 dev-1037：按压光晕增强与诊断补全
+
+- `QyinGlassFx.drawGlint()` 半径由 96dp 提到 112dp，径向渐变峰值由 0x42（约 26%）提到 0x61（约 38%），中间节点 0x29；仍由 `shine` 0–100 倍率控制，抬手 220ms 淡出不变。
+- 诊断「胶囊样式」行补充 `Qyin=开/关/清xx/晕xx`，便于确认 App 设置值；构建标签 `BuildTag.DIAG_BUILD = "dev-1037"`，版本仍维持 `1.06.08 (vc608)`，仅未发布测试包。
+
+
+### 19.202 dev-1038：按压整颗胶囊光晕（用户确认：整面 + 内缘 + 指尖）
+
+**用户要求**：按压胶囊时不要只有指尖局部光斑，要让整颗被按下的胶囊都有光晕。用户在三种效果中选择「整面 + 内缘 + 指尖」。
+
+**口径**：
+1. `QyinGlassFx.drawGlint()` 仅在触点落在本胶囊 `r` 内时触发（沿用原判定）；先以胶囊轮廓裁切，再铺整面纵向柔光：顶部约 32% 白 → 上部约 18% → 中下部约 14% → 底部约 24%，让整颗胶囊随按压缩放整体提亮。
+2. 在轮廓内再画一圈 12dp 宽的内缘高光（实际显示内侧约 6dp），峰值约 40% 白，勾出整颗胶囊的边缘光晕。
+3. 保留原 112dp 指尖径向光斑（峰值约 38% 白）作为跟手热点；三层一起乘以 `GlassTouchGlow.intensity()` 与 `光晕强度`（0–100%），保持 140ms 淡入 / 220ms 淡出。
+4. 只有手指命中的那一颗胶囊发光，其他已注册胶囊因触点不在自身 `r` 内不绘制；仍由现有「按压光晕」开关总控。
+5. 不改变命中区、手势阈值、窗口几何、动画时序；经典玻璃不参与；`BuildTag.DIAG_BUILD = "dev-1038"`，版本维持 `1.06.08 (vc608)`，仅测试包。
+
+
+### 19.203 dev-1039：指尖光斑改冷蓝光晕 + 白芯（浅色胶囊可见性修复）
+
+**背景**：dev-1038 真机确认整颗胶囊会亮，但用户看不见指尖光斑。原因：胶囊底色很浅，整面柔光后已接近白色，原白色径向光斑（峰值 38% 白）只贡献几个亮度级。
+
+**口径（用户确认方案一）**：
+- `QyinGlassFx.drawGlint()` 的指尖径向渐变改为：中心 `0xE6FFFFFF`（白芯）→ 中段 `0x6686D7FF`（冷蓝光晕）→ 外圈 `0x00A8E4FF` 透明，节点 0 / 0.45 / 1；仍以 `intensity × 光晕强度` 缩放整体 alpha。
+- 半径由 112dp 收回 96dp，让冷蓝光晕集中在指尖附近；仍随手指 rawX/rawY 移动、140ms 升 / 220ms 淡出。
+- 整颗胶囊的整面柔光、12dp 内缘光晕、命中判定和「按压光晕 / 光晕强度」控制逻辑不变；覆盖 §19.201 的 0x61 白色光斑描述。
+- `BuildTag.DIAG_BUILD = "dev-1039"`，版本维持 `1.06.08 (vc608)`，仅测试包。
+
+
+### 19.204 dev-1040：取消胶囊外圈光晕，只保留指尖光晕（用户确认：只保留指尖光晕）
+
+**口径**：
+1. `QyinGlassFx.drawGlint()` 删除 dev-1038 引入的整面柔光（纵向渐变铺满）与 12dp 内缘亮边，只保留指尖径向光晕：白芯 `0xE6FFFFFF` → 冷蓝 `0x6686D7FF` → 外圈透明，半径 96dp。
+2. 仍仅在触点落入本胶囊 `r` 内时绘制，并裁切在胶囊轮廓内；随手指移动，140ms 升 / 220ms 淡出，受「按压光晕」开关和「光晕强度」滑杆控制。
+3. 覆盖 §19.202 的整面 + 内缘层；不改命中区、手势、窗口几何、现有罩层与 Qyin 静态光感层。
+4. `BuildTag.DIAG_BUILD = "dev-1040"`，版本维持 `1.06.08 (vc608)`，仅测试包。
+
+
+### 19.205 dev-1041：修复设置滑杆拖动导致 App 崩溃（稳定性修复）
+
+**问题（dev-1040 12:17 系统日志）**：拖动设置页滑杆触发 `RowWindowCore.refreshAll()` 时抛 `java.util.NoSuchElementException`（`WeakHashMap$HashIterator.nextEntry`），App 进程被杀。另一处旧崩溃为 `GlassSnapshot.notifyViews` 的 `IndexOutOfBoundsException`（`ArrayList` 并发重入），与同一弱引用集合无锁访问有关。
+
+**修复口径（不改任何视觉/交互规则）**：
+1. `RowWindowCore.allRows` 由 `WeakHashMap` 包装集合改为 **加锁的 `ArrayList<WeakReference<RowWindowCore>>`**；`refreshAll()` 在锁内清理空弱引用并拷贝出强引用快照，锁外逐个 `refreshBackground()`，避免 `WeakHashMap` 迭代时弱键被 GC 清理抛异常，也避免回调重入修改集合。
+2. `GlassSnapshot.views` 新增 `viewsLock`；`register()`、`obscurerRects()` 清理与 `notifyViews()` 均加锁访问；`notifyViews()` 先在锁内生成强引用快照，再在锁外 `invalidate()`，消除并发清理/重入导致的越界。
+3. 不改变任何 Qyin 光感、按压光晕、磨砂、透镜、快照开关、设置项与命中区规则；`BuildTag.DIAG_BUILD = "dev-1041"`，版本维持 `1.06.08 (vc608)`，仅测试包。
+
+
+### 19.206 dev-1042：修复 UI 注入宿主大胶囊在桌面壁纸上的折射采样停在旧位置
+
+**现象（12:30 桌面截图）**：宿主音乐大胶囊在桌面 y≈1288 落位（高约 159px），胶囊内玻璃折射却仍是屏幕约 y≈687 的壁纸内容（上方窗帘/窗户/帽子区域），不是胶囊背后的毛绒玩偶。12:20 诊断中宿主窗口已移到 y=-24，但 `GlassGpu.lastUniforms` 的 `大: off=100,687` 仍停在旧落位，行板绘持续累加却未反映新位置。
+
+**根因**：宿主行窗的 `HostRowWindow.invalidateGlassForMove()` 只对行 View 及行背景 Drawable 做 invalidate，Flyme 上 `updateViewLayout` 挪窗后行背景 `GlassPillDrawable.draw()` 仍可能不重录，AGSL `uOffset` 停在上一落位；另外 `HostBigRowFactory.create()/bind()` 会先挂一枚无 `posProvider` 的 `capsulePlate` 背景，若某条路径漏掉 `HostRowWindow.applyBackdrop()`，`GlassPillDrawable.screenPos()` 会退回已过期的 `root.layoutParams.y`，同样停在旧坐标。
+
+**改动（仅宿主注入行窗与诊断；不改 App 自绘/API 桌面折射的绘制、采样或背景链路）**：
+1. `HostRowWindow.invalidateGlassForMove()` 保留 `row.background?.invalidateSelf()` 与 `row.invalidate()`，补 `root.invalidate()`（与 `refreshGlass()`、App 侧 `invalidateRowGlass()` 同一重画口径）；`place()` / `dragTo()` / `springBack()` 每次挪窗均走该入口，使 AGSL `uOffset` 随实时 `params.y` 更新。
+2. `HostBigRowFactory.create()/bind()` 不再挂无 `posProvider` 的 `GlassStyle.capsulePlate(...)` 背景；宿主行背景统一由 `HostRowWindow.applyBackdrop()` 设置带实时窗口坐标 provider 的 `bigrow` 背景，杜绝退回旧 `root.layoutParams.y` 的路径。
+3. 仅诊断：`GlassPillDrawable` 对 `bigrow` 记录最近一次实际 draw 的屏幕坐标 `bigRowLastDrawPos`、坐标来源 `bigRowLastPosSrc`（prov/fallback）与时间；`HostRowWindow` 记录最近一次挪窗目标 `lastMoveDiag`；`IslandSystemUiHost` 注入诊断追加 `行采:` 与 `行移:`。
+4. 不改采样公式、材质参数、动画时长/曲线、命中区和开关默认值；`BuildTag.DIAG_BUILD = "dev-1042"`，版本维持 `1.06.08 (vc608)`，仅测试包。
+
+**验证**：`:app:assembleRelease` 通过；待用户装 dev-1042 后在桌面上下拖动宿主大胶囊/等待让位落位，确认玻璃折射跟当前胶囊背后的壁纸一致，`行采:` 与 `行移:` 同步。
+
+
+### 19.207 dev-1043：补齐 API 自绘多行大胶囊行级玻璃实时坐标 + 宿主行窗跨帧重绘
+
+**现象（13:27 桌面截图，同一套配置：折射桌面壁纸=开、透镜=开）**：桌面音乐大胶囊在 y≈1582 落位，玻璃里折出的却是屏幕上方 y≈1100-1250 的蓝色娃娃衣料；紧邻的消息胶囊同样采到上方壁纸。胶囊位置被 LiveReserve / 让位下推后，玻璃仍按旧落位采桌面壁纸，偏移量约等于本次下推量。
+
+**根因**：
+1. App 自绘（API）大胶囊为多行时（音乐+消息），`MediaIslandView.applyCapsuleBackground()` 逐行调用 `GlassStyle.applyPillBackground()` 没有传 `posProvider`；`GlassPillDrawable.screenPos()` 退回 `rootView.layoutParams.y`（建窗时旧值），窗口每次因 LiveReserve/让位/拖动改变 `params.y` 后，行玻璃仍采旧坐标的桌面壁纸。
+2. 宿主注入行窗 dev-1042 的 `root.invalidate()` 在 Flyme 上与 `updateViewLayout` 同帧调用仍可能被 WM transaction 吞掉，需要下一帧再补一次重绘。
+
+**改动（仅坐标传递与重画触发；不改采样公式、材质、动画/默认值，也不改变 API 与宿主各自的壁纸帧来源）**：
+1. `MediaIslandView` 新增 `rowGlassPosProvider(view)`：用主窗实时 `params`（`width/gravity/x/y`）加 `view.getLocationInWindow()` 计算行级屏幕左上角；`applyCapsuleBackground()` 的 `rowRegionsActive`、`windowBlurMulti`、非真模糊兜底三条 `applyPillBackground` 均传入该 provider（API 自绘桌面壁纸折射按实时窗口坐标采样）。
+2. `windowBackgroundDrawable()` 在 `dialog.window` 为空（悬浮 View 兜底路径）时也改用 `rowGlassPosProvider(host)`，不再传 0,0 provider。
+3. `HostRowWindow.invalidateGlassForMove()` 保留原有 `invalidateSelf/invalidate/root.invalidate`，新增每帧最多一次的 `root.post` 下一帧补重画；仅宿主注入行窗，不触碰 API 自绘路径。
+4. 诊断沿用 `行采:`/`行移:` 与 `大: off=`；`BuildTag.DIAG_BUILD = "dev-1043"`，版本维持 `1.06.08 (vc608)`，仅测试包。
+
+**验证**：`:app:assembleRelease` 通过；待用户装 dev-1043（并重启/重载 SystemUI）后在桌面确认多行大胶囊玻璃折出的壁纸与胶囊当前背后区域一致。
+
+
+### 19.208 dev-1044：「折射桌面壁纸」改为背景来源选择，与透镜算法/字色慢帧解耦
+
+**用户口径（2026-12-23，「开始」确认按此整理并实施）**：root/system_server 低延迟实时背景可用于玻璃折射；无障碍、Shizuku 等延迟较高的慢帧不承担跟手实时折射，主要服务背景明暗与字色判定；非 root/无低延迟实时源时用干净桌面壁纸避免持续抓屏延迟、自身胶囊 punchOut 脏帧和旧帧残影。「折射桌面壁纸」切换的是**背景来源**，不是直接关闭透镜折射。
+
+**开关职责重新划分（复用旧键 `glass_snapshot_enabled`，不迁移用户配置）**：
+1. `glass_snapshot_enabled` 的 UI 语义改为「桌面壁纸背景源」：开=玻璃位图使用常驻壁纸，不启动 system_server 实时条带与无障碍/Shizuku 玻璃抓帧；关=不读取桌面壁纸作为玻璃位图，若 system_server/root 低延迟条带可用且玻璃路径（透镜或磨砂材质）需要位图，则实时条带继续供折射/快照磨砂。
+2. 「透镜/折射」`glass_edge_lens` 仍是 AGSL/柱面位移算法开关；「胶囊磨砂」仍是中间模糊层开关。壁纸源关闭且无实时位图时，透镜没有可采样像素，但窗级系统模糊、底色、描边和高光仍按原材质路径绘制；诊断必须区分「透镜关」与「无背景帧」。
+3. 无障碍单次 tone-only 截图、状态栏明暗信号、壁纸明暗采样继续服务字色；慢帧不进入玻璃纹理流水线。`ToneSignal.wallpaperOnly()` 仅在“非 root、无新鲜条带且壁纸源开启”时成立；关闭壁纸源后允许低速 tone-only 取色。壁纸源切换只清对应壁纸/玻璃缓存并刷新字色，不把透镜或系统磨砂开关置为关闭。
+4. dev-936 的「经典玻璃 + 磨砂 + 快照三关固定白字」修订为：经典玻璃或磨砂开启、壁纸源开启、存在新鲜低延迟玻璃帧，或已有可用字色信号时恢复自适应；仅在经典玻璃/磨砂/壁纸源均关、无实时玻璃帧且无字色信号时，保留近实色底板上的固定白字兜底，避免无意义反色。
+5. `WmFrameProbe`/`GlassSnapshot.adoptStrip()` 不再以壁纸开关作为唯一实时条带门控；改由「非壁纸源 + 透镜需要位图」的实时帧策略门控。`glass_query` 同时回传旧 `snapshot_enabled`（值等于是否允许任一新旧玻璃帧源）和新 `live_strip_enabled`，兼容尚未重启的 system_server 旧探针。
+6. 宿主进程沿用 CONFIG 中的 `EXTRA_GLASS_SNAPSHOT` 布尔作为壁纸源字段，不新增跨进程协议；App 推送的共享位图在宿主侧按壁纸源标记为常驻壁纸帧，实时帧按新鲜度使用。dev-1042/dev-1043 的行坐标 provider、下一帧补重绘和 API 自绘采样公式不变。
+7. `BuildTag.DIAG_BUILD = "dev-1044"`，版本维持 `1.06.08 (vc608)`，仅测试包；不 commit/tag/push。
+
+
+### 19.209 dev-1046：暂停/停止即收音乐胶囊并同步切应用盒
+
+**现象（dev-1045 实测）**：音乐大胶囊点暂停后，要延迟 3～5 秒才收成应用盒。诊断里 `17:00:32.340 CMD CLOSE ... reason=hideCapsule` 后，花直到 `17:00:33.270` 才以 `badge=15 docked=false live=false` 重画。原因有两处：暂停仍沿用 `mediaCollapseMs` 等统一回缩计时；`DockBus.clearMediaDock()` 在大胶囊展开（`mediaDocked=false`）时提前返回，`musicLive` 没被清掉，只能等 5 秒轮询兜底。
+
+**改动（用户 2026-12-23 确认四条）**：
+1. 会话回调收到 `PAUSED` / `STOPPED` / `NONE` 时，立即按现有退场流程收音乐行：有消息/下载/导航/其他行时只收音乐行，音乐是唯一行时整窗按现有退场流程收起；不改变其他行与拆窗布局。暂停/停止不再用 `mediaCollapseMs` 延迟收音乐行。
+2. `mediaCollapseMs` 仍用于正常播放自动回缩、消息停留、整组倒计时，设置项与取值口径不变。
+3. 修复 `DockBus.clearMediaDock()` 的 `!mediaDocked` 提前返回：当前无在播会话时，只要 `mediaDocked` 或 `musicLive` 仍为真，立即清 `mediaDocked` / `musicLive=false` 并调用 `FlowerCarrier.refresh()` 让花当场按角标切到应用盒（有消息留消息花，无消息收花），不等 5 秒轮询。暂停即收收行后也同步刷新一次花，避免宿主注入路径等下一次轮询才变形。
+4. 通话胶囊在屏时保留现有通话常驻与暂停态音乐岛处理（不把通话一起带走）；`BUFFERING` / `CONNECTING` / `SKIPPING` 不触发暂停即收（会话监听层也不把 `SKIPPING` 当作无在播）；横滑「暂停并关岛」的 `pausedAway` 口径不改。
+
+`BuildTag.DIAG_BUILD = "dev-1046"`，版本维持 `1.06.08 (vc608)`，仅测试包；不 commit/tag/push。
+
+**验证**：`:app:assembleRelease` 编译、签名与资源校验通过；待真机复测暂停/停止后音乐大胶囊与花上的应用盒是否同拍切换，以及通话、缓冲/切歌、消息/下载/导航行与横滑关岛回归。
+
+
+### 19.210 dev-1047：修复暂停即收后小面板停在旧底边留下一行空槽
+
+**现象（dev-1046 实测，12-23 17:17）**：音乐播放中暂停后，大胶囊已按 §19.209 立即收起、花已切应用盒，但下方 5 条通知小面板仍从屏幕 y≈392px 开始（旧大胶囊底边 370px + 8dp），顶部多出一整行空槽。诊断显示 `行窗已摘`、`行移=窗y=134 行顶=211`、`行采=1063,211`，即宿主大胶囊已收，小面板落点未回到无大胶囊时的基础 y。
+
+**根因**：小面板在宿主大胶囊退场 230ms 内新开时，`HostInboxPanel.show()` 仍按宿主大胶囊旧底边 370px 算到 392px；宿主收起后 `CarrierState.publish(...visible=false)` 清掉旧底边，但 App 的 `handleAckIntent()` 只在 `snapshot.process=="APP"` 时重排小面板，收到 `HOST/BIG_PANEL` 取消快照后没有再次 `syncHostPanelGeometry()`。`onMediaLayoutChanged` 的 160/360ms 补对齐跑完前若宿主取消快照尚未到达，面板就停旧底边不再上移。
+
+**改动（仅补齐宿主大胶囊收起后的几何同步，不改 §19.209 暂停即收口径/计时/动画/布局）**：
+1. `IslandOverlayService.handleAckIntent()` 收到 `process=HOST / role=BIG_PANEL / visible=false` 快照后，立即调用 `syncHostPanelGeometry()`（宿主小面板在屏时）并按需续排 `scheduleRowPanelGeometry()`（App 小面板在屏时）。
+2. 同一分支在 140ms、420ms 各补一次强制同步（先清 `lastHostGeomY` 去重），覆盖宿主退场窗尚未摘完、或 `panelGeom` 早于 `panelShow` 到达的竞态。
+3. `BuildTag.DIAG_BUILD = "dev-1047"`，版本维持 `1.06.08 (vc608)`，仅测试包；不 commit/tag/push。
+
+**验证**：`:app:assembleRelease` 编译、签名与资源校验通过；待真机复测播放中暂停后小面板应在大胶囊退场完成后上移到基础落点，顶部不再保留一行空槽；同时回归音乐播放/换歌、消息/下载/导航行与横滑关岛。
+
+
+### 19.211 dev-1048：宿主大胶囊收起后自主回位小面板，补强空行修复
+
+**现象（dev-1047 实测，12-23 17:40 诊断）**：暂停后大胶囊已收、花已切应用盒，诊断 `行窗已摘`、`行移=窗y=134 行顶=211`，但通知小面板仍留一行空槽。说明 dev-1047 的 App 侧重推覆盖不到该路径（若 App 的 `hostPanelActive` 标记未跟上、或 `panelGeom` 早于 `panelShow` / 晚于补拍，宿主面板仍停在旧底边）。
+
+**改动（对象只限宿主小面板回位，不改 §19.209 暂停即收、计时、动画、布局口径）**：
+1. `IslandOverlayService.handleAckIntent()` 收到 `HOST/BIG_PANEL/visible=false` 后，`panelGeom` 重推不再依赖 `hostPanelActive`：直接按 `hostPanelY()` 计算 y/w 发送给宿主（140/420ms 各补一次），并记一条 `宿大收后重推` 诊断；App `rowPanel` 在屏时同时重置轮询。
+2. `HostInboxPanel` 记录最近一次 App 推来的几何目标 `lastGeomY/lastGeomAt`；新增 `rebaseAfterHostBigHidden(ctx)`：宿主大胶囊不在屏、App 大面板底边为 0、且面板当前 y 仍低于目标时，优先回落到 App 新鲜推来的更靠上落点（兼容实况让位），否则回落到配置基位 `IslandSystemUiHost.hostPanelBaseY()`（竖屏 yDp、横屏按布局换算）。
+3. `HostBigCapsule.hide()` 在记下 `hiddenAt` 后按 260/560/900/1500ms 四拍调用自主回位，覆盖小面板在退场后新开、App 几何消息丢失或乱序的竞态；面板已收/新大胶囊已起/App 大面板在屏时自动跳过。
+4. `BuildTag.DIAG_BUILD = "dev-1048"`，版本维持 `1.06.08 (vc608)`，仅测试包；不 commit/tag/push。
+
+**验证**：`:app:assembleRelease` 编译、签名与资源校验通过；待真机复测播放中暂停后通知小面板顶部不再留空行，并回归音乐播放/换歌、消息/下载/导航行与横滑关岛。
+
+
+### 19.212 dev-1049：横滑暂停立即切花为应用盒，音乐展开即切音乐盒
+
+**现象（dev-1048 实测，12-23 17:51 诊断）**：音乐胶囊左右横滑暂停后，胶囊已按手势淡出，但花上的音乐盒仍停留数秒才变成应用盒（`注入花 收:17:51:22 ... live=false` 晚于手势）；`最后在屏几何` 仍带旧音乐行/按钮信息。
+
+**根因**：横滑暂停走 `markPausedAway()` 异步 `pause()` 并立即 `hideMusicOnly()`；独占音乐行时 `hideMusicOnly()` 立刻进 `hideInternal()` 注销 `MediaController` 回调，PAUSED 回调经常收不到。`markPausedAway()` 只清了 `DockBus.musicLive` 没刷新花；`HostBigMirror.postHide()` 又把旧 `lastModel.mediaLive=true` 塞进收起快照，宿主 `showFlowerOnly()` 因此把花重画成音乐盒，直到后续轮询才发现不在播。
+
+**改动（仅横滑暂停收花与收起快照媒体态，不改 §19.209 暂停即收/手势动画/布局口径）**：
+1. `MediaIslandView.markPausedAway()` 清 `DockBus.mediaDocked/musicLive=false` 后立刻 `FlowerCarrier.refresh(... "横滑暂停切应用盒")`，不等 PAUSED 回调。
+2. `MediaIslandView.collapse()` tail 的 `stillPlaying` 改判 `!pausedAwayGate.isAway && sessionStatePlaying()`，与 `hideInternal()`/`hideMusicOnly()` 同口径，防止 `pause()` 尚未落地时把花写回音乐盒。
+3. `HostBigMirror.postHide()` 的收起快照不再沿用上一帧展示模型的媒体态，改用当下 `DockBus.mediaDocked/musicLive`，宿主 `hideHostBig -> showFlowerOnly` 当场按应用盒画花。
+4. `MediaIslandView.show()` / `showFromSession()` 复用已有窗口（`ensureWindow` 提前返回）时补同步 `DockBus.musicLive = playingNow`；播放态变化或音乐行新出现时立即 `FlowerCarrier.refresh(... "音乐展开即时切音乐盒")`，补齐「展开也慢」——不能再等 5 秒轮询才把花从应用盒变音乐盒。
+5. `BuildTag.DIAG_BUILD = "dev-1049"`（未出包，改动并入 dev-1050），版本维持 `1.06.08 (vc608)`，仅测试包；不 commit/tag/push。
+
+**验证**：`:app:assembleRelease` 编译、签名与资源校验通过；待真机复测音乐胶囊左右划暂停后，胶囊淡出与花切应用盒应同拍完成，不再等 3～5 秒；音乐展开时花也应即时切音乐盒；回归点暂停、上下滑、横滑多行音乐行。
+
+
+### 19.213 dev-1050：横屏游戏点花强制唤出音乐岛；截屏调用移出主线程
+
+**现象（dev-1048 实测，12-23 18:00 诊断 + 横屏截图）**：
+1. 横屏游戏（QQ飞车）里点花没有唤出音乐岛胶囊，诊断 `最近一条：18:00:06 点花后音乐岛仍未能显示（建窗失败？）`、`大胶囊面板：无窗口`，但 `在播=true`、队列 9 条。
+2. 同份诊断 `主线程卡=4287ms（最近4286ms@44s前 共3次）`，时间正落在 17:59:44~17:59:48 的窗口截屏失败/回退整屏那 4.3 秒，期间展开/收起/触摸全部被主线程冻住；用户反馈「展开和收起都慢」。
+3. `注入花 收` 在 18:00:23 仍为 `live=false`，18:00:25 `画花刷新` 却已 `在播=true`，说明复用窗口展开音乐时花上音乐盒没同步（§19.212 第 4 条）。
+
+**根因**：
+1. `MediaIslandView.ensureWindow()` 无条件执行 `if (GameGuard.isSuppressed() && !GameGuard.isVideoScene()) return false`，用户点花走 `force=true` 也被横屏游戏守护拦住，直接返回「音乐岛建窗失败」。
+2. `LiveWindowA11yService.requestShot()` / `requestToneShot()` 在调用线程直接执行 `AccessibilityService.grab()/takeScreenshot()`；`ensureFresh`、点花前字色预取等主线程调用方会同步等系统截屏。横屏游戏/切屏时系统截图可卡 4 秒，主线程随之冻结，窗口/手势事件全部延后。窗口截图失败回调在主线程再次调用整屏 `takeScreenshot` 也有同样风险。
+3. 18:00 诊断的 `主线程卡` 与抓帧史时间吻合，是「展开/收起都慢」的直接原因，不是动画时长常量问题（不改 320/230/240ms 等既有动画口径）。
+
+**改动（仅放行用户强制展开与截屏线程下放，不改动画时长/布局/守护自动规则）**：
+1. `MediaIslandView.ensureWindow()` 增加 `force: Boolean = false`；仅 `!force` 时受横屏游戏守护拦截；`show()`、`showFromSession()` 把用户点花/强制展开的 `force` 传入。自动弹出仍按原口径被游戏守护拦截。
+2. `LiveWindowA11yService` 新增单线程 `bc-a11y-shot-call` 截屏调用线程与 `bc-a11y-shot-cb` 回调线程；`requestShot()` 在工作线程执行 `grab()`，`requestToneShot()` 在工作线程发起 `takeScreenshot`，字色回调也在工作线程处理；`requestShot` 用锁串行收批，`grabRunning` 防止系统卡住时排队堆积。
+3. `shotCallback.onFailure` 的窗口失败回退整屏调用改投 `shotExec`，不再在主线程同步等第二次 `takeScreenshot`。
+4. 同步 §19.212 第 4 条的音乐展开花态刷新；`BuildTag.DIAG_BUILD = "dev-1050"`，版本维持 `1.06.08 (vc608)`，仅测试包；不 commit/tag/push。
+
+**验证**：`:app:assembleRelease` 编译、签名与资源校验通过；待真机复测：横屏游戏点花能强制唤出音乐岛胶囊且可正常展开/收起；主线程卡不再出现 4 秒级、展开/收起响应恢复；横屏自动弹出守护（不点花）仍不弹；音乐展开/横滑暂停后花态即时切换。
+
+
+### 19.214 dev-1051：音乐大胶囊继续拆分（宿主镜像模型 / 行常驻规则 / 按钮触摸命中）
+
+**目标**：继续把 `MediaIslandView`（音乐大胶囊）中可独立的职责抽成模块，保持现有布局、计时、防抖、动画与回缩口径不变，不调整动画时长。
+
+**改动（纯结构拆分，行为不变）**：
+1. 新增 `MediaHostMirrorModel.kt`：承接宿主镜像模型组装——落位 y/宽度优先级、实况让位夹取、通话/音乐/下载/消息四类行快照、入场时刻续跑、`lastClampY` 与 96px 封面缩图缓存；`MediaIslandView.mirrorModel()` 改为通过 `Host` 适配器调用 `build()`，原 `mirrorModel()/mirrorArt()` 实现删除。
+2. 新增 `MediaIslandRowResidency.kt`：承接各行常驻规则表、常驻行判定与阻挡回缩行名拼接；`MediaIslandView` 保留薄封装供计时/诊断调用。
+3. `MediaButtonBinder.containsTouch()` 承接音乐按钮原始坐标命中判断；`MediaIslandView.hitsButton()` 改为直接委托。
+4. `BuildTag.DIAG_BUILD = "dev-1051"`，版本维持 `1.06.08 (vc608)`，仅测试包；不 commit/tag/push。
+
+**验证**：`:app:assembleRelease` 编译、签名与资源校验通过；回归音乐岛展开/收起、宿主镜像落位与实况让位、四类行回缩/常驻、音乐按钮点击与横滑手势。
+
+
+### 19.215 dev-1052：音乐大胶囊行/窗玻璃材质同步拆分
+
+**目标**：继续按模块拆出 `MediaIslandView` 的材质职责，行为、布局、模糊口径与动画时长不变。
+
+**改动（纯结构拆分，行为不变）**：
+1. 新增 `MediaRowMaterials.kt`：承接拆窗行透明、逐行真模糊、多行快照玻璃、单行窗级真模糊之间的材质切换，以及行字色/图标着墨、行级玻璃实时窗口坐标取样、主窗背景 Drawable 与 `refreshMaterials()` 重刷流程。
+2. `MediaIslandView` 保留 `rowRegionsActive/windowBlurMulti/windowBlurOn/windowBlurApplied` 状态字段，通过 `MediaRowMaterials.Host` 适配器提供窗口、行视图与状态读写；原材质方法改为薄委托。
+3. `BuildTag.DIAG_BUILD = "dev-1052"`，版本维持 `1.06.08 (vc608)`，仅测试包；不 commit/tag/push。
+
+**验证**：`:app:assembleRelease` 编译、签名与资源校验通过；回归多行/单行/拆窗场景玻璃背景、横屏分层透明度、明暗字色切换与配置刷新材质。
+
+
+### 19.216 dev-1053：音乐大胶囊行几何与通话计时拆分
+
+**目标**：继续从 `MediaIslandView` 拆出只读几何计算和通话秒表，不改窗口高度动画、拆窗移动、通话状态机或计时口径。
+
+**改动（纯结构拆分，行为不变）**：
+1. 新增 `MediaRowGeometry.kt`：承接可见行集合、行间距/堆叠高度、`visibleHeightDp()` 与含拆窗行实际底边的 `visibleBottomPx()` 计算；`MediaIslandView` 保留薄委托，`DockBus` 入场/收批高度优先级保持原样。
+2. 新增 `MediaCallTimer.kt`：承接通话计时文本、每秒刷新 Runnable 与宿主镜像补推；`callStartedAt/callBaseSub` 仍由主类持有并通过 `Host` 读写。
+3. `BuildTag.DIAG_BUILD = "dev-1053"`，版本维持 `1.06.08 (vc608)`，仅测试包；不 commit/tag/push。
+
+**验证**：`:app:assembleRelease` 编译、签名与资源校验通过；回归多行/拆窗高度与小面板让位、消息/下载/通话行增减、通话计时与宿主镜像秒数刷新。
+
+
+### 19.217 dev-1054：音乐大胶囊诊断文本与场景外观口径拆分
+
+**目标**：继续从 `MediaIslandView` 拆出只读诊断拼接和横屏/视频外观判定，不改变诊断字段、压暗条件、静止透明度或窗口同步流程。
+
+**改动（纯结构拆分，行为不变）**：
+1. 新增 `MediaIslandDiagnostics.kt`：承接 `windowDiag()/contentDiag()/materialDiag()/landscapeDiag()` 与横屏现场落盘；主类通过 `Host` 提供当前行、窗口、拆窗诊断和按钮坐标文本。
+2. 新增 `MediaSceneAppearance.kt`：承接 `sceneDim()` 与 `windowRestAlpha()` 的纯判定，视频场景 30% 常量随模块迁移；`syncSceneAlpha()` 的 relayout、拆窗 alpha 与日志仍留在主类。
+3. `BuildTag.DIAG_BUILD = "dev-1054"`，版本维持 `1.06.08 (vc608)`，仅测试包；不 commit/tag/push。
+
+**验证**：`:app:assembleRelease` 编译、签名与资源校验通过；回归诊断导出、横屏/视频场景透明度、宿主镜像 sceneDim 与拆窗 alpha 同步。
+
+
+### 19.218 dev-1055：音乐大胶囊周期刷新与计时自愈拆分
+
+**目标**：继续从 `MediaIslandView` 拆出 500ms 主循环和自动回缩计时自愈，不改变刷新频率、自愈门槛、CapsuleCountdown 暂停/常驻规则。
+
+**改动（纯结构拆分，行为不变）**：
+1. 新增 `MediaPeriodicTicker.kt`：承接主线程 Handler 周期任务的立即启动、自续延迟与停止。
+2. 新增 `MediaCountdownHealer.kt`：承接音乐行在屏但整组计时缺失时的 2s 节流补排；`docked/消息行/root/音乐行/通话常驻/CapsuleCountdown` 判定保持原样。
+3. `MediaIslandView.startTick()/stopTick()` 与周期回调改为薄委托，删除 `tickRunnable`、`lastCountdownCheckAt` 内联状态。
+4. `BuildTag.DIAG_BUILD = "dev-1055"`，版本维持 `1.06.08 (vc608)`，仅测试包；不 commit/tag/push。
+
+**验证**：`:app:assembleRelease` 编译、签名与资源校验通过；回归播放进度/场景透明度/字色周期刷新、自动回缩计时自愈与通话常驻不补排。
+
+
+### 19.219 dev-1056：VPN 大胶囊第二行速率允许同状态增量刷新
+
+**问题（dev-1055 前代码走查 + 用户反馈，12-23）**：VPN/代理常驻通知的上下行速率每秒变化，但 `handleVpnState()` 先调用 `vpnFingerprint()` 剥除速率、时长和数字，再用 `if (old == sig) return true` 去重；导致连接状态不变时，新速率在监听器侧被直接丢弃，大胶囊第二行一直停在首次弹出的文案。
+
+**拟改口径（已经用户确认；只改 VPN 速率刷新去重，不改弹出/收纳/回缩规则）**：
+1. `vpnSignature` 继续作为「连接状态指纹」，负责连接、服务器、协议等状态变化与断开文案判定，不恢复每秒弹窗。
+2. 新增按通知 key 记录的速率展示签名：状态指纹相同但提取出的 `↑/↓` 速率文案变化时，仍发送 `ACTION_VPN_STATE` 做行内容刷新；速率文本完全相同则不重复发送。
+3. 提取不到明确速率时，不把连接时长等每秒变化的裸数字当作速率刷新，仍只按状态指纹变化发送，避免时长造成每秒刷新。
+4. 覆盖层沿用 `showDownload()` 既有状态机：VPN 行在屏时原地 `bind()` 更新且不重启回缩计时；行已自动收起时只更新留存的 `downloadContent`，不强制重新弹出；断开或通知确认移除时清掉速率展示缓存。
+5. `BuildTag.DIAG_BUILD = "dev-1056"`，版本维持 `1.06.08 (vc608)`，仅测试包；不 commit/tag/push。
+
+**验证**：编译、签名与资源校验通过；待真机复测 VPN 上下行速率在大胶囊展开期间持续变化，自动收起后不被速率刷新强行顶出，断开仍正常收行。
+
+
+### 19.220 dev-1057：音乐大胶囊宿主镜像窗口隐身控制拆分
+
+**目标**：继续从 `MediaIslandView` 拆出宿主镜像接管/收回时的窗口隐身动作，不改 mirrorTick 写手判定、回执抖动保护或宿主失败回落规则。
+
+**改动（纯结构拆分，行为不变）**：
+1. 新增 `MediaMirrorWindow.kt`：承接 `setMirrorHidden()` / `applyMirrorWindow()` / `restoreWindowBlur()` / `logMirrorGate()`——主窗与拆窗透明隐身、触摸标记、窗背景与模糊清理、收回自绘时按配置恢复窗级模糊，以及 30 秒节流注入未生效日志。
+2. `MediaIslandView` 通过 `Host` 适配器提供当前窗、`wm`、`mirrorMode`、`windowBlurOn` 与 carrier 发布回调；原方法改为薄委托，删除 `mirrorGateLogAt` 内联状态。
+3. `BuildTag.DIAG_BUILD = "dev-1057"`，版本维持 `1.06.08 (vc608)`，仅测试包；不 commit/tag/push。
+
+**验证**：`:app:assembleRelease` 编译、签名与资源校验通过；回归宿主接管隐身/收回自绘、拆窗同步隐藏、窗级真模糊恢复、注入未生效日志节流。
+
+
+### 19.221 dev-1058：音乐大胶囊屏幕几何与拆窗对齐同步拆分
+
+**目标**：继续从 `MediaIslandView` 拆出落位/宽度计算和拆窗对齐动作，不改任何落位公式、横竖屏口径、实况让位、花对齐或转屏宽度规则。
+
+**改动（纯结构拆分，行为不变）**：
+1. 新增 `MediaIslandGeometry.kt`：承接状态栏高度、安全 y、横竖屏落位、实况占位与花对齐的 `restY()`、窗口/目标宽度、stack 宽度和胶囊目标宽度等尺寸计算；主类保留 `dp()/targetWidth()/restY()` 等薄委托。
+2. 新增 `MediaSplitWindowSync.kt`：承接拆窗 x/宽度/场景 alpha 同步，仍跳过 `selfEntering` 的窗；主类保留 `splitXSync` 入场横向跟随循环与日志。
+3. `BuildTag.DIAG_BUILD = "dev-1058"`，版本维持 `1.06.08 (vc608)`，仅测试包；不 commit/tag/push。
+
+**验证**：`:app:assembleRelease` 编译、签名与资源校验通过；回归竖屏/横屏落位、实况让位、花对齐、胶囊宽度设置、转屏拆窗对齐与场景透明度同步。
+
+
+### 19.222 dev-1059：音乐大胶囊行级入场与消息换字动画拆分
+
+**目标**：继续从 `MediaIslandView` 拆出行级动画编排，不改变入场曲线、起跑点、延时、拆窗双动画互斥或消息换字时长。
+
+**改动（纯结构拆分，行为不变）**：
+1. 新增 `MediaRowAnimations.kt`：承接 `animateExtraRowIn()`、`animateMusicRowIn()`、`animateMessageRowIn()`、`crossFadeMessageTexts()`，保留 `CapsuleAnimator.rowEnter` 参数、`CapsuleEntry.ENTRY_STEP_MS` 延时、拆窗已有入场时跳过行级左入、动画关闭时直接落终态。
+2. `MediaIslandView` 保留 `extraInAnimators/musicRowAnimator/messageRowAnimator` 状态字段与取消逻辑，通过 `Host` 适配器提供视图、窗口同步和拆窗查询；原方法改为薄委托。
+3. `BuildTag.DIAG_BUILD = "dev-1059"`，版本维持 `1.06.08 (vc608)`，仅测试包；不 commit/tag/push。
+
+**验证**：`:app:assembleRelease` 编译、签名与资源校验通过；回归附加行/音乐行/消息行入场、消息连发换字、拆窗模式无重复双动画、关闭动画时直接显示。
+
+
+### 19.223 dev-1060：音乐大胶囊行离场补位动画拆分
+
+**目标**：继续从 `MediaIslandView` 拆分行动画职责，不改变补位曲线、时长、触发时机或窗口同步口径。
+
+**改动（纯结构拆分，行为不变）**：
+1. 新增 `MediaRowReflow.kt`：承接离场前 `topsBeforeHidden()` 记录和 `animateRowReflow()`/`startReflow()` 的一次性 OnLayoutChangeListener 起跑、190ms Decelerate(1.5) translationY 补位动画；保留动画关闭时不动、delta ≤ 1px 跳过、同行动画先取消等口径。
+2. `MediaIslandView` 保留 `reflowAnimators` 状态字段，原方法改为薄委托。
+3. `BuildTag.DIAG_BUILD = "dev-1060"`，版本维持 `1.06.08 (vc608)`，仅测试包；不 commit/tag/push。
+
+**验证**：`:app:assembleRelease` 编译、签名与资源校验通过；回归消息/下载行收起后下方行上滑补位、窗口高度同步收缩、动画关闭场景。
+
+
+### 19.224 dev-1061：窗口跟手复位与回弹动画拆分
+
+**目标**：继续从 `MediaIslandView` 拆分整窗手势回弹职责，不改变回弹曲线、时长、跟手透明度复位和 pendingReflow 直接落新位等口径。
+
+**改动（纯结构拆分，行为不变）**：
+1. 新增 `MediaWindowSpring.kt`：承接 `springWindowBack()`、`resetFollowAlpha()`、`resetWindowFollow()`、`springWindowFollowBack()`，统一通过 Host 访问 root/dialog/params/windowBaseAlpha/pendingReflow/lastSnapshot/animator/restY()/relayout()；保留 `RowGesture.springWindow` 参数、`pendingReflow` 落新位、根层与窗体层 alpha 同步复位、以及 `resetWindowFollow` 清 translation/alpha 后 relayout 的原逻辑。
+2. `MediaIslandView` 保留原 animator 状态字段，原四个方法改为薄委托。
+3. `BuildTag.DIAG_BUILD = "dev-1061"`，版本维持 `1.06.08 (vc608)`，仅测试包；不 commit/tag/push。
+
+**验证**：`:app:assembleRelease` 编译、签名与资源校验通过；回归整窗跟手松手回弹、未过临界点复位、跟手淡出后透明度恢复、拖拽中实况条数变化落新位。
+
+
+### 19.225 dev-1062：行退场调度与右出动画拆分
+
+**目标**：继续从 `MediaIslandView` 拆分行退场状态机，不改变重复请求合并、僵尸超时兜底、48ms 批次错峰、拆窗右出及附加行飞出等既有口径。
+
+**改动（纯结构拆分，行为不变）**：
+1. 新增 `MediaRowExit.kt`：承接 `exitRowUnified()`、`startRowExit()`、`flyExtraRowOut()`；保留 `exitInFlight` 判据、`EXIT_MS + 600ms/650ms` 僵尸兜底、窗 alpha ≤ 0.02/0.01 直接收尾、48ms 小批次与 `EXIT_STEP_MS` 错峰、mirrorMode 立即收尾、拆窗 `exitRight` 后 `detachSlot(returnToStack=true)`、附加行 `rowsOutRight` 防重入等原逻辑。
+2. 通过 Host 访问退场集合/时刻表/批次状态及 `splitWinOf`/`rowWindowSync`/`detachSlot(returnToStack=true)`/`finishExit`；`MediaIslandView` 保留全部状态字段，`exitRowUnified`/`flyExtraRowOut` 改为薄委托。
+3. `BuildTag.DIAG_BUILD = "dev-1062"`，版本维持 `1.06.08 (vc608)`，仅测试包；不 commit/tag/push。
+
+**验证**：`:app:assembleRelease` 编译、签名与资源校验通过；回归单行退场、多行同拍错峰、重复请求合并与僵尸自愈、宿主接管期立即收尾、拆窗/附加行右出及行补位。
+
+
+### 19.226 dev-1063：手势命中与行/窗归属判定拆分
+
+**目标**：继续从 `MediaIslandView` 拆分出手势命中与行级窗体同步的路由判定，不改变命中阈值、动画目标选择或透明度同步口径。
+
+**改动（纯结构拆分，行为不变）**：
+1. 新增 `MediaRowRouting.kt`：承接 `resolveRowAt()` 的五行顺序与距离判定（超出整行不命中）、`rowOwnsWindow()` 主窗独占判定、`isSplitRow()` 拆窗判定、`rowWindowSync()` 的拆窗/主窗/共窗三路同步回调；保留窗/View 位移二选一、`windowBaseAlpha` 乘积及 `relayout(followSplit=false)` 原逻辑。
+2. `MediaIslandView` 伴生中 `EXTRA_NONE/EXTRA_CALL/EXTRA_DOWNLOAD/EXTRA_NAV` 由 private 改为 internal 供同包模块引用；原方法改为薄委托。
+3. `BuildTag.DIAG_BUILD = "dev-1063"`，版本维持 `1.06.08 (vc608)`，仅测试包；不 commit/tag/push。
+
+**验证**：`:app:assembleRelease` 编译、签名与资源校验通过；回归音乐/通话/下载/消息/导航行点击命中、拆窗与独占主窗横滑跟手、共窗行动画不改窗体、横屏视频透明度基准。
+
+
+### 19.227 dev-1064：宿主大胶囊退场时序与小面板锚点同步
+
+**问题**：4 大 4 小同拍到点时，App 在 4ms 内同步隐藏音乐/下载/消息三行；宿主大胶囊因主线程忙约 150ms 后才拿到折叠快照 `rows=4→1` 并开始逐行右出。小面板仍按超时判定时刻 + `(exitRows-1)*60+60` 计算延迟，结果提前约 120～140ms 收起，出现“小面板先没、大胶囊还在飞”的退场错位。
+
+**改动**：
+1. `HostBigCapsule.show()` 在 `removed` 非空、真正调度逐行 `exitRight` 前，通过既有宿主事件直连回传 `row_exit_start:<宿主 uptime>:<行数>`；不改逐行右出顺序与延迟。
+2. `IslandOverlayService.dispatchHostBigEvent()` 识别该事件并调用实例 `onHostBigRowExitStart()`，以宿主真实退场起点为锚点计算小面板剩余延迟：`起点 + (行数-1)*EXIT_STEP_MS + PANEL_EXIT_GAP_MS - now`，到点收起。
+3. `requestHostPanelHide()` 在需要延迟时先登记 pending，并按原 `delay` 挂兜底：宿主未回传/旧链路时仍在原时刻收起，不悬挂；新面板出现或再次请求时清理旧 pending 与兜底。
+4. 保留 `EXIT_MS=230ms`、`EXIT_STEP_MS=60ms`、`PANEL_EXIT_GAP_MS=60ms` 及大胶囊退场动画不变；HIDE 诊断日志追加 `锚点=` 字段（宿主退场 / 请求兜底 / 立即）。
+5. `BuildTag.DIAG_BUILD = "dev-1064"`，版本维持 `1.06.08 (vc608)`，仅测试包；不 commit/tag/push。
+
+**验证**：`:app:assembleRelease` 编译、签名与资源校验通过；重点回归 4 大 4 小同拍整组到点时大胶囊与 3 条小胶囊的逐行错峰退场顺序、宿主忙时小面板等待锚点、宿主无回传时 180ms 兜底、触摸中重排与延迟期间新面板 epoch 保护。
+
+
+### 19.228 dev-1065：行级手势淡出与回弹动画拆分
+
+**目标**：继续从 `MediaIslandView` 拆分单行手势结束后的行级动画，不改变手势阈值、动画时长、曲线或透明度口径。
+
+**改动（纯结构拆分，行为不变）**：
+1. 新增 `MediaRowFlyOut.kt`：承接 `fadeRowOutInPlace()`、`springRowBackX()`、`springRowBack()`；保留拆窗行/独占主窗/共窗三路 `fromAlpha` 取值、主窗跟随后的 `p.x/p.y/p.alpha/root.alpha` 还原与 `relayout(followSplit=false)`、动画关闭时直接复位、`rowFlyAnimator` 取消与清空时机。
+2. 通过 Host 访问 params/root/windowBaseAlpha/rowFlyAnimator、`rowWindowSync`、拆窗查询、`layoutX/restY`、最近快照 xDp/yDp 与 `resetRow`；`MediaIslandView` 保留 `rowFlyAnimator` 状态字段，原三个方法改为薄委托。
+3. `BuildTag.DIAG_BUILD = "dev-1065"`，版本维持 `1.06.08 (vc608)`，仅测试包；不 commit/tag/push。
+
+**验证**：`:app:assembleRelease` 编译、签名与资源校验通过；回归横滑未过阈值回弹、纵滑未过阈值回弹、过阈值原地淡出、拆窗/独占主窗跟手后的几何与透明度还原、动画关闭场景。
+
+
+### 19.229 dev-1066：主窗落位重排拆分
+
+**目标**：继续从 `MediaIslandView` 拆分主窗纵向落位职责，不改变实况让位、宿主直落、转屏/配置重排、动画时长或诊断口径。
+
+**改动（纯结构拆分，行为不变）**：
+1. 新增 `MediaRootReflow.kt`：承接 `noteLand()`、`skipReflow()`（2 秒同因节流）、`reflowForLiveReserve()`（手势中记 pending、宿主接管直落、普通路径 `shiftY` 190ms/90ms、动画后 230ms 补推主体）、`reflowForConfig()`（重读配置、落 y/x/宽、同步拆窗 x/宽、场景透明度、清字色缓存、刷新材质、mirrorTick 与转屏持久化）。
+2. `MediaIslandView` 保留 `pendingReflow/lastSnapshot/reflowAnimator` 状态字段与原方法薄委托；`lastLandY/lastSkipAt/lastSkipWhy` 诊断状态迁入模块。
+3. `BuildTag.DIAG_BUILD = "dev-1066"`，版本维持 `1.06.08 (vc608)`，仅测试包；不 commit/tag/push。
+
+**验证**：`:app:assembleRelease` 编译、签名与资源校验通过；回归实况卡片出现/消失时的让位、宿主接管直落、拖拽期间 pending 后补排、转屏与位置/宽度调整立即重排。
+
+
+### 19.230 dev-1067：音乐展示入口与门控拆分
+
+**目标**：继续从 `MediaIslandView` 拆出 `show()`/`showFromSession()` 的展示门控与唤起顺序，保持所有抑制条件、自动弹出、整组超时防复活（1500ms）、会话/播放跃迁解除、渲染与补推时机不变。
+
+**改动（纯结构拆分，行为不变）**：
+1. 新增 `MediaShowGate.kt`：承接 `show(notification…)` 与 `showFromSession(controller…)` 完整流程，包括划走暂停门控、`force` 解除抑制、`mediaAutoPop`、新会话/新播放、整组超时后 1.5s 防抖、收起态仅 `force` 或暂停→播放重展、建窗后同步花态/计时/渲染/兜底填充/新行左入与 `mirrorTick()`。
+2. `MediaIslandView` 以 `showGate` 懒加载适配器提供状态读写与既有方法调用，对外 `show()`、`showFromSession()` 变薄委托；`musicReviveHoldMs` 常量迁入模块 `REVIVE_HOLD_MS`。
+3. `BuildTag.DIAG_BUILD = "dev-1067"`，版本维持 `1.06.08 (vc608)`，仅测试包；不 commit/tag/push。
+
+**验证**：`:app:assembleRelease` 编译、签名与资源校验通过；回归通知/会话两条拉起路径、划走暂停与手动收起抑制、自动弹出关闭、整组超时后同曲刷新、点花 `force` 展开、花态渲染与消息+音乐同窗复用。
+
+
+### 19.231 dev-1068：建窗/收起/手势三大模块拆分与统一宿主管理
+
+**目标**：把主类剩余的三个大方法一起拆出，并把新模块纳入统一宿主管理；不改布局、动画时长、手势门槛、退场锚点/错峰与任何业务口径。
+
+**改动**：
+1. `MediaWindowFactory.kt`：承接 `ensureWindow()` 的横屏守护、旧窗复用几何更新、透明容器/音乐行/消息行/导航·下载·通话附加行构建、窗口参数、承载回退、材质登记、点击/手势挂接、行/封面/标题/按钮字段就绪、入场与转屏持久化。
+2. `MediaHideController.kt`：承接 `hideInternal()` 的退场去重与通话常驻、仅音乐行收起、整组状态/计时/附加行/拆窗撤除、`teardown()` 全字段清理与生命周期通知、全拆窗分组右出（0/60/120/180 错峰与兜底）、整窗右出（230ms 与 240ms 兜底）及 `exitSeq` 防旧回调误摘新窗。
+3. `MediaSwipeDismiss.kt`：承接 `attachSwipeDismiss()` 的幽灵手势吞掉、按槽位命中、按钮/通话圆钮放行、多指防误判、整窗/单行跟手、VSYNC 合并、横滑原地淡出、上滑淡出与回弹、附加行点击、整组拖动释放及松手补落位。
+4. `MediaCoreModules.kt`：作为三个核心执行模块的统一实例入口；`MediaIslandView` 保持唯一状态所有者，三个模块共享同一宿主实例、不复制运行状态；主类仅保留薄委托。
+5. `BuildTag.DIAG_BUILD = "dev-1068"`，版本维持 `1.06.08 (vc608)`，仅测试包；不 commit/tag/push。
+
+**结果**：`MediaIslandView.kt` 从 6231 行降至 5024 行（本轮再减 1207 行），新增三模块 377/384/517 行与统一入口 16 行。
+
+**验证**：`:app:assembleRelease` 编译、签名与资源校验通过；回归首次建窗与旧窗复用、横屏游戏守护、消息+音乐+附加行同窗、手动/自动/手势收起、分组右出与小面板联动、主窗上滑/横滑/下拉回弹与多指打断。
+
+
+### 19.232 dev-1069：音乐岛点花不显示的实例/宿主绑定修复
+
+**现象（dev-1064 现场）**：点花后音乐大胶囊 Window 已建、行窗入场动画完整跑完，但诊断显示 `大胶囊面板：无窗口`、实况让位 `落位跳过 没有窗参（这局没建大胶囊窗）`，宿主镜像 `写手=宿主(已武装未隐身)｜lastSig=空｜最近ACK=从未回执｜补拍=0/30`，屏上只剩宿主花与消息小面板；点花展开的 `ENTRY` 日志与诊断读取的 `BigCapsulePanelHost.peek()` 不是同一实例时与现场完全吻合。
+
+**根因**：
+1. `IslandNotificationListener` 自己缓存了一份 `mediaIsland`。承载模式切换 / 消息建窗失败重建走 `BigCapsulePanelHost.reset()` 换新实例后，监听器仍对已销毁的旧实例 `showBest()`；实况让位、诊断页读的是新实例（无窗口/无窗参），旧实例的宿主镜像 provider 又可能在重建时被解绑或指向别的实例，导致宿主永远收不到首帧，App 侧也因镜像武装态/隐身态错位而两边都不画。
+2. `HostBigMirror.provider` 没有实例归属：`reset()`/旧实例销毁后仍可能指向旧实例；`mirrorTick()` 只在 `!mirrorArmed` 时 `bind`，跨局残留 `mirrorArmed=true` 会跳过重新绑定。
+3. 收窗 teardown 只复位 `mirrorMode`，没有清 `mirrorArmed/mirrorArmedAt`，下一局沿用上一局的武装态与时间戳。
+4. `showBest()` 通知/会话路径在 `bindControllerDirect()+renderFromSession()` 补完歌名/封面后没有重推 `mirrorTick()`，宿主首帧可能是空标题/无封面；`refreshFromSession()` 只更新本地行也未推宿主。
+5. 宿主快照模型只按行 `visibility==VISIBLE` 判在线；拆进独立 `CapsuleRowWindow` 的行应由行窗承载状态兜底。
+
+**改动**：
+1. `IslandNotificationListener` 去掉 `mediaIsland` 缓存，统一改为只读 `BigCapsulePanelHost.peek()` / `obtain()`；`onDestroy()` 走 `BigCapsulePanelHost.reset()` 同步清空持有者引用。
+2. `HostBigMirror` 增加 `boundOwner` 归属与 `isBoundTo(owner)`/`unbind(owner)`；`bind()` 记录 owner；诊断新增 `归属=当前实例/旧实例/无`。
+3. `MediaIslandView.mirrorTick()`：进入宿主接管分支时无条件校验 provider 归属，不属于当前实例就重新 `bind(this, ...)`；`mirrorArmedAt` 缺失时补齐；模型未就绪日志加入 `关/退/参/音/信` 现场并按现场签名解除限频；`destroy()` 解绑 provider 并清武装/隐身态。
+4. `MediaHideController.teardown()`：收窗时同步清 `mirrorArmed=false`、`mirrorArmedAt=0`、`mirrorWaitLogAt/Sig`。
+5. `showBest()` 两条路径补内容后各补一次 `mirrorTick()`；`refreshFromSession()` 刷新后补一次 `mirrorTick()`。
+6. 新增 `hostRowShowing(row, showing)`：行 `VISIBLE` 或已挂独立行窗 `win.hasRow()` 即视为宿主模型在线行。
+7. `BuildTag.DIAG_BUILD = "dev-1069"`，版本维持 `1.06.08 (vc608)`，仅测试包；不 commit/tag/push。
+
+**验证**：`:app:assembleRelease` 编译、签名与资源校验通过；回归点花展开（通知有/无两条路径）、宿主首帧含歌名封面、承载切换/重建后不落旧实例、连续两局展示武装态不残留、拆窗行宿主快照在线判定。
+
+### 19.233 dev-1070：多系统灵动岛样式测试台（纯预览）
+
+**目标**：在测试台新增独立视觉预览页，对照 HyperOS / iOS / Material Expressive / ColorOS / Liquid Glass 样张；第一版只做静态模拟数据，不接真实通知、媒体会话、宿主窗口，不改任何真实胶囊口径。
+
+**改动**：
+1. 新增 `IslandStyleLabActivity.kt`、`IslandStyleLabView.kt`，并在 `AndroidManifest.xml` 注册不可导出的 NoActionBar Activity；`MainActivity` 现有「液态玻璃实验台（GPU）」下方新增入口「多系统灵动岛样式实验台」。
+2. 首版 6 个标签页：当前基准、HyperOS、iOS、Material、ColorOS、Liquid。每种展示收起态 + 展开态静态样张；支持「双态 / 收起态 / 展开态」切换与「棋盘 / 当前壁纸」切换，不写设置、不申请通知/媒体权限。
+3. Liquid 预览使用 `IslandStyleLabView` 内独立 AGSL：圆角 SDF、边缘弯折带、SDF 法线位移、双光源边缘高光、三通道/七通道色散切换；参数滑杆为弯折高度 8–32dp（默认 24）、位移强度 8–36dp（默认 24）、色散 0–100（默认 55）、双高光 0–100（默认 70）。仅在实验台内绘制，不修改 `GlassGpu.kt`、`GlassStyle.kt`、`GlassPillDrawable.kt` 或 `QyinGlassFx`。
+4. 其它 5 种样式全部用 Canvas 静态绘制模拟数据（音乐标题/封面/进度与 HyperOS 下载行）；不接入真实通知解析、不引入新依赖、不复制 LiquidTab 源码。
+5. 不改真实通知/音乐/下载/通话展示逻辑、背景采源开关、字色规则、命中区、窗口几何、320/230/240ms 等动画时长及退场链路。
+6. `BuildTag.DIAG_BUILD = "dev-1070"`，版本维持 `1.06.08 (vc608)`，仅测试包；不 commit/tag/push。
+
+**验证**：`:app:assembleRelease` 编译、签名与资源校验通过；真机进入实验台切换 6 个样式、双态/收起/展开、棋盘/壁纸、Liquid 四个滑杆与三/七通道色散；确认现有液态玻璃实验台与真实音乐胶囊点花展开/收起不受影响。
+
+### 19.234 dev-1071：通知中心玻璃化只读结构探针
+
+**背景**：用户提供 Flyme 通知中心与快捷控制中心截图，询问能否把系统通知中心/控制中心改成胶囊 AGSL 材质。评估结论为不能直接对通知行、媒体卡或整个面板 View 挂现有 `RenderEffect`：AGSL 会把通知文字、按钮、图标和 RemoteViews 内容一起作为输入，容易产生文字扭曲、点击区域错位和内容可读性下降；后续若做，应只替换/叠加卡片背景层并保留原生内容绘制。Flyme 私有通知行、媒体卡、QS 磁贴和亮度音量滑块层级需先通过真机结构确认。
+
+**本版范围（用户选择“只读探针”）**：
+1. 新增 `ShadeSkinProbe.kt`，仅在 SystemUI 进程读取通知面板窗口、通知行、行背景候选、内容容器、媒体槽和 QS/亮度音量候选的类名、资源 ID、宽高、屏幕坐标、alpha 与背景 Drawable 类型；不替换背景、不修改文字颜色、不拦截触摸、不 hook 动画或通知生命周期。
+2. `LiveCardProbe.scanShadeRow()` 遍历窗口时调用探针；探针按 root 1.5s 节流，仅处理宽 ≥700、高 ≥900 的可见全屏窗口，单次外层遍历最多 650 节点/14ms，通知行内部最多 180 节点/7ms，避免影响通知栏滑动。
+3. 最多保留 3 个窗口结构摘要，总摘要约 1500 字；`DynamicIslandHook.hostDiag()` 增加 `通知皮肤探针=` 字段，随宿主自检/pong 诊断回到 App 诊断页。
+4. 不改 `GlassGpu.kt`、`GlassPillDrawable.kt`、背景实时帧/壁纸采样、字色判定、通知卡片布局、QS 行为、媒体控制、窗口几何和动画时长；本版不实现通知中心玻璃皮肤。
+5. `BuildTag.DIAG_BUILD = "dev-1071"`，版本维持 `1.06.08 (vc608)`，仅测试包；不 commit/tag/push。
+
+**验证**：`:app:assembleRelease` 编译通过；安装后需重启 SystemUI 使 LSPosed 新代码生效，分别下拉停留通知中心和快捷控制中心，再在 App 诊断页复制宿主诊断。预期可看到 Flyme 通知行/背景/内容、媒体卡及 QS 容器的真实类名与资源 ID；若当前页面无命中，摘要会明确显示“通知行=未命中”或“控制中心槽”为空，需按真机结果扩展资源匹配。
+
+### 19.235 dev-1072：通知卡片背景层 AGSL 玻璃（实验，默认关）
+
+**状态**：用户 2026-12-24 回复「好的」确认本条目 11 项；已按本条实施（实施落点见后）。
+
+**目标**：把胶囊同款 AGSL 折射玻璃用到 Flyme 通知中心的通知卡片背景层。通知文字、图标、按钮、布局和触摸仍由系统原生 View 绘制；本版只做通知行（dev-1071 实测普通通知与 Flyme 媒体卡都是 `ExpandableNotificationRow` + `NotificationBackgroundView[backgroundFlyme]`），快捷控制中心 QS 不在本版。
+
+**依据**：dev-1071 探针命中 `ExpandableNotificationRow` / `NotificationBackgroundView[backgroundFlyme]`（`backgroundNormal/backgroundDimmed` 0x0）/ `status_bar_latest_event_content` / `actions_container`；FlymeStatusBarSizer、flyme-mod（均 MIT）在同一 `NotificationBackgroundView` 上验证过 `mBackground`、`mCornerRadii`、`mClipCornerRadius`、`mDrawableAlpha`、`mClipTopAmount`、`mClipBottomAmount`、`setCustomBackground(Drawable)` 等入口。本版不引入 flyme-mod 的 `FlymeEffectDrawable` 私有实现；借鉴字段/思路若复制片段需保留 MIT 版权声明。
+
+**对照统一管理**：复用 `GlassGpu`（AGSL）、`GlassStyle.gpuParams`（厚度/折射率/弯折带/菲涅尔/清透色）、`GlassSnapshot`（屏幕帧源）；不新建材质常数，不另写一套采样/动画/几何。
+
+**拟改条目**：
+1. **新增开关**：设置页新增「通知中心玻璃皮肤（实验）」，默认**关闭**；关闭时不装 hook、不创建 Drawable，零行为变化。
+2. **新增 `ShadeGlassSkin.kt`**（SystemUI 进程）：挂 `com.android.systemui.statusbar.notification.row.NotificationBackgroundView` 的 `draw(Canvas)`（并以 `onAttachedToWindow` / `setCustomBackground(Drawable)` / `setActualHeight(int)` 做刷新观察）；只读现有字段 `mBackground`、`mCornerRadii`、`mClipCornerRadius`、`mDrawableAlpha`、`mClipTopAmount`、`mClipBottomAmount`、`mExpandAnimationRunning` 等取得圆角与裁剪状态。
+3. **只换背景层**：不替换通知 View、不碰 `ExpandableNotificationRow` 内容树 / RemoteViews / 点击 / PendingIntent；不拦截触摸，不改通知排序、高度、间距和圆角。
+4. **AGSL 材质**：调用现有 `GlassGpu.draw`，参数取 `GlassStyle.gpuParams`；圆角用通知卡自身 `mClipCornerRadius/mCornerRadii`（不自定几何）。沿用现有磨砂口径：磨砂开 = 中间原生模糊 + AGSL 边缘折射带；磨砂关 = 整面 AGSL 折射；tint/alpha 沿用 `GlassStyle` 现有取色，不改字色。
+5. **背景帧源**：复用 `GlassSnapshot` 现有的屏幕帧（与胶囊同一份快照/新鲜度门槛），按通知卡屏幕坐标映射；**不新增采源、不改「折射桌面壁纸」开关/采样/字色口径**。快照不可用、过期或尺寸不符时该卡片回退原生背景，不画空白玻璃。
+6. **原生背景处理**：玻璃成功绘制时跳过/隐藏 `NotificationBackgroundView` 自身 `mBackground`（含 Flyme `BackgroundBlurDrawable` 系统模糊）的绘制，避免双层叠加；失败、关闭、回退或状态变化时原样恢复。
+7. **静止态门控**：仅通知面板展开、卡片完整可见（`mClipTopAmount/mClipBottomAmount` 为 0、非展开动画、非滑动/拖动、alpha>0）时画玻璃；其余状态回退原生。Flyme 的 320/230/240ms 等既有动画、手势与展开收起时长不改。
+8. **字色口径不变**：不改通知正文/标题/按钮/图标颜色与对比逻辑，不引入既有字色明暗判定；需要时只调玻璃底色 alpha。
+9. **诊断**：`ShadeSkinProbe` / `hostDiag()` 增加 `通知玻璃=命中n/绘制n/回退n/失败原因`；不新增诊断页。
+10. **不触碰**：控制中心 QS/亮度音量、媒体控制逻辑、`GlassGpu.kt`、`GlassPillDrawable.kt`、`GlassStyle.kt`、`GlassSnapshot.kt` 的现有行为与公共口径；不引入新依赖。
+11. `BuildTag.DIAG_BUILD = "dev-1072"`，版本维持 `1.06.08 (vc608)`，仅测试包；不 commit/tag/push。
+
+**实施落点（2026-12-24）**：
+1. 设置页（`MainActivity`）在「透镜/折射（物理折射）」下方新增「通知中心玻璃皮肤（实验）」开关，写 `GlassStyle.KEY_SHADE_GLASS = "shade_glass_skin_enabled"`，默认 `false`；切换即 `IslandBridge.updateConfig` 下发。
+2. 新增 `ShadeGlassSkin.kt`（SystemUI 进程）：`hookSystemUi` 只 `ShadeGlassSkin.prepare(cl)` 记 ClassLoader，**从未打开过开关时不挂 hook**；CONFIG 首次带来 `EXTRA_SHADE_GLASS=true` 才挂 `NotificationBackgroundView#onDraw(Canvas)` 的 before+after 双钩子（打开后再关闭只停止绘制、直接回退原生）；另挂 `NotificationShadeWindowView#dispatchTouchEvent` 做 260ms 触摸门控。只读字段 `mClipCornerRadius/mCornerRadii/mDrawableAlpha/mClipTopAmount/mClipBottomAmount/mExpandAnimationRunning`（反射失败按默认值降级，不崩）。
+3. 只画背景层：磨砂开（`GlassStyle.enabled=true`）时原生 `onDraw` 照画（保留 `mBackground` / Flyme 系统模糊），之后叠 `GlassGpu.draw(edgeOnly=true, tint=liveTint)` 边缘带；磨砂关时在 `onDraw` 之前画 `GlassGpu.draw(edgeOnly=false, tint=snapshotTint)` 整面，**返回成功才 `resultSet` 跳过原生 `onDraw`（mBackground 不再画）**，失败/无帧/无透镜则原样走原生。不改内容树、RemoteViews、点击、排序、高度、间距、圆角；不改字色。
+4. 材质与帧源：`GlassStyle.gpuParams`（厚度/折射率/弯折带/菲涅尔/硬亮线/色散）+ `GlassStyle.qyinOn/qyinClarity` 作 `clarity`，与胶囊同一套；帧源走 `GlassSnapshot` 原有 `stripFresh()`/`bitmapUsable()` 门槛与 `GlassStyle.lowLatencyStripEnabled/wallpaperSourceEnabled` 开关；`view.getLocationOnScreen` 定位，按 `stripScale/stripOrigin` 或 `scale/origin` 映射；`fullBand = strip==null && cleanFrame`；成功绘制后 `GlassSnapshot.register(view)`，新帧到达重画。
+5. 静止态门控：`isShown`、View+父链 alpha≥0.99、`mClipTopAmount/mClipBottomAmount==0`、`!mExpandAnimationRunning`、`mDrawableAlpha≥250`、触摸后 260ms 内不画、屏幕几何（x,y,w,h）与上一次不同不画并 `postInvalidateOnAnimation` 等静止补帧；不满足一律回退原生。手指抬起 280ms 后定时补一帧恢复玻璃。
+6. 配置同步：`IslandBridge.EXTRA_SHADE_GLASS="extra_shade_glass"` 随 CONFIG 带；`GlassStyle.applyHostConfig` 增 `shadeGlass` 参数与 `shadeGlassSkin(ctx)` / `hostShadeGlassOn()`；`DynamicIslandHook.ACTION_CONFIG` 落地后调 `ShadeGlassSkin.onHostConfig()` + `invalidateObserved()`，开关切换即时重画在屏通知卡片。
+7. 诊断：`hostDiag()` 在 `通知皮肤探针=` 之后新增 `通知玻璃=开关… 挂=… 磨砂=… 画=n(边缘带/整面) 回退=n(门控n 动n 无帧n 无透镜n 败n) err=…`。
+8. `BuildTag.DIAG_BUILD="dev-1072"`；其余条目（不触碰 QS/媒体/GlassGpu/GlassPillDrawable/GlassSnapshot 行为，不引依赖，不复制 flyme-mod 的 `FlymeEffectDrawable`）按原样执行。
+
+**验证**：`:app:assembleRelease` 编译通过，zipalign + apksigner 签名校验通过（见交付记录）。真机验证待用户反馈：重启 SystemUI 后下拉通知中心，确认普通通知与媒体卡背景呈 AGSL 玻璃、文字图标清晰无扭曲、点击/滑动/展开收起正常；关闭开关后与原 Flyme 通知中心一致；`通知玻璃=` 显示命中/回退计数。
+
+### 19.236 dev-1073：通知面板在屏时沿用现有低延迟条带供帧
+
+**背景**：dev-1071 诊断（用户当前配置）显示 `玻璃开关：磨砂=false 透镜=true 壁纸源=false 实时条带=true`；通知中心展开时 `系统框架窗探针 … 抓窗=待机 宿主窗=无`、`条带=540x1200(29461ms前)`。`WmFrameProbe.captureDemand()` 只在有可见 `bubblecapsule*` 窗口时抓条带 → 通知中心展开后 1.5s 内条带即过 `stripFresh` 门槛，dev-1072 通知卡玻璃会按 §19.235 第 5 条一直「无帧」回退原生，看不到效果。
+
+**拟改条目（1 条）**：
+1. **通知面板在屏按需抓帧**：App `probe_state` 的 `glass_query` 返回增加一个布尔字段 `shade_glass_enabled`（读 `GlassStyle.shadeGlassSkin(ctx)`，不改现有字段）；`WmFrameProbe` 解析它并在 `captureDemand()` 的「宿主胶囊窗在屏」需求之外补一个 OR 条件「`shade_glass_enabled` 为真且通知面板窗（既有 `shadeWs`，ty2040）`visible`」→ 通过后走原有条带抓帧路径（`pickAppWindow` 本就排除 SystemUI 窗，抓的是面板后面的应用/桌面，不抓通知栏自己）；面板不可见或开关关立即恢复原「待机」。诊断 `系统框架窗探针` 的 `抓窗=` 后加 `(通知玻璃)` 标记。**不改**采样精度档位、抓帧节拍/帧率、坐标系、`GlassSnapshot` 新鲜度门槛、「折射桌面壁纸」开关语义与字色口径；不新增采源、不新增通道。
+
+**不做此条的后果**：当前配置（壁纸源关）下通知中心展开期间无新鲜帧，dev-1072 通知卡玻璃基本只会计数「无帧」并回退原生；临时把「折射桌面壁纸」打开可让宿主拿到常驻壁纸帧，但会同时改变胶囊自身的背景来源。
+
+**状态**：用户 2026-12-24 回复「可以」确认本条目；已按本条实施（dev-1073）。
+
+**实施落点（2026-12-24）**：
+1. `CapsuleClockProvider.kt` 的 `glass_query` 返回在 `snapshot_enabled` 之后新增 `putBoolean("shade_glass_enabled", GlassStyle.shadeGlassSkin(ctx))`；旧字段一个不动。
+2. `WmFrameProbe.kt`：新增 `@Volatile shadeGlassOn` / `shadeGlassDemand`；`queryGlassConfig()` 在读完 `live_strip_enabled` 后读 `shade_glass_enabled`（缺省 false，旧 App 按关）；`captureDemand()` 把 `queryGlassConfig(ctx)` 提到需求判断之前，需求改为 `has(宿主胶囊窗) || (shadeGlassOn && shadePanelVisible())`，`shadePanelVisible()` 复用既有 `shadeWs`（ty2040 弱引用）与 `visible()` 判定；两者都不满足仍 `stripState="待机"`；`!stripLiveOn` 仍 `"实时帧关"`；`pickAppWindow()/pickDesktop()` 与 `grabStripOnce()` 路径原样复用。
+3. 诊断：`系统框架窗探针` 的 `抓窗=${stripState}` 后按 `shadeGlassDemand` 追加 `(通知玻璃)`（如 `抓窗=抓帧(通知玻璃) 宿主窗=无 …`）；`宿主窗=` 仍只表示宿主胶囊窗，不含通知面板。
+4. 未改：采样精度档位、抓帧节拍 `STRIP_INTERVAL_MS/STRIP_IDLE_MS`、坐标系、`GlassSnapshot` 新鲜度门槛、「折射桌面壁纸」开关语义与字色口径、`GlassGpu`/`GlassPillDrawable`。
+5. `BuildTag.DIAG_BUILD = "dev-1073"`，版本维持 `1.06.08 (vc608)`，未 commit/tag/push。
+
+**验证**：`:app:assembleRelease --offline` 编译通过；zipalign + apksigner（v2+v3）签名校验通过；APK 字节级确认含 `shade_glass_enabled`、`dev-1073`、`(通知玻璃)`。真机验证待用户反馈：打开「通知中心玻璃皮肤」后下拉通知中心，诊断应出现 `抓窗=抓帧(通知玻璃)`（或 `抓帧(桌面)(通知玻璃)`）且 `成=` 增长、`条带=` 时间变新；收起通知中心或关开关后回到 `抓窗=待机`。
+
+### 19.237 dev-1074：拖动/滑动通知卡片时保持玻璃
+
+**背景**：用户 2026-12-24 反馈「通知拖动就恢复原样了」；dev-1073 诊断（开关开、磨砂关、壁纸源开）显示 `画=54(整面) 回退=1086(门控1004 动82 无帧0 无透镜0 败0)`，其中 `动82` 即位置变化门控回退（拖动/滑动命中），`门控1004` 合并了裁剪/展开动画/透明/不可见四类。dev-1072 按 §19.235 第 7 条「静止态门控」：触摸后 260ms 内（`touchHoldUntil`）、屏幕几何（x,y,w,h）与上次不同、`mClipTopAmount/mClipBottomAmount>0` 时一律回退原生。拖动/滑动删除通知时这几项几乎必然命中，所以玻璃会一下子闪回 Flyme 原生背景，松手约 280ms 后再回来。
+
+**拟改条目（4 条）**：
+1. **去掉「触摸后 260ms 回退」**：`ShadeGlassSkin` 不再因为 `NotificationShadeWindowView#dispatchTouchEvent` 的 DOWN/MOVE/UP/CANCEL 把卡片判为「在动」而回退（删 `touchHoldUntil` 判断与「触摸」计数）；`touchRestore` 只在抬手后补一次 `invalidateObserved()` 重画，不再承担回退恢复。`dispatchTouchEvent` 钩子保留仅用于安排抬手补帧（也可改为不挂，抬手后的位置变动本来就会触发重绘）。
+2. **几何变化不再回退，改为按当前位置跟着画**：`prepare()` 里 x/y/w/h 与上次不同时不回退，照常出 `Plan`——`onDraw` 时 `view.getLocationOnScreen()` 已经包含拖动位移，`offsetX/offsetY` 每帧按当次位置重算，`GlassGpu.draw` 的 `rect`/圆角/尺寸不变，玻璃随卡片一起移动（不再 `postInvalidateOnAnimation` 等静止）。`动帧=n` 改为诊断用的「位置变动仍成功绘制」计数（不进出回退合计）。
+3. **裁剪态按原生可见区域裁完再画**：`mClipTopAmount/mClipBottomAmount>0` 时不再回退，在 `draw()` 里 `canvas.save()` → `clipRect(0, clipTop, w, h - clipBottom)` → 画同一块全圆角玻璃 → `canvas.restore()`；可见高度不足 2×圆角时半径取 `可见高/2`。`!isShown`、View/父链 alpha<0.99、`mDrawableAlpha<250`、`mExpandAnimationRunning=true` 仍回退原生（展开动画中内容尺寸在变，本版不跟；若实测拖动时 `门控n` 增长，说明命中的是这几项，再据诊断处理）。
+4. **不触碰**：不改 Flyme 手势/动画时长（320/230/240ms）/弹簧/排序/高度/间距/圆角，不改字色/图标/点击，不改 `GlassGpu`/`GlassSnapshot`/`GlassStyle`/`GlassPillDrawable` 既有口径，不改帧源与采样；`通知玻璃=` 诊断字段更新为 `画=n(…) 动帧=n 回退=n(不可见n 透明n 展开n 无帧n 无透镜n 败n)`（把原来合并的 `门控n` 拆开：`不可见`=!isShown、`透明`=View/父链 alpha<0.99 或 mDrawableAlpha<250、`展开`=mExpandAnimationRunning）；`BuildTag.DIAG_BUILD="dev-1074"`，版本维持 `1.06.08 (vc608)`，仅测试包，不 commit/tag/push。
+
+**状态**：用户 2026-12-24 回复「同意」确认本条目 4 项；已按本条实施（dev-1074）。
+
+**实施落点（2026-12-24）**：
+1. `ShadeGlassSkin.kt`：删掉 `touchHoldUntil` / `TOUCH_HOLD_MS` 与「触摸中回退」判断；`hookTouch` 仍挂 `NotificationShadeWindowView#dispatchTouchEvent`（before），只在 `ACTION_UP/ACTION_CANCEL` 后 `postDelayed(touchRestore, 280ms)` 补一次 `invalidateObserved()`。`ACTION_DOWN/ACTION_MOVE` 不再做任何事。
+2. `prepare()`：`view.getLocationOnScreen(loc)` 每帧照算，几何与上次不同不再回退、不再 `postInvalidateOnAnimation`，把 `moved=true` 带进 `Plan`；只有 `draw()` 成功后才 `动帧++`（不进回退合计）。`offsetX/offsetY` 本来就用当帧 `loc` 重算，玻璃跟着卡片走。
+3. 裁剪态：`mClipTopAmount/mClipBottomAmount` 取 `coerceAtLeast(0)` 放进 `Plan`；`visH = h - clipTop - clipBottom < 8` 直接不画（不计回退）；`visH < 2×圆角` 时圆角取 `visH/2`；`draw()` 里 `canvas.save()` → `clipRect(0, clipTop, w, h - clipBottom)` → `GlassGpu.draw(...)` → `canvas.restore()`（`finally` 里恢复）。`mExpandAnimationRunning` → `展开++`；`mDrawableAlpha<250` 或 `alphaOk` 不过 → `透明++`；`!isShown` → `不可见++`（三者都回退原生）。
+4. 诊断 `summary()` 改为 `画=n(整面|边缘带) 动帧=n 回退=n(不可见n 透明n 展开n 无帧n 无透镜n 败n)`；`BuildTag.DIAG_BUILD="dev-1074"`，版本维持 `1.06.08 (vc608)`，未 commit/tag/push。
+5. 未改：`GlassGpu`/`GlassSnapshot`/`GlassStyle`/`GlassPillDrawable`、帧源与采样、手势/动画时长、字色/图标/点击/排序/高度/圆角。
+
+**验证**：`:app:assembleRelease --offline` 编译通过；zipalign + apksigner（v2+v3）校验通过；APK 字节级确认含 `dev-1074`、`动帧`、`不可见`。真机验证待用户反馈：打开开关下拉通知中心，`画=` 增长；拖动/滑动卡片、裁剪压缩时仍画玻璃（`动帧=` 增长、`回退=` 不再跟着涨）；若拖动仍闪回原生，看 `回退=(不可见n 透明n 展开n …)` 哪一项在涨即可定位。
+
+### 19.238 dev-1075：通知中心↔QS 切换动画期间保持折射玻璃
+
+**背景**：用户 2026-12-24 08:47 反馈「通知中心按住下拉切换到 QS 中心时的动画会把折射切回系统磨砂」，附三张截图：过渡中 QS 磁贴已露出、通知卡仍是 AGSL 玻璃（壁纸透出）；某一帧通知卡整片变成 Flyme 系统磨砂（白雾底）；最后是完整 QS 中心。dev-1074 诊断 `通知玻璃=… 回退=453(不可见0 透明453 展开0 无帧0 无透镜0 败0)` 显示所有回退都来自「透明」这一类（View/父链 `alpha<0.99` 或 `mDrawableAlpha<250`，按 §19.237 第 3 条仍回退原生），其余门控为 0；切换动画里通知区做 alpha 淡入淡出，正好命中它 → `prepare()` 返回 null → 走原生 `mBackground`（Flyme 系统磨砂）。
+
+**拟改条目（3 条）**：
+1. **去掉「透明就回退」，改为按 alpha 比例画**：`ShadeGlassSkin.prepare()` 不再因 `alphaOk(view)` 的 `alpha<0.99` 或 `mDrawableAlpha<250` 回退原生。
+   - View/父链 alpha 由系统渲染层对整张 View 的绘制结果统一乘算，不用手乘；只有 `NotificationBackgroundView` 自己的 `mDrawableAlpha`（原生只作用于 `mBackground`）需要按比例传给 `GlassGpu.draw(alpha = mDrawableAlpha/255f)`；`mDrawableAlpha < 8`（几乎全透明）时照旧不画、走原生。
+   - 磨砂关「整面」路径：仍先画、成功才跳过原生 `onDraw` → 淡入淡出期间卡片背景是「AGSL 玻璃随同 alpha 淡出」，不再变回系统磨砂；磨砂开「边缘带」路径：`after` 叠的折射带同样乘 `mDrawableAlpha/255f`。
+   - 父链 `visibility != VISIBLE` 的判定保留，计入「不可见」（不再算「透明」）。
+2. **不动其余门控**：`!isShown` → 不可见、`mExpandAnimationRunning=true` → 展开，仍回退原生；若实测 QS 切换动画期间「展开n」也涨，说明 Flyme 该动画置了 `mExpandAnimationRunning`，再单独列条放开，本版不动。手势、动画时长（320/230/240ms）、QS 排布、字色/图标/点击、帧源与采样均不改。
+3. **诊断与构建**：`透明n` 改为统计「`mDrawableAlpha<8` 直接不画」的次数；`回退=` 仍为 `(不可见n 透明n 展开n 无帧n 无透镜n 败n)`；`BuildTag.DIAG_BUILD="dev-1075"`，版本维持 `1.06.08 (vc608)`，仅测试包，不 commit/tag/push。
+
+**状态**：用户 2026-12-24 回复「好」确认本条目 3 项；已按本条实施（dev-1075）。
+
+**实施落点（2026-12-24）**：
+1. `ShadeGlassSkin.kt`：删掉 `alphaOk()`（含 `view.alpha<0.99` 与父链 `alpha<0.99` 判断）；换成 `parentVisible(view)` 只查父链 `visibility != VISIBLE`，不过则计入 `不可见`。`mDrawableAlpha<250` 的回退删掉，改 `mDrawableAlpha<8` 才不画（仍计入 `透明`）；其余情况把 `alpha = (mDrawableAlpha/255f).coerceIn(0f, 1f)` 放进 `Plan.alpha`。
+2. `draw()` 调 `GlassGpu.draw(...)` 增加 `alpha = plan.alpha`（`整面` 与 `边缘带` 两条路径同用）；View/父链 alpha 不手乘，由系统渲染层对整张 View 统一乘算。
+3. 未改：`!isShown`→不可见、`mExpandAnimationRunning`→展开、裁剪态 `clipRect`、位置跟画、`touchRestore`、诊断格式、帧源与采样、手势/动画时长/QS 排布/字色/图标、`GlassGpu`/`GlassSnapshot`/`GlassStyle`/`GlassPillDrawable`。`BuildTag.DIAG_BUILD="dev-1075"`，版本维持 `1.06.08 (vc608)`，未 commit/tag/push。
+
+**验证**：`:app:assembleRelease --offline` 编译通过；zipalign + apksigner（v2+v3）校验通过；APK 字节级确认含 `dev-1075`、`parentVisible`。真机验证待用户反馈：通知中心按住下拉切 QS、QS 回通知中心、淡入淡出期间卡片保持 AGSL 玻璃并随同 alpha 淡出，不再切回系统磨砂；诊断 `透明n` 应大降（只在 `mDrawableAlpha<8` 时涨）；若仍切回且 `展开n` 在涨，说明 Flyme 该动画置了 `mExpandAnimationRunning`，再单列条目放开。
+
+### 19.239 dev-1076：磨砂开启时通知卡原生磨砂层跟随「模糊半径」与底色浓度
+
+**背景**：用户 2026-12-24 10:24 反馈「磨砂层开启，模糊半径到 1 时，通知中心磨砂层遮蔽的还是很厉害」，附截图：磨砂开时通知中心卡片几乎白雾实底（只有右缘露出一点 AGSL 边缘带的壁纸）。原因：按 §19.235 第 3/4 条，磨砂开时通知卡**中间**由 Flyme 原生 `NotificationBackgroundView.mBackground`（`backgroundFlyme` 的 BackgroundBlurDrawable）绘制——它的 tint 是 Flyme 写死的约 70% 不透明白/深色（对照 flyme-mod（MIT）：`NotificationBackgroundOpacity.BLUR_ALPHA = 0xB2`），模糊半径也由 Flyme 自己定（`com.flyme.systemui.utils.MzBlurUtils#setBackgroundBlurDrawable`），**既不读我们设置页的「模糊半径」**（`GlassStyle.radiusDp`，只给胶囊自己窗口的 `Window#setBackgroundBlurRadius` 用），也不读我们的底色浓度 → 滑条拨到 1 没有效果，卡片仍被 70% 白雾盖住（我们的 AGSL 只叠了贴边 20dp 的带）。
+
+**拟改条目（3 条）**：
+1. **磨砂开 + 通知玻璃开时改写原生通知卡的 tint 与模糊半径**：`ShadeGlassSkin.installIfNeeded()` 增挂 Flyme 侧方法（只在 `ShadeGlassSkin` 开且 `GlassStyle.enabled(ctx)`（磨砂开）时改参，其余状态原样 `proceed`；只处理 `NotificationBackgroundView` 实例，不碰 QS 磁贴、媒体卡、横屏浮窗）：
+   - `NotificationBackgroundView#setBlurBackground(boolean, int color, int)`（before，改 color 参）；
+   - `com.flyme.systemui.utils.MzBlurUtils#setBackgroundBlurDrawable(...)`（按声明方法逐个挂：10 参版改 blur 半径、改 color；7 参版只改 color，不碰未知参数）——10 参版 radius 入参按 flyme-mod 同口径（`BLUR_SCALE=10`，即 0.1dp 单位）传 `radiusDp × 10`；
+   - `NotificationBackgroundView#setTintForNoBlur(int)` 不改（无模糊兜底保持 Flyme 原样）。
+   - **color** 用 `GlassStyle.liveTint(ctx)`（与胶囊磨砂同口径：当前底色 RGB + 按底色浓度算的 alpha，替换 Flyme 固定 0xB2）；**半径**用 `GlassStyle.radiusDp(ctx)`（「模糊半径」滑条从此也管通知卡：1 ⇒ 约 1dp 几乎不糊，60 ⇒ 60dp）。
+2. **诊断**：`通知玻璃=` 末尾追加 `磨砂改=n 半径=${r}dp 色=#AARRGGBB`（`磨砂改=0` 表示没触发到）；`挂=` 在挂上后显示 `onDraw+磨砂n`；`BuildTag.DIAG_BUILD="dev-1076"`，版本维持 `1.06.08 (vc608)`，仅测试包，不 commit/tag/push。
+3. **不触碰**：Flyme 动画/手势/圆角/裁剪、通知内容与字色、`GlassGpu`/`GlassSnapshot`/`GlassStyle`/`GlassPillDrawable` 现有口径；「模糊半径」滑条对胶囊窗口的现有作用不变；磨砂关（整面 AGSL）路径不变。
+
+**状态**：用户 2026-12-24 回复「把上面的一起做了」确认 §19.239 与 §19.240 一起实施（dev-1076）。
+
+**实施落点（2026-12-24）**：
+1. `ShadeGlassSkin.kt`：`installIfNeeded()` 增调 `hookNativeBlur(cls, cl)`——按方法名 + 参数个数扫 `NBV.declaredMethods` 里的 `setBlurBackground`（3 参且 `(boolean|Boolean, int|Integer, …)`）与 `com.flyme.systemui.utils.MzBlurUtils#setBackgroundBlurDrawable`（7 参 / 10 参），`Hooks.hookFn(m, before, null)` 挂 before；`patchBlurBackground` 改 `args[1]`（color）；`patchBlurDrawable` 只对 `nbvCls.isInstance(view)` 生效，改 `args[4]`（color）、10 参再加 `args[1] = radiusDp × 10`（`MZ_BLUR_UNIT_PER_DP=10`）；`blurPatchCtx()` 要求 `shadeGlassSkin && GlassStyle.enabled`（磨砂开）否则原样放行；`setTintForNoBlur` 未挂。计数 `blurPatched` + `lastBlurInfo`，`summary()` 增 `磨砂改=n 半径=r dp 色=#AARRGGBB`；`挂=` 变为 `onDraw+磨砂n`。
+2. `BuildTag.DIAG_BUILD="dev-1076"`。未改：`GlassGpu`/`GlassStyle` 采样、字色、动画、圆角/裁剪、QS 磁贴/媒体/横屏；未 commit/tag/push。
+
+**验证**：`:app:assembleRelease --offline` 编译通过；zipalign + apksigner（v2+v3）校验通过；APK 字节级确认含 `dev-1076`、`setBackgroundBlurDrawable`。真机验证待用户反馈：磨砂开时通知卡不再白雾实底，「模糊半径」调到 1 卡片几乎不糊、往上调变糊；诊断 `磨砂改>0` 说明 hook 命中（若 `磨砂改=0` 而 `挂=onDraw+磨砂n`，说明 Flyme 12.6 实际走了另一条 blur 路径，需按诊断再查）。
+
+### 19.240 dev-1076：厚玻璃手感 —— AGSL 多层厚边 + 厚度联动带宽 + 新默认
+
+**背景**：用户 2026-12-24 10:29 发一张厚透明玻璃块参考图并反馈「我们现在玻璃厚度感不够，可以做到这样的玻璃感觉吗？」。对照现实现（`GlassGpu.AGSL`）：
+- 「玻璃厚度」滑条在默认 45（36dp / n1.45）时位移已顶到防折叠上限 `k ≤ 0.55×band`（36×0.31=11.2dp ≥ 11dp），再拨厚度**观感不变**；
+- 只有一层边缘位移 + 2px 硬亮线 + 按 y 的半圆柱明暗，没有厚玻璃的「侧壁层次」（倒角高光 / 内壁暗带 / 焦散亮带 / 方向光），所以看起来像薄片；
+- 「边缘提亮」默认 0、「色散」默认 20‰ 也偏弱。
+参考图是整块 3D 渲染玻璃（透视、多次内反射、环境折射），AGSL 单次 2D 采样做不到全部；能做的是把「厚边层次」做出来，观感接近。已用 Python 离线仿真这套公式给用户看过对比预览（`厚玻璃模拟预览.png`，非真机）。
+
+**拟改条目（4 条，用户「把上面的一起做了」已确认）**：
+1. **AGSL 叠「厚玻璃多层厚边」**（`GlassGpu.kt` 的 `AGSL`，新增 uniform `uSlab`，Kotlin 侧 `uSlab = thickDp / GPU_THICK_MAX_DP`，即厚度滑条 0..1）：
+   - **外倒角柔光**：贴边 `t≈0.035` 的窄亮带 `exp(-((t-0.035)/0.035)²) × 0.18 × sAtt`；
+   - **内壁暗带**：`t≈0.16` 一圈压暗 `exp(-((t-0.16)/0.09)²) × 0.22 × sAtt`（乘 `1-wall`）；
+   - **焦散亮带**：`t≈0.46` 的柔亮带 `exp(-((t-0.46)/0.12)²) × 0.085 × sAtt`；
+   - **左上方向光**：`dirL = dot(n, float2(-0.55,-0.83))`，`rgb *= 1 + 0.14 × dirL × sAtt`；
+   - `sAtt = uSlab × (1 - 0.35 × clarity)`（厚度越大层越强，清透度越高削得越多）；不改采样映射与防折叠上限 `k ≤ 0.55×band`；新层全部用 `x*x` 避免 `pow` 负数风险；`lastUniforms` 追加 `slab=`。
+2. **厚度撑开弯折带**：`band = min(max(uBand, uThick × 0.5), hb × 0.85)`——默认 45%→18dp < 带宽 20dp 不变；厚度调大后弯折带随厚度变宽（厚 100 ⇒ 40dp），厚度滑条从「顶到上限后没用」变成真的更厚。
+3. **新默认**：`GlassStyle.GPU_DEFAULT` 改 `"70,150,28,30,100,30"`（厚 56dp / n1.50 / 带宽 28dp / 边缘提亮 30% / 硬亮线 100 / 色散 30‰）；加一次性迁移 `ensureSlabPreset`（`glass_gpu_ver=2`）：只把「没存过 / 仍是老默认 `45,145,20,0,100,20`」的升级到新默认，用户自己调过的值不动；`MainActivity.onCreate` 调一次。
+4. **构建**：`BuildTag.DIAG_BUILD="dev-1076"`，版本维持 `1.06.08 (vc608)`，仅测试包，不 commit/tag/push。不触碰：`GlassSnapshot`/帧源、`GlassPillDrawable` 采样与 tint 口径、通知玻璃「磨砂开/关」两条路径与回退门控、字色/动画/圆角/裁剪。
+
+**状态**：用户 2026-12-24 回复「把上面的一起做了」确认（与 §19.239 同包实施）。
+
+**实施落点（2026-12-24）**：
+1. `GlassGpu.kt`：AGSL 增 `uniform float uSlab;`；`band = min(max(uBand, uThick * 0.5), hb * 0.85)`；dome 明暗之后、菲涅尔之前插 `wall / caustic / bevel / dirK` 四层（`wt/ct/bt` 平方形式）；Kotlin `draw()` 增 `val slab = (thickDp / GlassStyle.GPU_THICK_MAX_DP).coerceIn(0f, 1f)` → `rs.setFloatUniform("uSlab", slab)`，`lastUniforms` 追加 `slab=`。
+2. `GlassStyle.kt`：`GPU_DEFAULT = "70,150,28,30,100,30"`；新增 `GPU_DEFAULT_OLD = "45,145,20,0,100,20"`、`KEY_GPU_VER = "glass_gpu_ver"`（`GPU_VER=2`）、`ensureSlabPreset(context)`；`MainActivity.kt` onCreate 在 `ensureLabPreset` 后调用 `GlassStyle.ensureSlabPreset(this)`。
+3. 未改：`GlassPillDrawable.kt`、`ShadeGlassSkin.draw()` 传参、`GlassLabActivity`（实验台自带界面）、帧源/快照、清透度/底色公式、字色/动画/圆角。
+
+**验证**：`:app:assembleRelease --offline` 编译通过；zipalign + apksigner（v2+v3）校验通过；APK 字节级确认含 `dev-1076`、`uSlab`。真机验证待用户反馈：胶囊与通知玻璃应比之前「更厚」（贴边有倒角亮线+内暗带+焦散带+左上受光）；设置页「玻璃厚度」往上拨能看到带宽随之变宽、层次变厚；新默认（70/150/28/30/100/30）在首次打开设置页触发迁移。
+
+### 19.241 dev-1077：通知中心在屏时给通知玻璃抓实时条带（壁纸只做兜底）
+
+**背景**：用户 2026-12-24 11:44 完整诊断（dev-1076）反馈「通知中心采样率好低，背景切换好卡顿」。宿主诊断关键行：`通知玻璃=开关=开 挂=onDraw+磨砂3 磨砂=关 画=13219(整面) 动帧=8681 回退=1423(不可见0 透明1325 展开0 无帧96 无透镜0 败2) 磨砂改=192 半径=6dp 色=#3F4A2C6F`；`玻璃开关：磨砂=false 透镜=true 壁纸源=true 实时条带=false`；`截屏=开 共17张(壁纸 1080x2400) ｜ 条带=无(rx=1575) ｜ 帧源=桌面壁纸 背景=静`；`系统框架窗探针 … 抓窗=待机 宿主窗=无 成=1575 败=0 23fps 耗=22ms`。原因：dev-1044 口径 `lowLatencyStripEnabled = !wallpaperSourceEnabled && glassPath`——「折射桌面壁纸」开着时实时条带被整个停掉（`rx` 24 分钟没再涨），而 dev-1073 §19.236 加的通知玻璃按需抓帧在 `WmFrameProbe.captureDemand()` 里被 `if (!stripLiveOn) { stripState="实时帧关"; return false }` 挡在后面；`ShadeGlassSkin.prepare()` 的 `stripBmp` 也只在 `stripOn` 为真时才取。结果：通知中心玻璃的帧源只有**静态壁纸**（采样率=0），开合通知中心/切应用时背景从当前应用直接换成壁纸，看起来就是「采样率低、背景切换卡」。
+
+**拟改条目（3 条）**：
+1. **通知玻璃在屏按需放行实时条带**：`WmFrameProbe.captureDemand()` 里 `if (!stripLiveOn)` 改为 `if (!stripLiveOn && !shadeGlass)`（即「通知玻璃开 + 通知面板在屏」时，即使壁纸源开着也抓条带；宿主胶囊窗在屏仍照旧；有宿主窗走 `抓帧`，没有走 `抓帧(桌面)`）；诊断仍按 `shadeGlassDemand` 追加 `(通知玻璃)`，如 `抓窗=抓帧(通知玻璃)` / `抓帧(桌面)(通知玻璃)`；其它状态（通知面板收起且无宿主窗→待机；真关实时帧→实时帧关）不变。
+2. **通知玻璃优先用新鲜条带帧，壁纸只做兜底**：`ShadeGlassSkin.prepare()` 里 `stripBmp` 不再看 `stripOn`，改为 `GlassSnapshot.strip?.takeIf { GlassSnapshot.stripFresh() }`；有新鲜条带就用条带帧（`texScale/origin/fullBand` 整套按条带口径取），没有再用壁纸 bitmap 兜底（`bitmapBmp` 仍要求 `frameSource`，即 `wallOn || stripOn`，壁纸源开着才兜底）；帧源、`磨砂开/关` 两条路径与回退门控、tint 口径不动。
+3. **不触碰**：`GlassStyle.lowLatencyStripEnabled`（胶囊自身「壁纸源开=用壁纸、停条带」口径不变，只有通知中心在屏这一段例外）、「折射桌面壁纸」开关语义、抓帧节拍/采样精度档位、`GlassGpu`/`GlassPillDrawable` 现有公式、字色/动画/圆角/裁剪/QS 磁贴；`BuildTag.DIAG_BUILD="dev-1077"`，版本维持 `1.06.08 (vc608)`，仅测试包，不 commit/tag/push。
+
+**不做此条的后果**：通知中心玻璃只能继续吃静态壁纸帧，采样率恒为 0、开合/切应用时背景突变。
+
+**状态**：用户 2026-12-24 回复「一起做了」确认 §19.241＋§19.242＋§19.243 三条一起实施（dev-1077）。
+
+**实施落点（2026-12-24）**：
+1. `WmFrameProbe.kt` `captureDemand()`：门控改为 `if (!stripLiveOn && !shadeGlass) { stripState = "实时帧关"; return false }`（去掉重复的 `queryGlassConfig`）；节拍/精度/状态文案不变，诊断后缀仍按 `shadeGlassDemand` 追加 `(通知玻璃)`。
+2. `GlassSnapshot.kt` `adoptStrip()` 两处门控放行为 `!lowLatencyStripEnabled && !shadeGlassSkin`：壁纸源开时只放「通知玻璃按需条带」进来，其余照旧拒收；胶囊取帧仍看 `lowLatencyStripEnabled`（`GlassPillDrawable` 未动，口径不变）。
+3. `ShadeGlassSkin.kt` `prepare()`：`stripBmp = GlassSnapshot.strip?.takeIf { GlassSnapshot.stripFresh() }`（不再看 `stripOn`），有新鲜条带优先用它，没有再用壁纸帧 `bitmapBmp` 兜底（`frameSource` 仍为 `wallOn || stripOn`）。
+4. 未改：`GlassStyle.lowLatencyStripEnabled`、「折射桌面壁纸」开关语义、抓帧节拍 `STRIP_INTERVAL_MS/STRIP_IDLE_MS`、采样精度档位、坐标系与新鲜度门槛。
+
+**验证**：`:app:assembleRelease --offline` 编译通过，zipalign + apksigner（v2+v3）签名校验通过；真机验证待用户反馈（system_server 侧的 `WmFrameProbe` 改动需重启手机/Zygote 生效，SystemUI 侧需重启 SystemUI）。
+
+### 19.242 dev-1077：枕形/梯台厚玻璃造型（梯形截面 + 四边弧形斜面）
+
+**背景**：用户 2026-12-24 补充「玻璃是梯形的，四边是弧形的」——指参考图那种整块玻璃的体态：中间是平面，四边各有一圈向内收的斜面（截面是梯形：外沿宽、顶面窄），斜面上下两端与四角都是圆弧过渡（枕形/梯台），四边都有受光高光与暗面。对照 §19.240 后的现实现（`GlassGpu.AGSL`）：表面仍是「平面 + 贴边一圈弯折带」，`dome` 明暗只按 `ny`（上下）做、左右边没有受光，法线 `nrm()` 只有面内 2D 法线、没有第三维（高度场）；所以四条边不像梯形斜面，更像贴了圈亮边。
+
+**拟改条目（3 条，复用现有滑条，不新增开关）**：
+1. **截面改成梯形 + 圆弧倒角的枕形高度场**：弯折带内 `t = dist/band`（0=外沿，1=顶面），高度 `H(t)` 三段：外圆弧倒角（半径≈0.16）→ 线性斜面（梯形斜边）→ 内圆弧倒角（半径≈0.22）→ `t≥1` 平面；每像素坡度 `dH/dt` 由解析式给出。
+2. **3D 法线 + 平行光打光（取代只按 y 的 dome 明暗）**：`N = normalize(float3(n.x*grade, n.y*grade, 1))`，`grade = 厚度比例 × dH/dt × 系数`（面内法线 `n` 来自 `nrm()`，四角自然为 45° 斜法线→圆弧高光）；光向 `L=(-0.55,-0.83,0.60)`，漫反射 `diff=max(dot(N,L),0)`、镜面 `spec=pow(max(dot(N,Hv),0),48)`（Hv=normalize(L+(0,0,1))）。效果：上/左斜面亮、下/右斜面暗，四条边+四角都有一致的弧形高光；`dome` 只保留极弱的整体渐变或去掉。
+3. **位移与既有层次对齐**：`off = -n * (k * profile(t))`，`profile` 用梯形斜面的累积位移（斜面上近似线性上升、到内倒角处回到 0），防折叠上限 `k ≤ 0.55*band` 与 `maxOff` 不动；`slab` 的外倒角柔光/内壁暗带/焦散亮带改挂在新法线的 `t` 位置上（倒角亮线→外圆弧、暗带→斜面里侧、焦散→斜面中段），`fresAdd` 改按 `1 - N.z`；`色散/硬亮线/清透度` 口径不变。参数：`玻璃厚度` 管 `grade` 与 k（越厚斜面越陡）、`弯折带宽` = 斜面+倒角水平投影宽度。
+4. **构建**：与 §19.241 同包或单独出都可（默认同包 dev-1077）；版本维持 `1.06.08 (vc608)`，仅测试包，不 commit/tag/push；不动动画/字色/圆角/裁剪/帧源/回退门控/QS 磁贴。
+
+**不做此条的后果**：玻璃仍只有贴边一圈弯折带 + 上下两段明暗，四边没有梯形斜面与四角弧形受光。
+
+**状态**：用户 2026-12-24 回复「一起做了」确认（dev-1077）。
+
+**实施落点（2026-12-24）**：
+1. `GlassGpu.kt` AGSL（`band`、`t`、`nrm()` 之后）：`slOuter = smoothstep(0.0, 0.16, t)`、`slInner = 1.0 - smoothstep(0.76, 1.0, t)`、`slope = slOuter * slInner`；`tilt = clamp(uThick / max(band, 1.0) * 0.45, 0.0, 1.15)`；`N = normalize(float3(n.x * tilt * slope, n.y * tilt * slope, 1.0))`；平行光 `Lv = normalize(float3(-0.55, -0.83, 0.60))`、`Hv = normalize(Lv + float3(0, 0, 1))`；`diff = max(dot(N, Lv), 0)`、`spec = pow(max(dot(N, Hv), 0), 48)`；`liteAtt = (0.35 + 0.65 * slab) * (1 - 0.35 * clarity)`；`shadeK = 1 + (diff - 0.47) * 0.55 * liteAtt` 乘三通道，`specAdd = spec * 0.50 * liteAtt` 加三通道。
+2. dome 半圆柱明暗弱化到 30%（`domeK = 1 + (0.10*topLit - 0.15*bottomDark)*0.30`、`+0.05*domeSpec*0.35`）；§19.240 的外倒角柔光 / 内壁暗带 / 焦散亮带三层保留，删去 `dirL/dirK`（方向光交给 3D 法线）。
+3. 菲涅尔改按 3D 法线：`fresN = clamp(1 - N.z, 0, 1)`、`fres = pow(fresN, 1.5)`；采样位移 `off`、`k ≤ 0.55*band`、`maxOff` 防折叠上限均未动。
+4. 未改：`GlassStyle` 默认 GPU 参数与六个滑条、`GlassPillDrawable`/`ShadeGlassSkin` 既有采样与 tint 口径（仅新增 `ripple` 参数默认 0）。
+
+**验证**：`:app:assembleRelease --offline` 编译通过，zipalign + apksigner（v2+v3）签名校验通过；真机观感待用户反馈。
+
+### 19.243 dev-1077：玻璃质感三选一「透明 / 磨砂 / 纹理」
+
+**背景**：用户 2026-12-24 上传三块玻璃砖参考图（红纹理玻璃 / 清透纹理玻璃 / 磨砂玻璃）并说「纹理，透明 磨砂 都可以选择的」——希望设置里能选玻璃的质感：透明（现款）、磨砂（雾面）、纹理（玻璃内部流纹/水波纹那种折射花纹，像参考图两块纹理砖）。目前只有「胶囊磨砂」开关（开=系统模糊磨砂 / 关=透明整面 AGSL），没有「纹理」这款。
+
+**拟改条目（4 条）**：
+1. **新增设置项「玻璃质感」三选一**（`KEY_GLASS_MATERIAL = "glass_material"`：0=透明(默认) / 1=磨砂 / 2=纹理）：设置页在「胶囊磨砂」附近放三枚 chip（透明 / 磨砂 / 纹理），选中写 prefs；`IslandBridge.updateConfig` 新增 `EXTRA_GLASS_MATERIAL` 下发宿主，`GlassStyle.applyHostConfig(material=…)` 存 `hostMaterial`；`GlassStyle.material(ctx)` 宿主/App 通用；`玻璃开关：` 诊断行追加 `材质=透明|磨砂|纹理`。
+2. **各档口径**：
+   - `透明`：= 现在「胶囊磨砂=关」的整面 AGSL（含 §19.242 枕形/梯台造型），公式不变。
+   - `磨砂`：= 现在「胶囊磨砂=开」的口径（中心系统/原生模糊磨砂 + 边缘 AGSL 带）；选「磨砂」时把「胶囊磨砂」开关置为开，选另外两档置为关（两者同一个值，不新增第二个磨砂开关）；通知中心磨砂开路径与 §19.239 的 tint/半径改写沿用。
+   - `纹理`：在透明整面 AGSL 之上叠「流纹玻璃」程序化纹理（不采样额外贴图）：`rip(p)` = 2~3 层旋转正弦/值噪声叠加（屏幕坐标，不随窗口动），取梯度 `g = ∇rip`：
+     a) 扰动 3D 法线 `N.xy += g * (0.35 * 厚度比例)` → 斜面与平面都出现不规则流纹高光/暗纹；
+     b) 扰动采样偏移 `off += g * (6dp × 密度 × 厚度比例)` → 背景像隔着水波纹一样局部扭动（参考图两块纹理砖的波折）；
+     c) 强度随「玻璃厚度」比例 ↑、「清透度」↓，不新增滑条；色散/硬亮线/倒角/防折叠上限不变；磨砂开（若同时开）时纹理只作用于边缘带。
+3. **不触碰**：现有「胶囊磨砂」开关文案与读写（仍是 `KEY_ENABLED`，只是被「玻璃质感」两档同步）、`GlassSnapshot`/帧源、动画/字色/圆角/裁剪/QS 磁贴；`BuildTag.DIAG_BUILD="dev-1077"`（与 §19.242 同包），版本维持 `1.06.08 (vc608)`，仅测试包，不 commit/tag/push。
+4. 未定待确认：`纹理` 的样式先按「流纹/水波纹」做（参考图红/清两块砖）；若你要的是更规则的冰裂纹/锤纹，回我一句我换噪声函数。
+
+**不做此条的后果**：玻璃只有透明/磨砂两态，没有参考图那种带流纹的纹理款。
+
+**状态**：用户 2026-12-24 回复「一起做了」确认（dev-1077）；纹理样式按「流纹/水波纹」实施（用户未再指定冰裂/锤纹）。
+
+**实施落点（2026-12-24）**：
+1. `GlassStyle.kt`：新增 `KEY_GLASS_MATERIAL = "glass_material"`、`MATERIAL_CLEAR/FROSTED/TEXTURE = 0/1/2`、`materialRaw(ctx)`（宿主用 `hostMaterial` 副本，App 用 prefs）、`material(ctx)`（`enabled(ctx)` 为真→磨砂，否则纹理/透明）、`materialName()`、`rippleOn(ctx)`、`syncMaterialWithFrosted(sp, checked)`；`applyHostConfig` 增 `material: Int = 0` 并写 `hostMaterial`。
+2. 配置下发：`IslandBridge.kt` 新增 `EXTRA_GLASS_MATERIAL = "extra_glass_material"`，`updateConfig` 里 `putExtra(EXTRA_GLASS_MATERIAL, GlassStyle.materialRaw(context))`；`DynamicIslandHook.kt` ACTION_CONFIG 解析 `material = intent.getIntExtra(EXTRA_GLASS_MATERIAL, 0)` 传入 `applyHostConfig`。
+3. `MainActivity.kt`：在「胶囊磨砂」行上方新增「🪞 玻璃质感」三枚 chip（透明 / 磨砂 / 纹理，样式同「快照采样精度」chip）；选档写 `KEY_GLASS_MATERIAL` 且 `KEY_ENABLED = (m == 磨砂)`，再 `forgetAllTone / RowWindowCore.refreshAll / BigCapsulePanelHost.refreshMaterials / IslandBridge.updateConfig`；「胶囊磨砂」开关拨动时 `syncMaterialWithFrosted` 并刷新 chip；诊断 `玻璃开关：` 追加 `材质=透明|磨砂|纹理`。
+4. `GlassGpu.kt`：`draw()` 增 `ripple: Float = 0f`、AGSL 增 `uniform float uRipple`；`uRipple > 0.5` 时以 `base = p + uOffset` 算三组正弦流纹梯度 `ripG`（`0.045x+0.021y` / `0.028x-0.052y+1.7` / `0.071x+0.063y+0.9` 的 cos 组合），`off += ripG * (80.0 * (0.30 + 0.70*uSlab) * (1 - 0.45*clarity))`，并把 `ripG * 9.0` 叠进 3D 法线 `N.xy`；诊断 `lastUniforms` 追加 `rip=0/1`。
+5. 调用方：`GlassPillDrawable` 两处 `GlassGpu.draw` 与 `ShadeGlassSkin`（`Plan` 增 `ripple`）按 `GlassStyle.rippleOn(ctx)` 传 1f/0f；`GlassLabActivity` 实验台保持默认 0。
+6. 未改：`KEY_ENABLED`（胶囊磨砂）读写字面、`GlassSnapshot` 帧源、动画/字色/圆角/裁剪/QS 磁贴。`BuildTag.DIAG_BUILD = "dev-1077"`，版本维持 `1.06.08 (vc608)`，未 commit/tag/push。
+
+**验证**：`:app:assembleRelease --offline` 编译通过，zipalign + apksigner（v2+v3）签名校验通过，APK 字节级确认含 `dev-1077`、`extra_glass_material`、`uRipple`。真机验证待用户反馈。
+
+
+### 19.244 dev-1078：枕形厚边改「贴边窄环」，消除卡片中部的水平折线
+
+**背景**：用户 2026-12-24 12:50 截图反馈「中间有一条线，应该是枕形的话折线不应该是中间的，应该是四周的」。对照 §19.242 现公式：`band = min(max(uBand, uThick*0.5), hb*0.85)`——用户厚度 87%（`uThick≈191px`）时 `band` 被顶到 `hb*0.85`；通知卡高约 215px（`hb≈108`）⇒ `band≈92px`。而过渡面 `slope = smoothstep(0,0.16,t)·(1-smoothstep(0.76,1,t))` 占 0.16→0.76 段（≈0.6×band≈55px），上下两条斜面在距中线 15px 左右收口，中间只剩一条极窄的平面 ⇒ 3D 法线打光明暗在卡片中部合拢成一条水平折线（截图 card1 y≈922、card3 y≈1714 处亮度 1px 级跳变即此）。胶囊等矮窗同理。
+
+**拟改条目（3 条，不改 §19.242 之外的任何口径）**：
+1. **厚边几何/打光专用窄带 `bandV`**：新增 `bandV = min(band, hb * 0.42)`、`tV = clamp(dist / max(bandV, 0.001), 0, 1)`；位移折射继续用原 `band` / `t` / `bend` 不变（防折叠上限 `k≤0.55*band`、`maxOff`、采样偏移、色散均不动）。
+2. **枕形截面收窄并贴边**：`slOuter = smoothstep(0.0, 0.12, tV)`、`slInner = 1.0 - smoothstep(0.42, 0.62, tV)`、`slope = slOuter * slInner`；`tilt = clamp(uThick / max(bandV, 1.0) * 0.45, 0.0, 1.15)`；`N = normalize(float3(n.x*tilt*slope + ripG.x*9.0, n.y*tilt*slope + ripG.y*9.0, 1.0))`——斜面只占外缘 ≤0.62×bandV（≤0.26×hb），中间保留平面：215px 高的通知卡 `bandV≈45px`，四边各 28px 内是倒角/斜面环，中部约 159px 为平面，不再合拢出中线。
+3. **厚边三层与菲涅尔改用 `tV`**：`wall`（0.16/0.09）、`caustic`（0.46/0.12）、`bevel`（0.035/0.035）的 `t` 换成 `tV`（中心/宽度系数不变），`fres` 仍按 `1-N.z`；dome 半圆柱明暗、tint、`off` 全部不动。`lastUniforms` 追加 `bv=bandV px` 便于诊断。
+4. **构建**：`BuildTag.DIAG_BUILD="dev-1078"`，版本维持 `1.06.08 (vc608)`，仅测试包，不 commit/tag/push。不触碰：§19.243 三档质感与 `uRipple`、GPU 默认与六个滑条、帧源/条带/采样精度、动画/字色/圆角/裁剪/QS 磁贴。
+
+**不做此条的后果**：短卡片（通知卡/胶囊）枕形斜面在中线合拢，始终有一条横贯中间的折线。
+
+**状态**：用户 2026-12-24 看过离线仿真对比图（`枕形玻璃形状演示.png`）后回复「好，右边的」确认采用 §19.244 的贴边窄环方案；已实施（dev-1078）。
+
+**实施落点（2026-12-24）**：
+1. `GlassGpu.kt` AGSL：在 §19.242 枕形块开头新增 `float bandV = min(band, hb * 0.42); float tv = clamp(dist / max(bandV, 0.001), 0.0, 1.0);`；`slOuter = smoothstep(0.0, 0.12, tv)`、`slInner = 1.0 - smoothstep(0.42, 0.62, tv)`、`slope = slOuter * slInner`；`tilt = clamp(uThick / max(bandV, 1.0) * 0.45, 0.0, 1.15)`；`N` 公式与 `ripG*9.0` 不变，仅 slope/tilt 用 tv/bandV。
+2. 厚边三层改用 tv：`wt=(tv-0.16)/0.09`、`ct=(tv-0.46)/0.12`、`bt=(tv-0.035)/0.035`（系数 0.22/0.085/0.18 与 0.09/0.12/0.035 不变）；`fres` 仍按 `1-N.z`；dome、tint、`off/-n*(k*bend)`、`k≤0.55*band`、`maxOff`、色散、`uRipple` 纹理全部未动。
+3. 诊断：`lastUniforms` 在 `band=` 之后追加 `bv=`（Kotlin 侧用同式 `hbPx = min(w,h)/2`、`bandPx = min(max(bandDp*density, thickDp*density*0.5), hbPx*0.85)`、`bandVPx = min(bandPx, hbPx*0.42)`）。
+4. `BuildTag.DIAG_BUILD="dev-1078"`，版本维持 `1.06.08 (vc608)`，未 commit/tag/push。未改：§19.243 三档质感与 `uRipple`、GPU 默认与六个滑条、帧源/条带/采样精度、动画/字色/圆角/裁剪/QS 磁贴。
+
+**验证**：`:app:assembleRelease --offline` 编译通过，zipalign + apksigner（v2+v3）签名校验通过；APK 字节级确认含 `dev-1078`、`bandV`。真机验证待用户反馈：通知卡/胶囊中部折线应消失，斜面/受光只在四边一圈，`窗玻璃最近绘制` 可见 `bv=`。
+
+
+### 19.245 dev-1079：新枕形下重算「弯折带」——与贴边斜面环统一成一条带
+
+**背景**：用户 2026-12-24 13:09 截图（玻璃厚度 54、折射率 160、弯折带宽 0dp、边缘提亮 0、2px 硬亮线 0、色散 0、采样精度 50%），悬浮胶囊内部仍是一大片弯折模糊，反馈「新形状重新计算弯折带」。对照现状：§19.244 只把**打光/厚边三层**收进窄带 `bandV = min(band, hb*0.42)`，而**折射位移**仍用旧 `band = min(max(uBand, uThick*0.5), hb*0.85)` 与 `bend = 1-smoothstep(0,1,t)`：
+- 厚度 54% ⇒ `uThick=43.2dp` ⇒ `uThick*0.5=21.6dp`；弯折带宽 0dp 时 `band` 仍被厚度顶到 21.6dp；胶囊半高约 29dp ⇒ `band≈21.6dp`（≈0.74×hb）——位移/采样偏移仍横跨几乎整个胶囊，斜面环（`bandV≈12.2dp`，可见环 0.62×≈7.6dp）和位移带对不上；
+- `k ≤ 0.55*band` 的防折叠上限也按旧宽带给（≈11.9dp），大于斜面环本身，边缘偏移反而盖过斜面。
+所以要按新形状重算：弯折带=贴边斜面环（同一条带）。
+
+**拟改条目（3 条，不动 §19.244 的枕形剖面系数与 §19.243 质感档）**：
+1. **统一成一条带（band 封顶 0.85→0.42 hb）**：`band = min(max(uBand, uThick * 0.5), hb * 0.42)`；删掉 `bandV`，`tv` 直接用 `t = clamp(dist/max(band,0.001),0,1)`——`弯折带宽` 滑条与「厚度×0.5 推导」都直接作用在贴边枕形环上，带不再漫到中部；0dp 语义不变（=按厚度推导）。胶囊示例：厚度 54 ⇒ `band≈12.2dp`（旧 21.6dp）；通知卡 215px ⇒ `band≈16.4dp`（旧 21.6dp）。
+2. **位移剖面与防折叠随新带重算**：`off = -n * (k * bend)`、`bend = 1 - smoothstep(0, 1, t)` 结构不变，但 `t` 换成新带（位移只发生在枕形环内，平面中心 `bend=0` 不再位移）；`k = min(kRaw*(1-0.20*clarity), band*0.55)`、`maxOff = hb*0.55` 公式不变、数值随新 band 自动收窄（≤0.55×0.42hb≈0.23hb，仍单调不翻字）；色散三通道偏移、`uTexScale` 不动。
+3. **诊断与构建**：`lastUniforms` 的 `band=` 改报生效带（=旧 bv，≤0.42hb），去掉 `bv=`；`BuildTag.DIAG_BUILD="dev-1079"`，版本维持 `1.06.08 (vc608)`，仅测试包，不 commit/tag/push。不触碰：枕形剖面 0.12/0.42/0.62、3D 法线打光与光向、厚边三层系数、dome/tint/清透度、`uRipple` 纹理、GPU 默认与六个滑条、帧源/条带/采样精度、动画/字色/圆角/裁剪/QS。
+
+**不做此条的后果**：新枕形下「打光是窄环、折射仍是宽带」，胶囊/卡片边缘位移与斜面错位，看起来内部一大片糊、四周斜面却不动。
+
+**状态**：用户 2026-12-24 回复「好」确认 §19.245；已实施（dev-1079）。
+
+**实施落点（2026-12-24）**：
+1. `GlassGpu.kt` AGSL：`band = min(max(uBand, uThick * 0.5), hb * 0.42)`（封顶 0.85→0.42 hb）；删除 §19.244 的 `bandV` 与 `tv`，`t = clamp(dist / max(band, 0.001), 0.0, 1.0)` 同时驱动 `bend` 位移折射与枕形剖面（`slOuter = smoothstep(0.0, 0.12, t)`、`slInner = 1.0 - smoothstep(0.42, 0.62, t)`、`tilt = clamp(uThick / max(band, 1.0) * 0.45, 0.0, 1.15)`）、厚边三层（wt/ct/bt 均用 `t`）；`off = -n*(k*bend)`、`k ≤ 0.55*band`、`maxOff = hb*0.55` 公式不变、数值随新带收窄；中心平面 `bend=0` 不再位移。
+2. 诊断：`lastUniforms` 的 `band=` 改报生效带（Kotlin 侧 `hbPx = min(w,h)/2`、`bandPx = min(max(bandDp*density, thickDp*density*0.5), hbPx*0.42)`），去掉 `bv=`；文件头与 shader 内 0.85 的注释同步改为 0.42。
+3. `BuildTag.DIAG_BUILD="dev-1079"`，版本维持 `1.06.08 (vc608)`，未 commit/tag/push。未改：枕形剖面系数、3D 法线打光与光向、厚边三层系数、dome/tint/清透度、`uRipple` 纹理、GPU 默认与六个滑条、帧源/条带/采样精度、动画/字色/圆角/裁剪/QS。
+
+**验证**：`:app:assembleRelease --offline` 编译通过，zipalign + apksigner（v2+v3）签名校验通过；APK 字节级确认含 `dev-1079`、`hb * 0.42`。真机验证待用户反馈：厚度 54／弯折带宽 0dp 下胶囊 `band≈12.2dp`（诊断 `band=` 约为 33.6px@2.75），位移只发生贴边斜面环、中心平面不再扭曲。
+
+### 19.246 dev-1080：壁纸源开时通知中心也跟随壁纸折射（不再混用实时背景条带）
+
+**背景**：用户 2026-12-24 13:20~13:21 截图（玻璃质感=纹理、胶囊磨砂关、折射桌面壁纸=开、透镜开、通知中心玻璃皮肤开、Qyin 开清透度 100%）反馈「壁纸折射开时，通知中心还是背景折射」。对照 §19.241：dev-1077 起 `ShadeGlassSkin.prepare()` 的 `stripBmp` 不再看 `stripOn`，只要 `GlassSnapshot.strip` 新鲜就优先用实时条带（`WmFrameProbe` 在「通知玻璃开 + 通知面板在屏」按需抓），壁纸帧只做兜底——于是「折射桌面壁纸=开」时胶囊/桌面花岛用壁纸，但通知中心仍在折射后面的应用/桌面实时内容，与开关语义不一致（截图里卡片透出背后应用的文字与图标）。
+
+**拟改条目（3 条，回退 §19.241 的「通知中心优先条带」口径，其余不动）**：
+1. **通知中心与胶囊同源**：`ShadeGlassSkin.prepare()` 的 `stripBmp` 恢复为 `if (stripOn) GlassSnapshot.strip?.takeIf { GlassSnapshot.stripFresh() } else null`（`stripOn = lowLatencyStripEnabled(ctx)`，壁纸源开时为 false）——壁纸源开 ⇒ 通知中心只用壁纸帧（`GlassSnapshot.bitmap` + `bitmapUsable`）；壁纸源关 ⇒ 才用实时条带（§19.236 原口径）。
+2. **不再为通知中心按需抓条带**：`WmFrameProbe.captureDemand()` 门控恢复为 `if (!stripLiveOn) { stripState = "实时帧关"; return false }`（去掉 `&& !shadeGlass` 放行）；`GlassSnapshot.adoptStrip()` 两处门控恢复为只看 `GlassStyle.lowLatencyStripEnabled(...)`（去掉 `|| shadeGlassSkin` 放行）；`shadeGlassDemand` 诊断后缀保留（仅用于显示面板在屏需求）。壁纸源开时 system_server 不再为通知中心空转抓帧。
+3. **构建**：`BuildTag.DIAG_BUILD="dev-1080"`，版本维持 `1.06.08 (vc608)`，仅测试包，不 commit/tag/push。不触碰：§19.242~§19.245 枕形/厚边/弯折带、§19.243 三档质感与 `uRipple` 纹理、§19.239 磨砂 tint/半径改写、§19.236 通知面板在屏判定与抓帧节拍、`GlassStyle.lowLatencyStripEnabled` 公式、字色/动画/圆角/裁剪/QS。
+
+**不做此条的后果**：开着「折射桌面壁纸」时，通知中心仍折射背后的实时应用内容，和胶囊/开关语义不一致。
+
+**状态**：用户 2026-12-24 回复「一起做了」确认 §19.246 与 §19.247 打包进 dev-1080。
+
+**实施落点（2026-12-24）**：
+1. `ShadeGlassSkin.kt` `prepare()`：`stripBmp = if (stripOn) GlassSnapshot.strip?.takeIf { GlassSnapshot.stripFresh() } else null`（`stripOn = lowLatencyStripEnabled(ctx)`）——壁纸源开时通知中心只用壁纸帧 `bitmapBmp`，壁纸源关时才走实时条带。
+2. `WmFrameProbe.kt` `captureDemand()`：门控恢复 `if (!stripLiveOn) { stripState = "实时帧关"; return false }`，去掉 `&& !shadeGlass` 例外；`shadeGlassDemand` 诊断后缀保留。
+3. `GlassSnapshot.kt` `adoptStrip()`：两处门控恢复只看 `GlassStyle.lowLatencyStripEnabled(...)`，去掉 `|| shadeGlassSkin` 放行。
+4. `BuildTag.DIAG_BUILD="dev-1080"`，版本维持 `1.06.08 (vc608)`，未 commit/tag/push。未改：§19.242~§19.245 枕形/厚边/弯折带、§19.243 质感三档与 `uRipple`、§19.239 磨砂改写、§19.236 通知面板在屏判定与抓帧节拍。
+
+**验证**：`:app:assembleRelease --offline` 编译通过，zipalign + apksigner（v2+v3）校验通过；APK 字节级确认含 `dev-1080`。真机验证待用户反馈（`WmFrameProbe` 属 system_server，需重启手机生效）：壁纸源开时下拉通知中心，卡片玻璃应与胶囊一样折射桌面壁纸；诊断 `抓窗=实时帧关`（不再出现 `抓帧(通知玻璃)`）。
+
+### 19.247 dev-1080：设置页取消「胶囊磨砂（中间磨砂层）」开关，磨砂统一由「玻璃质感」三选一控制
+
+**背景**：用户 2026-12-24 13:26 圈出设置页「🫧 胶囊磨砂（中间磨砂层）」开关并指出「胶囊磨砂开关可以取消，上面纹理已经包含磨砂了」——§19.243 的「玻璃质感：透明 / 磨砂 / 纹理」已含磨砂档，再留一个同值的独立开关属于重复入口。
+
+**拟改条目（3 条）**：
+1. **删除该设置行**：`MainActivity.kt` 删掉「🫧 胶囊磨砂（中间磨砂层）」整行 `settingRow`（含其 `sw(GlassStyle.KEY_ENABLED, …)` 回调与上方 `divider()` 如需保持间距则保留相邻 divider）；磨砂入口只保留「🪞 玻璃质感」三枚 chip（选磨砂=开，选透明/纹理=关）。
+2. **内部口径不变**：`GlassStyle.KEY_ENABLED`（`window_blur_enabled`）仍作为磨砂档的落盘值，`GlassStyle.enabled(ctx)`、`material(ctx)`/`materialRaw(ctx)`、宿主 `EXTRA_GLASS_ON`/`EXTRA_GLASS_MATERIAL`、§19.239 磨砂 tint/半径改写、§19.236/§19.246 帧源、字色判定全部照旧读取它，不改 key 名与下发协议；删除仅被该开关行调用的 `GlassStyle.syncMaterialWithFrosted`（改为 chip 直接写 `KEY_GLASS_MATERIAL` + `KEY_ENABLED`，原有逻辑已在 chip 点击里）；「玻璃质感」行描述文案去掉「同『胶囊磨砂』开关」字样。
+3. **文案与构建**：`MainActivity.kt` 其它引用处把「请开『胶囊磨砂』」改为「玻璃质感选『磨砂』」；`BuildTag.DIAG_BUILD="dev-1080"`（与 §19.246 同包，若 §19.246 未确认则本条单独出 dev-1080），版本维持 `1.06.08 (vc608)`，仅测试包，不 commit/tag/push。不触碰：玻璃质感三档渲染与纹理公式、枕形/厚边/弯折带、帧源/条带、动画/字色/圆角/裁剪/QS、诊断里 `胶囊磨砂：…` 那行输出（仍读 `GlassStyle.describe` 反映内部磨砂状态）。
+
+**不做此条的后果**：设置页「玻璃质感=磨砂」与「胶囊磨砂」两个开关表达同一件事，用户容易困惑。
+
+**状态**：用户 2026-12-24 回复「一起做了」确认（与 §19.246 同包 dev-1080）。
+
+**实施落点（2026-12-24）**：
+1. `MainActivity.kt`：删除「🫧 胶囊磨砂（中间磨砂层）」整行 `settingRow`（含 `sw(KEY_ENABLED)` 回调）及其后多余 divider；「玻璃质感」行描述去掉「（同『胶囊磨砂』开关）」；相关注释同步；实验台提示文案改为「真机看效果请在『玻璃质感』选『磨砂』后回桌面」。
+2. `GlassStyle.kt`：删除仅被该开关行调用的 `syncMaterialWithFrosted()`；`KEY_ENABLED`（`window_blur_enabled`）、`enabled(ctx)`、`material()/materialRaw()`、宿主 `EXTRA_GLASS_ON/EXTRA_GLASS_MATERIAL`、§19.239 磨砂 tint/半径、帧源、字色判定全部照旧读 `KEY_ENABLED`，未改 key 名与下发协议；「玻璃质感」chip 点击仍写 `KEY_GLASS_MATERIAL` + `KEY_ENABLED`。
+3. 诊断里 `胶囊磨砂：${GlassStyle.describe(...)}` 保留；`BuildTag.DIAG_BUILD="dev-1080"`，版本维持 `1.06.08 (vc608)`，未 commit/tag/push。未改：三档渲染与纹理公式、枕形/厚边/弯折带、帧源/条带、动画/字色/圆角/裁剪/QS。
+
+**验证**：`:app:assembleRelease --offline` 编译通过，zipalign + apksigner（v2+v3）校验通过；APK 字节级确认含 `dev-1080`、`window_blur_enabled`，且不含 `syncMaterialWithFrosted`。真机验证待用户反馈：设置页不再出现「胶囊磨砂」行，磨砂仍可由「玻璃质感 → 磨砂」切换并生效。
+
+
+### 19.248 dev-1081：通知卡左右滑动时玻璃跟着重采样（滑动中每帧刷新背景）
+
+**状态**：用户 2026-12-24 回复「一起挂上吧」（与 §19.249 一并确认）；已按本条实施（dev-1081）。
+
+**背景**：用户 2026-12-24 反馈「通知中心中左右滑动，背景没有跟着变化」。对照 `ShadeGlassSkin`：玻璃在 `NotificationBackgroundView#onDraw` 里按 `getLocationOnScreen()` 算 `offsetX/offsetY`（屏幕坐标采样），但左右滑通知（Flyme 行容器/背景视图用 `translationX` 等**渲染层位移**移动，不一定触发子视图 `onDraw` 重录）时，视图只是把上一帧录好的玻璃整块平移——采样区域不随新位置更新，看起来就是「背景粘在卡片上一起滑、不跟着变」。诊断里 `动帧=` 只在 `onDraw` 再次被调到且坐标变了才涨（竖向拖动因 `clipTop` 变化会重绘，横向滑不会）。
+
+**拟改条目（3 条）**：
+1. **滑动位移入口驱动重绘**：`ShadeGlassSkin.installIfNeeded()` 增挂 `android.view.View#setTranslationX(float)`、`setTranslationY(float)`、`offsetLeftAndRight(int)`、`offsetTopAndBottom(int)` 四个位移入口（hook 回调里调 `kick(v)`）：仅当 `ShadeGlassSkin` 开且 `observed`（在屏 NBV 列表）非空时，对每个已观察 NBV 向上走父链（≤6 层）判断 `v` 是否是其祖先/自身，命中则 `nbv.invalidate()`（同一帧多次调用由系统合并，不额外开线程/定时器）。
+2. **效果**：左右滑卡片时每帧重走 `onDraw → prepare → getLocationOnScreen`，`offsetX/offsetY` 随新位置更新 → 玻璃按**屏幕坐标**重新采样，透出的背景（壁纸/条带）跟着滑动实时变化，玻璃保持「透窗」而不是整块粘着卡片平移；`动帧=` 计数会随之上涨，便于诊断确认。
+3. **构建**：`BuildTag.DIAG_BUILD="dev-1081"`，版本维持 `1.06.08 (vc608)`，仅测试包，不 commit/tag/push。不触碰：§19.242~§19.248 之外的玻璃公式（枕形/厚边/弯折带/纹理档/磨砂/壁纸源口径全不动）、帧源与新鲜度、通知排布/动画时长/手势/圆角/裁剪/字色/QS。若真机实测 Flyme 滑走用的是其他位移方法（如 `setX/setY` 已走 `setTranslationX`；`layout` 会自然重绘），再按实际补挂。
+
+**不做此条的后果**：左右滑通知时玻璃里的背景纹路跟着卡片硬平移，像贴图而不是透视玻璃。
+
+**实施落点（2026-12-24）**：
+1. `ShadeGlassSkin.installIfNeeded()` 在 NBV onDraw / 磨砂 / touch 钩子之外新增 `hookMoves()`：挂 `android.view.View#setTranslationX(float)`、`setTranslationY(float)`、`offsetLeftAndRight(int)`、`offsetTopAndBottom(int)` 四个 before 钩子（`hookWhat` 变为 `onDraw+磨砂3+滑4`）；回调先看 `hasTargets`（`observed` 非空或 `mediaWraps` 非空）短路，命中时沿每个已观察目标向上 ≤9 层判断是否自身/祖先，是则 `invalidate()`（同一帧多次调用由系统合并）。
+2. `ShadeGlassSkin.kt` 把 `prepare()` 的帧源/材质/坐标段抽成 `buildPlan(view,w,h,drawRadius,clipTop,clipBottom,moved,glassAlpha)`，NBV 与 §19.249 媒体卡共用；NBV 的字段/裁剪/alpha/门控口径不变。
+3. 未改：玻璃公式、帧源/新鲜度、通知排布、动画时长、手势、字色、曲线/裁剪、圆角；`BuildTag.DIAG_BUILD="dev-1081"`，版本维持 `1.06.08 (vc608)`，未 commit/tag/push。
+
+**验证**：`:app:assembleRelease --offline` 编译通过，zipalign + apksigner（v2+v3）校验通过；APK 字节级确认含 `dev-1081`。真机验证待用户反馈：左右滑通知卡时玻璃里的背景随位置实时重采样，诊断 `挂=onDraw+磨砂3+滑4`、`动帧=` 随滑动上涨。
+
+### 19.249 dev-1081：Flyme 通知中心系统媒体卡片也走 AGSL 玻璃
+
+**背景**：用户 2026-12-24 反馈「哔哩哔哩调用的是什么通知样式？」并列 13:52 截图：通知中心顶部那张 MEIZU 20 Pro / 08 / 宅宅迪DvD 白卡（进度条 00:56–02:29，底部播放列表/上一首/暂停/下一首/关闭 5 键）是 Flyme 的「系统媒体卡片」（不是 ExpandableNotificationRow + NotificationBackgroundView 的普通通知），所以当前 NBV onDraw 皮肤挂不到它，保持系统白底；用户随后回复「一起挂上吧」确认也挂上。
+
+**拟改条目（4 条）**：
+1. **不猜厂商类名，按结构找媒体卡**：通知面板 `NotificationShadeWindowView#dispatchTouchEvent` 记录面板根 View；在 DOWN/UP/CANCEL 后节流（≥250ms 排队、320ms 后）扫描面板视图树（≤1800 节点、深度 ≤30），候选条件：可见、宽 ≥屏幕宽 78% 且 ≤99%、高 96–300dp、屏幕 y 在屏高 20%–85%、不在 QS/控制中心子树（`QSPanel/QQSPanel/QSContainer/QuickSettings/ControlCenter`）、非 NBV，且（类名/资源名/祖先含 `media/music/player/audio/lyric`，或子树含 `SeekBar/Progress/Slider` 或 id 含 progress/seek）→ 在候选子树（≤3 层、≤180 节点）找覆盖 ≥85% 整卡且有背景 Drawable 的最大 View。
+2. **包住媒体卡原生背景 Drawable**：`ShadeGlassSkin.MediaGlassDrawable(host, orig)` 替换其 `background`；`draw()` 在通知玻璃开 + 透镜开 + 非经典 + 有新鲜帧时调用与 NBV 同一套 `buildPlan` + `GlassGpu.draw(edgeOnly=false)`（整面玻璃，tint 与 NBV 同口径：磨砂开取 `liveTint`，否则 `snapshotTint`；clarity/ripple/厚度/折射率/弯折带/清屏度全同）并跳过原生白底；关开关/无透镜/无帧/绘制失败一律回退 `orig.draw(canvas)`，不出现空白；圆角取 `Outline` 半径，取不到回退背景 `getCornerRadius()`，再不行按高度 14% 估。因媒体卡不是 NBV、无原生模糊层，磨砂开时也按整面玻璃画（tint 用 liveTint），不套 NBV 的「中间原生模糊+边缘带」。
+3. **与滑动刷新共用机制**：包裹后的媒体卡 View 加入 `mediaWraps` 目标集合，§19.248 的位移 hook 同样对它 invalidate；`GlassSnapshot.register(bg)` 让新帧到达重绘；关开关时 `onHostConfig(false)` 还原 `orig` 背景（仅当当前 background 仍是我们的 wrapper）。
+4. **诊断与构建**：`通知玻璃=` 增加 `媒体卡=裹n 画n 退n(类名)`（未命中时 `媒体卡=0(无背景:类名)` 便于下轮定位）；`BuildTag.DIAG_BUILD="dev-1081"`，版本维持 `1.06.08 (vc608)`，仅测试包，不 commit/tag/push。不触碰：普通通知卡 NBV 逻辑、QS/控制中心媒体播放器、`GlassGpu`/`GlassStyle`/`GlassSnapshot` 现有口径、动画时长、字色、布局与点击。
+
+**实施落点（2026-12-24）**：
+1. `ShadeGlassSkin.kt` 新增 `hookMoves()/onViewMoved`（§19.248）、`scanMedia()/scheduleMediaScan()`、`containsSeek()/mediaNamed()/isInQs()/findBgView()/wrapMediaView()/mediaRadius()/drawMedia()` 与 `MediaGlassDrawable`；`mediaWraps`（WeakHashMap）、`mediaPainted/mediaFallback`、`mediaInfo` 诊断字段；`hookTouch` 顺手记录 `shadeRoot` 并在 DOWN/UP/CANCEL 触发节流扫描；`onHostConfig(false)` 调 `restoreMediaWraps()`。
+2. 未改：QS/控制中心媒体播放器（`QsMediaView` 在 QS 区域被排除）、普通通知 NBV 口径、`GlassGpu/GlassStyle/GlassSnapshot` 现有行为、动画/手势/字色/布局/点击/排序。
+3. `BuildTag.DIAG_BUILD="dev-1081"`，版本维持 `1.06.08 (vc608)`，未 commit/tag/push。
+
+**验证**：`:app:assembleRelease --offline` 编译通过，zipalign + apksigner（v2+v3）校验通过；APK 字节级确认含 `dev-1081`。真机验证待用户反馈：重启 SystemUI 后展开通知中心，媒体卡（哔哩哔哩等）变 AGSL 玻璃且进度条/按钮/封面正常可点；诊断 `通知玻璃=… 媒体卡=裹1 画n(类名)`；若显示 `媒体卡=0(无背景:…)`，说明该卡不是背景 Drawable 而是 onDraw 自绘，按类名再补挂。
+
+
+### 19.250 dev-1082：悬浮胶囊/通知玻璃的实时条带把其他应用的悬浮窗/PiP 小窗也合成进去
+
+**状态**：用户 2026-12-24 回复「开始」确认；已按本条实施（dev-1082）。
+
+**背景**：用户 2026-12-24 14:19 发两张截图：图一是哔哩哔哩悬浮小窗（PiP/悬浮窗）压在聊天界面上，图二胶囊玻璃背景透出了聊天内容，但**没有图一那扇哔哩哔哩悬浮窗**。对照 `WmFrameProbe.captureStrip()`：实时条带只选一扇满足 `type 1..99`、宽≥屏宽65%、高≥屏高35%、非 SystemUI/桌面的最上层应用窗（`pickAppWindow`），再用 `ScreenCapture.LayerCaptureArgs` 只截这扇窗的图层子树；其他应用的悬浮窗（TYPE_APPLICATION_OVERLAY 2038）和尺寸较小的 PiP 小窗被类型/尺寸门槛过滤掉，所以采样底图缺这一层，胶囊与通知玻璃自然折不到它。
+
+**拟改条目（3 条）**：
+1. **条带补叠其他应用悬浮窗/PiP 小窗**：`WmFrameProbe.captureStrip()` 仍按现口径选主应用窗并解码为底图；随后在 WMS 窗口表里收集「可见、有表面、包名非 `com.android.systemui`/`com.flyme.systemui`/launcher/本模块 `io.github.wangyuan15.bubblecapsule`、标题非 `bubblecapsule*` 或旧胶囊窗、非桌面壁纸窗」的其他应用窗（覆盖 PiP 小窗（type 1..99 但尺寸不够当主窗的）与 type 2000..2999 的应用悬浮窗），且仅取图层在主应用窗之上（layer > 主窗 layer）的窗；按 layer 从低到高排序，逐个 `resolveSurfaces` + `decodeLayer` 同采样精度解码，按窗口屏幕坐标相对主窗原点 `(e.l - base.l)*scale, (e.t - base.t)*scale` 用 Canvas 合成到底图 strip 上（裁到主窗范围，保留小窗自身透明角）；合成完成后再走原 `finishStrip` 管道。
+2. **不动其他口径**：不改主应用窗选择、采样精度档位、抓帧节拍、`GlassSnapshot` 新鲜度/坐标映射、壁纸源开关与桌面壁纸帧、`GlassGpu` 材质参数、通知卡/胶囊排版与字色；不抓 SystemUI/状态栏/我们自己的胶囊窗，避免把胶囊自己拍进背景。
+3. **构建与生效**：`BuildTag.DIAG_BUILD="dev-1082"`，版本维持 `1.06.08 (vc608)`，仅测试包不 commit/tag/push。改动在 system_server 的 `WmFrameProbe`，需重启手机（或重启 system_server）生效；诊断 `抓帧顶部结构`/`条带目标` 不变，可在 `stripTarget` 或 `wm` 诊断补充合成的小窗数量（只读诊断字段）。
+
+**实施落点（2026-12-24）**：
+1. `WmFrameProbe.kt`：`captureStrip()` 解码主应用窗得到 `bytes/w/h/actualScale` 后调用 `compositeOverlayWindows()`；新增 `collectOverlayWindows(base)`（过滤 `isOwnOrSystemPkg`：本模块 `BuildConfig.APPLICATION_ID`、`com.android.systemui`/`com.flyme.systemui`/`com.flyme.systemuiex`、含 launcher/wallpaper 的包；排除标题 `bubblecapsule*` 与 `legacyCapsuleOverlay`；类型 `1..99` 或 `2000..2038` 且排除 2011 IME/2013 壁纸；`mLayer > base.layer` 且 `visible(ws)`；按 layer 升序）。
+2. 合成：把主窗原始字节装进 `Bitmap.createBitmap(w,h,ARGB_8888)` → `copyPixelsFromBuffer`；对每个悬浮窗 `resolveSurfaces` 后 `drawLayerBitmap()` 用 `captureLayerBuffer` + `wrapHardwareBuffer` → 软件 `ARGB_8888` copy → `canvas.drawBitmap(soft, src, dst, FILTER_BITMAP_FLAG)` 画到 `dx=(ov.l-base.l)*scale, dy=(ov.t-base.t)*scale, dst=(dx,dy,dx+ov.w*scale,dy+ov.h*scale)`；全部画完 `copyPixelsToBuffer` 回 `bytes` 再走原 `finishStrip`。
+3. 诊断：`stripInfo` 增加 `叠窗=${overlayDiag.take(110)}`（命中时 `叠n[包名|type|wxh@l,t …]`，没命中 `-` 或 `无命中(n)`）；`stripComposeCount` 记录本拍叠了几扇。未改：主窗选择、采样精度、抓帧节拍、GlassSnapshot 新鲜度/坐标、壁纸源、玻璃公式、排版/字色/动画；`BuildTag.DIAG_BUILD="dev-1082"`，版本维持 `1.06.08 (vc608)`，未 commit/tag/push。
+
+**验证**：`:app:assembleRelease --offline` 编译通过，zipalign + apksigner（v2+v3）校验通过；APK 字节级确认含 `dev-1082` 与 `compositeOverlayWindows/drawLayerBitmap/collectOverlayWindows`。真机验证待用户反馈：安装后重启手机，开着哔哩哔哩悬浮小窗（且壁纸源关、实时条带开）下拉/看胶囊与通知玻璃，背景应把悬浮小窗一起折进去；诊断 `抓窗=` 段出现 `叠窗=叠1[...]`。
+
+
+**dev-1083 修正（2026-12-24）**：用户反馈 dev-1082 后悬浮窗仍未抓进去，诊断 `叠窗=-`、`目标=bubblecapsule 1080x2400@0,0 L0`、大窗里能看到 `tv.danmaku.…`。原因是 `collectOverlayWindows` 用 `mLayer > base.layer` 判上方，但 Flyme 上主窗 `mLayer` 为 0、PiP/小窗的 `mLayer` 也未必更高，且主窗为本模块设置页时 `w/h` 门槛把 PiP 挡在 `pickAppWindow` 之外。dev-1083 改为：`type >= 2000` 或尺寸小于主窗 65% 宽 / 35% 高的可见其他应用窗（PiP/小窗）一律视为浮在主窗之上，不再依赖 layer；`isOwnOrSystemPkg` 增加排除 `android` 系统包；`叠窗=` 在未命中时追加 `0跳[包名|ty|宽x高|显隐|L层 …]` 诊断（`collectOverlayWindows` 记录被过滤的其他应用窗），便于下一轮定位。`BuildTag.DIAG_BUILD="dev-1083"`，其余口径不变，未 commit/tag/push。
+
+**dev-1084 修正（2026-12-24）**：用户截图反馈 B 站系统媒体卡仍是白底「没有变」。排查 `ShadeGlassSkin.isInQs()`：此前用祖先类名含 `QuickSettings`/`ControlCenter` 排除 QS 区，但通知面板根容器正是 AOSP 的 `NotificationsQuickSettingsContainer`，会把通知中心内的媒体卡整个排除 → 扫描永远不命中。dev-1084 改为只按具体 QS 面板类名（`QSPanel`/`MzQSPanel`/`MzQQSPanel`/`MzQSContainerImpl`/`QSContainerImpl`）排除；`scanMedia()` 未命中时把几何命中过的候选 `类名:资源名` 记入 `mediaInfo`（`未配:…`/`无候选`）并写日志，便于下轮定位。`BuildTag.DIAG_BUILD="dev-1084"`，其余口径不变，未 commit/tag/push。
+
+**dev-1085 修正（2026-12-24）**：dev-1084 诊断（16:12）仍无 `通知玻璃=` 行：精简诊断超过复制上限被截断在约 1 万字，宿主自检段在截断点之后，看不到 `媒体卡=` 扫描结果。另外 `hookTouch()` 对 `NotificationShadeWindowView#dispatchTouchEvent` 用 `findMethodExact`，Flyme 12.6 若未在子类覆盖该方法会静默 return，`scanMedia()` 可能从未被触控触发。dev-1085 ①主诊断精简版在「监听器」行后提前输出 `通知玻璃：… ｜ 宿主构建=…`（从 `KEY_HOST_DIAG` 正则取，未回传时标 `hostDiag=长度`）；②`hookTouch()` 保留直挂并追加框架 `ViewGroup#dispatchTouchEvent` before 钩子，DOWN/UP/CANCEL 时从触摸子 View 向上认 `NotificationShadeWindowView` 根并触发扫描，抬手后再 900ms 补扫一次；`summary()` 增 `扫=`/`触=`/`触钩=` 诊断，`mediaInfo` 截断放宽到 110 字；③`findBgView()` 搜索深度 3→6、节点上限 180→360。口径不变，`BuildTag.DIAG_BUILD="dev-1085"`，未 commit/tag/push。
+
+**dev-1085 真机诊断（2026-12-24 16:22）**：`通知玻璃：开关=开 挂=onDraw+磨砂3+滑4 … 媒体卡=裹1 画67 退0(无候选) 扫=11 触=116 触钩=直+组`。确认 `ViewGroup#dispatchTouchEvent` 兜底钩子生效，扫描 11 次命中 1 张系统媒体卡并完成包装，`MediaGlassDrawable` 成功绘制 67 次、0 回退；`(无候选)` 只是收屏后最后一次扫描无候选覆盖了 `mediaInfo`，不影响已包装卡片。
+
+**dev-1086 修正（2026-12-24）**：16:23 新截图确认卡片肉眼仍是白底，而诊断 `裹1 画67 退0`，说明包装落在不显示白底的 View 上（白底可能由外层圆角框或另一个子 View 画）。dev-1086 ①`findBgView()` 跳过透明 `ColorDrawable`/`opacity=TRANSPARENT` 的背景，并把候选往上 3 层外框纳入搜索；②新增 `mediaWrapInfo` 持久记录被裹 View 的类名/资源名/原背景类/opacity/父链/候选类，`summary()` 尾部加 `裹详=…`（不再被收屏后的 `无候选` 覆盖）。未 commit。
+
+**§19.250 真机验证（2026-12-24 16:25，dev-1085）**：用户截图 + 诊断 `系统框架：v=dev-1085 … 抓窗=抓帧 … 叠窗=叠1[bili|2038|559x994@497,425]`，截图里通知玻璃行右侧已透出 B 站悬浮小窗（`tv.danmaku.bili` 视频画面），确认悬浮窗/PiP 合成进实时条带生效（`type=2038` 且尺寸小于主窗门槛的判定通过）。
+
+**dev-1086 真机诊断（2026-12-24 16:29）**：`媒体卡=裹1 画56 退0 … 裹详=MediaCarouseTransitionLayout:qs_media_controls bg=BackgroundBlurDrawable op=-3 父=LinearLayout<MediaScrollView<FrameLayout<UniqueObjectHostView<MediaCo… 候=…`。确认仍白底的原因：`findBgView()` 按面积最大选中了外层 `MediaCarouseTransitionLayout`（`qs_media_controls`，背景是 Flyme `BackgroundBlurDrawable`），真正白底可能在其内层子 View 或由子 View 叠盖。**dev-1087 修正**：①同覆盖整卡时优先更内层（depth 大）的可见背景，只有面积大 ≥15% 才压过深度；②`wrapMediaInfo` 追加 `树[…]` 层级诊断（覆盖 80% 卡片或带背景的子 View，最多 8 个：深度类名:资源名 宽x高 bg=类名），`summary()` 中 `裹详` 上限 420 字。口径不变，`BuildTag.DIAG_BUILD="dev-1087"`，未 commit。
+
+**dev-1087 真机诊断（2026-12-24 16:40）**：`媒体卡=裹3 画111 退0 … 裹详=MediaCarouseTransitionLayout:qs_media_controls bg=BackgroundBlurDrawable … 候=MediaContainerView 树[0MediaContainerView 904x517 bg=null → 1UniqueObjectHostView bg=null → 2FrameLayout → 3MediaScrollView:media_carousel_scroller → 4LinearLayout:media_carousel → 5MediaCarouseTransitionLayout…]`，截图卡片仍白（局部略带暖色）。说明 `MediaContainerView` 及其子树没有第二个可见 background Drawable，白底由 `MediaContainerView` 自身 onDraw/父层绘制，仅换背景 Drawable 盖不住。**dev-1088 修正**：在候选根 `MediaContainerView`（FrameLayout）最底层 index=0 插入 `MediaGlassLayerView`（只画整面 AGSL 玻璃 `drawMedia(this,…)`，不拦触摸、不参与内容），位于根容器 onDraw/父层白底之上、子内容之下；`restoreMediaWraps()` 同步移除；`summary()` `媒体卡=` 增 `层n`，`裹详` 追加 `祖=` 候选父链（含背景类）。口径不变，`BuildTag.DIAG_BUILD="dev-1088"`，未 commit。
+
+**dev-1088 反馈与 dev-1089 修正（2026-12-24）**：用户反馈 dev-1088「媒体卡一闪下背景就被还原」——插入的 `MediaGlassLayerView` 或背景包装被系统媒体卡刷新/重建子 View 冲掉。dev-1089 ①`hookMediaDraw()`：对候选根 `MediaContainerView` 类自己声明的 `dispatchDraw(Canvas)`（before）或 `onDraw(Canvas)`（after）挂钩，每帧在白底之后、子内容之前直接 `drawMedia`，钩子跟着类走不随子 View 重建失效；只挂自定义类声明的方法，到 FrameLayout/ViewGroup/View 即停避免框架热路径；挂上后移除临时层子 View；②`addGlassLayer()` 若层被摘掉则补回 index 0；`wrapMediaView()` 若系统把 background 改回原 Drawable 则重包（仍是我们的 Drawable 才跳过并补层）；③看护循环 `mediaWatch`：抬手后 15 秒内、通知面板可见时每 450ms `scanMedia(force=true)` 复查；`summary()` 增 `绘钩=dp:/od:类名`。口径不变，`BuildTag.DIAG_BUILD="dev-1089"`，未 commit。
+
+
+**dev-1090 修复「折射桌面壁纸」开启后胶囊变实心紫（2026-12-24 17:14）**：17:02 诊断显示 `帧源=桌面壁纸`、`条带=无`、`背景=静`，宿主 `snap=false wp=true live=false 玻璃帧:收=1 帧龄=208323ms`，App `玻璃帧推 成功=1 失败=0`。根因：壁纸源是「App 抓一次推一次」的单次推送模型，宿主 SystemUI 在切源 `GlassStyle.applyHostConfig` 调 `GlassSnapshot.clearFrames()`（或重启/帧失效）把已收到的唯一一帧清掉后，App 侧因 `wallpaperFrame && !wallpaperDirty` 认为帧仍有效不再重推，宿主长期 `sharp=null`，`GlassPillDrawable` 走 `plateFallback`（alpha≥0xF2 的实心紫底）。修复：①新增宿主→App `ACTION_GLASS_REQUEST`（走已有 `IslandBridge.sendToApp` 的 ContentProvider 直连，广播兜底），`IslandOverlayService.handleAckIntent` 收到后调 `GlassSnapshot.reshareToHost()` 把 App 当前壁纸帧立即重推（无帧则 `ensureFresh(force=true)` 重抓）；②宿主侧 `GlassPillDrawable.draw` 与 `ShadeGlassSkin.buildPlan` 在 `wallpaperOn && snapshot==null` 时调用 `GlassSnapshot.requestReshareIfNeeded(ctx)`（仅 `hostProcess`，1.2s 节流）向 App 索帧；③`reshareToHost` 重置 `lastShareAt/lastHostBroadcastAt` 节流以立即发送。口径不变，`BuildTag.DIAG_BUILD="dev-1090"`，未 commit/tag/push。
+
+**dev-1091 媒体卡常驻看护（2026-12-24 17:26 诊断后）**：用户反馈媒体卡「闪一下就被退回白卡」。原因是系统在媒体刷新/动画中会反复 `setBackground` 回白底/原生模糊底，而原看护循环只在抬手后 15 秒内扫描，过期后不再重包。dev-1091 改为面板在屏期间常驻 `mediaWatch`（每 320ms）：`ensureMediaTarget()` 检查目标背景是否被系统改回，改回则立即重包（`重裹=n` 诊断）；同时在目标 View 挂 `ViewTreeObserver.OnPreDrawListener`，每帧绘制前同步重包避免闪白，并在 `MediaContainerView` 绘制钩子内 `scheduleMediaRewrap()` 低延迟补查。
+
+**dev-1092 修复媒体卡「玻璃 + 白盒」两层（2026-12-24 17:29 截图）**：用户截图显示系统媒体卡左半出现白色圆角内盒盖在玻璃上，标注「有二层」。原因：dev-1091 只包装 `findBgView()` 选中的单个背景（外层 `MediaCarouseTransitionLayout` 的 `BackgroundBlurDrawable`），但 `MediaContainerView` 子树内还有自带白底/模糊底的大面积内容盒/轮播页；系统重设这些内层背景后，它们画在底层玻璃上面形成第二层；此外 `MediaGlassDrawable` 自己也会再画一遍玻璃。dev-1092 ①新增 `collectMediaBgViews()` 深度 10 收集整卡子树中覆盖 ≥30% 宽 / ≥45% 高 / ≥18% 面积的可见背景 View（最多 8 个），全部包成 `MediaGlassDrawable` 并用 `mediaTargets` 多目标列表常驻看护（诊断 `盯n`）；②绘制钩子记录 `lastHookPainted = MediaContainerView`，`MediaGlassDrawable.draw` 发现底层钩子本帧已画过整面玻璃时直接透明返回（不画第二层玻璃/白底），只有底层钩子不可用时才自绘或回退原生 Drawable；③`ensureMediaTarget()` 改为遍历所有目标逐一重包。口径不变，`BuildTag.DIAG_BUILD="dev-1092"`，未 commit/tag/push。
+
+**§19.251 QS/控制中心透明化预研 · dev-1093 只读探针（2026-12-24 18:38）**：用户询问 QS 面板能否透明化。按既定改动确认流程，第一阶段不改 QS 背景、不挂绘制钩子、不改点击/布局/磁贴状态，只在 `ShadeGlassSkin.scanMedia()` 同根视图上追加 `probeQs()`（1.2s 节流、≤1600 节点、深度 ≤12）：按类名/资源名识别 `QS/QuickSettings/ControlCenter/qs_/control_center` 容器，记录根容器类名、资源名、尺寸、屏幕 y、背景类/颜色/opacity；子树记录带可见背景、Scrim、亮度/音量滑块命名的节点（深度 ≤12、最多 14 项，格式 `深度类名:id WxH@y bg=… op=… SCRIM/SLIDER`）；未命中标准 QS 类时回退记录顶部大尺寸视图。诊断 `通知玻璃=` 行追加 `QS探=…`（截断 460 字）。媒体卡扫描仍通过 `isInQs()` 排除 QS，避免亮度/音量条误判。`BuildTag.DIAG_BUILD="dev-1093"`，未 commit/tag/push。待真机诊断确认 Flyme 12 灰底/遮罩层级后，再列第二阶段背景替换/AGSL 玻璃规格并经用户确认。
+
+**dev-1093 真机 QS 探针结果（2026-12-24 19:18）**：`QS探=根=NotificationsQuickSettingsContainer:notification_container_parent 1080x2400@0 bg=null … 3NotificationsQuickSettingsContainer > 4FrameLayout:qs_frame > 5FrameLayout:mz_qs_root > 6MzQSContainerImpl:mz_quick_settings_container 1080x2400@0 bg=null > 8MzQSPanel:mz_quick_settings_panel 1080x1874@318 bg=ColorDrawable=#0 op=-2 …`。结论：QS 面板本体 MzQSPanel 背景是完全透明的 `#0`，灰底不在这层；根识别误选了全局 NotificationsQuickSettingsContainer 且树输出被 460 字截断，未看到磁贴/亮度音量卡片与外层遮罩。
+
+**dev-1094 QS 探针加强（2026-12-24 19:45）**：只读探针 v2，不改 QS 外观。①QS 根优先选 `MzQSContainerImpl`/`MzQSPanel`（排除全局 NotificationsQuickSettingsContainer）；②从 QS 根深度 12 收集所有带可见 background/foreground 且大面积或名称含 tile/bright/volume/slider/qs/wifi/bluetooth 的节点（≤24 项，记录深度、类名:id、宽x高@y、背景类/颜色/opacity、alpha、前景，tile 类标 `*`）；③从 `NotificationShadeWindowView` 顶层兄弟向下 4 层收集大面积遮罩/模糊/背板节点（`blur/scrim/backdrop/dim/mask/shade/qs/quick/container` 或任意可见背景/半透明，≤12 项）；④`QS探=` 输出上限 460→900 字。`BuildTag.DIAG_BUILD="dev-1094"`，未 commit/tag/push。
+
+**dev-1094 真机结果与 dev-1095 修复（2026-12-24 19:27）**：19:25 诊断 `QS探=根=MzQSContainerImpl:mz_quick_settings_container 1080x802@0 bg=null a=1.00  ｜ 宿主构建=dev-1094`，`层[]/外[]` 丢失。原因：精简诊断提取宿主「通知玻璃=」时用 `Regex("通知玻璃=([^｜\\n]+)")`，遇第一个全角「｜」截断，而 dev-1094 探针在根后用「 ｜ 层[…] ｜ 外[…]」分隔。dev-1095 改为 `根=… 层[一；二] 外[一；二]`（不用「｜」），其余探针逻辑不变，`BuildTag.DIAG_BUILD="dev-1095"`，未 commit/tag/push。
+
+**§19.252 QS/控制中心透明化（实验）dev-1096（2026-12-24 19:50）**：按用户确认的「1+3」范围：去/透明化 QS 背后的模糊灰底 + 磁贴/亮度音量卡片背景透明化，保留内容、点击、布局、动画与字色。实现：①`probeQs()` 扩展为透明化控制：识别 `MzQSContainerImpl` 与 `mz_background_container`，当 QS 全展开（QS 根可见高度 ≥ 屏幕 80%，通知中心顶部紧凑态 802px 不处理）时生效；②安全判定：若 `mz_background_container` 是 QS 内容祖先（`isDescendantOf(top, bd)`）绝不设 alpha=0，只记录 `罩=… 祖=是 罩树[…]`（≤14 节点，深度≤3）供下一轮定位真正模糊子层；若不是祖先则保存原 alpha 并置 0；③收集 QS 子树内磁贴/亮度/音量/连通性卡片（`slider_wrapper`、`ConnectivityQSTileViewImpl` 等，有可见背景、非容器类、尺寸≥80x60 或面积≥1.8% 屏）以及大面积卡片，替换背景为透明 `ColorDrawable(0)`，原背景存 `qsTileSaved`；④`qsPreDraw` 每帧在绘制前执行 `enforceQsState()`：展开保持透明→系统改回 alpha/背景就重设，收起/关闭立即 `restoreQsTrans()` 恢复；展开态切换时延迟 550ms 强制重扫一次以抓到全部磁贴；⑤诊断 `通知玻璃=` 行末尾增 `透=开/关 块=n`，`QS探=` 增 `罩=`/`祖=`/`罩树[…]`。`BuildTag.DIAG_BUILD="dev-1096"`，未 commit/tag/push。
+
+**dev-1096 真机反馈与 dev-1097 诊断加强（2026-12-24 19:39）**：全展开控制中心截图显示连通性大卡片等磁贴背景已透明化（图标/文字正常），但亮度/音量胶囊仍为白蓝实心、整体灰底未去掉；诊断 `透=关 透过…`（未及输出）`块=11`。探针补充识别：亮度/音量是 `BrightnessSliderView:brightness_slider 193x429` + `FrameLayout:slider_wrapper` + `ToggleSeekBar:slider`（`bg=null`，自绘胶囊底色），连通性是 `LinearLayout:connectivity_slider_wrapper` + `slider_wrapper(GradientDrawable)` + `ConnectivityQSTileViewImpl(RippleDrawable)`。诊断 900 字被 24 项层/12 项外挤满，`罩=`/`祖=`/`罩树` 落在截断后。dev-1097 只改诊断不改行为：①`QS探=` 输出顺序改为 根→罩→祖→罩树(≤8)→滑(字段转储)→层(≤8)→外(≤4)；②`dumpSliderFields()` 反射转储滑块 View 的 color/draw/bg/paint/track/thumb/alpha/tint/fill/radius/progress 等字段名+值（Drawable 类/ColorDrawable 色/Paint 颜色/Int/Float），定位 ToggleSeekBar 自绘底色来源；③诊断 `透=` 后增 `透过=n` 累计应用次数；④罩树跳过 NotificationsQuickSettingsContainer/keyguard 等内容节点，确保背景层可见。`BuildTag.DIAG_BUILD="dev-1097"`，未 commit/tag/push。
+
+**dev-1096 完整诊断补充与 dev-1098（2026-12-24 19:45）**：用户补充 dev-1096 完整诊断（32KB）显示全展开时 `MzQSContainerImpl 1080x2400@-24`（高度门槛有效），`mz_background_container` 已被置 `a=0.00`，但同层还有 `NotificationPanelView:notification_panel 1080x2400@0 bg=ColorDrawable…`（原 900 字截断未显示颜色）承担灰底，且系统 `setBackgroundBlurRadius(SurfaceControl,int)` 存在窗口级模糊可能；滑块节点为 `BrightnessSliderView:brightness_slider 193x430@790 bg=ColorDrawable=#0`、`FrameLayout:slider_wrapper bg=#0`、`ToggleSeekBar:slider bg=#0`，即背景已被透明但 ToggleSeekBar 仍自绘白蓝胶囊；方格磁贴为 `SquareQSTileViewImpl:qs_square_tile_view`。dev-1098 ①识别 `NotificationPanelView:notification_panel`（全屏）并在 QS 展开时保存其原背景 `qsPanelOrigBg`、设透明 `ColorDrawable(0)`，收起恢复；诊断 `QS探=` 头部增 `板=类:res bg=… a=… 板透=是/否`；②`cardLike` 增资源名含 tile（覆盖 `qs_square_tile_view`）；③保留 dev-1097 的 `罩/祖/罩树/滑` 优先输出与滑块字段转储。`BuildTag.DIAG_BUILD="dev-1098"`，未 commit/tag/push。
+
+**dev-1098 真机诊断与 dev-1099（2026-12-24 19:51）**：dev-1098 完整诊断显示 `QS探=根=MzQSContainerImpl 1080x802@0 罩=FrameLayout:mz_background_container 祖=否 板=NotificationPanelView:notification_panel bg=ColorDrawable=#0 a=1.00 板透=否 罩树[0mz_background_container bg=null a=1.00] 透=关 透过=0 块=10`。结论：①`NotificationPanelView` 自身背景本来就是透明 `#0`；`mz_background_container` 也是 `bg=null`，灰底是 SystemUI 窗口级模糊（诊断签名有 `setBackgroundBlurRadius(SurfaceControl,int)`）而不是某个 View 背景；②`透过=0` 说明按高度≥80% 判全展开在 1080x802 会话没触发（`MzQSContainerImpl` 高度在 802/2400 间变化，不可靠）；③`滑[` 字段转储被 LinearLayout/BrightnessSliderView 通用字段挤满，未到 ToggleSeekBar 且被 900 字截断；④诊断 `层` 循环 `wrote<8` 提前中断，底部 `SquareQSTileViewImpl` 没遍历到。dev-1099 修正：①全展开判据改为「QS 根高度≥80%屏幕 **或** 底部方块/统一磁贴 `SquareQSTileViewImpl`/`UnifiedTileLayout`/`qs_square_tile`/`paged_unified_tile` 在屏（`qsGridAnchor`）」；②`NotificationPanelView` 背景改为 `QsWallpaperDrawable`：用宿主现有 `GlassSnapshot.bitmap` 壁纸帧按 centerCrop 铺满全屏，直接盖住 SystemUI 窗口级模糊，视觉上透明露出清晰壁纸；无帧时退回透明 `ColorDrawable(0)`；收起恢复原背景；③修复 `probeQs` 遍历不再受诊断 `wrote<8` 限制（遍历完整≤900 节点，仅诊断输出截 8）；④`dumpSliderFields` 只针对 `ToggleSeekBar`/SeekBar 类并收紧字段白名单（paint/color/drawable/track/thumb/bg/background/tint/radius/progress/level/unchecked/checked/seek/bar），输出 `滑[...]` 供下一轮改自绘底色。`BuildTag.DIAG_BUILD="dev-1099"`，未 commit/tag/push。
+
+**§19.253 用户纠正 QS 范围 · dev-1100 仅白底卡片玻璃化（2026-12-24 19:53 后）**：用户看 dev-1099 截图后明确「只需要白底可以变透明折射就可以了，不用整块面板」。因此撤回 dev-1096/dev-1098/dev-1099 的面板级方向：不再把 `mz_background_container.alpha` 置 0，不再替换/清空 `NotificationPanelView` 背景，不再用 `QsWallpaperDrawable` 铺满整块 QS；SystemUI 自身窗口模糊与面板整体背景保持系统原样。dev-1100 只处理 QS 内浅色/白色圆角卡片背景：①`selectQsCards()` 从候选节点中筛选 `ColorDrawable`、浅色实色 `GradientDrawable`、含浅色内容层的 `RippleDrawable`，以及 Flyme `CustomSmoothCornerDrawable`/`BackgroundBlurDrawable`（反射颜色或 colorFilter 判定）；蓝色激活磁贴/滑块填充等非浅色背景不包，避免丢失选中态；纯 ripple mask 且无实色内容层的节点跳过；②互为祖先/后代且较小面积 ≥ 较大面积 72% 的嵌套背景只保留外层一个，避免 `slider_wrapper(GradientDrawable)` 与子级 `RippleDrawable` 画两层；③命中的原背景包成既有 `MediaGlassDrawable(host, orig, host)`，复用通知/媒体卡同一套 AGSL 玻璃、壁纸/实时帧采样、圆角与失败回退；无玻璃帧、透镜关闭或 GPU 失败时仍画原白底，不留空；④收起或系统重建背景时仅恢复本模块 wrapper，不覆盖系统新背景；`ToggleSeekBar` 自绘白/蓝轨道不属于 background Drawable，本版不改，待字段/绘制钩子确认后单独处理。`BuildTag.DIAG_BUILD="dev-1100"`，未 commit/tag/push。
+
+**§19.254 dev-1101：媒体卡空白修复 + QS 白底卡片探针/取色重写（2026-12-24 20:32）**：
+- 媒体卡（用户 20:05 截图「媒体卡出问题了」：通知中心顶部媒体卡变完全空白的玻璃卡）：dev-1100 诊断 `媒体卡=裹1 … 裹详=MediaCarouseTransitionLayout:qs_media_controls bg=BackgroundBlurDrawable 候=MediaContainerView 904x517`，唯一被包的是媒体卡背景 `BackgroundBlurDrawable`。两条并行修复：①`MediaGlassDrawable.getOutline()` 委托原背景时若原背景给空轮廓，改为按 `min(w,h)*0.14` 圆角矩形回退，避免 `clipToOutline` 把子内容整块裁空只剩玻璃；②新增 `mediaHasContent()` 空态判定（子树无可见文字/图片切无 onDraw 标记时不包裹并撤回已包背景），`媒体卡=` 增 `孩[...]` 子树诊断（≤8 层文字/图片/可见性/bg）、`裹详` 增 `轮=` 轮廓诊断。
+- QS 白底卡片（dev-1100 真机 `透=关 块=0` 未生效）：①`probeQs` 改为从 shade 整树 BFS（深度≤28、节点≤2400）找 QS 面板节点（`MzQSContainerImpl/MzQSPanel/MzQQSPanel/QSPanel/QSContainerImpl` 或 `mz_quick_settings*/qs_frame/mz_qs_*`，排除 `NotificationsQuickSettingsContainer`），取高度最大者为 `qsRootCached`，全树收集在屏≥15% 的方块/统一磁贴为 `qsGridAnchor`；②`enforceQsState` 展开判据改为「磁贴锚点在屏（≥15%）或 QS 根高≥80%屏」，展开时每帧重包、≥700ms 周期重扫，收起/禁用恢复；③`applyQsTrans` 仅处理 `isShown`、可见比例≥35%、背景浅色的目标，`selectQsCards` 对已包 `MediaGlassDrawable` 的节点保留跟踪便于系统改回后重包；④取色重写 `collectDrawableColor/reflectColorInObject`：支持 `GradientDrawable.color`(ColorStateList)、`RippleDrawable` 各层（跳过 mask/ripple）、`StateListDrawable.current`、`LayerDrawable`、`InsetDrawable` 及 3 层反射（Int 含 color/fill/tint/solid、ColorStateList、Paint、嵌套 state 对象），`CustomSmoothCornerDrawable`/`BackgroundBlurDrawable` 反射不到色时默认按浅色；⑤诊断 `QS探=` 压缩为 `根/格/展/块/透/过/选[...]/层[...]/滑[...]`，`summary()` 中上限 620 字，尾部保留 `透=… 过=… 块=…`。
+- `BuildTag.DIAG_BUILD="dev-1101"`，未 commit/tag/push。
+
+**§19.255 dev-1102：QS 卡片覆盖紧凑态/全量磁贴 + 媒体卡背景随轮播滑动（2026-12-24 20:45）**：用户 20:37 反馈三图：①通知中心顶部紧凑 QS 白卡未透明化；②下拉全展开后只有连通性大卡/媒体磁贴/双图标小卡 3 张变玻璃，其余方块磁贴、勿扰等仍白底；③系统媒体卡左右滑动时只有上层文字移动，玻璃背景不跟动。诊断（dev-1101）关键：`QS探=根=MzQSContainerImpl 1080x2400 格=无 展=否 块=7 透=关 过=33 选[ConnectivityQSTileViewImpl:RippleDrawable=#ffffffff…QsMediaView…] 滑[ 透=关`，媒体卡 `裹1 … 5MediaCarouseTransitionLayout bg=MediaGlassDrawable 孩[…] 绘钩=od:MediaContainerView 重裹=30`。修复：①`enforceQsState` 不再仅全展开生效，QS 容器可见（`isShown`、高≥12%屏、可见比例>5%）即套卡片玻璃，收起/关闭恢复，覆盖通知中心紧凑 QS；②`probeQs` BFS 节点上限 2400→9000、深度 28→44，诊断增 `节=n`，解决方块磁贴/勿扰/滑块在遍历上限前被截断未进候选；`selectQsCards` 改为在屏优先排序、上限 20→44；③`CustomSmoothCornerDrawable`/`BackgroundBlurDrawable` 判浅色改用 `allColorsOf` 收集全部颜色：存在浅色(α≥220)且无饱和彩色才按浅色，避免选中态蓝/橙磁贴误包或白色磁贴被误判；`选[...]` 按类名+背景类去重输出前 6 组及色值；④媒体卡：根 `MediaContainerView.onDraw` 钩子若发现候选子树内存在在屏玻璃包装背景（`hasLiveMediaWrap`：同候选、≥60% 尺寸、`background === wrapper`），则本帧让位不画固定整卡玻璃；`MediaGlassDrawable.draw` 改为按自身所在轮播页屏幕坐标自绘玻璃，随 `MediaScrollView` 滚动一起位移；无在屏包装背景时仍由根钩子兜底整面画；⑤`ToggleSeekBar` 自绘亮度/音量胶囊仍待 `滑[...]` 字段回传后处理。`BuildTag.DIAG_BUILD="dev-1102"`，未 commit/tag/push。
+
+**§19.256 dev-1103：通知中心紧凑 QS 同步玻璃化（2026-12-24 21:2x）**：用户反馈 dev-1102 全展开 QS 已符合预期（「展开时已经可以了」），但面板整合态（通知中心顶部紧凑 QS）仍白底，要求同步透明折射。dev-1102 21:14 诊断：`QS探=根=MzQSContainerImpl 1080x2400@0 格=无 展=否 块=31 透=关 过=278 节=1444 选[ConnectivityQSTileViewImpl:RippleDrawable=#ffffffff…QSTileViewImpl:CustomSmoothCornerDrawable=#ff000000,#ffffffff,#80ffffff；DeviceCenterQSTileViewImpl:RippleDrawable；SquareQSTileViewImpl:CustomSmoothCornerDrawable…]`，候选已收录紧凑卡但 `透=关`。根因：紧凑 QS 由 `MzQQSPanel` 承载（与 `MzQSContainerImpl` 可能为兄弟分支），`enforceQsState` 只判断 `qsRootCached(MzQSContainerImpl).isShown` 导致紧凑态判为不可见直接 `restoreQsTrans()`。修复：`enforceQsState` 可见判定改为 `rootVisible || anyTargetVisible`——`qsTileTargets` 中任一候选卡 `isAttachedToWindow && isShown && visibleFraction>0.05` 即视为 QS 在屏，调用 `applyQsTrans()`（仍只包可见比例≥0.35 的浅色卡）；面板关闭后候选全部离屏再恢复原底。诊断 `选/滑/层` 顺序调整并限长，避免 `滑[...]` 被 620 字截断。`BuildTag.DIAG_BUILD="dev-1103"`，未 commit/tag/push。
+
+**§19.257 dev-1104：QS 所有磁贴（含激活态）透明玻璃化 + 亮度/音量 ToggleSeekBar 整条玻璃（2026-12-24 21:4x）**：用户口径：①「所有的都变成透明的，按钮QS起作用时中间文字会变白色，不起作用时是黑色」；②「把调节条带整条变成透明玻璃，白色部分折射背景，蓝色作为遮蔽不透明」。实现：①`isQsLightCardDrawable` 不再按取色只收浅色，改为 `bgVisible` 且属于 Color/Gradient/Ripple/Layer/State/Inset/SmoothCorner/BackgroundBlur 等卡片 Drawable 即接受，激活态蓝/橙自定义圆角底同样包成 `MediaGlassDrawable`；文字/图标颜色不动，沿用系统按激活态切换的白/黑；②新增 `qsSliderTargets` 收集亮度/音量 `ToggleSeekBar`；`hookSliderDraw(cls)` 在该类 `onDraw` before 挂钩（找不到声明则上溯父类，回调仅处理 `ToggleSeekBar`），命中且开启时调用 `drawSliderGlass`：按 View 宽高、圆角 `min(w,h)*0.5` 画整条 AGSL 胶囊玻璃（复用 buildPlan/draw）；③反射 `ProgressBar.mCurrentDrawable`（LayerDrawable），识别白色轨道层（Color/Gradient/SmoothCorner 等且颜色为浅色无饱和彩色）并临时替换为 `NoDrawTrackDrawable`（保留 intrinsic 尺寸），使原 onDraw 只绘制蓝色进度层与图标，蓝色区域保持不透明遮盖、未填充白色区域透出整条玻璃；④保存/恢复 `sliderSaved`，玻璃绘制失败或 QS 收起/关闭时 `restoreAllSliderLayers()` 还原白轨；诊断 `滑[...]` 已前置输出 `ToggleSeekBar` 字段。`BuildTag.DIAG_BUILD="dev-1104"`，未 commit/tag/push。
+
+**§19.258 dev-1105：紧凑 QS 滑块白轨识别补全 + 蓝色条带压在玻璃面下（2026-12-24 21:5x）**：用户 21:48 截图反馈：①未展开（通知中心紧凑 QS）里亮度/音量条的白色部分仍是发灰粉的普通底、不是其他 QS 卡片同款透明玻璃；②希望把蓝色进度条带压在玻璃下面。排查：①`isWhiteTrackLayer` 依赖 `allColorsOf` 取色，但原实现对 `GradientDrawable` 只读 `getColor()`（渐变背景返回 null）且递归跳过 `android.*` 的 GradientState，导致紧凑态滑块白色轨道层（渐变/半透明白）识别失败未被替换，原白层盖在玻璃上把折射洗成灰白；dev-1105 扩展 `allColorsOf`：对 `GradientDrawable` 同时读取 `getColors()` 数组，反射支持 `IntArray` 颜色字段，并允许顶层直接解析 GradientDrawable；②滑块绘制钩子改为 onDraw before+after 双回调：before 仍画整条不透明玻璃底层并压制白轨；原 onDraw 画蓝条/图标后，after 再叠一层 `alpha=0.30` 的整条玻璃面（同壁纸采样/厚度/圆角），使蓝色进度带看起来位于玻璃层之下、玻璃高光与边缘盖在蓝条上，白色未填充区仍为完整玻璃；③`滑[...]` 诊断中 `LayerDrawable` 展开输出各层类名与色值（最多 4 层）便于后续核对。`BuildTag.DIAG_BUILD="dev-1105"`，未 commit/tag/push。
+
+**§19.259 dev-1106：安装前检查加固半透明白轨判定（2026-12-24 22:0x）**：用户反馈 dev-1104 横屏下 QS 左右滑动时磁贴玻璃背景跟随正常、音量背景随状态变化正常；dev-1105 尚未安装，要求先检查是否修复。复核 dev-1105：①滑块白轨识别已补 GradientDrawable 渐变/IntArray 颜色，但 `isWhiteTrackLayer` 仍要求白色 alpha≥220，若紧凑态白轨为半透明白（#CCFFFFFF/#B3FFFFFF 等）会漏检；dev-1106 将白轨判定放宽为 `alpha≥80` 且 RGB≥200 的浅色、无饱和彩色即视为白轨；②玻璃底层+蓝条绘制后再叠加 `alpha=0.30` 玻璃面使蓝条位于玻璃层下的方案不变；③未改动磁贴 `MediaGlassDrawable` 包装/滚动逻辑，横屏 QS 左右滑动与音量变化行为保持 dev-1104 表现；`BuildTag.DIAG_BUILD="dev-1106"`，未 commit/tag/push。
+
+**§19.260 dev-1107：紧凑 QS 滑块识别放宽到自定义叶子 View（2026-12-24 22:2x）**：用户 22:07/22:19 截图对比：图一通知中心顶部紧凑 QS 的亮度/音量条仍是平面浅色+实心蓝，图二全展开 QS 的亮度/音量条已是玻璃底+蓝条上覆盖玻璃面（目标效果，要求参照图二）。分析：dev-1106 的滑块钩子/收集仍只认类名含 `ToggleSeekBar`/`SeekBar` 的节点，紧凑 QS（`MzQQSPanel`）若使用其它自定义叶子滑块 View 类（如自定义 Slider）则不会被收集/不被钩子回调处理，导致紧凑态仍是原生白轨+蓝条。dev-1107：①`probeQs` 收集滑块时，除类名含 ToggleSeekBar/SeekBar 外，对非 ViewGroup 叶子且类名/资源名含 slider/seek/toggle/bright/volume 且 w≥100、h≥60 的节点也加入 `qsSliderTargets` 并调用 `hookSliderDraw`；②滑块 onDraw 钩子回调不再限定类名，`ToggleSeekBar`/`SeekBar` 或属于 `qsSliderTargets` 的 View 都执行同样的 before 玻璃底层+白轨压制、after α=0.30 玻璃面覆盖蓝条逻辑；③展开态表现与 dev-1106 一致（图二效果），`滑[...]` 诊断会输出该类 `ToggleSeekBar`/自定义滑块的字段与 `LayerDrawable` 层结构供下一轮核对。`BuildTag.DIAG_BUILD="dev-1107"`，未 commit/tag/push。
+
+**§19.261 dev-1108：折叠 QS 去滑块外层背景板（2026-12-24 22:3x）**：用户 22:29 截图指出折叠态（通知中心顶部紧凑 QS）亮度/音量两条带后面出现一整块玻璃背景板，要求像图二展开态那样没有大块底、两条带彼此分开。根因：dev-1104 起 QS 卡片接受全部可见 Drawable，`slider_wrapper`/`BrightnessSliderView` 等滑块外层容器自带 GradientDrawable 浅色底（430x429），被 `seenTiles` 当作 QS 卡片包成 `MediaGlassDrawable`，形成两条带背后的整块玻璃板。dev-1108：①`probeQs` 收集卡片候选时跳过类名或资源名含 `slider/bright/volume` 的节点（滑块本体仍由 `qsSliderTargets` + `ToggleSeekBar` 钩子单独画玻璃）；②`selectQsCards` 前再过滤掉任何滑块节点本身或其祖先容器，只有 `QSTile`/`QsMedia`/`DeviceCenter` 类磁贴允许保留；③新目标列表确定后，把 `qsTileSaved` 中已不在列表里的旧目标（如之前误包的 `slider_wrapper`）立即恢复原背景并移除，避免残留背景板；展开态图二效果不受影响。`BuildTag.DIAG_BUILD="dev-1108"`，未 commit/tag/push。
+
+**§19.262 dev-1109：滑块蓝条裁剪进胶囊范围（4 条全生效，2026-12-24 22:4x）**：用户 22:44 截图指出折叠 QS 亮度滑块蓝色填充超出条带底部/圆角范围（原 `ToggleSeekBar` 的进度层为矩形或小圆角/带内边距的 Drawable，直接绘制会溢出胶囊轮廓；展开态/折叠态共 4 条滑块均可能如此）。用户补充：修改要覆盖全部 4 个蓝条带（折叠态亮度/音量 + 展开态亮度/音量）。dev-1109：在 `ToggleSeekBar` onDraw before 钩子里，画完玻璃底层并压制白轨后，用 `Canvas.save()+clipPath(整条胶囊圆角路径，radius=min(w,h)*0.5)` 把后续原绘制（蓝条/图标）裁进胶囊轮廓，after 回调再叠 α=0.30 玻璃面并 `restore()`；钩子按类+`qsSliderTargets` 对所有滑块 View 实例生效，所以 4 个条带统一应用同一裁剪与玻璃流程；绘制失败/未命中时不裁剪并还原白轨。`BuildTag.DIAG_BUILD="dev-1109"`，未 commit/tag/push。
+
+**§19.263 dev-1110：滑块/QS/媒体注入深度自检与修复（2026-12-24 22:5x）**：按“API 注入 + UI 注入 + 动画/行为一致性”复查 dev-1109：
+1) 滑块绘制钩子原来用全局 `sliderDrawHookWhat` 非空就 return，导致折叠/展开若属于不同滑块类时只挂上第一个类；改为按类去重（`sliderDrawHooked`）可挂多个类，`滑块` 候选上限 6→12，保证折叠/展开亮度/音量 4 条统一走玻璃+圆角裁剪。
+2) 滑块 Canvas `save/active/restore` 改为成对管理：clipPath 异常立即 restore；before/after 全程 runCatching 防 SystemUI 崩溃；`sliderActiveDraw`、`sliderSaved` 改 WeakHashMap，`restoreSliderLayersFor` 只还原仍是我们 NoDraw 的层，不覆盖系统新换的 Drawable；`ensureSliderLayers` 校验同 LayerDrawable 压制层是否仍完整；Layer/Ripple/State/Inset/DrawableWrapper 子层递归取色补齐。
+3) 去掉 `applyQsTrans` 在每帧 preDraw 里对所有滑块 `invalidate()` 的常驻重绘循环，改为 QS 由隐藏→可见和 probe 发现新滑块时补一次 invalidate；QS 不可见/根 detach/禁用时还原滑块层、清目标表并解绑 preDraw，防止旧 View/Drawable 泄漏；detach 与禁用分支也覆盖 `sliderSaved`。
+4) 媒体卡绘制钩子同样改为按类去重可多类挂载；回调增加 `isMediaDrawHost` 限定只对真正媒体目标实例画，避免同类的其他实例被误画；`ensureMediaTarget` 清理已 detach 的 MediaTarget，避免通知卡回收后列表保留旧 View。
+5) 位移热路径 `onViewMoved` 在通知面板在屏时把 QS 磁贴/滑块也纳入 invalidate，QS 展开/滑动动画时玻璃位置与手势一致；`invalidateObserved` 同步重画 QS 磁贴/滑块，设置改材质即时生效；`summary` 增加 `滑=` 数量。`BuildTag.DIAG_BUILD="dev-1110"`，未 commit/tag/push。
+
+**§19.264 dev-1111：启动接管/跨进程几何与批量收行优化（2026-12-24 23:xx，依据 23:19 诊断日志）**：用户确认「开始优化」后按日志逐项收敛（不改变既有动画时长与业务口径：通话常驻仍只挡大面板回缩，小面板按整组到点 delay=173ms 收起）：
+1) **首帧接管直连预热**：`HostBigCapsule.ensureSink(ctx, force=false)` 增加失败短重试（700ms×6），`IslandSystemUiHost.startInjectionHeartbeat` 启动时预登记 sink，`updateConfig` 收到 App CONFIG 时强制刷新 sink（修复 App 重启/宿主先启动后首帧只能走广播、BroadcastQueue 迟到 700ms+）。`HostBigCapsule.show` 首帧 ACK 兜底由单次 50ms 改为 50/150/320/600ms 递进重试，`ackFirstFrame` 仍幂等只回一次；`settle` 同 rev 已 ACK 时不再重复 `hostBigAck`，改为仅在模糊诊断变化时经 `hostBigEvent(blur=...)` 补一条 BLUR 事件。
+2) **几何/承载重复推送去重**：`CarrierState` 增加每键 `lastAt`（乱序旧帧不覆盖新帧）与 `lastSent`（`process/role/kind/owner/tag + frame + visible` 完全相同不重复广播）；`IslandOverlayService` 收到 CARRIER_STATE 先按 `snapshot.at` 丢弃过期/重复帧；宿主→App 的 CARRIER_STATE 改走独立单线程 `carrierToAppExec`，不再和普通动作在 `bridgeToAppExec` 排队。`IslandOverlayService.pushHostPanelGeometry` 统一按 y/w 去重；`scheduleHostPanelGeom` 改为可取消单链（120ms 起每 150ms×10 拍）；宿大收后 `resync` 合并为可取消 0/140/420ms 单条 `hostResyncRunnable`，重复 y/w 只发一次。
+3) **整组超时批量收行只下发最终高度**：`CapsuleCountdown` 增加 `inBatch`（`fire()`/`remoteCollapse()` 在音乐→下载→消息回调期间置真），`MediaIslandView.syncWindowHeight` 在批次内合并到下一拍、只按最终存活行执行一次 `syncWindowHeightNow`；`afterExtraRowChanged` 在批次内不再逐行 `mirrorTick/syncBottomRecordByRows/onMediaLayoutChanged`，统一在最终高度落定后收尾（原 35.961/35.966/35.967 三次 HEIGHT 186→122→58dp 收敛为一次 58dp）。
+4) **App 实测底边有效性**：`DockBus.liveBigBottomPx` 改用 `MediaIslandView.liveBottomPxValid()`：镜像接管（`mirrorMode`）直接返回 0；须在屏且未 docked/closing/exiting、root attached/visible/宽高>0、params 宽高/P.y>0、最近 3 秒内 `relayout` 过且底边不超过屏高；避免首开期 App 隐身窗报出「实底=89」被小面板当有效底边。
+5) **关闭后 mirror 收尾**：`HostBigMirror.flush` 模型为空且 `stillOpen=false` 时先 `cancelModelRetry()`；若 `lastSig` 已空且曾发过真实模型（`lastModel != null`），迟到 poke 静默返回不再打印/补拍。
+6) **落定模糊不重复强推**：`HostBigCapsule.settle` 对行窗调用 `syncRegions(force=false)`，签名未变即跳过重推；`HostRowWindow` 仅 live（入场/拖动/退出动画中）和签名变化时下发。`BuildTag.DIAG_BUILD="dev-1111"`，未 commit/tag/push。
+
+**§19.265 dev-1112：用户确认「上面的都整合一起修改」——设置项收敛 + 通知磨砂底边修复 + QS 磨砂统一（2026-12-25 10:xx）**：
+1) **三滑杆合并**：设置页「玻璃厚度 / 折射率×100 / 弯折带宽」合并为单滑杆「玻璃厚度」（0..100，默认 70）。拖动时一起写回原 `KEY_GPU` 六字段串：`thickPct=s`、`iorX100=130+round(s×0.29)`（70→150，100→159）、`bandDp=max(1, round(s/100×80×0.5))`（70→28，100→40）；`fresPct/hardPct/dispVal` 保持原值。升级不改写旧参数，滑杆先按现有 `thickPct` 显示，首次拖动才按新关系写回；AGSL 公式、封顶与宿主同步格式不变。
+2) **设置项删除并锁定口径**：删除「清透度」滑杆、「按压光晕」开关 + 「光晕强度」滑杆、「每行各自一枚胶囊」开关、「在屏期间实时补拍」开关（该开关 KEY_LIVE 已无消费者，帧源由 root 低延迟条带/壁纸帧/事件唤醒接管）。`GlassStyle.qyinClarity` 固定 100、`qyinGlint` 固定 true、`qyinShine` 固定 100、`rowRegions` 固定 true（App 与宿主配置同步均忽略旧存档值）；「Qyin 液态光感」总开关保留，关闭时清透/光晕仍停用。实验台 `GlassLabActivity` 独立调试滑杆不动。
+3) **通知磨砂底部折射边**：dev-1111 诊断通知行与 `backgroundFlyme` 尺寸一致（美团 904×294、微博 904×426），问题来自 `ShadeGlassSkin.prepare()` 用 `mClipTopAmount/mClipBottomAmount` 裁剪后，`afterOnDraw` 边缘带只画到 `h-clipBottom`；磨砂开时原生已画整卡，改为 `prepare(view, ctx, fullCard=true)` 按整张 `w×h` 与原始圆角画完整四边折射带，不受裁剪量影响；磨砂关整面 AGSL 的裁剪逻辑不变。`通知玻璃=` 诊断新增 `卡=宽x高 clip=上/下 绘=整卡|裁 r=…`。
+4) **QS 磨砂统一**：`GlassStyle.enabled`（磨砂档）开启且非经典/透镜开时，QS 磁贴（`drawMedia` 且 host 属于 `qsTileTargets`）与 4 条亮度/音量滑块（`drawSliderGlass`）改为「模糊中心层 + liveTint 染色 + AGSL `edgeOnly=true` 边缘折射带」；模糊中心优先 `GlassSnapshot.hostBlur`（1.5s 内新鲜），否则用已模糊的 `GlassSnapshot.bitmap`（按自身屏幕坐标与 `origin/scale` 映射），无模糊帧/绘制失败回退现有整面 AGSL。滑块仍 before 画底层、after 以 alpha=0.30 同款磨砂面盖在蓝条上，白轨压制与胶囊圆角裁剪不变；系统媒体卡、通知卡玻璃与磨砂关闭档保持原口径。诊断 `通知玻璃=` 追加 `磨砂QS=次数退=次数`。
+5) 未改：通知/胶囊/滑块/磁贴的点击、拖动、布局、字色白黑切换、动画时长、圆角参数与既有帧源门槛。`BuildTag.DIAG_BUILD="dev-1112"`，未 commit/tag/push。
+
+**§19.266 dev-1113：通知收起/展开实高判断 + 清除通知行内误包媒体玻璃（2026-12-25 11:4x，依据 dev-1112 11:44 诊断与截图）**：
+1) **通知卡片按实际可见高度绘制**：dev-1112 通知行/背景 View 尺寸为 `904x426`，但收起态内容/背景实际只有 241px；原生 `NotificationBackgroundView` 按 `mActualHeight`（收起 241 / 展开 426）画圆角卡，玻璃层按 `view.height=426` 画后被系统裁到 241，导致收起态底部圆角与折射边被平切；展开态又与待机/内容高度不同步。`prepare()` 新增 `actualHeightOf(view, h)`：优先读 `NotificationBackgroundView.mActualHeight`，其次读父行 `ExpandableNotificationRow.mActualHeight` / `getActualHeight()`，再夹到 `1..view.height`；`cardH=rawActualH.coerceIn(1,h)`，`visH=cardH-clipTop-clipBottom`；`geom`（位置/尺寸签名）、`cardRadius`、`buildPlan` 与诊断全部改用 `cardH`。诊断 `卡=` 改为 `宽x实高(视高) clip=上/下 实高=原始值 绘=整卡|裁 r=…`，收起应显示 `904x241(视426) 实高=241`，展开 `904x426(视426) 实高=426`，动画中逐帧跟随；磨砂档仍 `fullCard=true` 按实际可见高度整卡画四边折射带，透明档按 `clipTop/clipBottom` 裁剪。
+2) **通知行内不再误包媒体卡玻璃**：dev-1112 诊断 `媒体卡=裹1 … 裹详=View: bg=GradientDrawable op=-3 轮=r39 父=ExpandableNotificationRow 候=ExpandableNotificationRow 树[…TextView『收到 1 条新消息』… TextView『支付宝』…]`，通知行（尤其支付宝未展开/分组行）内部的 `GradientDrawable` 子 View 被 `scanMedia` 当作系统媒体卡包了 904x518 的 `MediaGlassDrawable`，叠画在通知卡上，造成支付宝未展开通知「只显示半截」以及展开态左上角边带异常。新增 `isInNotificationRow(v)`（沿父链识别 `ExpandableNotificationRow`/`NotificationBackgroundView` 或资源名 `expandableNotificationRow`）；`scanMedia` 候选条件增加 `!isInNotificationRow(v)`；新增 `restoreBadMediaWraps()` 在 `ensureMediaTarget/scanMedia` 开头把历史上已误包在通知行内的 `MediaGlassDrawable` 恢复原背景，并移除对应插入层与 `mediaTargets` 记录（保留真正媒体卡目标）。真实系统媒体卡（`MediaContainerView` 等，父链不在通知行内）不受影响。
+3) **QS 磨砂切回重建宿主模糊帧**：dev-1112 诊断 `磨砂QS=9792退8652`，磨砂→透明→磨砂后 `hostBlur` 在透明档被清空，壁纸帧常驻不再触发 `adopt`，回到磨砂后中心模糊帧一直为空而大量回退整面 AGSL。`GlassSnapshot` 新增 `hostBlurEnsureAt` 与 `ensureHostBlur(ctx)`：当 `hostBlurUsable()` 为 false、`bitmap` 存在且可用（壁纸帧直接通过）时，用当前快照与 `scale` 调 `publishHostBlur` 重建宿主模糊帧，失败 1 秒节流；`drawFrostedFace` 取 `hostBlurFrame()` 前若不可用先调用 `ensureHostBlur(view.context)` 再重取，重建成功即走「模糊中心 + liveTint + AGSL edgeOnly 边缘带」，不再整片回退。`hostBlurUsable()` 仍保留壁纸常驻帧不过期、实时帧 1.5s 新鲜的既有口径。
+4) 未改：通知/媒体卡/QS 的点击、拖动、圆角与配色参数、动画时长、字色白黑切换、帧源门槛；系统真实媒体卡仍走原有整面 AGSL / 磨砂口径。`BuildTag.DIAG_BUILD="dev-1113"`，未 commit/tag/push。
+
+**§19.267 dev-1114：宿主独占大胶囊入场，消除双份左入残影（2026-12-25 12:0x，依据 11:56 自动系统日志）**：
+1) **日志结论**：11:56:24 这一局只有 `count=1`、一个消息拆窗和一个宿主大胶囊窗（`HEIGHT 目标=0dp 主窗行=0 拆窗=1`），不是通知重复入队，也不是主窗+拆窗两套可见窗。视觉上的「两个一起入场/残影」来自 App 左入动画与宿主首帧落位重叠：`25.118 ENTRY` App 从 x=-1080 起跑，`25.219 ACK +340ms` 宿主首帧确认，但 ACK 接收口只记账，未立即触发 `mirrorTick()`；App 直到入场果冻结束后的 `mirrorTick()`（`25.847 写手=宿主→App 隐身到底`）才真正隐身。等待/收批阶段的 `enterAt` 还可能把当前等待时间误报成已播时长，使宿主按过期 elapsed 直接落位，形成「宿主已到终点、App 仍在飞入」的两套像素。
+2) **恢复 §7.1 宿主独占入场口径**：`MediaIslandView.mirrorTick()` 在 `mirrorArmed=true`、`HostBigDirect.available()` 且本拍 `mirrorModel()` 可生成时，不再等首帧 ACK，先 `setMirrorHidden(true)` 并记录「直连已接管：App 仅量位隐身」。App 仍保留建窗、量位、高度/拆窗、`EntryQueue`、小面板让位、倒计时和 carrier 状态时序；`startEnterAnimation()` 原时序动画继续作为不可见的状态/收尾时钟运行，但窗口内容与拆窗保持隐身，不再产生第二份可见左入。`MediaHostMirrorModel.enterAt` 在「直连 sink 可用 + `HostBigMirror.active()` + 未判失败」时固定给宿主首帧 `0`，不把 App 收批、`deferEnter` 让位或果冻等待伪装成宿主已耗时；宿主按自己的让位 lead 与 `CASCADE_STAGGER_MS` 播放唯一一次入场。
+3) **ACK 立即清理与失败回退**：`HostBigMirror.noteAck()` 收到 `path=host_big, shown=true` 后切主线程调用 `BigCapsulePanelHost.peek()?.refreshHostMirror()`，立即完成 App 隐身、拆窗 alpha/触摸与几何收尾，不再等 App 入场动画末尾。宿主连续无 ACK / 明确失败仍沿用既有 600ms×2 与 `fail()` 口径：`failed=true` 后 `active()` 为 false，`mirrorTick()` 恢复 App 可见并由 App 状态机承接；若 App 不可见时序动画仍在跑则从当前进度继续，若已跑完则直接显示终态，避免宿主失败后空白。单次迟到旧 ACK、退场 hidden ACK、1.6s 内宿主已在屏的 false ACK 仍按原防误判规则忽略。
+4) **时间链路诊断**：`HostBigMirror` 首帧日志增加 `通道=直连/广播兜底`；`HostBigSnapshot` 增加 `sentAtUptimeMs`，`IslandBridge` 组 Bundle 时写入发送时刻，宿主 `首帧落位` 输出 `投递=Nms`（跨进程 uptime 差值，不是纯 Binder 耗时，仍包含宿主主线程排队/inflate）；App 真正进入不可见入场时序时输出 `宿主独占入场：App 仅跑让位/队列时序，窗口保持隐身`。ACK 往返继续看既有 `ACK rev=… +Nms`，App 隐身时刻看 `直连已接管` / `写手=宿主→App 隐身到底`。
+5) 未改：通知内容/排序/倒计时、小面板让位时长、宿主行窗动画曲线与级联间隔、QS/通知玻璃、字色、触摸手势和宿主失败阈值；不 commit/tag/push。`BuildTag.DIAG_BUILD="dev-1114"`。真机验收应只看到宿主一份左入，`ENTRY` 后不再出现 App 可见飞入与宿主落位重叠；若宿主链路断开，诊断应出现 `退回 App 自绘` 且 App 不空白。
+
+**§19.268 dev-1115：锁屏用锁屏壁纸、桌面用桌面壁纸 + 壁纸折射帧保留原尺寸不放大（2026-12-25 14:xx）**：
+1) **宿主判锁屏、App 读壁纸**：新建 `HostLockWatcher`（SystemUI 进程，250ms 轮询 `KeyguardManager.isKeyguardLocked`，状态变化立即发 + 5s 心跳，并只读探测 `StatusBarStateController/KeyguardStateController` 类是否可用），经 `IslandBridge.lockState`（`ACTION_LOCK_STATE` + `EXTRA_LOCKED`，直连优先/广播兜底）发给 App；`IslandOverlayService.handleAckIntent` 收到后调 `GlassSnapshot.onLockState(locked, "SystemUI", ctx)`。App `LiveWindowA11yService` 抓帧循环在宿主状态 1.5s 未更新时用自身 `KeyguardManager` 兜底上报 `source="App"`。壁纸解码/裁切/发布始终留在 App 进程。
+2) **锁屏/桌面切壁纸**：`GlassSnapshot` 增加 `lockScreen / lockStateKnown / lockStateAt / lockStateSrc / lastLockEvent` 与 `lockScreenNow()/lockStateStale()/onLockState()`。锁屏态切换只标记 `wallpaperDirty=true` 并 `requestShot()`，不清旧帧（新帧就绪前旧画面继续顶住）。`LiveWindowA11yService.loadWallpaperForState()`：锁屏优先 `WallpaperManager.getDrawable(FLAG_LOCK)`，为空回退 `FLAG_SYSTEM`/`wm.drawable`；桌面读 `FLAG_SYSTEM`。锁屏通知及锁屏可见胶囊共用锁屏帧，解锁进入桌面后重读桌面帧；读取期间锁屏状态又变则丢弃本帧重读。
+3) **原尺寸、不放大**：壁纸位图保留源像素（仅在超过 500 万像素预算时等比缩小），屏幕摆放按 `fit=min(1, max(sw/ow, sh/oh))` 居中等比 cover（小壁纸保持 1:1 不放大），以 `publishA11y(..., ox=left, oy=top, coverW=dw, nativeWallpaper=true, lockScreenMode=...)` 发布；`GlassSnapshot.finish()` 对 `nativeWallpaper` 不再压到 `TARGET_WIDTH=1080`，`w=srcW,h=srcH`，`scale=w/coverW`、`origin=left/top`，模糊半径按 `radiusDp×density×scale` 折算，`lastFinishDiag` 增 `原生=是`/`锁壁`。GPU 采样（`GlassPillDrawable`/`ShadeGlassSkin`）沿用 `origin/scale` 映射，字色采样 `LiveWindowA11yService.sampleToneLight(bmp, ox, oy, coverW)` 同步按壁纸像素坐标换算，`toneFrame()` 仍走同一份 origin/scale。
+4) **宿主共享大图保护**：`GlassSnapshot.shareToHost` 改用 `encodeHostJpeg`：JPEG 82→72→62→52→44 逐档降质，仍超过 700KB 再等比缩到 0.75/0.60/0.45/0.30 并同步 `scaleMul`（宿主 scale=原 scale×scaleMul，origin 不变），避免大壁纸帧超过 Binder 事务限制被丢弃；`lastShareDiag` 记录尺寸/质量/缩放/字节/直连或广播。
+5) **诊断**：`GlassSnapshot.sourceDiag()` 追加 `锁屏=是/否(源) 锁变[...]`；宿主 `drawDiag` 带 `锁=… 探针[…]`（`HostLockWatcher.diag()`）、`锁屏壁纸(回退桌面)`/`桌面壁纸` 来源标签。`BuildTag.DIAG_BUILD="dev-1115"`，版本维持 1.06.08（vc608），仅测试包，不 commit/tag/push。
+6) **未触碰**：通知中心/胶囊/QS 现有玻璃材质、字色、动画、布局、开关语义与既有壁纸源门控（折射桌面壁纸关闭时不读壁纸）；不处理本轮「胶囊与通知中心消息观感不一致」绘制口径，仅留诊断后另议。
+
+**§19.269 dev-1116：锁屏监听移出 SystemUI 主线程（LSPosed 安全模式紧急修复，2026-12-25 14:4x）**：
+1) **事故结论**：安装 dev-1115 后 14:33 起 system_server 重启（pid 23062→31875），随后 SystemUI 在 14:34:35、14:35:22 两次被 ActivityManager 以 `Can't deliver broadcast` 杀掉，触发 LSPosed 安全模式。dev-1115 唯一新增在 SystemUI 主线程反复执行的逻辑是 `HostLockWatcher`：用主线程 Handler 每 250ms 调 `KeyguardManager.isKeyguardLocked`（binder 进 system_server/WMS）并在状态变化/心跳时组 Intent 调 `IslandBridge.lockState`；system_server 重启/繁忙期间 binder 调用会阻塞 SystemUI 主线程，广播投递超时即被杀进程。
+2) **修复**：`HostLockWatcher` 改用独立 `HandlerThread("bc-host-lock")` 轮询，主线程零轮询、零 binder；轮询周期 250ms→500ms，心跳 5s→3s；`run()` 整体 try/catch 防线程意外退出，`handler` 改为可空懒挂在 `ensure()` 内创建（不再在类初始化时抓主 Looper）。`GlassSnapshot.lockStateStale` 默认阈值 1.5s→4s（配合 3s 心跳，宿主失联 4s 后 App 侧无障碍抓帧线程用自身 `KeyguardManager` 兜底）。
+3) **未改**：壁纸源选择、FLAG_LOCK/FLAG_SYSTEM 逻辑、原尺寸/不放大、宿主共享 JPEG 保护、`BuildTag` 外的其他口径；不 commit/tag/push。`BuildTag.DIAG_BUILD="dev-1116"`，版本维持 1.06.08（vc608）。
+
+**§19.270 dev-1117：壁纸帧改走只读 fd，修复 Binder 大事务杀 SystemUI / LSPosed 安全模式（2026-12-25 15:4x）**：
+1) **事故结论（推翻 §19.269 主因判断）**：dev-1116 把 `HostLockWatcher` 移到独立 HandlerThread 后仍在 15:30–15:31 复现「System UI crashed 1→4 次 → stop all modules and enter safe mode」。新日志的内核 `dmesg.log` 给出直接证据：每次 SystemUI 被 ActivityManager SIGKILL 前都有三条相邻的 Binder 失败事务 `transaction failed 29201/-28, size 609192/609412/609456`（`-28=ENOSPC`，Binder 事务缓冲耗尽），随后 `MZ VendorHooks: ActivityManager sig 9 to [pid:ndroid.systemui]`。609KB 级负载正是 dev-1115 壁纸保留原尺寸后 `encodeHostJpeg` 产出的 JPEG：`GlassSnapshot.shareToHost` 先经 `HostBigDirect.pushGlass` 把字节塞进 Messenger Bundle，直连失败又经 `IslandBridge.glassShared` 把同样字节塞进广播；App→宿主、App→AMS、AMS→接收方各复制一份 ~609KB，总事务量远超每进程约 1MB 的 Binder 缓冲，AMS 以 `Can't deliver broadcast` 杀 SystemUI，重启后新 App 帧继续同尺寸推送，形成 4 连杀并触发 LSPosed 安全模式。与锁屏轮询主线程无直接关系。
+2) **传输修复**：`GlassSnapshot.shareToHost` 仍按 §19.268 编码原尺寸 JPEG（保留 700KB 上限与 `scaleMul`），但字节先写入 `context.cacheDir` 临时文件，仅把只读 `ParcelFileDescriptor` 放进直连 Messenger / 广播兜底 Intent；文件打开 fd 后立即 unlink，fd 在 finally 关闭，不留缓存也不互相覆盖。`HostBigDirect.pushGlass` 改收 fd，Bundle 只带 `KEY_GLASS_FD` 与宽高/scale/origin；`IslandBridge.glassShared` 改收 fd 并写入 `EXTRA_GLASS_SHARE_FD`；宿主 `HostBigCapsule.MSG_GLASS_FRAME` 与 `DynamicIslandHook.ACTION_GLASS_SHARE` 均优先用 `GlassSnapshot.adoptBitmapFd` 在后台线程从 fd 解码，解码后关闭 fd；解码前若被更新帧覆盖，`enqueueGlass` 主动关闭旧 fd，避免泄漏。旧 `EXTRA_GLASS_SHARE_BYTES`/`KEY_GLASS_BYTES` 仅留兼容分支，不再发送。
+3) **未改**：锁屏/桌面壁纸来源、原尺寸与不放大、`scale/origin` 映射、`HostLockWatcher` 独立线程、通知/胶囊玻璃绘制、字色、动画与布局；`BuildTag.DIAG_BUILD="dev-1117"`，版本维持 1.06.08（vc608），未 commit/tag/push。真机验收：安全模式退出重启后应不再出现 `Can't deliver broadcast` 杀 SystemUI / `transaction failed 29201/-28, size 6xxxxx`，壁纸折射与锁屏切换保持原表现，`lastShareDiag` 显示「直连FD / 广播FD」。
+
+**§19.271 dev-1118：蓝牙/无线长按详情面板玻璃折射 + 锁屏通知点亮白闪抑制（2026-12-25 16:3x）**：
+1) **背景与用户确认**：用户反馈「长按蓝牙或者无线，面板会变白之后动画跳转到蓝牙面板或者 wifi 面板，这二个面板能否也一样玻璃折射」，附 16:18/16:19 截图（QS 三磁贴组由蓝玻璃变白、蓝牙详情面板整张白色圆角大卡）与 dev-1117 诊断；确认按 6 条拟改条目执行：新增详情面板识别、整卡沿用现有玻璃材质（当前磨砂档=模糊中心+染色+四边 AGSL 折射带，透明/纹理档走各自既有路径）、过渡动画不闪白、只铺整卡一层玻璃（列表行透明、开关/更多设置保持原生）、字色不改、诊断补 `QS详情` 字段。实施途中用户追加反馈「点亮手机在锁屏界面上的通知一瞬间会白面板后恢复透明」，同版并入锁屏白闪兜底。
+2) **详情面板/过渡态识别**：`ShadeGlassSkin.probeQs` 在遍历整棵 `NotificationShadeWindowView` 树时同步收集详情候选（不要求落在 QS 子树内）：大卡片条件 `w≥0.62sw、h 0.20~0.90sh`；触摸后 3.2s 内额外收形变中间层（`w≥0.18sw、h≥0.045sh` 且带可见背景或类/资源名含 detail/bluetooth/wifi/wlan/morph/transition/unfold/expand）；文案识别要求同时出现主题（蓝牙/Bluetooth、无线网络/WLAN/Wi‑Fi）与详情页证据（更多设置/已配对/可用网络/已保存/扫描 或英文 More settings/Paired/Available/Saved），普通 QS 磁贴组的「未连接/已连接」不再作为证据，避免误收；排除 `NotificationShadeWindowView/NotificationPanel/NotificationStack/StackScroll/QS 容器/Scrim/Backdrop`、通知行（`isInNotificationRow`）、`NotificationBackgroundView` 及媒体卡容器。`findDetailBgView` 取卡片自身或子树中覆盖 ≥70% 面积的浅色圆角底（`allColorsOf` 存在 α≥160 且 RGB≥185 的浅色、无高饱和；透明/深色不算），必要时向上 2 层找同尺寸底板；`selectQsDetailTargets` 与已选目标去嵌套、只留最外层，最多 3 个；已包的旧目标只要仍在屏（attached/shown/α>0.01）就保留，防过渡动画中文字晚一两帧或形变尺寸暂降导致漏扫还原白底。
+3) **套玻璃与过渡连拍**：`ShadeGlassSkin` 新增 `qsDetailTargets/qsDetailSaved/qsDetailKindOf`，`applyQsTrans` 把详情目标浅色底包成 `MediaGlassDrawable` 并保存原底；`drawMedia` 的磨砂判断由 `qsTileTargets` 扩为 `isQsFrostedHost`（普通 QS 磁贴 + 详情卡片），详情卡片在磨砂档走 `drawFrostedFace`（hostBlur 模糊中心 + liveTint + AGSL 四边折射带），透明/纹理档沿用整面 AGSL；失败回退原底不空卡。`mediaRadius` 新增 `drawableRadiusOf`（GradientDrawable/Layer/Ripple/DrawableWrapper 与 radius 字段反射），详情大卡无圆角信息时按 `min(w,h)*0.06` 兜底（不再用媒体卡 0.14 猜成过圆）。普通 QS 磁贴重包门控由可见比例 ≥0.35 降到 ≥0.02，避免形变起始瞬间被跳过露白。`onShadeTouch` 按下后 120~1100ms、抬起后 70~720ms 连拍轻量 `probeQsNow()`（只重跑 QS/详情探针并立即 `enforceQsState(force=true)`，不重扫媒体卡）；触摸后 3s 内 preDraw 重扫间隔缩到 180ms / 延迟 130ms。详情目标存在而 QS 根被系统摘换时仍以 shade 根维持玻璃；关闭/收起/开关关闭时 `restoreQsTrans` 同时恢复 `qsTileSaved` 与 `qsDetailSaved`。
+4) **锁屏通知白闪兜底**：`ShadeGlassSkin` 新增 `fNbvBg`（反射 `NotificationBackgroundView.mBackground`）与 `beforeOnDraw` 磨砂分支判断：当 `mBackground` 不是模糊 Drawable（类名不含 blur，递归 Layer/Ripple/DrawableWrapper 也无 blur）且颜色为浅/白（α≥140、RGB≥185、无高饱和）时，说明 Flyme 在锁屏点亮瞬间还停在无模糊白底兜底；此时临时调用 `prepare(view, ctx, fullCard=true)` + `drawFrostedFace`（失败再回退整面 `draw`）顶替并 `p.resultSet=true` 跳过原生 onDraw，画成功计数 `lockWhiteCnt`；一旦原生 `mBackground` 换回模糊 Drawable 立即回到原「原生模糊 + after 边缘带」路径，正常解锁态通知卡口径不变。若本机 `mBackground` 字段名不符或白底在别层，诊断 `锁白遮=0` 可据此继续查。
+5) **诊断与未改**：`summary()` 追加 `详情=目标数包数裹次数画次数 锁白遮=n 详情探=[...]`；`probeQs` 诊断保留原字段，`qsDetailProbeInfo` 命中输出「蓝牙/无线网络:背景类:资源 宽x高 文=…」，未命中输出「未配[大卡片类:资源 宽x高 bg=… 文=…]」最多 2 个。未改：锁屏/桌面壁纸选择、原尺寸不放大、fd 传输、通知中心/胶囊/普通 QS 磁贴与滑块的常态玻璃与字色、详情面板内文字/开关/图标原生配色、布局与点击/长按/开关行为。`BuildTag.DIAG_BUILD="dev-1118"`，版本维持 1.06.08（vc608），未 commit/tag/push。
+6) **构建与验收**：`:app:assembleRelease --offline` 通过；zipalign + apksigner（v2+v3）校验通过；APK sha256 `40d6c0ec53b82fe8a05a979a545e4c201e955f44881aa6452d949871bcf652d2`，dex 内 `dev-1118` 11 处。真机验收：①长按蓝牙/无线磁贴，过渡与详情卡片整张呈玻璃（当前磨砂档），列表行透明、开关/“更多设置”样式与原字色不变，关闭返回不闪白；②诊断 `详情=…` 且 `详情探=蓝牙/无线网络:…` 或若未命中看 `详情探=未配[...]` 回传层级；③锁屏点亮时通知不再先白底再透明，`锁白遮` 可 >0，正常解锁态通知玻璃观感不变。
+
+**§19.272 dev-1119：详情面板跨 SystemUI 窗口扫描/巡检 + 透明档锁屏白闪兜底（2026-12-25 17:0x，依据 dev-1118 16:50 诊断与截图）**：
+1) **dev-1118 未达预期的定位**：真机回传截图蓝牙详情面板仍为整张白色圆角大卡，诊断 `详情=0包0裹0画0 详情探=无候选 锁白遮=0`，玻璃档位为 `磨砂=false 材质=透明 透镜=true 壁纸源=true`。① 详情面板不在 `NotificationShadeWindowView` 子树内：诊断窗口列表已有 `窗 ty3 FrameLayout 1080x2400`、`窗 ty2017 DecorView 1080x2400`、`窗 ty2040 NotificationShadeWindowView 1080x2400`，原 `probeQs` 只 BFS shade 根树，跨窗的详情面板根本扫不到；② 锁屏白闪兜底只写在磨砂分支（`GlassStyle.enabled=true`），用户实际处于透明档，不会执行；且诊断 `回退=253(透明253 无帧0)` 与通知行 `NotificationBackgroundView … bg=无` 表明 Flyme 的 NBV 并不靠 `mBackground` 画底，而是自己在 `onDraw` 里画白底，`prepare` 在 `mDrawableAlpha<8` 等暂时态返回 null 时原生 onDraw 就会画出一块白。
+2) **跨窗口详情扫描**：新增 `WmReflect`（反射 `WindowManagerGlobal.mViews/mParams`，与 `LiveCardProbe.WmReflect` 同源）与 `systemUiWindowInfos()/systemUiWindowRoots()`，读取当前 SystemUI 进程全部窗口根及类型；`probeQs` 在遍历主根树之外，再扫描其它在屏、面积 ≥ 屏宽 55%×屏高 20% 的 SystemUI 窗口根（最多 3200 节点/窗，共享 `maybeAddDetailCandidate` 候选门槛，最多 48 个原始候选），不再只扫 shade。`probeQsNow()` 优先选在屏 `NotificationShadeWindowView` 作主根，其次 `shadeRoot`/`qsShadeRootCached`，最后任一在屏窗口根；`enforceQsState` 在当前根被摘但详情目标仍 attached/shown 时，改挂 `rootOf(详情目标)` 或任一在屏 SystemUI 窗口根并 `attachQsPreDraw`，不再把详情玻璃一起清掉。
+3) **详情巡检**：详情目标存在期间启动 `detailWatch`：每 350ms 一拍，每拍轻量 `enforceQsState(forceRescan=true)` 重包被系统改回的白底，每 4 拍（约 1.4s）才 `probeQsNow()` 重扫窗口树；详情关闭/视图 Detach 后自动停止；`clearAllQsState`/`restoreMediaWraps` 同步移除回调。详情面板单独成窗时不再依赖 touch 连拍的一次命中，也能被持续接住。
+4) **透明档锁屏白闪兜底**：`beforeOnDraw` 磨砂关分支在 `prepare` 返回 null 后新增 `transparentGlassActive`（磨砂关 + 透镜开 + 非经典 + GPU 可用 + 壁纸源/条带帧源开 + View 可见且非展开态）判断：① `mDrawableAlpha < 8`（锁屏点亮淡入首拍，按原口径回退原生会被 Flyme 画成白块）直接跳过原生 onDraw，仅留内容层，计入 `透明遮`；② 帧源已开但 `strip/bitmap` 均暂不可用（App 刚重启的 0.5~1.6s）也跳过原生，`GlassSnapshot.register(view)` + `requestReshareIfNeeded`，帧到达后自动 invalidate 重画，最多等 2.5s（`noFrameTimeout` 到点重画走回原生，防永久透明），计入 `无帧遮`；③ 其余 prepare 空（尺寸未落定/裁剪可见高度 <8）同样跳过原生，避免白块。只影响透明档暂时态，正常有帧时仍整面 AGSL，磨砂档与 `锁白遮` 磨砂兜底口径不变。
+5) **诊断与未改**：`summary()` 追加 `无帧遮=次数 透明遮=次数`；`qsDetailProbeInfo` 末尾追加 `扫窗N[类#type 宽x高;…]`；新增 `lastDetailHitInfo`，详情面板关闭后诊断仍输出 `详情末=蓝牙:…` 以便核对曾命中/包裹的 View。未改：磨砂/透明/纹理各档材质公式、字色、通知/媒体卡/QS/滑块的常态玻璃、详情面板内文字/开关/图标与布局、壁纸源与 fd 传输、点击长按行为。`BuildTag.DIAG_BUILD="dev-1119"`，版本维持 1.06.08（vc608），未 commit/tag/push。
+6) **构建与验收**：`:app:assembleRelease --offline` 通过；zipalign + apksigner（v2+v3）校验通过；APK sha256 `2385ed63630cb31c86e445113767131f390db689bed35b21ed231c03edaa29a3`，dex 内 `dev-1119` 11 处。真机验收：①长按蓝牙/无线磁贴，过渡与详情大卡整张呈玻璃（当前透明档=整面 AGSL），列表行透明、开关/「更多设置」原样；②诊断应出现 `详情=…` 且 `详情探=` 含 `扫窗` 与命中详情，或面板关闭后仍有 `详情末=蓝牙:…`；若仍未命中看 `扫窗N[...]` 列出的窗口与 `未配[...]` 回传；③按电源键点亮锁屏，通知卡片不再先出白面板，诊断 `透明遮` 或 `无帧遮` 可 >0；④普通通知/QS/滑块/解锁态通知观感不变，不出现安全模式或 SystemUI 杀进程。
+
+**§19.273 dev-1120：蓝牙/无线详情卡顶部插玻璃子层 + 详情巡检稳健化 + 详情扫描保留 QS 磁贴（2026-12-25 17:2x，依据 dev-1119 17:18 诊断与截图）**：
+1) **dev-1119 未达预期的定位**：诊断 `详情=0包0裹10画22 详情末=蓝牙:LaunchableFrameLayout:- 980x1408 文=蓝牙|更多设置|已配对设备|PANDAER MagSound|官方配 扫窗1[DecorView#2017 1080x2400;]`、`透明遮=983` 证明跨窗扫描命中且详情玻璃画了 22 帧，但截图蓝牙详情卡仍是均匀半透明灰白、无红玻璃折射；QS 17:12 截图连接组三磁贴灰白、17:18 恢复红玻璃。原因：① 详情卡只替换 `background`，被 `LaunchableFrameLayout` 自身 onDraw/内层白底/foreground 盖住；② 详情巡检在“形变层销毁、最终详情层未挂好”空档提前停止；③ 扫描独立详情窗时 `probeQs` 清空 `qsTileTargets` 并还原 `qsTileSaved`，且详情关闭瞬间 `qsRootCached` 仍指详情根导致 `enforceQsState` 调 `clearAllQsState()`，把返回中的 QS 连接组磁贴恢复成白底。
+2) **详情顶层玻璃子 View**：新增 `qsDetailLayers(host→MediaGlassLayerView)`、`detailLayerHost(layer→host)`、`qsDetailFgSaved`、`detailLayerCnt`；`ensureDetailLayer(host)` 在 `FrameLayout` 类详情卡 index 0 插入 `MediaGlassLayerView`（位于原生背景/onDraw 白底之上、文字列表与开关之下，负 margin 覆盖 padding），若 `foreground` 是浅色底则临时置空并保存恢复；`removeDetailLayer(host)` 移除层并恢复 foreground；`applyQsTrans` 详情循环优先插层，非 FrameLayout 回退原背景包装；`mediaRadius/defaultCardRadius/drawMedia/isQsFrostedHost` 通过 `detailHostOf(v)` 识别 layer→host，沿用详情圆角/磨砂/计数；诊断 `详情=` 追加 `层N加M`。
+3) **详情背景候选与巡检**：`findDetailBgView` 改 BFS 收集覆盖卡片 ≥70% 的浅色底 View，优先选“最上层”（无后代浅色层覆盖其 ≥80% 面积）的 View，其次向上 2 层找同尺寸底板。`detailWatch`：`onShadeTouch` ACTION_DOWN 即重置 tick 并 `ensureDetailWatch`；每拍 `alive && tick%4!=0` 轻量 `enforceQsState(forceRescan=true)`，否则 `probeQsNow()`；只要 `aliveAfter || hasExtraDetailWindow()`（ty2017 或 DecorView 全屏大窗，排除常驻 ty3 FrameLayout）就继续，否则前 4 拍且距上次触摸 <3200ms 仍续一拍。
+4) **QS 磁贴保留**：`probeQs` 新增 `detailOnlyScan = qsRoot == null && shadeRoot == null`；保留仍在屏 `qsShadeRootCached/qsRootCached`（优先 attached NotificationShade）；详情扫描不再清空/还原 QS 磁贴；QS 磁贴改为 `freshTiles + 旧 attached 目标` 合并（非 detailOnlyScan 时）；`enforceQsState` 根摘除时优先切回新在屏 NotificationShade，`q` 失效但 root 在屏时用 root 继续而不 `clearAllQsState()`；`restoreQsTrans/clearAllQsState`/磨砂关闭恢复条件纳入 `qsDetailLayers` 并在 `restoreQsTrans` 中移除全部详情层。
+5) 未改：玻璃材质公式、壁纸源/条带采样与 fd 传输、字色、通知/媒体卡/滑块/普通磁贴常态玻璃、详情内文字/开关/图标与布局、点击/长按行为。`BuildTag.DIAG_BUILD="dev-1120"`，版本维持 1.06.08（vc608），未 commit/tag/push；APK sha256 `91b7ad5703845336635cdb30de7c99a06e790ac81adaba84ba1fedafe84f8658`。
+
+**§19.274 dev-1121：通知栏根常驻看护 + 展开/详情返回首帧同步补扫（2026-12-25 17:5x，依据 dev-1120 17:46 截图/诊断）**：
+1) **dev-1120 真机反馈定位**：17:46 两张截图一张连接组三磁贴为红玻璃、另一张连接组整张退回原生白底（滑块仍玻璃、媒体卡变浅）；说明 `NotificationShadeWindowView` 被重建、或详情返回后 QS 磁贴换了新 View 实例时，`qsPreDraw` 未绑到当前根 / 目标列表陈旧，只有后续触摸才触发补扫重包。根因：QS 预绘制回调只在 `probeQs` 里挂到当时根上，若根随后被换掉或 preDraw 被移到详情根，后续展开通知栏无任何回调驱动 `enforceQsState/probeQs`；且 `enforceQsState` 首次可见时只延迟 130/550ms 重扫，首帧仍先画原生白底。
+2) **常驻根看护**：新增 `rootWatch`（宿主开关开启后 150ms 启动；在屏 300ms/不在屏 800ms 一拍，关闭/禁用即停）：从 `systemUiWindowRoots()` 找当前 attached `NotificationShadeWindowView`（优先 shown），与 `shadeRoot/qsShadeRootCached` 不一致或 `qsPreDrawView` 未绑该根时立即改绑并计数 `根换`；根变化或从收起→展开时置 `qsNeedProbe=true`，立即 `probeQsNow()` + `enforceQsState(forceRescan=true)` + `invalidate()`，不等用户触摸。
+3) **首帧同步补扫**：`enforceQsState` 在 `qsVisible` 时若 `qsNeedProbe`、首次由不可见→可见、`qsRootCached` 失效或 `qsTileTargets` 无任何 attached/shown 目标，且距上次立即补扫 ≥120ms，先在当前帧 preDraw 内同步 `probeQsNow()` 再 `applyQsTrans()`（赶在本帧绘制前把新磁贴实例套上玻璃，消除首帧白底）；`detailWasActive` 由真→假时置 `qsNeedProbe=true`，详情关闭后的第一帧即补扫。`probeQs` 的根选择改为 `attachedShade` 优先于旧 `shadeRoot/qsShadeRootCached`，并把当前 NBV 写回全局 `shadeRoot`；`clearAllQsState` 同步取消 `qsRescanRunnable` 并复位 `qsRescanPosted` 与 `detailWasActive`。诊断追加 `根换=次数`。
+4) 未改：玻璃材质/清透/折射公式、壁纸源与 fd 传输、字色规则、通知/媒体卡/QS/滑块/详情玻璃绘制口径、点击/长按/滑块拖动/详情形变时序；不新增设置项；仍只交付 APK，不生成源码包与回溯说明。`BuildTag.DIAG_BUILD="dev-1121"`，版本维持 1.06.08（vc608），未 commit/tag/push；APK sha256 `00a2f9f8ca6f3215cb4042b7d2fc2096d815ce0f60b637fe16a3be526b5a3fcb`。
+
+**§19.275 dev-1122：详情候选排除 QS 子树/误收小行 + 根选择优先全屏详情窗（2026-12-25 18:1x，依据 dev-1121 18:05 诊断）**：
+1) **诊断定位**：dev-1121 诊断 `通知玻璃=… 根换=1 … 块=41 … 详情=0包0裹0画2层0加2 … 详情末=蓝牙:LaunchableLinearLayout:bluetooth_container 430x129 文=蓝牙|Blus 4 HiFi|；无线网络:LaunchableLinearLayout:wifi_container 430x128 文=无线网络|未连接|`。`加2/画2` 说明只给两个 430×129 的小行容器插了层，真正的大详情卡（dev-1119 曾命中的 `LaunchableFrameLayout 980x1408`）根本没进目标；原因是 `maybeAddDetailCandidate` 的 `morphCard` 条件（触摸后 3.2s、宽≥0.18sw、高≥0.045sh，有可见背景或类/资源名含 bluetooth/wifi）把 QS 连接组每一行/每个磁贴都收进 `detailRaw`，占满 48 个候选名额，导致后续独立详情窗的 BFS 被 `detailRaw.size < 48` 截断；`selectQsDetailTargets` 的 `recent && isDetailNamed && hasTopic` 兜底又把这些小行收为详情目标。另外 `probeQsNow` 在 NBV 隐藏时取 `roots.firstOrNull{shown}`，可能选到小浮窗导致 `sw/sh` 失真、详情窗漏扫。
+2) **候选筛选修复**：`maybeAddDetailCandidate` 增加 `!isInQs(v)` 排除 QS 面板子树；`morphCard` 最小尺寸提到 `w≥0.30sw && h≥0.075sh`；候选上限 48→64；`selectQsDetailTargets` 同步跳过 `isInQs(v)` 与 QS 内小尺寸兜底。独立详情窗（`systemUiWindowInfos` 扫描到的 `wr !== root`）里的大卡片（`w≥0.62sw、0.20sh≤h≤0.90sh`）带主题词或类名 `LaunchableFrame/L...` 即收，文案未加载出证据时允许 kind 兜底 `详情`，不再被主树 QS 目标挤掉；`extraIds` 记录候选是否来自独立详情窗。
+3) **根/窗口选择修复**：`probeQsNow` 在无在屏 NBV 时优先 `shadeRoot/qsShadeRootCached`，再按面积取最大在屏窗口（详情全屏 DecorView），不再随手取 `roots.firstOrNull`；`sw/sh` 取 `displayMetrics` 与根尺寸的较大值，保证详情卡几何门槛正确。`detailWatch` 在无 alive 目标时最多靠 extra 窗口续 24 拍（约 7s），避免常驻 ty2017 导致无限空转。
+4) **诊断与构建**：新增 `lastDetailScanInfo`，诊断追加 `详情扫=根=类/宽x高 窗N[类#type 宽x高;] 候N`；`详情末/详情探` 保留。未改：玻璃材质公式、壁纸源/条带采样、字色、QS/通知常态玻璃与点击长按行为。`BuildTag.DIAG_BUILD="dev-1122"`，版本维持 1.06.08（vc608），未 commit/tag/push；APK sha256 `d7f1e7857e353df83f51caf93bfa47796eb9ed2c150e350115ce29d7d9e80a5e`。
+
+**§19.276 dev-1123：详情卡白底定位到内层背景层/前景层，玻璃层插入真实白底之上（2026-12-25 18:2x，依据 dev-1122 18:19 诊断）**：
+1) **诊断定位**：dev-1122 已能扫到独立详情窗并命中真正的大卡：`详情末=蓝牙:LaunchableFrameLayout:- 980x1408 文=蓝牙|更多设置|已配对设备|使用中，左 90% 右 90%|Blu 扫窗1[DecorView#2017 1080x2400;]`，且 `详情=0包0裹0画1层0加1 详情探=无候选`（报告时详情已收起，末态为恢复后；`加1 画1` 为累计命中/绘制过一次），说明 `ensureDetailLayer` 已给 `LaunchableFrameLayout` 插层并成功画了 1 帧，但观感仍是白卡。根因：`findDetailBgView` 把卡片候选自身无条件当作浅色底返回，即使 `LaunchableFrameLayout` 本身无背景/白底在其子 View 或 foreground 上；`ensureDetailLayer` 只在 index 0 插玻璃层，被排在后面的内层白底或自定义 foreground（在子 View 之后绘制）盖住；`ensureDetailLayer` 只撤除颜色可识别的 foreground，认不出的 Flyme 自定义 Drawable 留在上面。另 `maybeAddDetailCandidate` 上限仍为 48（上版未改到），一并有 64 修正。
+2) **真实白底层定位**：`findDetailBgView` 不再无条件接受卡片自身；BFS 收集覆盖卡片 ≥60% 面积的可视背景层：优先识别为浅色的层，其次**任意非透明、非 MediaGlassDrawable 的背景层**（兼容 Flyme 自定义圆角 Drawable）；去掉被更深后代覆盖 ≥80% 的外层，取最上层。没有背景 Drawable 时，若整卡内存在面积 ≥60% 的大子容器，改以该子容器为目标（玻璃层插进它内部、位于其 onDraw 之上）；若大子 View 不是 ViewGroup 且前面还有内容兄弟，则记录 `detailLayerAnchor`，把玻璃层插到该白底子 View 之后。`findDetailBgView` 最终兜底才返回卡片自身。
+3) **插层与前景修复**：`ensureDetailLayer(host)` 按 `detailLayerAnchor` 计算插入索引（默认 0，白底子 View 之后=其 index+1）；**任何非空 foreground 都先保存并撤掉**，关闭详情时恢复（不再只认颜色可读的浅色 foreground）。非 FrameLayout 目标仍走背景包装；`applyQsTrans` 详情分支放宽为任意 `bgVisible` 背景都可包 `MediaGlassDrawable`（绘制失败自动回退原 Drawable，不空卡）。`maybeAddDetailCandidate` 候选上限 48→64。
+4) **新增诊断**：诊断 `详情末` 后追加 `详情构=宿=类:资源 宽x高 bg=… fg=… [i]大子类:资源 宽x高(面积%) bg=… fg=…;…`（只列面积 ≥18% 的大子 View），记录最近一次命中的详情目标及子层背景/前景，若仍白可直接据此定位白底在哪一层。未改：玻璃材质公式、壁纸源/条带采样与 fd 传输、字色、普通 QS/通知/媒体卡/滑块玻璃、详情内文字/开关/图标与布局、点击长按行为。`BuildTag.DIAG_BUILD="dev-1123"`，版本维持 1.06.08（vc608），未 commit/tag/push；APK sha256 `a95c829590c203d6bc99a91904b19680fc9d77cccb4ba4fbb112808b1b9d25cf`。
+
+**§19.277 dev-1124：钻入详情卡内层容器插层 + 解除详情软件渲染层使 AGSL 生效（2026-12-25 18:3x，依据 dev-1123 18:29 诊断）**：
+1) **诊断定位**：dev-1123 诊断 `详情=0包0裹0画3层0加3`、`详情构=宿=LaunchableFrameLayout:- 980x1408 bg=InsetDrawable(-3) fg=null [0]MediaGlassLayerView:- 980x1408(100%) bg=null fg=null; [1]FrameLayout:- 980x1408(100%) bg=null fg=null;`，同时 `通知玻璃=… 回退=350(…败41) … err=Software rendering doesn't support Runti…`。两个问题：① `findDetailBgView` 因 `LaunchableFrameLayout.bg=InsetDrawable`（可见但非白卡片底）直接选中了最外层，玻璃层插在 index 0，被 100% 面积的 `[1] FrameLayout` 内层白底/内容整个盖住；② 详情卡或其父层被 Flyme 设为 `LAYER_TYPE_SOFTWARE`，AGSL RuntimeShader 在软件 Canvas 上抛 “Software rendering doesn't support RuntimeShader”，41 次绘制失败（仅 3 次成功为进入软件层前）。
+2) **钻入真实卡片容器**：`findDetailBgView` 选出背景层候选后，若其内部存在占满 ≥80% 面积的 `FrameLayout` 子容器，逐层钻入（最多 6 层）取最内层容器作为目标；该层若无背景的大子 View 是叶子且前面还有兄弟，则记录 `detailLayerAnchor`，玻璃层插到该叶子之后的兄弟位置。`findDetailBgView` 仍收集覆盖 ≥60% 的浅色/任意可见背景层，但不再提前返回外层 `LaunchableFrameLayout`。
+3) **解除软件渲染层**：新增 `detailSoftwareSaved` 与 `upgradeDetailHardware(host)`：插层/包背景前沿宿主及父链（最多 8 层）发现 `View.LAYER_TYPE_SOFTWARE` 时记录原值并临时 `setLayerType(LAYER_TYPE_HARDWARE, null)`，使 `MediaGlassLayerView.onDraw` 拿到硬件 Canvas、AGSL 可执行；`restoreQsTrans` 末尾 `restoreDetailHardware()` 全部恢复原 layerType。`removeDetailLayer` 仍恢复 foreground；`detailSoftwareSaved` 非空时 `restoreQsTrans` 不再提前 return。
+4) **诊断增强**：`详情=` 追加 `败D=详情目标 drawMedia 失败次数`；`详情构=` 追加 `lt=宿主layerType` 与 `父lt=类:lt>…`（最多 4 层），子层仍列 bg/fg。未改：玻璃材质/清透/折射公式、壁纸源/条带采样与 fd 传输、字色、通知/媒体卡/普通 QS 磁贴与滑块玻璃、详情内文字/开关/图标与布局、点击长按行为。`BuildTag.DIAG_BUILD="dev-1124"`，版本维持 1.06.08（vc608），未 commit/tag/push；APK sha256 `f18f5d9e012d7e22743e37fb8e76ff8e7cf165bceb786e38ea4bee672a81c097`。
+
+**§19.278 dev-1125：详情白底深入到 ConstraintLayout(root_tile_dialog) 内插层 + 自定义 opacity 误报背景兼容（2026-12-25 18:4x，依据 dev-1124 18:37 诊断）**：
+1) **诊断定位**：dev-1124 诊断 `详情=0包0裹0画1败D0层0加1`、`详情末=蓝牙:FrameLayout:content 980x1408 文=蓝牙|更多设置|已配对设备|使用中，左 90% 右 90%|Blu`、`详情构=宿=FrameLayout:content 980x1408 lt=0 bg=null fg=null 父lt=FrameLayout:0>LaunchableFrameLayout:2>FrameLayout:0>DecorView:0 [0]MediaGlassLayerView:- 980x1408(100%) bg=null fg=null; [1]ConstraintLayout:root_tile_dialog 980x1408(100%) bg=null fg=null;`。软件层问题已解除（父链 `LaunchableFrameLayout:2` 为硬件层，`画1 败D0`，AGSL 成功执行 1 帧），但玻璃层插在 `FrameLayout:content` 的 index 0，被 100% 面积的 `ConstraintLayout:root_tile_dialog` 整个压住；`findDetailBgView` 只钻入 FrameLayout 子容器，遇到 ConstraintLayout 就停住。同时整棵子树没找到任何可见背景 Drawable：Flyme 自定义圆角底可能 opacity 误报 TRANSPARENT 被 `bgVisible` 过滤。
+2) **背景层放宽**：新增 `isDetailSubstrateDrawable`：非 `MediaGlassDrawable`、非 `RippleDrawable` 的任意非透明 ColorDrawable / 其它自定义 Drawable 都算可承载玻璃的底（不再依赖 `opacity` 字段）；`findDetailBgView` 的 soft 候选与 `applyQsTrans` 的包背景门槛改用该判断；`isDetailLightDrawable` 口径不变（只用于 lights 优先）。
+3) **支持 ConstraintLayout 插层**：`findDetailBgView` 钻取子容器条件扩为 `FrameLayout` 或类名含 `ConstraintLayout`；`ensureDetailLayer` 支持 `ConstraintLayout` 宿主：反射调用 `ViewGroup.generateLayoutParams` 创建原生 `ConstraintLayout.LayoutParams`，把宽高改为 `0`（MATCH_CONSTRAINT）并反射设置 `leftToLeft=0/rightToRight=0/topToTop=0/bottomToBottom=0`（四边钉到父容器），插到 index 0，保证铺满卡片且不挤动原有子 View；失败返回 false 走原背景包装。
+4) **诊断增强**：`详情构` 追加 `>i.j` 一层大孙 View（面积 ≥25%）的类/资源/尺寸/bg/fg，输出上限 300→420。未改：玻璃材质公式、壁纸源/条带采样与 fd 传输、字色、通知/普通 QS/媒体卡/滑块玻璃、详情内文字/开关/图标与布局、点击长按行为。`BuildTag.DIAG_BUILD="dev-1125"`，版本维持 1.06.08（vc608），未 commit/tag/push；APK sha256 `ed674ec56a2ef4ef87ecbe6df88231545bd71b43f01589d800a92d3cd5889f39`。
+
+**§19.279 dev-1126：通知中心/QS 玻璃向胶囊看齐，叠加同一套静态光学罩层（柱面罩按 48px 封顶）（2026-12-25 19:0x，用户 18:43 对比截图确认方案）**：
+1) **口径与现象**：用户对比 18:43 通知中心截图与聊天页胶囊截图，反馈「胶囊和通知中心的通知颜色不一样」。两边基础 AGSL 已同源（同 `GlassStyle.gpuParams`、同 `snapshotTint/liveTint`、同 `qyinClarity=100`、同壁纸帧/缩放），差异在胶囊 `GlassPillDrawable` 于 AGSL 之后额外叠加了 `sheen` 上下明暗、`gloss` 斜向冷光、3% `grain` 颗粒、非 live 成功 GPU 时 6% `snapshotTint` 底色，以及 `drawCylinderGlass` 柱面罩与 `QyinGlassFx.drawCoat` 白/冷光罩；`ShadeGlassSkin` 只引用了 `qyinOn/qyinClarity` 作为 AGSL `uClarity`，完全没有这些罩层，导致通知卡更偏原色、胶囊更偏白去饱和。经用户确认：**通知中心向胶囊看齐**，胶囊本体不改。
+2) **新增 `GlassCardOverlay`**：独立类按胶囊顺序叠层：`sheen`（0x24FFFFFF/0x0DFFFFFF/0x1A000000/0x33000000，停点 0/0.42/0.72/1）→ `gloss`（0x1FFFFFFF/0x0BFFFFFF/0x00FFFFFF/0x08FFFFFF 对角停点 0/0.30/0.66/1）→ 96×96 3% 颗粒（0x1A000000 | 128±26 噪点，Repeat）→ 6% 底色（`plan.tint` × 0.06 alpha）→ 柱面罩 → Qyin 光罩（`QyinGlassFx.drawCoat`，沿用 `GlassStyle.qyinOn`）。磨砂档（`liveLike`）只叠柱面罩 + Qyin 光罩，不叠 sheen/gloss/颗粒，也不重复叠 6% 底色（磨砂中心层已铺全量 `plan.tint`）；不加入指尖光晕/glint。随 `plan.alpha` 一起淡入淡出（`QyinGlassFx.drawCoat` 新增可选 `alphaScale`，默认 1f，胶囊调用不变）。
+3) **柱面罩封顶**：因为胶囊按整高做 42%/58% 明暗带，高卡片若照搬会把下半整块压暗，`GlassCardOverlay` 改为顶部亮带 `min(h*0.42, 48px)`、底部暗带 `min(h*0.58, 48px)`，中段透明；左右两端反光（0x26FFFFFF→透明→0x1CFFFFFF）、顶部弧形高光（0x99FFFFFF 峰，stroke `h*0.028` clamp 1.2..5.5px，裁切带 48px 级别）与底部内反光（0xD8F0FF 蓝白，stroke `h*0.020` clamp 1..4px）沿用胶囊停点与色值。
+4) **接入范围**：`ShadeGlassSkin.draw()` 在 `GlassGpu.draw` 成功后（含磨砂 `afterOnDraw` 边缘带路径，`liveLike=edgeOnly||磨砂开`）叠罩；`drawFrostedFace()` 在模糊中心层 + 染色 + 边缘带成功后按 `liveLike=true` 叠罩；裁剪卡按 `clipTop/clipBottom` 重裁后再叠罩。覆盖通知卡、媒体卡、QS 磁贴、亮度/音量滑块、详情卡全部 `ShadeGlassSkin` 玻璃路径；胶囊 `GlassPillDrawable` 未改。锁屏/无帧遮罩等非玻璃路径不叠罩。
+5) **诊断**：`通知玻璃=` 行在 `磨砂QS=` 后追加 `罩=叠加罩层成功次数`（`overlayCnt`，`draw()`/`drawFrostedFace()` 每画一次罩层计数）。未改：AGSL 玻璃材质/清透/折射公式、壁纸源/条带采样与 fd 传输、字色、胶囊本体光学、详情/QS/通知布局与点击长按行为。`BuildTag.DIAG_BUILD="dev-1126"`，版本维持 1.06.08（vc608），未 commit/tag/push；APK sha256 `0076aaa98bd92d4faf9993016641761fc8a71632290223497e7fc2a88ae3f573`。
+
+**§19.280 dev-1127：详情大卡形变弹出动画首帧前提前套玻璃（窗口新增钩子 + preDraw 同步插层/布局）（2026-12-25 19:1x，依据用户 18:56 慢放录屏抽帧）**：
+1) **现象定位**：用户 7 张慢放帧显示：长按蓝牙后磁贴位置先冒出一块白色圆角面板并放大，约 00:36 显示白底蓝牙详情内容、00:39 先白卡再同帧切到玻璃卡；终态玻璃已生效（dev-1126 确认），但**弹出过程动画仍是白色面板**。说明现有 120~1100ms 连拍扫描 + 300ms detailWatch 首次命中时，详情窗口首帧/形变快照已经用原生白底画过；终态下一帧才补上玻璃层。
+2) **窗口新增钩子**：`installIfNeeded` 增挂 `android.view.WindowManagerGlobal#addView`（所有重载，after），SystemUI 进程里新建窗口（ty2017 DecorView 等）加入时立刻对非通知栏 DecorView 根挂 `attachEarlyWatch`；`installIfNeeded` 与 `rootWatch` 每拍也给已存在的 DecorView 根补挂，`hookWhat` 增 `+窗N` 计数。
+3) **首帧 preDraw 提前套玻璃**：`attachEarlyWatch(root)` 在 `viewTreeObserver.addOnPreDrawListener` 里调 `earlyDetailProbe(root)`：仅当在触摸 3.2s 窗口内或本窗口已有详情目标、且该窗口还没有已布局的详情玻璃层时触发（24ms 节流，已有层直接跳过）；BFS 收集详情候选（≤64、≤1400 节点）→ `selectQsDetailTargets(extraIds=全部候选)` → 直接 `ensureDetailLayer(host)` 插层，并对新建 `MediaGlassLayerView` 同步 `measure(EXACTLY host.w/h)` + `layout(0,0,w,h)` + `invalidate()`，让本帧 `performDraw` 就能画玻璃，不等下一趟 traversal；同时加入 `qsDetailTargets`/置 `qsApplied`/`ensureDetailWatch` 并补 `applyQsTrans()` 兜底非插层宿主。
+4) **诊断**：`通知玻璃=` 的 `详情=` 后追加 `早=N [候X选Y画Z …]`：`N=earlyProbeCnt` 首帧提前扫描次数，候=原始候选数、选=命中并选为详情目标数、画=新建/已有玻璃层数，后跟首个选中目标（或前 3 个候选的类/资源/尺寸/bg/alpha），用于判断动画首帧前是否已抓到白底宿主、是否被非 View 动画层挡住。未改：玻璃材质/清透/折射公式、壁纸源/条带采样、字色、胶囊与通知/QS/媒体卡/滑块玻璃、详情布局与点击长按行为。`BuildTag.DIAG_BUILD="dev-1127"`，版本维持 1.06.08（vc608），未 commit/tag/push；APK sha256 `8b905a612a3212734e4a985c9393078d59766b10142642b51a0e78f68c3e31c7`。
+
+**§19.281 dev-1128：撤回通知中心白色罩层恢复原玻璃；首帧早扫只挂 ty2017 并撤掉详情祖先白底（2026-12-25 19:1x，依据 19:08 截图截图与 dev-1127 19:08 诊断）**：
+1) **撤回颜色统一罩层**：19:08 截图显示 dev-1126 的 `GlassCardOverlay` 叠到通知中心后卡片顶部出现一条突兀白带、底部一条灰带（柱面罩从整高改为 48px 封顶后渐变被压成硬边），整卡被洗白，观感明显劣化。按用户反馈**全部撤回**：删除 `GlassCardOverlay.kt`，去掉 `ShadeGlassSkin.draw()`/`drawFrostedFace()` 的罩层调用与 `罩=` 诊断字段、`cardOverlay/overlayCnt` 字段；`QyinGlassFx.drawCoat` 的可选 `alphaScale` 参数保留（默认 1f，胶囊调用不变）。通知中心/QS/告警卡回到 dev-1125 的干净红玻璃口径；胶囊本体未动。
+2) **早扫只挂 ty2017**：dev-1127 诊断 `早=28 候0选0画0`、`详情末=详情:LinearLayout:- 880x700 … 扫窗1[SwipeFrame#2038 1080x700]`：`早` 来自给所有 DecorView 挂 preDraw 时扫到的状态栏等无关窗；同时 `probeQs` 把气泡胶囊宿主面板窗 ty2038（SwipeFrame）误当详情窗扫成 `LinearLayout 880x700` 详情目标。修正：`attachEarlyWatch(root, ty)` 仅接受 `ty==2017`，`hookDetailWindowAdd` 从 `LayoutParams.type` 取窗型，`attachEarlyWatches()` 只对 systemUiWindowInfos 里 type 2017 的根补挂；`probeQs` 额外详情窗扫描跳过 `ty==2038` 和 `SwipeFrame` 根。`早=` 诊断前缀改为根类名，并在 `候0` 时附带前 3 个「尺寸达 30% 屏宽/5% 屏高」的大层描述 `大[类:资源 宽x高 显=? 可=? bg=…]`，BFS 上限 1400→3000。
+3) **弹窗动画白底**：dev-1127 说明 `WindowManagerGlobal#addView` 钩子已装（`挂=…+窗1`），但详情弹出动画仍白（用户 19:08 复测）。推断系统的形变/共享元素动画用软件 Canvas 截目标卡快照，AGSL RuntimeShader 在软件层不能执行，且 `LaunchableFrameLayout` 白底仍被拍进快照。新增 `clearDetailAncBg(host)`：`ensureDetailLayer` 成功插层后，沿宿主父链最多 4 层，对非 DecorView 的 `LaunchableFrame*`/`FrameLayout`/`ConstraintLayout` 祖先，保存并撤掉其 background（换透明 ColorDrawable）与 foreground；`removeDetailLayer` 在最后一个详情层移除或 `restoreDetailHardware()` 时恢复 `detailAncBgSaved/detailAncFgSaved`。这样弹出动画的软件快照在卡片区域为透明，底下真实详情窗的玻璃层可直接透出。未改：AGSL 公式、壁纸源/条带采样、字色、胶囊光学、通知/QS/媒体卡/滑块玻璃口径。`BuildTag.DIAG_BUILD="dev-1128"`，版本维持 1.06.08（vc608），未 commit/tag/push；APK sha256 `0523b815eebc76ff25de7d366f9e1670563cb5763af2781c8912c49d99694a67`。
+
+**§19.282 dev-1129：详情形变首帧按结构名强抓；祖先白底改同源 70% 圆角兜底；早扫保留命中峰值（2026-12-25 19:2x，依据 dev-1128 19:21 诊断与用户确认方案 1）**：
+1) **dev-1128 诊断结论**：`构建=dev-1128` 已生效，通知玻璃主路径 `画=2357(整面)`、`回退=289(... 败0)`，且诊断中已无 dev-1126 的 `罩=` 字段，说明通知中心白色罩层撤回包已加载；详情终态仍为 `详情末=蓝牙:ConstraintLayout:root_tile_dialog 980x1408`、`[0]MediaGlassLayerView`、`败D0`。但 `早=26 DecorView 候0选0画0 大[DecorView ...; FrameLayout ...; LaunchableFrameLayout 980x1408 ...]` 的最后一次记录发生在报告生成时（详情已关/目标不可见），不能证明开窗动画期间没有候选；同时既有 `maybeAddDetailCandidate` 依赖 `isShown`、可见背景和文案，共享元素动画首帧目标可能 `INVISIBLE/alpha=0` 或文字尚未挂载，导致结构已存在却不入选。
+2) **ty2017 内结构名强抓**：`earlyDetailProbe` 在普通候选之外新增 `namedRoots`：仍只在 `attachEarlyWatch` 限定的 ty2017 详情窗、触摸 3.2s 窗口/已有详情目标内执行；BFS 中对尺寸 ≥30% 屏宽 ×5% 屏高且类名含 `LaunchableFrame`、资源名含 `root_tile_dialog`/`tile_detail`，或面积 ≥40% 屏面积的大 `ConstraintLayout` 直接记录，不再要求 `isShown`、背景可读或文案命中。`root_tile_dialog` 固定作为完整卡片宿主（不再下钻），`LaunchableFrame*`/`tile_detail` 等过渡容器继续交给 `findDetailBgView`；最多处理 4 个结构根，去重后插入 `DetailPick(kind="详情")`、加入 `qsDetailTargets` 并同步 `measure/layout` 玻璃层。
+3) **软件快照同源底色兜底（替代全透明）**：dev-1128 把 `LaunchableFrame*`/`FrameLayout`/`ConstraintLayout` 祖先背景直接换透明，若系统形变动画用软件 Canvas 快照且 AGSL 不执行，可能拍到空透底层而非接近玻璃的卡片色。`detailSnapshotFallback(v)` 改为读取 `GlassStyle.snapshotTint(ctx)` 的 RGB，强制 `0xB3`（70%）alpha，并用 `GradientDrawable` 按详情短边 `×0.06` 生成圆角底；`clearDetailAncBg` 保存原 background/foreground 后临时替换为该兜底 Drawable，`removeDetailLayer`/`restoreDetailHardware`/`restoreDetailAncBg` 仍恢复原实例。真实窗口硬件绘制时，index 0 的 AGSL `MediaGlassLayerView` 位于该兜底底之上；软件快照无法画 AGSL 时至少得到与当前玻璃 tint 同源的圆角红/主题色面板，而不是原生白底或空透底。
+4) **诊断保留开窗命中**：新增 `earlyHitCnt/lastEarlyHitInfo/lastAncFallbackInfo`；`早=` 字段改为 `早=扫描次数中命中次数`，有实际插层/已有层命中时记录目标类、资源、尺寸、visibility、alpha 与 `替底=祖先类<-原背景类 兜底描述`，后续关闭后的空扫不再覆盖该峰值；普通 `大[...]` 诊断补充 `a=alpha`。未改：AGSL 玻璃公式、壁纸/条带/字色、胶囊与宿主面板光学、通知中心常规卡、QS 磁贴/滑块、详情内列表与开关布局、点击长按行为；不新增设置项。`BuildTag.DIAG_BUILD="dev-1129"`，版本维持 1.06.08（vc608），未 commit/tag/push；APK sha256 `47e70d9645f230409555b387ffb4895d17b0000bdd64912867cb3215ac29c6b7`。真机重点看长按弹出过程是否由白面板变为半透明主题色圆角形变卡，以及诊断 `早=N中M 命中 ... 替底=...`；若仍白，需在详情动画未关闭时立即导出诊断或提供慢放抽帧，确认白色是否来自未被祖先替换覆盖的子 View 自绘背景。
+
+**§19.283 dev-1130：详情弹出动画前半段时间线只读探针（2026-12-25 19:5x，依据 dev-1129 19:33 慢放抽帧与“后半帧已改色、前面半帧仍白”反馈；用户回复“开始”确认先做定位探针）**：
+1) **dev-1129 真机结论**：诊断 `早=228中228 命中 详情:ConstraintLayout:root_tile_dialog ...;详情:LinearLayout:dialog_layout ... 替底=LaunchableFrameLayout<-InsetDrawable GradientDrawable(-3)`，证明 ty2017 终态详情窗的首帧早扫、插层目标与祖先换底均已执行；00:42 抽帧也出现同源珊瑚红兜底卡。但 00:39–00:41 的白色区域仍从 QS 连接组三磁贴位置开始形变放大，早于/外于最终 `root_tile_dialog` 完整布局，疑似 QS 源磁贴按压/ripple、系统共享元素快照、transition leash 或 SnapshotStartingWindow；仅继续改终态详情祖先无法覆盖前半段。
+2) **手势时间线**：新增 `gestureDownAt/animTrace/traceScanInGesture/traceHosts` 与 `traceAnim()`；每次 `ACTION_DOWN` 清空最近手势记录并以按下时刻为 0ms，仅保留 6s 内最多 16 条，诊断生成时输出 `动画史=...`。记录 `DOWN/UP/CANCEL`、`WindowManagerGlobal.addView` 的窗口 type/类名/初始尺寸、ty2017 `watch2017` 挂载、`earlyDetailProbe` 前 4 拍及之后存在结构/候选/插层动作的扫描（`pre 根 宽x高 候N名N选N画N`）、每个新宿主首次 `ensure/ensureSmall/layerOK/addViewFail`、以及 `clearDetailAncBg` 实际替换的祖先背景。
+3) **QS 源层快照**：按下后 320/430/560/760ms 只读执行 `traceQsMorph(tag)`（对应 Flyme 长按详情触发窗口），输出当时窗口列表 `type:类名 宽x高`、最多 3 个 `ConnectivityQSTile`/连接资源节点及其向上 3 层父链的类/资源/尺寸/alpha/background/foreground，以及最多 5 个宽度 ≥20% 屏宽、高度 ≥3.5% 屏高且带浅色/Ripple 背景的大层。该探针不替换背景、不改 alpha、不拦截触摸、不改变动画；普通点击也只会产生只读记录。
+4) **未改与验收**：本版不改 QS ripple/按压态、不压制系统转场、不改详情玻璃公式/兜底颜色/恢复时机、不动胶囊与通知中心。`BuildTag.DIAG_BUILD="dev-1130"`，版本维持 1.06.08（vc608），未 commit/tag/push；APK sha256 `66f2f09cbbc976c73c49ccd0b6b71e511d6c8460ace75d56d8e6f809f20336ba`。下次复现后无需卡着详情打开导出：`动画史` 会保留最近一次按下到开窗的窗口/插层/换底时序；若 `qs+... 连[...]` 已出现白色 Ripple/父容器而 `addView ty=2017/layerOK` 更晚，即可确认前半段在 QS 源层或 WMS 转场快照，再据此列 QS 源磁贴或转场修改条目请用户确认。
+
+**§19.284 dev-1131：修正动画探针重复手势重置与截断，增加独立详情窗结构快照（2026-12-25 20:0x，依据 dev-1130 19:55 诊断）**：
+1) **dev-1130 样本问题**：诊断 `动画史` 只保留 4 条 `+782~813ms qs+760 ... connectivity_slider_wrapper ...`，没有 `DOWN/addView/layerOK/anc/root_tile_dialog`，且 `详情=...加0`、全文无 `root_tile_dialog/tile_detail/LaunchableFrame`。该报告未捕获到一次完整蓝牙/无线详情开窗（或开窗发生在探针手势窗口外），不能据此判定前半段白层；同时暴露两个探针缺陷：① `hookTouch` 的直挂与 ViewGroup 兜底会对同一 DOWN 多次回调，dev-1130 每次都清空时间线并重置基准/调度，导致 320/430/560ms 事件丢失、760ms 回调在主线程繁忙时集中到 +782ms 后；② 单条 QS 父链与总字段截断过短，真正的 `ConnectivityQSTileViewImpl` 子层被截断，且没有扫描 ty2017 详情窗内部。
+2) **探针修正（仍只读）**：新增 `lastTraceDownAt`，300ms 内重复 DOWN 不重复清空时间线/不重复安排快照（原有触摸计数、连拍、detailWatch 行为不变）；采样点改为 250/380/520/680/860/1050/1300ms，手势有效窗口 1.8s→2.4s；时间线容量 16→24、单事件 430→720 字、诊断总输出 1700→3200 字。`traceAnimSnapshot` 拆为 `QS` 与 `详情窗` 两类事件：QS 侧精确记录 `ConnectivityQSTileViewImpl` 自身背景/前景/alpha、向上 1 层父容器及最多 8 个直接子 View；详情窗侧遍历非 NotificationShade 的大窗口（含 ty2017），记录 `LaunchableFrame*`/`root_tile_dialog`/`tile_detail`/`dialog_layout` 与浅色/Ripple 大层。
+3) **未改**：不替换 QS ripple/背景、不改按压/长按/转场动画、不改 dev-1129 详情玻璃与兜底绘制；本版仅提高下一次诊断的有效率。`BuildTag.DIAG_BUILD="dev-1131"`，版本维持 1.06.08（vc608），未 commit/tag/push；APK sha256 `7ac4194485ebe19541df2d90660a4452805f65c5c2b4d2fe15daad2aedfb4731`。复现要求：安装重启 SystemUI 后只做一次长按蓝牙/无线并等详情打开，再导出诊断；`动画史` 应同时包含 `DOWN`、多个 `t+... QS/详情窗`，以及若命中注入则有 `ensure/layerOK/anc`。若仍无 `root_tile_dialog`，说明长按详情走了其它窗口/进程或本次未触发，需要结合慢放时间点另查 WMS starting window。
+
+**§19.285 dev-1132：动画史分组压缩与背景替换精确探针（2026-12-25 20:2x，依据用户选择“先改诊断：先压缩动画史，完整保留 layerOK/anc/背景切换时序”）**：
+1) **dev-1131 二次样本结论**：20:10 诊断已捕获完整蓝牙详情终态（`root_tile_dialog 980x1408`、`MediaGlassLayerView` 位于 index 0、`替底=LaunchableFrameLayout<-InsetDrawable GradientDrawable(-3)`、`早=85中85`、`err=无`），QS 周期快照也显示 `ConnectivityQSTileViewImpl` / `connectivity_tiles_wrapper` 在 `MediaGlassDrawable` 与原生 `RippleDrawable` 间变化；但旧 `动画史` 单字段 3200 字且最旧事件占满容量，`layerOK/anc` 之后段与精确背景替换时刻仍可能丢失。本版只处理诊断可观测性，不把 QS 按压/Ripple/转场染色方案落地。
+2) **分组缓冲**：删除单一 `animTrace`，改为 `traceKeyEvents`（140 条、单条 320 字、输出 5200 字）、`traceProcEvents`（48 条、单条 180 字、输出 1200 字）和 `traceSamples`（60 条、单条 260 字、输出 3000 字）。`DOWN/UP/CANCEL/addView/watch/ensure/layerOK/addViewFail/anc/bg` 进入关键组，普通 `pre` 扫描进入过程组，QS/详情周期状态进入采样组；诊断仍使用 `动画史=` 总字段，内部以 `要=`、`程=`、`样=` 分段。手势有效记录窗口由 6s 放宽到 8s。
+3) **变化才采样**：QS 快照不再每拍重复父链、尺寸、alpha、子 View 长文本，而只生成连接磁贴自身、一层父容器和最多 4 个直接子 View 的背景签名；签名变化才输出 `样=...QS...`。详情窗同样只在结构层/浅色 Ripple 层签名变化时输出，避免空 `结[]白[]` 与重复窗口列表占满缓冲。尺寸与可见性保留在首次结构签名中，用于确认形变起点和终态。
+4) **精确背景切换钩子**：新增 `hookBackgroundTrace()`，只读挂钩框架 `View.setBackgroundDrawable(Drawable)`；仅在最近一次 DOWN 后 8s 内、且目标类/资源属于 `ConnectivityQS`、`UnifiedQSTile`、`LaunchableFrame`、`connectivity`、`tile_detail`、`root_tile_dialog`、`dialog_layout` 时记录 `bg 类:资源 尺寸 旧Drawable>新Drawable`，同一 View/旧新背景 150ms 内去重。该钩子不拦截方法、不改参数、不恢复背景、不影响绘制；dev-1129 的祖先兜底替换与恢复也会以 `bg ...`/`anc ...` 留痕。
+5) **旧延迟任务隔离**：新增 `traceGestureSeq`，每次有效新手势递增；dev-1130/1131 已安排但未执行的旧采样 Runnable 即使晚到，也会因序号不匹配而不再写入新手势时间线。300ms 内重复 DOWN 仍按 dev-1131 口径不清空、不重排。
+6) **未改与验收**：不替换或抑制 QS Ripple、不改长按/点击/转场动画、不改窗口底色、不改 dev-1129 详情玻璃/兜底/恢复逻辑、不动通知中心与胶囊光学。`BuildTag.DIAG_BUILD="dev-1132"`，版本维持 1.06.08（vc608），未 commit/tag/push；APK sha256 `0d3b83f7aa437cd6cdc67d246f327c288fe0724c29da547ea8b6b635166bb520`，dex 中 dev-1132 字符串计数 11。真机仍只做一次长按蓝牙/无线并等详情完全打开；回传诊断优先看 `动画史=要=` 中 `bg/addView/layerOK/anc` 的毫秒顺序，以及 `样=` 中 QS 背景签名从 `MediaGlassDrawable` 切到 `RippleDrawable` 的时刻。若证据确认白色来自 QS 按压态或系统转场快照，再另列视觉修改条目请用户确认。
+
+**§19.286 dev-1133：关键事件持续环、墙钟与按压状态探针（2026-12-25 20:5x，依据用户在 dev-1133 方向中选择“补强只读探针”）**：
+1) **dev-1132 样本复盘**：20:47 首份只有短按/取消，未出现详情结构；20:49 第二份捕获 `早=100中100`、`加4`、`详情末=蓝牙 root_tile_dialog` 与 `详情构` 玻璃层 index 0，但关键时间线仅见 `+0 DOWN/+104 UP`、周期 `watch2017`、`+593 Connectivity MediaGlassDrawable>RippleDrawable` 与两条 `LaunchableFrameLayout GradientDrawable>InsetDrawable`。后两条按保存映射更像关闭/重建时的**恢复原底**，不是首次 `InsetDrawable>GradientDrawable` 兜底；同时缺少 `addView ty=2017/layerOK/anc/ensure`。这说明触摸基准可能漏 DOWN、窗口/层创建早于记录环或被去重，且同一个 `RippleDrawable` 仅进入 pressed/hotspot 状态时不会触发 `setBackgroundDrawable`。
+2) **关键事件持续环**：`traceKeyEvents` 不再随每次 DOWN 清空，容量 140→260、单条 300 字、诊断输出 5200→9000 字；每条增加 `HH:mm:ss.SSS` 墙钟，若仍能匹配最近手势则追加 `(+ms)`。`DOWN/UP/CANCEL/addView/removeView/watch/ensure/layerOK/addViewFail/anc/bg/state/detail` 均进入该环。`traceProcEvents` 与 `traceSamples` 仍按最近手势清空，容量与输出分别为 48/900 字、60/2400 字，避免周期树扫挤掉关键事件。
+3) **View 身份与替换方向**：新增 `viewTraceId()`（类名:资源名#identityHashCode）和 `traceParent()`；`bg` 事件输出目标 id、尺寸、父层 id、旧新 Drawable，并依据 `detailAncBgSaved` 标注 `兜底`、`恢复`、`QS背景` 或 `换底`。`ensure/layerOK/addViewFail/anc/watch/addView/removeView` 同步使用同一 id，可区分多个 `LaunchableFrameLayout` 实例，避免把旧窗恢复误读为新窗兜底。
+4) **窗口移除与按压状态**：`hookDetailWindowAdd()` 同时挂钩 `WindowManagerGlobal.removeView/removeViewImmediate`，仅记录 ty2017 或大尺寸窗口；新增 `hookViewStateTrace()`，只读挂钩相关 View 的 `setPressed/setActivated` 后置状态，输出 `state 类:资源#id ... pressed=true/false bg=...`，120ms 内同 View 同状态去重。状态/背景钩子统一由 `isTraceInteractionWindow()` 门控：最近触摸 12s 内、手势时间窗内或详情目标仍挂载时才查资源名和写环，避免长期全局刷屏。
+5) **详情结构变化入关键环**：`traceDetailWindows()` 的结构签名变化除写入 `样=` 外，同时以 `detail ...` 写入持续关键环；`attachEarlyWatch()` 仅在真正新增 preDraw 监听时记录 `watch2017`，消除同一 VTO 每 800ms 重复心跳。
+6) **未改与验收**：不拦截/替换/抑制 QS Ripple 或 pressed 状态，不改长按、点击、共享元素/转场、窗口底色、dev-1129 玻璃/兜底/恢复和胶囊光学。`BuildTag.DIAG_BUILD="dev-1133"`，版本维持 1.06.08（vc608），未 commit/tag/push；APK sha256 `e722555ef7cf87ae77471c999770e48ebc84264817b22034ae5246681194b44b`，dex dev-1133 计数 11。复现仍只做一次长按蓝牙/无线并等详情完全打开；诊断优先按墙钟核对 `state`、`bg [兜底/QS背景/恢复]`、`addView/removeView`、`layerOK`、`anc` 与 `detail` 的先后。若 `state pressed=true` 后由系统转场带走白快照、而无背景对象替换，即可把下一步收敛到 QS 按压态或转场压制方案，并另列视觉修改条目确认。
+
+**§19.287 dev-1134：修正按压前置钩子并补 Drawable 状态、hotspot、starting surface 图层探针（2026-12-25 21:1x，依据 dev-1133 21:00 诊断与用户选择“先补探针”）**：
+1) **dev-1133 样本复盘**：21:00 诊断捕获一次成功长按：`21:00:02.517 DOWN`，约 +563ms 新建 `LaunchableFrameLayout`/Inset，+572ms `addView ty=2017`，+595ms `InsetDrawable>GradientDrawable [兜底]`、`anc`、`layerOK`，+599ms `root_tile_dialog` 结构可见，+754ms QS `MediaGlassDrawable>RippleDrawable`，UP 在 +1368ms，21:00:06 `removeView`，21:00:08.819 `GradientDrawable>InsetDrawable [恢复]`。这证明详情窗创建后的注入在首帧布局附近已完成，前半段白更可能发生在 ty2017 新窗创建前的 QS Ripple/pressed/hotspot 或系统 starting surface/transition leash 快照。dev-1133 只在关闭时记录到详情层 `pressed=false`，未记录 QS `pressed=true`；不能据此排除 Flyme 自定义触摸/状态分发、`Drawable.setState` 内部状态或 hotspot 驱动的 Ripple 绘制。
+2) **View 状态钩子修正**：`hookViewStateTrace()` 由“空 before + after”改为直接在 `setPressed/setActivated` before 回调读取入参，仍只记录、不拦截、不改参数；事件继续使用 `state 类:资源#id ...` 格式与 120ms 同状态去重。
+3) **Drawable 状态与 hotspot**：新增 `hookDrawableStateTrace()`，只读挂钩框架 `Drawable.setState(IntArray)` 与 `Drawable.setHotspot(Float,Float)`。仅在最近触摸/手势/详情挂载交互窗口内，对 `RippleDrawable`/`StateListDrawable` 且 callback 为相关 QS/详情 View 的对象记录：`dstate <view> <Drawable类>#id P/A/S/E 旧位>新位 bg=...`，只在 pressed/activated 位变化时写环；hotspot 按同一 Drawable 250ms 节流输出 `hot <view> x,y`。不调用 `setState`、不消费触摸事件、不替换/抑制 Ripple。
+4) **starting/transition 图层名事件**：`SurfaceLayerProbe` 在既有图层计数之外新增最多 40 条墙钟事件环，匹配 `SnapshotStartingWindow`、`startingWindow`、`task-snapshot`、`transition-leash`、`animation leash`、`screenshot rotation`、`Bounds for - NotificationShade`；同名 1s 内去重，`drainTransitionEvents()` 由 `ShadeGlassSkin.traceAnimSnapshot()` 在 250~1300ms 采样时取走并以 `surf HH:mm:ss.SSS <layer>` 写入持续关键环。该数据只来自 `SurfaceControl.Builder.setName` 既有只读钩子，不操作 Surface 事务、截图或转场。
+5) **未改与验收**：不替换/染色/抑制 QS Ripple 或底板，不改 `setPressed`、hotspot、长按阈值、共享元素/窗口转场、starting window、窗口底色、dev-1129 详情玻璃/兜底/恢复逻辑，也不动通知中心、滑块与胶囊光学。`BuildTag.DIAG_BUILD="dev-1134"`，版本维持 1.06.08（vc608），未 commit/tag/push；APK sha256 `5acb9fd03673df5a2eb9e0c54bfc45c26506294ba9e219218022c12664598806`，dex dev-1134 计数 11，v2/v3 签名通过。复现仍只做一次长按蓝牙/无线并等详情完全打开；下次按墙钟核对 `state`、`dstate`、`hot`、`surf` 与 `addView/layerOK/anc/bg` 的先后。若 QS 按下后先出现 `dstate P`/`hot` 且白色区域早于 `surf SnapshotStartingWindow/transition-leash` 与 `addView ty=2017`，再列 QS 源按压层的视觉试验规格请用户确认；若 `surf` 快照/leash 更早，则转列系统转场/starting surface 方向。
+
+**§19.288 dev-1135：QS 触摸目标、具体 Drawable 分派、前景/Overlay 与背景切换栈补盲（2026-12-25 21:4x，依据 dev-1134 21:24 有效长按诊断与用户“好”确认）**：
+1) **有效样本复盘**：第二份 dev-1134 诊断（sha256 `11ed5042f799359af300c055a62e9b707f74653540424c76880782371e67e2f6`）捕获两次长按：`21:20:26.946 DOWN` 后 +566ms 新建 `LaunchableFrameLayout`/Inset、+574ms `addView ty=2017`、+607ms `InsetDrawable>GradientDrawable [兜底]`/`anc`、+608ms `layerOK`、+638ms QS `MediaGlassDrawable>RippleDrawable`，UP +1409ms，+2889ms `removeView`；第二次 `21:20:30.924 DOWN` 后 +417/+424/+439/+440/+603ms 出现同构链路。两次均无 QS `setPressed=true`、`dstate` 或 `hot`，仅在关闭后详情容器出现 `pressed=false`；长按窗口内无新 `SnapshotStartingWindow`，`surf` 为旧 leash 残留。结论仍是：终态注入足够早，开窗前 400~570ms 的白色源形变未被现有按压探针覆盖；不能据此认定 Ripple 不存在，可能是触摸实际落在包装/子 View、具体 Drawable 重写分派、前景/Overlay 自绘或 Flyme 自定义状态链路。
+2) **触摸坐标与命中链**：`hookTouch` 将 `MotionEvent` 与事件源传入 `onShadeTouch`；新手势首条 `DOWN` 后输出 `touch x,y hit=<类:资源#id> 宽x高 chain=<最多4层父链>`。命中测试按 ViewGroup 子 View 逆序、可见性、left/top/translation 做基础坐标转换，只读取坐标和 View 层级，不拦截/消费/改写触摸。
+3) **QS 状态目标扩大**：新增 `isTraceStateTarget(View)`，在原 `ConnectivityQS/UnifiedQSTile/LaunchableFrame/connectivity/tile_detail/root_tile_dialog/dialog_layout` 精确口径外，向上最多 8 层匹配 `QSTile`、`QsMedia`、`UnifiedTile`、`Connectivity`、`QuickSettings`、`QSContainer`、`QSPanel`、`quick_settings`、`qs_`、`tile`、`media_tile`；背景、View 状态、Drawable 状态、hotspot、前景与 Overlay 探针统一使用该目标判定。
+4) **具体状态方法与原始计数**：`Drawable.setState` 之外，沿继承链查找并挂钩 `RippleDrawable`、`StateListDrawable`、`DrawableContainer` 的实际 `setState`（同一 Method 去重）；`setHotspot` 同时挂基类与 `RippleDrawable`。新增 `View.drawableStateChanged` before 只读钩子，按 View 记录 P/A 位组合变化为 `dsc ...`。诊断行新增 `探针计=触N 态命中/门控 绘命中/门控 热命中/门控 变命中/门控 前N 覆N`，用于区分系统未调用、类型不符、callback 非 View 或 QS 过滤漏掉。
+5) **前景与 ViewOverlay**：新增 `View.setForeground(Drawable)` 只读钩子，输出 `fg <view> 旧>新`；通过 `View.getOverlay()` after 回调建立 `ViewOverlay/ViewGroupOverlay -> 宿主 View` 弱映射，并挂钩 `ViewOverlay.add(Drawable)` 与 `ViewGroupOverlay.add(View)`，输出 `ovl+D/V <host> ...`。不替换前景、不移除 Overlay、不影响绘制。
+6) **背景切换调用栈与旧转场清理**：QS `MediaGlassDrawable>RippleDrawable` 且距上次栈记录超过 1200ms 时，额外输出一条 `bgstack <view> <过滤后的 systemui/flyme/本模块/框架栈帧>`，每手势/限频获取，用于确认是系统恢复原背景还是本模块 `applyQsTrans` 链路触发。`SurfaceLayerProbe.clearTransitionEvents()` 在新的有效 `DOWN` 时清空旧 starting/leash 环与去重时间，避免把上一轮转场误读为本次事件。
+7) **未改与验收**：本版不替换/抑制/染色 QS Ripple、前景或 Overlay，不改长按阈值、触摸分发、点击/长按行为、窗口转场、starting surface、窗口底色、dev-1129 详情玻璃/兜底/恢复、通知/滑块/胶囊光学与字色规则；不新增设置项。`BuildTag.DIAG_BUILD="dev-1135"`，版本维持 1.06.08（vc608），未 commit/tag/push；APK sha256 `87804977a64c47928b186363a972c956ed1892258cdacecfc4db421b2c61f4b2`，dex dev-1135 计数 11，v2/v3 签名通过。复现仍为一次长按蓝牙/无线并等详情完全打开约 1 秒；优先核对 `touch -> state/dsc/dstate/hot/fg/ovl -> bg/bgstack -> addView/layerOK/anc` 的墙钟顺序与 `探针计`。若按压源仍无任何状态/前景/Overlay 事件，再考虑系统共享元素/转场快照方向的独立只读探针或另列视觉试验规格。
+
+**§19.289 dev-1136：QS 长按探针降噪、最近触摸锚点与长按保持标记（2026-12-25 21:47，依据 dev-1135 首份诊断与用户“好”确认）**：
+1) **样本问题**：dev-1135 首份诊断（sha256 `534022fa8ffb4fbf456748cb3963cabe87bc3a773fecbbc04c0b321b8d739156`，SystemUI pid 20001）探针已加载且计数为 `触1 态0/2 绘23/411 热0/0 变1641/2630 前0 覆0`，但持续关键环被 QS 布局期 `dsc ... E` 占满，输出段 123 条全部为 `dsc`，未保留 `DOWN/touch/addView/layerOK/root_tile_dialog`；当前树包含 `QSCustomizer/tile_edit_container/qs_edit_done_bt`，且 `详情=0...加0`，不能作为有效长按详情样本，也不能据此认定 QS 无按压状态。
+2) **dsc 降噪**：`traceDrawableStateChanged()` 仍累计 `变命中/门控` 原始计数，但每个 View 首次回调若仅为 `E/S` 等非 P/A 状态，只记录状态缓存、不写关键环；仅在后续 pressed/activated 位出现或消失时输出。若首次观察即为 P/A=true，保留一条 `dsc`，避免新建磁贴直接进入按压态时完全漏记。
+3) **非磁贴目标排除**：`isTraceStateTarget()` 改为沿父链逐层判定；连接组/详情精确类名与资源名仍优先命中，随后排除 QS 编辑/自定义器、编辑完成按钮、页脚、页面指示器、亮度/音量滑块、SeekBar 等非本次连接磁贴按压链路，再执行 QS 宽匹配，减少整树布局状态洪泛。
+4) **最近触摸独立锚点**：`traceTouchTarget()` 的坐标、命中 View、尺寸与最多 4 层父链除写入关键环外，同时保存为 `最近触=<墙钟事件>` 并在诊断汇总行输出；该字段不随动画史环形缓冲淘汰，便于关键环再次被高频事件占用时仍能确认最后一次 DOWN 的实际命中目标。
+5) **长按保持与高频上限**：新手势 DOWN 后 450ms 若未收到 UP/CANCEL 且手势序号未变，输出一条 `longhold`，用于区分短按取消与系统长按阈值触发；`state/dstate/hot/dsc` 按手势分别限制为 24/32/24/24 条，达到上限时仅输出一次 `<类型>-cap` 提示，原始门控/命中计数继续累计。`fg/ovl/bg/bgstack/touch/addView/layerOK/anc` 等低频结构事件不做该上限裁剪。
+6) **未改与验收**：本版仍为只读诊断，不替换、染色、抑制 QS Ripple/前景/Overlay/底板，不改触摸分发、长按阈值、点击/长按行为、转场、starting surface、窗口底色、dev-1129 详情玻璃/兜底/恢复逻辑，也不动通知、滑块、胶囊光学与字色规则；不新增设置项。`BuildTag.DIAG_BUILD="dev-1136"`，版本维持 1.06.08（vc608），未 commit/tag/push；APK sha256 `53ad0ab12e514aa256a12dc681156b04e3a03ab8b5eaf9007842a4a6a5cd249a`，dex dev-1136 计数 11，v2/v3 签名通过。复测仍只做一次蓝牙或无线磁贴长按并等设备列表/详情完全打开约 1 秒；回传后优先核对 `最近触`、`longhold`、`touch/state/dstate/hot/fg/ovl/bg/bgstack` 与 `addView/layerOK/anc` 的墙钟顺序。
+
+**§19.290 dev-1137：诊断复制现场拉新快照、最新尾部预算与关键事件分级留存（2026-12-25 22:0x，依据 dev-1136 诊断复盘与用户“好”确认）**：
+1) **旧快照根因复盘**：dev-1136 诊断（sha256 `6be33efc4eeb11af100842fa23bcfc6cb026290e112d4d9f6d85f78ca98bd4ca`）首行导出时间为 `21:49:29`，内嵌宿主自检却为 `自检=21:49:02`（相差 27 秒；最后一条 bg 为 `21:49:01.360`、最后采样为 `+1570ms`）。代码核实：`hostDiag()`（含 `ShadeGlassSkin.summary()`）仅在 SystemUI 收到 `ACTION_PING` 时异步生成并经 `pongHost` 写入 `KEY_HOST_DIAG`；`showNotificationDiag()` 发出 `pingHost` 后不等待 PONG 就立即用旧 `KEY_HOST_DIAG` 构建正文，`copyBodyNow()` 只刷新首行当前时间而正文仍取对话框创建时的 `diagViewRef.text`。快照内唯一手势为 `21:49:00.269 DOWN (730,2015)` 命中 `keyguard_message_area_container`，+158ms UP，随后 `SnapshotStartingWindow taskId=21361` 并启动气泡胶囊 `MainActivity`；快照外的长按事件天然不会被导出。此外 dev-1135 同时遭受 `traceKeyEvents` 260 条环被布局 `dsc` 淘汰（首条仅剩 `+1082ms`）和 `animTraceText()` 正序拼接后 `.take(9000)` 砍掉最新尾部（末尾截断在半个 `dsc ` 处）的双重截断。
+2) **复制时拉新并重算正文**：`buildNotificationDiagText()` 从原 `showNotificationDiagNow()` 抽离为可重复调用的正文构造函数；诊断弹窗「复制」按钮改为非自动关闭的自定义点击：先将按钮置为「刷新中…」，记录当前 `KEY_HOST_DIAG` 原文并 `pingHost()`，每 100ms 轮询，收到新字符串或满 1500ms 超时后重新执行 `buildNotificationDiagText()` 生成完整正文、刷新弹窗 `diagView` 并写入剪贴板。导出首行标明真实 `宿主自检=HH:mm:ss`，第二行标明 `导出时间=` 与 `快照方式=已等新PONG回传 / 等待PONG超时/未变化，取最新缓存`；若处于精简模式（正文不含 `SystemUI 宿主：`），额外从最新 `hostSelf` 完整截取 `通知玻璃=…｜签名=` 段输出为 `通知玻璃完整快照=`，避免精简正则遇到首个 `｜` 截断。Toast 明确报告是否拿到新自检及其时刻。
+3) **最新尾部预算与独立成功时间线**：新增 `joinLatestBudget(events, budget)`，从最新事件往回装入预算后按时间正序拼接，`animTraceText()` 的 `要/程/样` 均不再正序截尾。周期性 `detail ty2017` 结构长串移出关键环、改入 48 条 `traceProcEvents` 过程缓冲。`traceKey` 同时镜像到当前手势缓冲 `currentGestureEvents`（最多 120 条）；一旦出现 `addView ty=2017` 或 `layerOK`，立即并在 1600ms 后各快照一次到独立 `lastGoodDetailTrace`（预算 4200 字），在汇总行输出 `详情成史=`。后续短按/错按不会清空或覆盖该字段。
+4) **UP/CANCEL 去重与背景分级**：根直钩与嵌套 `ViewGroup.dispatchTouchEvent` 会对同一物理抬手多次回调，现按 `traceGestureHolding` / `lastTraceEndAt` 去重（仅首条 UP/CANCEL 写环；CANCEL 后超过 500ms 的真 UP 仍可另记）。`bg` 仅 `兜底/恢复`、涉及 `MediaGlass` 或宽度与高度均 ≥300 的 `QS背景` 写入关键环；其余 `0x0` 布局重建或普通背景轮换只累计 `换底略N` 并在 `探针计` 展示。`traceKey` 单条长度上限由 300 放宽至 420，以容纳完整触摸源链。
+5) **触摸源信息补全**：`touch` 与 `最近触` 改为同时输出局部坐标 `local=x,y`、屏幕坐标 `raw=x,y`、分发源容器 `src=<viewTraceId> 宽x高`、几何推算目标 `hit=`、尺寸与最多 4 层 `chain`；只读取 `MotionEvent` 与 View 属性，不拦截、不改坐标系或分发结果。
+6) **未改与验收**：仍为只读诊断与诊断导出链路修正，不替换/染色/抑制 QS Ripple、前景、Overlay 或底板，不改触摸分发、按压状态、长按阈值、转场、starting surface、窗口底色、dev-1129 详情玻璃/兜底/恢复逻辑及通知/滑块/胶囊光学与字色规则，不新增设置项。`BuildTag.DIAG_BUILD="dev-1137"`，版本维持 1.06.08（vc608），未 commit/tag/push；APK sha256 `bfe3709b8e268815d36235e8212323a838a63fd4cf992703d00ab9943c3d3ab8`，dex dev-1137 计数 11，v2/v3 签名通过。验收：安装重启 SystemUI 后，完成一次蓝牙/无线长按并打开详情约 1 秒，直接回气泡胶囊 App 打开诊断点一次「复制」（弹窗可提前开好，点复制后会自动等新 PONG 并关闭弹窗）；核对导出首行 `宿主自检` 晚于长按结束时刻且 `快照方式=已等新PONG回传`，再看 `最近触/longhold/详情成史/动画史` 的墙钟顺序。
+
+**§19.291 dev-1138：QS 长按白形变最后一批只读补盲（真实消费目标、属性/圆形揭示动画、浅色 Canvas 聚合、首帧 relayout 与兜底色）（2026-12-25 22:1x，依据 dev-1137 有效样本与用户“好”确认）**：
+1) **样本结论**：dev-1137 完整诊断（附件 `https://aka.doubaocdn.com/s/qqU04ufU2N`，SystemUI pid 8383，宿主自检 22:01:56）证明导出等待 PONG、最新尾部预算和 `详情成史` 均生效。22:01:50 蓝牙长按：`+0ms DOWN`，几何搜索仍误报全屏 `keyguard_message_area_container`；`+104ms` 蓝牙图标子树 `pressed=true` 且背景为 null；`+627ms addView ty=2017 0x0`，`+656ms root_tile_dialog 980x1408`，`+657ms` 祖先 InsetDrawable 被 GradientDrawable 兜底替换并 `anc/layerOK`，`+687ms pressed=false`，`+805ms ConnectivityQSTileViewImpl MediaGlass→RippleDrawable`，`+1399ms UP`，22:01:53 `removeView` 后恢复。窗口内无 `hot/fg/ovl`，也没有与本次 ty2017 对应的 Activity starting window/task snapshot/transition-leash。现有背景、Drawable 状态、前景、Overlay 与 WMS 图层名探针仍不能覆盖 Flyme 自定义属性动画、圆形揭示、Canvas 自绘白层或新窗首帧 relayout。
+2) **真实触摸消费目标**：在既有 `ViewGroup.dispatchTouchEvent` 直钩/组钩上增加 after 结果读取；DOWN 返回 `result=true` 且沿父链属于 QS/详情目标时，按同一 `MotionEvent.eventTime` 只保留递归派发中最先完成的较深层消费者，输出 `real <view> local=x,y` 与独立 `最近达=` 字段。几何 `hit=` 仍保留但明确只是候选层；不拦截、不改坐标、不干预事件分发。
+3) **动画/揭示只读事件**：在交互窗口内挂钩 `ValueAnimator.start()`（识别 `ObjectAnimator.target/propertyName/duration`）、`ViewPropertyAnimator.start()`（仅记录目标与时长，不猜属性）和 `ViewAnimationUtils.createCircularReveal` 入参；按手势限条输出 `anim/reveal/vpa`，用于判断 `+104ms` 按压后到 `+627ms` 开窗前是否存在 scale/alpha/圆角/尺寸或圆形揭示形变。不取消、不减速、不替换任何动画。
+4) **开窗前浅色绘制聚合**：仅在新手势 DOWN 后 0～950ms 内挂钩 `Canvas.drawColor/drawPaint/drawPath/drawRect/drawRoundRect`，把满足浅色低饱和或带 Shader 的 Paint 按“绘制方法+颜色/Shader+首个非 Canvas 调用类.方法”聚合，950ms 输出一条 `paint ... ×N`；诊断计数新增 `白绘=N`。该探针不修改 Paint/Canvas、不跳过绘制，超时自动停采并清空聚合 Map，避免全时段 Canvas 钩子开销与日志洪泛。
+5) **首帧/relayout 与兜底色**：ty2017 早扫窗口新增一次性 `OnDrawListener`，首帧绘制时输出 `firstdraw`；挂钩 `ViewRootImpl.relayoutWindow` 按窗口类型/请求尺寸/title 与 250ms 去重输出 `relayout`，计数新增 `帧=N`。`anc` 兜底事件补充实际 `fill=#AARRGGBB` 与原背景可解析颜色 `oldc=#AARRGGBB/-`，只增强日志，不改变 `0xB3 + snapshotTint`、圆角、替换/恢复时机。
+6) **未改与验收**：本版全部为只读诊断和日志可观测性增强，不替换/抑制/染色 QS Ripple、按压动画、属性动画、圆形揭示、转场、starting surface、窗口底色或 dev-1129 兜底/恢复逻辑，不改触摸分发、长按阈值、详情玻璃材质、通知/滑块/胶囊光学与字色规则，不新增设置项。`BuildTag.DIAG_BUILD="dev-1138"`，版本维持 1.06.08（vc608），未 commit/tag/push；APK sha256 `3f25b30b24b87a63f7affc26ca451b40215f837c12eb484ce68e4c74eeb3f397`，下载 `https://aka.doubaocdn.com/s/a91ROveVyi`，dex dev-1138 计数 11，v2/v3 签名通过。复测仍只做一次蓝牙/无线长按并等详情完全打开约 1 秒，再用 dev-1137 的“复制时等新 PONG”导出；优先核对 `最近达`、`anim/reveal/paint/relayout/firstdraw` 与既有 `state/bg/addView/layerOK/anc` 的墙钟顺序。
+
+**§19.292 dev-1139：A 窗口/动画/Surface 只读补盲 + B1 窗口背景透明可逆试验 + B2 详情兜底不透明可逆试验（2026-12-25 22:4x，用户明确回复“A+B1+B2”确认；不含 C）**：
+1) **样本依据**：dev-1138 诊断（`https://aka.doubaocdn.com/s/wcc0cF1OgX`，自检 22:20:43）抓到有效 Wi-Fi 长按：`+13ms real` 为 `QSIconViewImpl:wifi_icon`（证明几何 `hit=` 为误报），`+113ms` 图标子树 `pressed=true/bg=null`，`+561ms addView ty2017`，`+563ms CANCEL`，`UP +1073ms`；`+572ms` 已完成珊瑚兜底替换、`layerOK` 与首次 `firstdraw`。原 `LaunchableFrameLayout` `InsetDrawable` 颜色 `oldc=#AAFFFFFF`（67% 白），而兜底 `fill=#B3FF6E6B` 仅 70% 不透明；`clearDetailAncBg` 跳过 `DecorView` 且未处理 `Window` 背景；`动0/白绘0` 存在非 ObjectAnimator/非 View target 与硬件/RecordingCanvas/SurfaceControl 盲区；连接磁贴底在详情打开后被换回白色 `RippleDrawable`（本条目不处理该项，C 未获批）。
+2) **A 只读探针（不改视觉/不拦截）**：
+   - `Window.setBackgroundDrawable` 系列 after 钩子只读记录调用时刻、目标窗口 ty2017 标记与新背景内部 ARGB；并在 `wbg` 输出时列出 `Window` 实例上非空 Drawable 字段名与颜色，定位真实窗口背景存储位置。
+   - `traceAnimatorStart` 放开普通 `ValueAnimator` 与非 View target：仍限交互窗口内，记录 target 类名、`ObjectAnimator.propertyName`（如有）、`PropertyValuesHolder.propertyName` 列表、`duration` 与插值器类名，沿用每手势 `animLoggedCnt` 32 条上限。
+   - `traceAnimSnapshot` 采样计划增加 `600ms` 点，新增 `traceDetailTransforms()` 输出 `xf`：对 ty2017 根 `DecorView` 与 `LaunchableFrameLayout` 记录 `w/h/alpha/scaleX/scaleY/translationX/translationY`，经 `traceKey` 进关键环并每手势最多 24 条，避免 `程=` 预算截断。
+   - 只读挂钩 `SurfaceControl.Transaction.setColor`（反射查 `setColor` 重载），仅在交互窗口内聚合记录 `r,g,b≥0.8 且 alpha≥0.5` 的浅色调用（Surface 标识与 RGBA，每手势上限 16 条 `scolor`）。不拦截、不改事务参数。
+3) **B1 可逆视觉试验（Window / DecorView 背景临时透明）**：
+   - 范围仅限 ty2017 详情窗口：在 `attachEarlyWatch`（`addView` 早挂点）与详情 `clearDetailAncBg` 时执行。保存 `Window`（经字段类型反射从 `DecorView`/`DecorContext` 反查）原 `mBackgroundDrawable`（缺失时回退 `decorView.background`）与原 `DecorView` 的 `View.background`，调用 `Window.setBackgroundDrawable(ColorDrawable(TRANSPARENT))` 并将 `DecorView.background` 设为 `ColorDrawable(TRANSPARENT)`。
+   - 存活保护：若该 Window 已处于试验记录内，外部再次调用 `Window.setBackgroundDrawable` 设置非透明背景时，在 after 回调中以防重入方式重设为透明并记录 `wbg re-clear`。
+   - 恢复路径：统一 `restoreWindowBgSaved()`，在 `restoreDetailAncBg()` 内调用（关闭/移除图层/恢复链路均经过此处），并在 ty2017 `removeView`/`removeViewImmediate` after 钩子后延迟 60ms 兜底恢复一次；恢复时先 `Window.setBackgroundDrawable(原对象)` 再还原 `DecorView.background` 并 `invalidate()`。不处理、不跳过 `DecorView` 以外 QS 磁贴/滑块背景。
+4) **B2 可逆视觉试验（详情兜底改纯不透明）**：`detailSnapshotFallback()` 填充色 alpha 由 `0xB3`（70%）临时改为 `0xFF`（100% 不透明），RGB 仍取 `GlassStyle.snapshotTint`、圆角仍按短边 `0.06`，保存/替换/恢复 `InsetDrawable` 的对象与时机逻辑不变；`anc` 日志 `fill` 会直接显示 `#FF……` 便于核对。若 B2 单独使白/粉白段消失，可证明白是从原 30% 透明兜底下方透出；若仍白则继续看 B1 `wbg` 与 `scolor/xf/anim`。
+5) **明确未改（不含 C）**：不改连接磁贴 `MediaGlassDrawable ↔ RippleDrawable` 切换逻辑，不抑制或替换 QS Ripple、按压状态、长按阈值、触摸分发、转场或 `ValueAnimator` 执行；不改详情玻璃材质/AGSL 着色器、通知卡/滑块/胶囊光学与字色规则，不新增设置项。`BuildTag.DIAG_BUILD="dev-1139"`，版本维持 1.06.08（vc608），未 commit/tag/push；APK sha256 `17677116b16cd48be769ce239cc1ac606133c1ae2bb0659569d15e289194424a`，下载 `https://aka.doubaocdn.com/s/GVx78bCVqD`（备用 `https://aka.doubaocdn.com/s/07LctKD1CE`），dex dev-1139 计数 11，v2/v3 签名通过。复测口径：安装重启 SystemUI 后，做一次 Wi-Fi 或蓝牙长按并等详情打开约 1 秒，再回 App 复制诊断（等新 PONG），重点看 `wbg` 中 Window 原背景字段与颜色、`fill` 是否为 `#FF`、`re-clear` 次数、`scolor`/`xf`/`anim` 及主观白段是否消失/变色。
+
+**§19.293 dev-1140：B1′ 清 Window.mBackgroundFallbackDrawable 可逆试验 + 主时间线截断修正（2026-12-25 22:5x，用户“开始”确认）**：
+1) **样本依据**：dev-1139 诊断（`https://aka.doubaocdn.com/s/FgsXFiWfP5`，自检 22:30:49）证明 B2 `fill=#FFFF6E6B` 已生效；`wbg` 抓到 `Window.mBackgroundDrawable=ColorDrawable#0` 与 `decorOld=ColorDrawable#0` 原本就透明，真正存在颜色的是 **`mBackgroundFallbackDrawable:ColorDrawable=#aaffffff(#AAFFFFFF)`**。`窗背=1`、无 `re-clear`、`restore n=1`，说明主背景透明与恢复链路正常，但漏掉了 fallback 字段。`anim-nv=129` 证明 Flyme 形变走普通 `ValueAnimator`+回调；`xf` 全程 `a=1.00 s=1.00 t=0,0`，排除 View 缩放/透明度；`scolor 色=0` 排除 SystemUI 内纯色 Surface 事务；`SnapshotStartingWindow`/`transition-leash` 在 system_server 侧。`动画史` 主关键环因新增探针挤掉 DOWN/real/首次 pressed，`详情成史` 只剩 +541ms 以后，需修复日志预算。
+2) **B1′ 可逆试验（仅 ty2017）**：`applyWindowBgTransparent()` 在保存 `mBackgroundDrawable` 与原 `DecorView.background` 后，增加保存 `mBackgroundFallbackDrawable` 原对象并反射置 `null`，同时保存该 `Field` 句柄；`wbg` 日志新增 `fallbackOld=<bgDesc(#ARGB)> clear=<ok/fail>`。`inWinBgClear` 防止防护钩子递归。恢复 `restoreWindowBgSaved()` 中先还原 fallback 原 Drawable 对象、再 `Window.setBackgroundDrawable(原)`、再还原 `DecorView.background`，并输出 `wbg restore n=N`；仍挂在 `restoreDetailAncBg()` 与 ty2017 `removeView` 后 60ms 双通道，保证原 fallback 不会跨下次开窗残留。B1′ 不改 `DecorView` 绘制顺序、不改 `LaunchableFrameLayout` 圆角/兜底 RGB、B2 alpha 继续 `0xFF`。
+3) **外部重设防护**：`Window.setBackgroundDrawableResource(int)` 若目标 Window 已在试验记录中，在 after 回调内检查 `mBackgroundFallbackDrawable` 是否非空且非全透明 ColorDrawable；是则防重入置 `null`，`winBgClearCnt` 增加并记 `wbg fallback re-clear`。不对非 ty2017 窗口做任何修改。
+4) **日志预算修正（不改变事件顺序）**：`traceKey` 一旦收到 `addView ty=2017`/`layerOK`，将该手势已累积的 `currentGestureEvents` 首段（自 DOWN 起）截存为 `firstSegmentAtDetail`（最多 2800 字）并输出独立字段 `详情首段=`，确保 DOWN、real、pressed=true、首次 addView/兜底始终可见；`animTraceText()` 的 `要=` 预算由 9000 增至 18000，`traceKey` 首条达到 420 字符限制不变。诊断导出总字段预算维持原上限，超出时优先保证 `详情首段` 与 `详情成史` 两段。
+5) **未改**：不改 QS 磁贴/Ripple/按压状态/触摸分发/长按阈值/ValueAnimator 执行/转场/Surface 参数；不改详情玻璃材质、AGSL、通知卡/滑块/胶囊光学与字色；不新增设置项。`BuildTag.DIAG_BUILD="dev-1140"`，版本维持 1.06.08（vc608），未 commit/tag/push；APK sha256 `790cd340e86b3288e1441c0618bf4c58d9083708fe672104aa300d63f8cae87d`，下载 `https://aka.doubaocdn.com/s/CrkfBp067d`（备用 `https://aka.doubaocdn.com/s/RyOHg7Epen`），dex dev-1140 计数 11，v2/v3 签名通过。复测：覆盖安装重启 SystemUI，做一次 Wi-Fi 或蓝牙长按，等详情打开约 1 秒后关闭，再复制诊断（等新 PONG）；重点看 `wbg ... fallbackOld=... clear=ok`、`fallback re-clear` 次数、`详情首段` 的 DOWN/pressed 是否齐全，以及主观白段是否消失。
+
+**§19.294 dev-1141：白色形变层只读定位（decorf/addw-all/anim-stk/形变采样圈/wdraw）+ B3 延后恢复 + B4 白层换珊瑚红 #FF6E6B 可逆试验（2026-12-25 23:0x，用户选定颜色“珊瑚红 #FF6E6B”并回复“开始”确认；包含早先列出的 B3）**：
+1) **样本依据**：dev-1140 诊断（`https://aka.doubaocdn.com/s/9XIHxl5bxk`，自检 22:41:30，SystemUI pid 19876）证明 B1′ 已先于首帧清掉 ty2017 的 `Window.mBackgroundFallbackDrawable=ColorDrawable#AAFFFFFF`（`wbg ... fallbackOld=...#AAFFFFFF clear=ok`，形变期间 `fb` 保存=1），B2 不透明珊瑚兜底 `fill=#FFFF6E6B` 已生效，但用户慢放抽帧中展开与回收两段仍出现半透明白色圆角形变卡（观感约 `#AAFFFFFF`、QS 透出、不模糊），且回收阶段 `wbg restore` 在 `removeView` 后 68ms 就把白底恢复。结论：白色不是 ty2017 的 Window fallback，而是另一处同色（`#AAFFFFFF` 级）承载对象/窗口在形变阶段被绘制或过早恢复。
+2) **A 只读定位（不改视觉/不拦截）**：
+   - `decorf`：新增 `ownerDrawableFields()`（沿对象继承链枚举所有 `Drawable` 类型实例字段）与 `decorWhiteProbeAndSwap()`：对 ty2017 DecorView 与对应 Window 枚举全部 Drawable 字段并记 `decorf <tag> <view> D/W.字段=bgDesc(#AARRGGBB)`（每手势≤20 条，420 字）；采样时 `decorfAllWindows()` 枚举 SystemUI 进程内前 6 个窗口的 DecorView/Window 浅白 Drawable 字段，记 `decorfall <tag> ty{...}`（≤14 条）。
+   - `addw-all`：`WindowManagerGlobal.addView` after 钩子在交互窗口内不再按 ty/尺寸过滤，记录所有新增窗口 `addw ty=... title=... view 宽x高`（≤24 条）与 `remw ty=...`（≤12 条）；新增 `updateViewLayout` after 钩子，仅 ty2017 记 `uwl view w/h/x/y/a/title`（120ms 同值去重、≤16 条）。
+   - `anim-stk` / `anim-val`：`traceAnimatorStart` 对 `duration≥300ms` 的非 View target `ValueAnimator` 记录过滤后的创建堆栈、`listeners` 类名、`mUpdateListeners` 监听器类名及其捕获字段（View 捕获写 `viewTraceId`），并补挂 update 监听记录第 1/3 帧数值；每手势≤8 条。
+   - **形变采样圈**：`duration≥300ms` 的非 View 动画或 ty2017 `removeView` 之后启动，每 90ms 采样 0~900ms（共 11 点，每手势≤40 条），每点记录所有 SystemUI 窗口列表（ty:类名#id）、ty2017 尺寸/附着/可见、连接磁贴 alpha/scale/背景、详情宿主 alpha/scale，同时 drain `surf` 转场事件；第 0/3/6/10 点额外跑 `decorfAllWindows`。新手势 DOWN 取消上一圈。
+   - `wdraw`：交互窗口内只读挂钩 `ColorDrawable.setColor(int)` 与 `GradientDrawable.setColor(int)`，仅记录浅白颜色（`isLightTraceColor`）的调用堆栈（≤8 条），不拦截不改色。
+3) **B3 延后恢复（可逆）**：ty2017 `removeView/removeViewImmediate` 后的背景恢复由 60ms 改为 `scheduleCloseRestore(900L)`：`closeRestoreRunnable` 执行时若 SystemUI 仍有可见 ty2017 详情窗（附着+isShown+VISIBLE+有尺寸）则每 200ms 顺延；就绪后统一执行 `restoreWindowBgSaved()` → `restoreDecorWhiteSwaps()` → `restoreDetailAncBg(true)`。`restoreDetailAncBg(force=false)` 在 `closeRestorePending` 为真时直接返回，避免其它清理链路抢先还原白底；新 ty2017 开窗若发现挂起中的恢复，先撤销并还原上一轮遗留对象再执行原清除流程。不改变清除/兜底颜色与圆角。
+4) **B4 白层换色试验（可逆）**：在 `applyWindowBgTransparent()` 清完 Window fallback 后、以及长按期间新增的非 2040 类型窗口 addView 后，调用 `decorWhiteProbeAndSwap(..., swapEnabled=true)`：命中的 DecorView/Window 上浅白 Drawable 字段（`isLightTraceColor`，排除已为珊瑚色的）临时替换为珊瑚红 **`#FF6E6B`**（与 B2 兜底同色）；原 `ColorDrawable` 换成 `ColorDrawable(#FF6E6B)`，`GradientDrawable` 克隆 `constantState` 后 `setColor(#FF6E6B)` 保留原形状/圆角，其它类型以短边×0.06 圆角矩形珊瑚 Gradient 兜底；原对象与字段句柄保存在 `decorWhiteSwaps`，关闭后随 B3 恢复并输出 `whiteswap restore n=.. ok=..`，每次替换输出 `whiteswap <tag> 字段 from=#.. to=#FF6E6B`（≤12 条）。不处理 ty2040/QS 磁贴、不抑制 QS Ripple。
+5) **日志修复**：`onShadeTouch` DOWN 不再清空 `firstSegmentAtDetail`（改为独立成功首段缓存，只在出现 `addView ty=2017`/`layerOK` 时截存），新增探针计数在 DOWN 复位。
+6) **未改**：不抑制/替换/染色 QS Ripple、磁贴/滑块底板、触摸分发、按压状态、长按阈值、转场、starting surface、ValueAnimator 执行、详情玻璃材质/AGSL 与通知/胶囊光学字色规则；不新增设置项；C 方案与通知中心玻璃颜色统一线仍未批准/冻结。`BuildTag.DIAG_BUILD="dev-1141"`，版本维持 1.06.08（vc608），未 commit/tag/push；APK sha256 `714080701ee0b8fea24ccb3d387a483ca1408749be5e53e3d6652c9ff3764350`，字节 1752284，下载 `https://aka.doubaocdn.com/s/DSycKUSrtv`（备用 `https://aka.doubaocdn.com/s/St6GOKUlGF`），dex dev-1141 计数 11，v2/v3 签名通过。复测：覆盖安装并重启 SystemUI，一次长按 Wi-Fi 或蓝牙，等详情完全打开约 1 秒，再关闭等回到 QS 约 1 秒，回 App 复制诊断（等新 PONG）；主观确认展开/回收白色形变卡是否变为珊瑚红 `#FF6E6B`（注意是否只变部分层），日志重点看 `whiteswap/whiteswap restore`、`decorf/decorfall`、`anim-stk/anim-val`、`形变[tag+ms]`、`addw/remw/uwl`、`wdraw` 与 `wbg`/`anc` 的墙钟顺序。
+
+**§19.295 dev-1142：白色形变层子树定位（animdump/bgsrc/sct/白树）+ 探针降噪 + B4′ 子树白底换珊瑚红 #FF6E6B 可逆试验（2026-12-26 07:5x，用户回复“开始”批准 7 条）**：
+1) **样本依据**：dev-1141 诊断（`https://aka.doubaocdn.com/s/wE4HhOO3E3`，自检 07:43:38，SystemUI pid 31084）中 B4 零命中（无 `whiteswap`，`decorf wbg2017 DecorView` 4 个 Drawable 字段全透明，`decorfall` 全部窗口无浅白字段）→ 白色不在 Window/DecorView 自身 Drawable 字段；B3 已生效（`removeView` 后 +901ms 才 `wbg restore`）；`wdraw GradientDrawable=#FFFFFFFF` 4 次出现在 `addView ty=2017` 前 8~12ms，但旧栈被 `.take(170)` 截到只剩本模块帧；`anim-stk` 显示 350ms `TransitionAnimator$InterpolatedAnimation` / `AnimatedDialog` 驱动的形变动画，`xf/uwl` 恒定；`attachEarlyWatches()` 每 ~800ms 无条件 `applyWindowBgTransparent` 刷 `decorf wbg2017` 把关键行挤出截断。
+2) **只读定位补强**：
+   - `wdraw` 修栈：新增 `traceCallerStack(maxFrames)`（跳过本模块/Xposed/Thread/Handler 帧，输出 `类简名.方法:行`），`wdraw` 改用 6 帧、≤230 字、上限提至 12 条。
+   - `bgsrc`：新增 `hookViewBackgroundSource()`，挂钩 `View.setBackgroundDrawable(Drawable)` after，交互窗口内对浅白 `GradientDrawable/ColorDrawable`（排除 Ripple）记 `bgsrc <view> 宽x高 bg=.. #drawableId root=.. stk=..`（同 key 200ms 去重，≤16 条）。
+   - `animdump`：新增 `dumpFields()` 递归字段 dump，`traceAnimStk` 对 300~450ms 或含 TransitionAnimator/AnimatedDialog 的动画 dump 监听器/`$controller` 前 1 个（depth 3, ≤16 字段，420 字，≤6 条 `animdump`）。
+   - `sct`：新增 `hookSurfaceTransactionTrace()`，只读挂钩 `SurfaceControl$Transaction` 的 `setMatrix/setAlpha/setCornerRadius/setPosition/setCrop/setScale`，交互窗口内记 `sct <方法> sc=.. args=.. stk=..`（≤24 条）。
+   - `白树`：形变采样时 `whiteTreeProbe(tag, allowSwap)` 遍历 ty2017 全部根 + ty2024/2038 的 RegionIntercepting 根 + 手势期间新增窗口（BFS ≤1500 节点/根、跳过 NotificationShadeWindowView 子树上限 48），面积 ≥ 全屏 2% 的浅白 bg/fg 记 `白树 <tag> ...`（签名变化才写，≤10 条）。
+3) **降噪**：`attachEarlyWatch` 仅在 `winBgViewSaved` 未含该 root 时调用 `applyWindowBgTransparent`；`decorf`/`decorfall` 仅在签名变化时写；`traceAnimatorStart` 采样圈仅对本手势 `currentGestureHadDetail && DOWN 后 ≤4500ms && 300~450ms` 动画触发（QS 收起/指示条 500ms 不再触发）。
+4) **B4′ 子树白底换色（可逆，`#FF6E6B`）**：`whiteBgColorOf()` 判定浅白（排除 RippleDrawable/类名含 Ripple/Mask）；`whiteTreeProbe` 命中面积门槛的 bg/fg 时 `swapViewWhiteBg()` 经 `coralReplacementFor()` 替换（Gradient 克隆改色保圆角，其它 0.06 圆角珊瑚兜底），保存原对象于 `viewWhiteBgSwaps/viewWhiteFgSwaps`，记 `vwhiteswap bg|fg <view> 宽x高 from=#.. to=#FF6E6B`（≤16 条）；`inViewWhiteSwap` 防重入并守卫 `traceBackgroundChange/traceForegroundChange/bgsrc`。恢复：`restoreViewWhiteSwaps()` 随 `closeRestoreRunnable`（B3 统一恢复）与新开 ty2017 窗撤销残留时执行，输出 `vwhiteswap restore n=.. ok=..`。`applyWindowBgTransparent` 末尾与 `closeSample` 每个采样点（先进 `tryClearNewDetailWindows()` 补清未保存 Window 的 ty2017 DecorView）均调用 `whiteTreeProbe(..., true)`。
+5) **未改**：不抑制/替换/染色 QS Ripple、磁贴/滑块底板、触摸分发、按压状态、长按阈值、转场执行、starting surface、详情玻璃材质/AGSL 与通知卡/胶囊光学字色；不新增设置项；C 方案与通知中心玻璃颜色统一线仍冻结。`BuildTag.DIAG_BUILD="dev-1142"`，版本维持 1.06.08（vc608），未 commit/tag/push；APK sha256 `f95e62dc779ca0194da353fd48b80c2004eaf2af3b1951bb5fdaff06dfffd03f`，字节 1756380，下载 `https://aka.doubaocdn.com/s/IvDwJ8MNPR`，dex dev-1142 计数 11，v2/v3 签名通过。
+6) **复测**：覆盖安装并重启 SystemUI，做一次 Wi-Fi 或蓝牙长按，等详情完全打开约 1 秒，再关闭等回到 QS 约 1 秒，回 App 复制诊断（等新 PONG）。主观确认展开/回收白色形变卡是否变为珊瑚红；日志重点看 `vwhiteswap/vwhiteswap restore`、`白树`、`bgsrc`、`wdraw`（真实栈）、`animdump`、`sct` 的顺序；若 `vwhiteswap` 零命中且 `sct/animdump` 指向 Surface 事务，则白层在系统转场 Surface 层，需另获批准处理。
+
+## §19.296 dev-1143 形变白卡换色（候选）与探针补盲
+
+日期：2026-12-26（用户批准 7 条拟改条目后执行）
+
+1) **dev-1142 零命中归因**：wdraw 4 条 `#FFFFFFFF` 实为 `Switch.setThumbPosition→StrokeGradientDrawable.setColor`（Wi-Fi 开关滑块），成红鲱鱼；形变期（26.187~27.071）`白树/vwhiteswap/bgsrc/sct/animdump` 全零命中；`wbg restore n=0` 说明 B1′ 清 Window fallback 根本没跑到详情窗（`tryClearNewDetailWindows` 依赖 `w.decorView===v` 而取到的是常驻 2017 窗）；350ms 形变在 `anim-stk` 被 8 条 cap 挤掉，只剩 `anim-val`。
+2) **代码/探针缺陷修复**：
+ - `attachEarlyWatch` 清底判定改为 `windowBgWinSaved.keys.any { it.decorView===root }`（不再因某个 Window 已存就跳过该根），DOWN 复位 `lastDecorSig/lastDecorAllSig/lastDetailDecor`，`decorf/decorfall` 签名带 root id（防跨手势误吞）。
+ - `addView` 钩子改为 before/after：before 调 `earlyCoralBeforeAdd`（仅 ty2017 DecorView，先把背景置珊瑚圆角 `#FF6E6B`，记 `earlycoral ty2017`），after 记录 `lastDetailDecor` 并挂 `restoreEarlyCoralDecor`。
+ - 新增 `findDetailDecor(infos)`（优先 `lastDetailDecor` 且附着窗口，否则 ty2017 DecorView），`hasVisibleDetailWindow/closeSample/tryClearNewDetailWindows` 改用它；`形变窗` 采样取消 `.take(150)` 截断并独立成行。
+ - `whiteBgColorOf` 支持 BitmapDrawable（1x1 缩放取平均色，浅白则 `tintedBitmapReplacement` SRC_IN 着色），`collectWhiteTreeRoots` 纳入 2040 NotificationShadeWindowView 整树（仅排除 MediaGlassLayerView），`whiteTreeProbe` 全量 try/catch 记 `wTreeErrText`、统计 `wtree计=扫/点/中`、新增 `大视`（面积≥全屏 2% 的 View，含 scale，cap 8 签名变化）与 `白树` 命中日志（cap 10）。
+ - `traceAnimStk`：形变候选（300~450ms）可突破 8 条上限至 14 条；新增 `dumpFieldsFocused`（字段白名单 controller/view/surface/window/dialog/drawable/color/alpha/rect，跳过 pool/sync/handler/thread，View 输出 id 尺寸 alpha scale vis bg/fg 与父级）对 listeners/mUpdateListeners 前 2 定向 dump 到 `morphDumpText`（1500 字），summary 输出 `形变控=`；异常写 `ERR:类名:msg`。
+ - 新增只读门控钩子：`hookMorphViewSetterTrace`（View setScaleX/setScaleY/setAlpha/setTranslationX/Y，DOWN 后 250~1900ms 且非中性值，按 view/属性/值去重，≤28 条记 `vset`）、`hookMorphPaintColorTrace`（Paint.setColor 浅色，按调用栈去重 ≤40 条记 `pcolor`），`挂=` 显示 `+设定N+绘色N`。
+3) **换色候选**：`earlyCoralBeforeAdd` 在 addView before 把 ty2017 DecorView 背景换珊瑚（验证飞行窗口/快照是否读 DecorView 背景）；`swapViewWhiteBg` 位图兜底着色；`closeSample` 每个采样点尝试清未保存 Window 的 ty2017 背景。
+4) **未改**：QS Ripple/磁贴/滑块底板、触摸/按压/长按阈值、转场执行（不设 windowAnimations=0）、starting surface、详情玻璃材质/AGSL、通知卡/胶囊光学字色；不新增设置项；C 方案与通知中心玻璃颜色统一线仍冻结。
+5) **构建交付**：`BuildTag.DIAG_BUILD="dev-1143"`，版本维持 1.06.08（vc608）；APK `气泡胶囊 1.06.08 dev-1143.apk`，sha256 `8e09da814b07734a131de3dcfde73fa71b35c080bbfa986f7b1af3f5e6915787`，字节 1764572，备用下载 `https://aka.doubaocdn.com/s/JUtFGXkY5t`，dex dev-1143 计数 11，v2/v3 签名通过；未 commit/tag/push。
+6) **复测**：覆盖安装并重启 SystemUI，长按 Wi-Fi 或蓝牙等详情完全打开约 1 秒，再关闭回 QS 约 1 秒，回 App 复制诊断等新 PONG。重点看 `earlycoral/earlycoral restore`、`wbg ty2017 … clear=ok`、`形变窗[`、`大视`、`白树/vwhiteswap`、`wtree计=`、`vset`、`pcolor`、`形变控=`、`详情成史`；主观确认展开/回收白卡是否变珊瑚红。
+
+## §19.297 dev-1144 形变色调统一通知玻璃 tint / 详情卡折射 / QS 误换修复 / 通知背景丢失防护
+
+日期：2026-12-26（dev-1143 宿主诊断 08:15:41 后，用户批准 5 条）
+
+1) **dev-1143 诊断结论**：宿主已加载 dev-1143（`挂=…+设定5+绘色1`）。白色形变层来源确认：`08:15:33.606 pcolor=#AAFFFFFF ← GradientDrawable.setColor:1221/updateLocalState:2516` 在 addView 前已由 Flyme 详情底层写成 #AAFFFFFF（另 `TransitionAnimator.startAnimation` 会在动画启动时 setColor(#AAFFFFFF)）；`vwhiteswap` 仅 1 条且是误换：`37.214 ConnectivityQSTileViewImpl 430x429 #FFFFFFFF→#FF6E6B`（QS 重建磁贴）；关闭时 `wbg/vwhiteswap restore` 在 CANCEL+78ms 提前发生（removeView 时 layoutParams 已空 → ty=-1 → scheduleCloseRestore 没跑到），把祖先还原成白色；`earlycoral` 零命中（before addView 入参或 setBackground 异常被静默吞，dev-1144 加 `早色=` 诊断串）；`透明遮=231` 指向通知行 `mDrawableAlpha<8` 被 dev-1119 逻辑无条件跳过原生绘制，若 alpha 卡低位则背景永久丢失。
+2) **形变动画颜色统一通知玻璃样式**：新增 `hookMorphColorSwap()`（before 改入参）：交互窗口 + DOWN 后 150~5200ms + 近白（alpha≥8、min(rgb)≥190、spread≤42，保留每帧原 alpha）+（drawable 已登记或调用栈含 `TransitionAnimator`/`AnimatedDialog`）→ RGB 换成 `GlassStyle.liveTint`（磨砂开）/`snapshotTint` 的 RGB，记 `morphcolor #原->#新`（≤10 条）；开关滑块/PageIndicator/Ripple 栈不命中。新增 `recolorDetailSubstrate()`：详情窗 addView 后与每采样点遍历详情子树，把 `LaunchableFrameLayout`/`root_tile_dialog` 上浅白 GradientDrawable/ColorDrawable 直接换成同 tint（覆盖 addView 前构造函数写死的 #AAFFFFFF）；原色存 `morphTintOrig`，`restoreMorphTint()` 在 closeRestoreRunnable / 新详情开窗撤销时还原并记 `morphcolor restore n= swaps=`；`挂=` 显示 `+换色N`。
+3) **详情卡使用玻璃折射**：`detailSnapshotFallback()` 去掉不透明珊瑚兜底，改回 `notifStyleTint(ctx)`（通知玻璃同源半透明 tint，圆角 0.6×短边不变），`MediaGlassLayerView` AGSL 折射玻璃作详情主体；`earlyCoralBeforeAdd` 改为写入通知 tint 0xAA 圆角（`earlytint`），并记录 `早色=` 诊断串（try/from/to/ok/异常）。
+4) **修 QS 误换**：`whiteTreeProbe` 中 2040 NotificationShadeWindowView 整树只记 `白树` 日志、不做 B4′ 换色；`isQsSwapForbidden()` 排除 Connectivity/QSTile/QsMedia/TileView/LaunchableLinearLayout/qs_/quick_settings 及祖先；只有详情窗（ty2017 等非 2040 根）才允许 swap。
+5) **通知背景丢失防护 + 关闭恢复时序**：`removeView` 识别详情窗改为 `ty==2017 || lastDetailDecor===v || (DecorView && 交互窗口)`，`removeDetailLayer` 在详情层清空时不再立刻还原，改走 `scheduleCloseRestore(900ms)`；`prepare()` 中 `mDrawableAlpha<8` 只拦首次 1.2s，超时且附着/可见/尺寸有效则 `restoreStuckNotifAlpha()`（mDrawableAlpha→255、mBackground.alpha→255、invalidate，记 `nfix`）并放行原生绘制；详情收回后 0/150/400/800/1300ms `scheduleNotifRestoreCheck()` 采样 2040 内 NBV（记 `nrest rows/low/nullBg/fix`），发现低位 alpha 立即修复；summary 增加 `修通=`。
+6) **未改**：QS 触摸/按压/长按阈值、转场执行（不设 windowAnimations=0）、starting surface、详情 AGSL 材质本体、通知卡字色；不新增设置项；C 方案与通知中心颜色统一线仍冻结。
+7) **构建交付**：`BuildTag.DIAG_BUILD="dev-1144"`，版本 1.06.08（vc608）；APK `气泡胶囊 1.06.08 dev-1144.apk`，sha256 `b83f269e53d689ec7a3b278781de1c2ab129b914bffe56fb6e5607ef67d94c12`，字节 1768668，备用下载 `https://aka.doubaocdn.com/s/aFT9tOw5Qc`，dex dev-1144 计数 11，v2/v3 通过；未 commit/tag/push。
+8) **复测**：覆盖安装并重启 SystemUI（确认 App/宿主构建都=dev-1144），长按 Wi-Fi 或蓝牙看展开，等详情 1 秒，再退回 QS 看回收动画与通知卡背景，回 App 复制诊断等新 PONG。重点看 `morphcolor / morphcolor restore`、`earlytint`、`早色=`、`修通= / nfix / nrest`、`白树`（不应再有 ConnectivityQSTile 换色）、`形变窗`。
+
+## §19.298 dev-1145 形变 Drawable 解包换色 / 透明材质详情玻璃放行 / 祖先底色玻璃后撤离
+
+日期：2026-12-26（dev-1144 09:01 诊断与 09:03 截图后，用户回复“开始”批准 8 条）
+
+1) **dev-1144 未命中原因**：详情真实底色为 `LaunchableFrameLayout <- InsetDrawable -> GradientDrawable`，旧 `recolorDetailSubstrate()` 只接受外层直接是 GD/CD；`hookMorphColorSwap()` 对未登记 drawable 又要求调用栈含 TransitionAnimator/AnimatedDialog，而构造期 `GradientDrawable.updateLocalState` 不满足；DecorView 早染色目标是 `ColorDrawable(#0)` 且 setBackground 抛 IllegalArgumentException。透明材质（`磨砂=false 材质=透明 透镜=true 壁纸源=true`）下 `drawMedia()` 仍要求 `enabled && lens`，导致 `MediaGlassLayerView` 已插入但 `详情画=0 败D=0 层=1`，祖先 tint 成为可见纯色板。
+2) **Drawable 解包与登记**：新增 `forEachMutableColorDrawable()`，支持 GD/CD、LayerDrawable（跳过 RippleDrawable）、InsetDrawable 与 `getDrawable()` 包装；新增 `isDetailSubstrateView()` 仅认 LaunchableFrame/root_tile_dialog/tile_detail/dialog_layout，并显式排除 QSTile/ConnectivityQSTile/QsMedia/UnifiedQSTile。`tintOneSubstrateDrawable()` 保留每帧 alpha、替换为 `notifStyleTint` RGB，原色登记 `morphTintOrig`；直接改色期间用 `inMorphDirectApply` 防止 hook 重入。
+3) **早期捕获与调度**：`hookBackgroundTrace` 的 `setBackgroundDrawable` after 钩子调用 `registerDetailSubstrateBackground()`；addView 后与 `ensureDetailLayer()` layerOK 后通过 `scheduleSubstrateRecolor()` 在 0/16/50/120/250/450ms 遍历详情根及 qsDetail 宿主祖先链（≤800 节点、每父 ≤30 子）。`clearDetailAncBg()` 替换祖先背景前先对旧 Inset/GD 树登记换色，避免系统动画器持有旧 GD 每帧继续写白。
+4) **动画帧与恢复时序**：已登记 drawable 不再受手势时间/调用栈限制；未登记对象仅在详情形变周期或交互窗内，凭 TransitionAnimator/AnimatedDialog/LaunchableFrame/root_tile_dialog/tile_detail/DetailDialog 栈命中，并排除 Switch/SeekBar/PageIndicator/Loading/EdgeEffect/Flower/ConnectionRate/QSTile/QsMedia。`inDetailMorphPeriod()` 覆盖 closeRestorePending、详情附着、qsDetail 附着及 remove 后 1.8s；`restoreMorphTint()` 直接还原内层颜色并防重入。
+5) **DecorView 早染色停用**：`earlyCoralBeforeAdd()` 不再改 DecorView 背景，只写 `早色=decor-skip ...`；旧 `earlyCoralDecor/restoreEarlyCoralDecor()` 保留为空映射恢复路径，避免误改 Window 根。
+6) **透明材质详情玻璃放行**：`drawMedia()` 区分 `isDetailGlassHost()`（detailLayerHost、qsDetailTargets、qsDetailLayers）。详情路径条件改为 `shadeGlassSkin && !classic && (enabled || lens || wallpaperSource || lowLatencyStrip)`；普通媒体卡/QS 路径仍为 `enabled && lens && !classic`，不改既有磨砂口径。
+7) **祖先 tint 与 AGSL 层级**：详情玻璃绘制成功后 `clearAncBackingAfterGlass()` 将本次 `clearDetailAncBg()` 替换的祖先临时底色置为透明 ColorDrawable(0)（每祖先一次，原 Drawable 仍在 `detailAncBgSaved`，关闭时随 `restoreDetailAncBg()` 还原）；玻璃无帧/GPU 失败/绘制失败时保留通知 tint 兜底。新增 `详情玻璃=ok/gate/gpu/帧/plan/绘败` 计数与 `dglass` 原因切换日志、summary `详情玻璃(...)`。
+8) **未改范围**：通知 alpha 修复 `nfix/nrest` 不扩大（本样本 `rows=7 low=0 nullBg=0 fix=0`）；QS 触摸/长按/Ripple、转场执行、starting surface、详情 AGSL shader 本体、字色与设置项均未改；未 commit/tag/push。
+9) **构建交付**：`BuildTag.DIAG_BUILD="dev-1145"`，版本 1.06.08（vc608）；APK `气泡胶囊 1.06.08 dev-1145.apk`，sha256 `d483b8e491cb4f4028f06670cfabb10090a2f3cb6cc05ab18dcd588adfeed8fb`，1772764 字节，备用下载 `https://aka.doubaocdn.com/s/SfwWgF9UiY`，dex dev-1145 计数 11，v2/v3 通过。
+10) **复测**：覆盖安装并重启 SystemUI，确认 App/宿主构建均 dev-1145；长按 Wi-Fi/蓝牙观察展开、停留、回收，再看通知卡背景。回传诊断重点：`morphreg/morphcolor/morphcolor restore`、`早色=decor-skip`、`详情玻璃=ok...(ok WxH tint=...)` 或 gate/帧原因、`anc glass-clear`、`nrest/nfix`、QS 磁贴是否保持玻璃不被换色。
+
+## §19.299 dev-1146 止血：QS 玻璃门控回退 dev-1143 / 暂停形变直接写入 / 通知 alpha 延迟稳定修复
+
+日期：2026-12-26（dev-1145 09:18 诊断与 QS 白底截图后，用户回复“开始”批准 5 条止血项）
+
+1) **回退 QS/媒体玻璃门控**：dev-1145 误把普通 QS/媒体路径从本类 `enabled(ctx)`（即 `GlassStyle.shadeGlassSkin`）改成 `GlassStyle.enabled`（磨砂材质总开关）。用户当前为透明材质，后者为 false，导致顶部连接组/媒体卡 AGSL 绘制入口提前返回，而亮度/音量条走独立路径仍有玻璃。dev-1146 的 `drawMedia()` 对 QS、媒体、详情统一恢复 dev-1143 口径：`shadeGlassSkin && lensOn && !classic`；`frostedQs` 仍只在磨砂材质 `GlassStyle.enabled=true` 时走 `drawFrostedFace()`。
+2) **暂停形变 Drawable 直接写入**：新增 `morphWriteEnabled=false`。`tintOneSubstrateDrawable()` 与 `hookMorphColorSwap()` 命中候选时只输出 `morphro substrate/frame` 只读日志，不再改 `setColor` 入参、不写 `morphTintOrig`；`clearDetailAncBg()` 不再预染色旧 Inset/GradientDrawable 树。`pcolor/wdraw/morphreg` 等既有探针保留；`restoreMorphTint()` 因无新登记写入而成为空恢复。系统转场快照/Surface 路线未在本版启用。
+3) **保留 dev-1144 正确防护**：QS Tile/Connectivity/QsMedia/UnifiedQSTile 禁入子树换色、详情关闭后 `scheduleCloseRestore(900ms)`、QS 背景重建为 `MediaGlassDrawable` 的逻辑均保留。
+4) **收紧通知 alpha 修复**：绘制帧 `mDrawableAlpha<8` 时只继续执行原有“跳过原生绘制”的临时保护并记录 `lowAlphaSince`，不再在展开/QS 联动过程中直接 `nfix ... 3->255`。新增 `lastDetailCloseAt` 与 `closeLowAlphaSince`；`notifRestoreSample()` 在关闭后 0/150/400/800/1300ms 采样中要求同一通知行持续低位约 600ms 才调用 `restoreStuckNotifAlpha(... "stable<delay>")`，alpha 恢复后清除计时。
+5) **详情玻璃只保留诊断**：`详情玻璃=ok/gate/gpu/帧/plan/绘败` 与 `dglass` 原因日志保留；AGSL 成功后暂不额外撤离祖先兜底底色，避免止血版同时改动祖先背景恢复链。QS 触摸/长按/Ripple、转场执行、starting surface、设置项、通知/QS 视觉口径均未改；未 commit/tag/push。
+6) **构建交付**：`BuildTag.DIAG_BUILD="dev-1146"`，版本 1.06.08（vc608）；APK `气泡胶囊 1.06.08 dev-1146.apk`，sha256 `a3b5775a1aa1f8ba175cf76d37d159d90eaf0e4b4db1325c57af9f42ba2186a9`，1772764 字节，备用下载 `https://aka.doubaocdn.com/s/A2nTQQV627`，dex dev-1146 计数 11，v2/v3 通过。
+7) **复测**：覆盖安装并重启 SystemUI，确认 App/宿主均为 dev-1146；先看 QS 顶部连接组/媒体卡是否恢复 dev-1143 玻璃，再长按 Wi-Fi/蓝牙观察展开回收（本版不承诺白色形变已修复，只保证不再继续写入系统 Drawable），最后关闭详情观察通知背景。诊断重点：`详情玻璃=`、`morphro`、`morphcolor restore n=0`、`nrest`、`nfix[stable...]`；若 QS 恢复而形变仍白，下一版单独做转场 Surface/快照实验，不再扩大 Drawable 改色。
+
+## §19.300 dev-1147 回收后通知玻璃恢复：NBV 直接登记 / 关闭稳定态 alpha 修复
+
+日期：2026-12-26（dev-1146 09:34 诊断与截图后，用户确认颜色口径为“玻璃色”，不恢复 dev-1143 珊瑚 QS 换色）
+
+1) **问题定位**：dev-1146 已恢复 QS 玻璃门控，但通知绘制侧累计 `透明遮=761`，关闭采样却持续 `nrest rows=0 low=0 fix=0`。原因是 `notifRestoreSample()` 只从 `systemUiWindowInfos()` 的 ty2040 根或缓存 `shadeRoot` 遍历；详情 ty2017 移除/窗口根切换后，采样器拿不到真实 `NotificationBackgroundView`。同时 dev-1146 禁止绘制帧修复，导致低 alpha 通知背景只能跳过原生绘制且无人恢复，截图表现为通知卡无玻璃底、分组标题重叠。
+2) **NBV 直接登记**：新增 `observedNotifBackgrounds` 弱引用 Set；`beforeOnDraw()` 确认当前 View 为 `NotificationBackgroundView` 后立即登记，不依赖窗口枚举。`notifRestoreSample()` 合并直接登记集合与窗口树遍历结果，输出新增 `tree=<nodes>` 字段；窗口根缺失时仍可采样。
+3) **关闭稳定态修复门控**：新增 `maybeRepairStuckNotifAfterClose(v,why,now)`。仅当 `lastDetailCloseAt>0`、关闭已满 900ms、`closeRestorePending=false`、无可见详情窗、View 附着可见且尺寸有效，并且同一 NBV 在 `closeLowAlphaSince` 中持续低位约 500ms，才调用 `restoreStuckNotifAlpha()` 恢复 `mDrawableAlpha/mBackground.alpha=255` 并 invalidate。展开期、关闭动画前 900ms、详情仍可见时均不写 alpha。
+4) **绘制路径与采样路径共用状态**：NBV `mDrawableAlpha<8` 时先记录 `lowAlphaSince`，再尝试关闭稳定修复；若修复成功则放行本次原生 onDraw，由下一帧重新进入 AGSL/玻璃绘制。alpha 恢复到 ≥8 时同步清除 `closeLowAlphaSince`。采样延迟增加 1800ms 兜底，修复日志区分 `draw` 与 `scan<delay>`。
+5) **新一轮详情开窗复位**：ty2017 addView 时清除 `lastDetailCloseAt` 与 `closeLowAlphaSince`；撤销上一轮 closeRestore 时也复位，避免旧关闭时间影响下一次长按展开。
+6) **未改范围**：未恢复 dev-1143 `ConnectivityQSTileViewImpl -> #FF6E6B` 的 QS 换色，未启用 dev-1144/1145 的形变 Drawable 直接改色（`morphWriteEnabled=false` 保持），未改 QS 触摸/长按/Ripple、转场执行、详情 AGSL shader、通知颜色口径与设置项；白色 Shell Transition/Surface 形变层仍需另行批准专项方案。未 commit/tag/push。
+7) **构建交付**：`BuildTag.DIAG_BUILD="dev-1147"`，版本 1.06.08（vc608）；APK `气泡胶囊 1.06.08 dev-1147.apk`，sha256 `61f6148d99f986bd247244f44b87412402e33a13014eb7cd6113dbbff75c8f9e`，1772764 字节，主下载 `https://aka.doubaocdn.com/s/NhFnuvCmYG`，备用下载 `https://aka.doubaocdn.com/s/V7ML8mJElH`，dex dev-1147 计数 11，v2/v3 通过。
+8) **复测**：覆盖安装并重启 SystemUI，长按 Wi-Fi/蓝牙后完整关闭回通知中心，观察安装通知/中国移动/百度地图卡片是否恢复玻璃底；回传诊断重点 `nrest rows=>0 tree=`、`nfix[draw/scan...]`、`透明遮` 是否停止增长、QS 顶部玻璃是否保持。展开/回收白色系统转场不在本版修复承诺内。
+
+## §19.301 dev-1148 详情关闭判定收紧 / 通知采样不截断 / 关闭后主动重绘通知区
+
+日期：2026-12-26（dev-1147 09:47 诊断：全日志 0 条 `nfix`，关闭后 `nrest rows=0 tree=1200`，关闭瞬间 `rows=5 low=0`）
+
+1) **关闭判定收紧**：`removeView` 钩子不再把交互期任意 `DecorView` 移除都当详情关闭。`isDetailWin = ty==2017 || lastDetailDecor===v || looksLikeDetailDecor(v)`；新增 `looksLikeDetailDecor()` 只在 DecorView 子树（≤300 节点）确有 `LaunchableFrameLayout/root_tile_dialog/tile_detail/dialog_layout` 特征时返回 true。避免 dev-1147 日志 09:47:37.392 那种第二次 `wbg restore n=0` 重置 `lastDetailCloseAt`、挡住 900ms alpha 修复门槛。
+2) **采样不再被 1200 节点截断**：新增 `collectNotifTargetsFromWindows(nbv, out)`，从 ty2040 窗口根 BFS，节点上限 12000，整枝跳过 `mz_qs_root` / `mz_quick_settings_container`（`isQsBulkSubtree`），输出 `tree=<nodes>` 并在达到上限时带 `!`。`nrest` 同时输出 `obs=<登记数>/<附着数>/<可见有效数>`，用于区分“没登记”与“登记了但不可见”。保留 `rows/low/nullBg/fix` 语义。
+3) **关闭后主动重绘通知区**：`closeRestoreRunnable` 在恢复窗口背景/白底替换后调用 `invalidateNotifAreaOnClose("close")`，对已登记且附着的 NBV 及直接父容器做 `invalidate()`，并记 `ninv close n=... tree=... trunc=...`。只触发重绘，不写 alpha、不改颜色、不改动画、不改系统转场。
+4) **未改范围**：未恢复 dev-1143 珊瑚 QS 换色；`morphWriteEnabled=false` 保持；未动 QS 触摸/长按/Ripple、转场执行、详情 AGSL shader、通知颜色口径、设置项；未 commit/tag/push。
+5) **构建交付**：`BuildTag.DIAG_BUILD="dev-1148"`，1.06.08（vc608）；APK `气泡胶囊 1.06.08 dev-1148.apk`，sha256 `3cc5975e238c3836bfd0916cec2986bcab7c78297f3467ac0bb62105fd158c7b`，1772764 字节，主下载 `https://aka.doubaocdn.com/s/VKhQSDpkF5`，备用下载 `https://aka.doubaocdn.com/s/IVeFVaaL5I`，dex dev-1148 计数 11，v2/v3 通过。
+6) **复测**：覆盖安装并重启 SystemUI；长按 Wi-Fi/蓝牙完整关闭回通知中心，观察通知卡玻璃底是否恢复；回传诊断重点：`ninv close n=>0`、`nrest obs=.../.../... tree=<非1200>`、`nfix[...]`、`透明遮` 是否停止增长、QS 玻璃是否保持，以及关闭后是否只出现一轮 `wbg restore`。白色展开/回收转场不在本版范围。
+
+## §19.302 dev-1149 修复通知 alpha 修复门槛被常驻 ty2017 拦截窗挡住 + 关闭后延后复核
+
+日期：2026-12-26（dev-1148 09:55 诊断：`nrest rows=5 low=5 fix=0`、`ninv close n=41`、全程 0 条 `nfix`）
+
+1) **根因**：`hasVisibleDetailWindow()` 在 `findDetailDecor()` 为 null 时退回 `infos.filter { ty==2017 }`，把常驻的 `ty2017 RegionInterceptingFrameLayout#b298048 1080x2400`（通知面板打开时可见）当成“详情窗仍可见”，导致 `maybeRepairStuckNotifAfterClose()` 永远返回 false，即使关闭后 `closeLowAlphaSince` 已建立也修不了。dev-1148 的 `nrest rows=5 low=5 fix=0`（关闭动画尾段/重开面板时）即由此阻塞。
+2) **修复**：`hasVisibleDetailWindow()` 只认 `findDetailDecor()` 返回的详情 DecorView（附着+isShown+VISIBLE+有尺寸），`findDetailDecor()` 的兜底也只接受带 `looksLikeDetailDecor()` 特征的 ty2017 DecorView，不再把常驻拦截窗算作详情窗。
+3) **关闭后延后复核**：新增 `notifRepairEligible(now)`（关闭≥900ms、`closeRestorePending=false`、无可见详情 DecorView）与 `scheduleStuckNotifRecheck(view, now)`。绘制路径命中低 alpha 且已有修复资格时，延后 560ms 复核一次；届时把 `mDrawableAlpha/mBackground.alpha` 恢复为 255 并 invalidate（日志 `nfix[follow]`），覆盖“通知面板重开后只重画一两帧、不再有下一帧 onDraw”的情况。复核时若已不满足资格（打开了新一轮详情）直接放弃。
+4) **未改范围**：未恢复珊瑚 QS 换色；`morphWriteEnabled=false` 保持；未动 QS 触摸/长按/Ripple、转场执行、详情 AGSL shader、通知颜色口径、设置项；未 commit/tag/push。
+5) **构建交付**：`BuildTag.DIAG_BUILD="dev-1149"`，1.06.08（vc608）；APK `气泡胶囊 1.06.08 dev-1149.apk`，sha256 `12b76fdd69633ce864fc169fa1aa02cb107cbefdeefe5687474d65798694f73d`，1772764 字节，主下载 `https://aka.doubaocdn.com/s/siEP7jeWo8`，备用下载 `https://aka.doubaocdn.com/s/PfQgQKciBX`，dex dev-1149 计数 11，v2/v3 通过。
+6) **复测**：覆盖安装并重启 SystemUI；长按 Wi-Fi/蓝牙完整关闭回通知中心，等 1 秒看通知卡玻璃底是否恢复；回传诊断重点 `nfix[follow]`、`nfix[draw/scan...]`、`nrest rows=` 是否 >0 且 `low=` 降到 0、`透明遮` 是否停止增长。白色展开/回收系统转场仍不在本版范围。
+
+## §19.303 dev-1150 白底换「玻璃色」/ 关恢复后禁重染 / 面板重开采样 / 关闭恢复去重 / 详情玻璃未绘诊断
+
+日期：2026-12-26（dev-1149 10:24:07、10:25:06 诊断后，用户确认按批准的 1–5 项执行，不启用系统转场抑制）
+
+1) **白色形变层换玻璃色**：`whiteSwapColor` 由珊瑚 `#FF6E6B` 改为通知玻璃同源紫粉 `#AAD9A9E3`（用户口径「玻璃色」）。B4（DecorView/Window 字段）/ B4′（View 背景、位图 SRC_IN）共用该色，日志改为 `to=#AAD9A9E3`；QS 磁贴/媒体/Connectivity 仍由 `isQsSwapForbidden` 禁换，通知面板 root（2040）仍只读。
+2) **关闭恢复后本轮交互内禁止重染**：新增 `whiteSwapSuppressed`。`closeRestoreRunnable` 执行 `restoreViewWhiteSwaps()` 后置 true，`decorWhiteProbeAndSwap` 与 `whiteTreeProbe` 在抑制期内只记日志不换色；下一次触摸 DOWN 或新详情 ty2017 addView 时解禁。修复 10:24 日志 `10:24:01.588 restore n=1` 后 `10:24:01.836` 立刻又把 LaunchableFrameLayout 染回的问题。
+3) **关闭恢复去重**：`removeView` 钩子收紧为 `v.javaClass.simpleName.contains("DecorView") && (ty==2017 || lastDetailDecor===v || looksLikeDetailDecor(v))`，ty2017 常驻拦截窗或非 DecorView 移除不再触发 `scheduleCloseRestore`，避免 900ms 后二次 `wbg restore`/`ninv`。
+4) **通知面板重开采样 + 复核闭环**：rootWatch 检测到 2040 由不可见→可见时调用 `onShadeReopened()`：记录 `nopen closeAgo=<ms> pending=<bool>`，立即做一次 `nrest ...@open` 并重排 0/150/400/800/1300/1800ms 采样。`nrest` 新增 `da=[...]`（当前可见行 `mDrawableAlpha` 分布）与 `visDa=[...]`（attached+可见但不要求 isShown 的 alpha 分布），区分“面板收起导致 isShown=false”与“alpha 卡低”。`maybeRepairStuckNotifAfterClose` 在 `now-first<500ms` 时自动补排一次 `scheduleStuckNotifRecheck`，避免复核首次建立计时后直接退出。
+5) **详情玻璃未绘诊断（只读）**：`MediaGlassLayerView` 增加 `drewOnce`；`removeDetailLayer` 移除从未 onDraw 的层时计数并记 `dglass nodraw ... host=... shown/attached`，summary 的 `详情玻璃=` 后追加 `未绘<n> ...`。仅日志，不改绘制/门控。
+6) **未改范围**：未抑制/替换系统详情转场动画与 leash 快照（B 方案未获批）；未改 QS 触摸/长按/Ripple、`morphWriteEnabled=false`、通知玻璃门控与颜色口径、设置项；未 commit/tag/push。
+7) **构建交付**：`BuildTag.DIAG_BUILD="dev-1150"`，1.06.08（vc608）；APK `气泡胶囊 1.06.08 dev-1150.apk`，sha256 `d481c9270c5b5b8407af15b62009ca6413974373c329fe478cafb94eba0e58e3`，1772764 字节，主下载 `https://aka.doubaocdn.com/s/6qsXL7M3JS`，备用下载 `https://aka.doubaocdn.com/s/cnyUu2UaSV`，dex dev-1150 计数 11，v2/v3 通过。
+8) **复测**：覆盖安装并重启 SystemUI；长按蓝牙/Wi-Fi 看形变层是否由白变玻璃色（#AAD9A9E3）且关闭后不再被染回；关闭详情后**回到通知中心停留 2–3 秒**再导出诊断，重点看 `vwhiteswap ... to=#AAD9A9E3`、`wbg restore` 是否只出现一轮、`nopen`、`nrest ... da=[...] visDa=[...]`、`nfix[draw/follow/scanopen...]`、`透明遮`、`详情玻璃=...未绘...`。
+
+## §19.304 dev-1151 通知卡玻璃色兜底 + 通知行浅色字 + 详情卡玻璃色兜底（把「珊瑚残留变色」做成通知中心的消息颜色和样式）
+
+日期：2026-12-26（用户批注：“1143 的珊瑚色 QS 磁贴残留，这个残留可以变成通知中心消息颜色和样式吗？我要的就是效果”，批准下列 1–4 条）
+
+1) **通知卡玻璃色兜底（`applyNotifGlassFallback`）**：`beforeOnDraw` 中，若 `NotificationBackgroundView` 的 AGSL 折射走不通——`prepare` 返回 null、无帧超时（>2500ms）或透明玻璃门控不成立（`transparentGlassActive` 为 false 分支）——不再跳过绘制变白/透明：把 `mBackground` 换成同圆角（`radiusOf(v,w,actualHeightOf)`）的 `GradientDrawable`，填充色=`whiteSwapColor`（= `#AAD9A9E3` 玻璃色），`alpha=255`，`mDrawableAlpha=255`，让 Flyme 原生 onDraw 直接画这块玻璃色底。AGSL 正常时不走该分支，仍画折射玻璃。原 `mBackground` 存入 `notifFallbackSaved`（WeakHashMap，保留以便后续回滚）。日志 `nfallback <why> <id> <w>x<h> r=<r> color=#AAD9A9E3`（走 `traceCapped`，上限 12 条）；summary 追加 `兜底=<info> 白字=<n>`。
+2) **关闭恢复后保留玻璃色**：`restoreStuckNotifAlpha`（`nfix`）继续只恢复 `mDrawableAlpha/mBackground.alpha=255` 并 invalidate，不清玻璃色底；恢复后下一帧 AGSL 正常则覆盖为折射玻璃，不走 AGSL 时由第 1 条兜底保证保留玻璃色，通知卡不再变回透明/白底。
+3) **通知行文字浅色（`lightenNotifRowText`）**：对 NBV 上溯 ≤6 层找 `ExpandableNotificationRow/NotificationRow`，BFS ≤160 节点里的 TextView：textSize≥28f（标题）用纯白 `#FFFFFFFF`，其余（正文/时间等）用 `#E6FFFFFF`；原 `ColorStateList` 存入 `notifTextOrig`；同一行只处理一次（`notifRowTextDone`，>64 清空），计数 `notifTextCnt`，日志 `ntext <id> n=<changed>`。AGSL 正常绘制成功路径也会调用（同上去重），使玻璃色底与折射玻璃上的字色一致。不改 QS / 胶囊文字。
+4) **详情卡玻璃色兜底（`drawDetailGlassFallback`）**：`MediaGlassLayerView.onDraw` 调 `drawMedia` 返回 false 时（详情玻璃 `ok0`：门控/GPU/帧/plan 任一失败），用同一玻璃色 `whiteSwapColor` 画圆角矩形（圆角=`min(w,h)*0.06f`）兜底，避免详情卡露白。计数 `dgFallbackCnt`，summary 的 `详情玻璃=` 追加 `/兜底<n>`；前 8 次记 `dglass fallback <id> <w>x<h> r=<r>`。
+5) **未改范围**：未抑制/替换系统详情转场动画与 leash 快照（B 方案未获批）；未改 QS 触摸/长按/Ripple 与 QS 视觉；未改 `morphWriteEnabled=false`、AGSL shader、设置项；未新增设置项；未 commit/tag/push；未生成源码包/回溯点。`notifFallbackSaved`/`notifTextOrig` 本版无恢复路径（按用户“保留效果”口径）。
+6) **构建交付**：`BuildTag.DIAG_BUILD="dev-1151"`，1.06.08（vc608）；APK `气泡胶囊 1.06.08 dev-1151.apk`，sha256 `ca2c9de5241eab3367979cd420423ba1788b96cc705612ee8b72fb7e979fa231`，1776860 字节，主下载 `https://aka.doubaocdn.com/s/5qrC81t36o`，备用下载 `https://aka.doubaocdn.com/s/dY7qz0l9wh`，dex dev-1151 计数 11，v2/v3 通过。
+7) **复测**：覆盖安装并重启 SystemUI；展开通知中心看通知卡是否呈紫粉玻璃色（`#AAD9A9E3`）且标题/正文为浅色字；长按蓝牙/Wi-Fi 打开详情再关闭回通知中心，等 1–2 秒确认通知卡仍是玻璃色而非透明/白底；打开详情看详情卡是否不再是白底。回传诊断重点：`nfallback ...`、`ntext ...`、`兜底=... 白字=<n>`、`nfix`、`详情玻璃=.../兜底<n>` 与 `dglass fallback ...`。
+
+## §19.305 dev-1152 通知卡自绘玻璃色底+浅色字（不再依赖 AGSL 成功分支）/ 详情玻璃恢复（1126 透明玻璃口径）
+
+日期：2026-12-26（dev-1151 10:52:35 诊断+截图：通知行无底、字色没变；用户指出「1126 详情卡已经透明玻璃效果过」）
+
+1) **dev-1151 未生效原因定位**：10:52 诊断 `nfallback=0`、无 `兜底=… 白字=` 字段、`画=2029(整面)`、`透明遮=244`、`详情玻璃=ok0/gate0/gpu0/帧0/plan0/绘败0/兜底5`。——通知卡 AGSL 路径返回 true（`painted` 增长），`applyNotifGlassFallback` 只挂在失败/门控分支，一次没进；`prepare()` 用 `mDrawableAlpha` 当玻璃 alpha（Flyme 经常置 0/很小），画出来等于透明，肉眼无底。文字 `ntext` 也未命中（行容器没找到）。详情玻璃所有原因计数为 0、只有兜底 5，是在 `drawMedia` 的 `!host.isShown || !parentVisible(host)` 静默返回（连原因都没记）。
+2) **通知卡直接自绘玻璃色底（`drawNotifCardBase`）**：`beforeOnDraw` 磨砂关分支里，对 NBV 且 `isShown+attached+parentVisible+w>=80+h>=40+非展开动画` 的稳定卡片：先在自己的 Canvas 上按实际卡高 `actualHeightOf` / `radiusOf` 画圆角 `#AAD9A9E3` 玻璃色底（按 clipTop/Bottom 裁剪），再尝试 `prepare()+draw()` 叠 AGSL 折射（`prepare` 返回 null/AGSL 画失败都不影响底），最后 `p.result=null` 跳过原生绘制。不再信任 `mDrawableAlpha`（锁屏/收起态它可为 0），保证通知中心可见即有紫粉玻璃底。计数 `notifCardCnt`，前 12 条记 `ncard draw <id> <w>x<h> da=<mDrawableAlpha> agsl=0/1 r=<r>`；summary 增 `通知卡=绘<n> 行<n> 文<n> @<行类>`。
+3) **浅色字行识别加固（`findNotifRow`）**：从 NBV 向上最多 14 层，先认 `ExpandableNotificationRow/NotificationRow`，其次认父容器是 `NotificationStackScrollLayout/StackScroll/NotificationList` 的那一层；子树 BFS 上限 320 节点、每节点最多 48 子；标题（textSize≥28f）纯白 `#FFFFFFFF`，其余（正文/时间）`#E6FFFFFF`，原 `ColorStateList` 存 `notifTextOrig`，每行只处理一次；首次命中记 `nrow <id> <类名>`。
+4) **详情玻璃恢复（§19.298 dev-1145 透明材质放行口径，还原 1126 的透明玻璃效果）**：
+   - `MediaGlassLayerView` 新增 `detailRole`，`ensureDetailLayer` 创建即置 true；`isDetailGlassHost` 优先认 `(host as? MediaGlassLayerView)?.detailRole==true`，不再只依赖 WeakHashMap 映射。
+   - `drawMedia` 对详情层不再用 `!host.isShown || !parentVisible(host)` 二次拦截（能在 onDraw 里被调到就说明在画）；尺寸不足记 `recordDetailGlass("size", w x h)`。详情层失败仍保留 dev-1151 的玻璃色圆角兜底作最后防线，AGSL 正常时画透明折射玻璃（不铺底色）。
+   - 门控未改：`shadeGlassSkin && lensOn && !classic`（dev-1146 口径）。
+5) **未改范围**：不改 QS 触摸/长按/Ripple、QS 磁贴与滑块、长按阈值、系统转场动画/leash 快照、胶囊光学、设置项；不改 `whiteSwapColor` 口径（仍 `#AAD9A9E3`）；未 commit/tag/push；未生成源码包/回溯点。
+6) **构建交付**：`BuildTag.DIAG_BUILD="dev-1152"`，1.06.08（vc608）；APK `气泡胶囊 1.06.08 dev-1152.apk`，sha256 `b55af9aaa9085005876f391aa7266e43ba7dbcab2093730d20ae05e9e3359c5a`，1776860 字节，主下载 `https://aka.doubaocdn.com/s/mgahaWt3FA`，备用下载 `https://aka.doubaocdn.com/s/8SchdvxOZU`，dex dev-1152 计数 11，v2/v3 通过。
+7) **复测**：覆盖安装并重启 SystemUI；展开通知中心确认每张通知卡有紫粉玻璃底、标题/正文为浅色字；长按蓝牙/Wi-Fi 打开详情确认详情卡是透明折射玻璃（不是纯色兜底板）；关闭回到通知中心再确认卡片底色和字色还在。回传诊断重点：`通知卡=绘… 行… 文… @…`、`ncard draw … da=… agsl=…`、`nrow …`、`ntext …`、`详情玻璃=ok<非0>…/兜底0`、`dglass ok …`、`详情构=… [0]MediaGlassLayerView`。
+
+**dev-1152 真机验证（11:40:00 诊断）**：`通知卡=绘4 行3 文27 @ExpandableNotificationRo…`（4 张通知卡自绘玻璃底、3 行 27 个文字已转浅色）；`详情玻璃=ok2/gate0/gpu0/帧0/plan0/绘败0/兜底0(ok 980x1408 tint=#74D9A9E3)`（详情透明折射玻璃正常画出、未走兜底）；`透明遮=0`（上一版 244）；`详情=0包0裹0画2败D0层0加2`；`画=865(整面)`。截图待用户确认。
+
+## §19.306 dev-1153 修通知卡实色 alpha（Paint/GradientDrawable 的 setAlpha 覆盖）+ 详情回收低 alpha 窗仍叠 AGSL
+
+日期：2026-12-26（dev-1152 11:50:38 诊断+截图：详情回收瞬间通知卡/音乐卡呈不透明 #D9A9E2 实色紫板，约 0.5s 后才变回玻璃；用户批准第 1、2 项；第 3 项 QS 白底、第 4 项系统转场 C 方案未批准不做）
+
+1) **实色紫板根因**：`Paint.setAlpha(255)` 会改写 paint color 的 alpha 位；dev-1152 `drawNotifCardBase` 在 `notifCardPaint.color = 0xAAD9A9E3` 后又写 `notifCardPaint.alpha = 255` → 变成 `0xFFD9A9E3`（截图采样 `(217,169,226)` 与 `#D9A9E3` 一致）。dev-1151 `applyNotifGlassFallback` 的 `GradientDrawable.alpha = 255` 同理覆盖 `setColor` 的 0xAA alpha。修复：两处都删除 alpha=255；`drawNotifCardBase` 直接使用 `whiteSwapColor`（`#AAD9A9E3` 半透明），`applyNotifGlassFallback` 的 GradientDrawable 仅 `setColor(whiteSwapColor)`。
+2) **“约半秒后恢复成玻璃”根因**：详情回收时 Flyme 把 NBV `mDrawableAlpha` 压到 <8，`prepare()` 走 `drawableAlpha<8` 分支返回 null（11:50 诊断 `回退=1161(透明1159)`），故此窗口只有自绘底、没有 AGSL 折射；0.5s 后 `mDrawableAlpha` 回升才叠上。修复：`prepare()` 新增可选 `ignoreLowAlpha=false`；仅通知卡自绘分支调用 `prepare(view, ctx, ignoreLowAlpha = true)`，此时跳过低 alpha 门控、`glassAlpha=1f`，整段回收窗口都叠 AGSL；其他视图（媒体/QS/详情/普通通知路径）仍走原 alpha 门控不变。新增计数 `通知卡=… 低a叠=<n>`（自绘底成立且 da<8 时仍叠上 AGSL 的帧数）。
+3) **未改**：① QS 磁贴在详情交互/回收窗仍还原成系统原生 `#FFFFFFFF`（`restoreQsTrans` 口径未动，未做重包 MediaGlassDrawable）；② 系统转场/leash/starting window 白底的 C 方案未做；③ 不改 QS 触摸/长按/Ripple、滑块、胶囊光学、设置项、`whiteSwapColor` 口径；未 commit/tag/push。
+4) **构建交付**：`BuildTag.DIAG_BUILD="dev-1153"`，1.06.08（vc608）；APK `气泡胶囊 1.06.08 dev-1153.apk`，sha256 `322c4f4e815608f62c21aa77b0cb6df3ddb2462270321b393d781ff9d14655ea`，1776860 字节，主下载 `https://aka.doubaocdn.com/s/AKAPnj4E8A`，备用下载 `https://aka.doubaocdn.com/s/wc7UDBQX7n`，dex dev-1153 计数 11，v2/v3 通过。
+5) **复测**：覆盖安装重启 SystemUI；展开通知中心看通知卡/音乐卡是否为半透明紫粉玻璃（能透出壁纸，不是实色板）；长按蓝牙/Wi-Fi 展开详情再关闭，紧盯回收瞬间通知卡和 QS 连接组磁贴是否还有实色/白块、是否约 0.5s 后才恢复；回传诊断重点 `通知卡=绘… 行… 文… 低a叠=<n>`、`详情玻璃=ok…`、`透明遮=`。
+
+## §19.307 dev-1154 详情形变 substrate 精确玻璃色 #74D9A9E3 + 回收早拍 + 停用 B4′ 整树换色
+
+日期：2026-12-26（用户确认 1143 `LaunchableFrameLayout #AAFFFFFF→#FF6E6B` 命中后询问能否换玻璃；在 A=`#AAD9A9E3` 与 B=`#74D9A9E3` 中选择“颜色 B”，并回复“开始”批准 dev-1154 第 1～4 项）
+
+1) **口径**：详情展开/回收形变底层、详情 AGSL 失败兜底与 `clearDetailAncBg()` 快照兜底色统一固定为 **`#74D9A9E3`**（即 dev-1152 真机详情 AGSL tint 同值，约 45% alpha）；通知卡/音乐卡仍沿用 `#AAD9A9E3`，两条口径不合并。若系统原色 alpha 低于 0x74（回收淡出），写入 alpha 取 `min(0x74, 原alpha)`，不把淡出层重新提亮。
+2) **精确写入而非整树换色**：新增 `applyDetailMorphOne()/applyDetailMorphTree()`，仅处理 `isDetailSubstrateView()` 命中的 `LaunchableFrame*`、`root_tile_dialog`、`tile_detail`、`dialog_layout` 背景，并经 `forEachMutableColorDrawable()` 解包 Inset/Layer 后只改浅白 `GradientDrawable/ColorDrawable`；原色登记到既有 `morphTintOrig`，由 `restoreMorphTint()` 在 B3 关闭恢复或新 ty2017 开窗时还原。`registerDetailSubstrateBackground()` 的背景替换事件改走该精确写入；旧 `recolorDrawableTree()/tintOneSubstrateDrawable()` 仍受 `morphWriteEnabled=false` 止血开关约束，未全局打开 `GradientDrawable.setColor` 入参钩子。
+3) **早拍时序**：开窗既有 `scheduleSubstrateRecolor()` 拍点由 `0/16/50/120/250/450ms` 加密为 `0/16/32/50/80/120/160/250/260/450ms`；详情 DecorView `removeView` 关闭回收时新增 `scheduleCloseDetailMorph()` 拍 `0/32/80/160/260ms`，900ms B3 恢复前结束。新增 `cancelDetailMorphTasks()`，新开窗/关闭恢复时撤销未执行拍点。日志为 `dmorph <tag> <阶段+ms> <view> <Drawable> from->to n=`，阶段按 `lastDetailDecorAt`/`lastDetailCloseAt` 分为 `动画中`、`动画后`、`未知`；summary 在 `详情玻璃=` 后新增 `染底=<总命中>(动<动画中>/晚<动画后>)`。
+4) **停用 B4′ 整树换色**：`whiteTreeProbe()` 保留只读 `白树/大视` 探针，但 `broadWhiteTreeSwapEnabled=false`，不再对 2017/gesture 根内任意大面积白 View 执行 `swapViewWhiteBg()`；`swapViewWhiteBg()` 与恢复函数保留给历史链路/编译完整性。2040 QS 主窗、`isQsSwapForbidden()` 与 `whiteSwapSuppressed` 边界不变，避免 dev-1143 关闭晚采样把重建后的 `ConnectivityQSTileViewImpl` 染成残留色。Decor/Window 字段 B4 枚举与恢复未在本版扩大改动。
+5) **详情 AGSL/兜底**：`MediaGlassLayerView` 仍 attached 且进入 `onDraw` 时，`drawMedia()` 继续以 `glassAlpha=1f` 走 `buildPlan()`（dev-1152 起详情层不再被 `isShown/parentVisible` 静默拦截，dev-1153 的 `ignoreLowAlpha` 通知路径不受影响）；AGSL 未画出时 `drawDetailGlassFallback()` 改用 `#74D9A9E3`，不再用通知卡 `#AAD9A9E3`。本版不强制延迟移除详情 AGSL 层；窗口已 remove 或系统 leash/starting snapshot 接管时，View 写入仍可能无法进入硬件转场快照，`染底` 阶段计数用于区分“动画中可命中”与“动画后晚命中”，不宣称已修复系统 Surface 转场白层。
+6) **未改范围**：未做 QS 磁贴回收/重建后立即重包 `MediaGlassDrawable`（待单独批准的第 3 项）；未抑制/替换系统转场动画、starting window、transition leash/Surface（历史 B/C 转场方案未批准）；不改 QS 触摸/长按/Ripple、长按阈值、滑块、通知卡 `#AAD9A9E3` 与浅色字口径、胶囊光学和设置项；未新增设置项；未 commit/tag/push。
+7) **构建交付**：`BuildTag.DIAG_BUILD="dev-1154"`，版本维持 1.06.08（vc608）；APK `气泡胶囊 1.06.08 dev-1154.apk`，sha256 `b2411f0bdef58dc258e7c2d6a5446ab89c2e07f40a4bfd60e6e9380b4afa99c7`，1776860 字节，主下载 `https://aka.doubaocdn.com/s/r6jDEtChDm`，备用下载 `https://aka.doubaocdn.com/s/ODefCRPJdL`，dex dev-1154 计数 11，v2/v3 签名通过。
+8) **复测**：覆盖安装并重启 SystemUI；分别长按 Wi-Fi/蓝牙展开详情、再关闭回收，观察展开前半段与回收形变是否呈 `#74D9A9E3` 玻璃紫而非白/珊瑚，QS 连接组磁贴是否不再被染色；停留 1 秒后回 App 复制诊断，重点看 `染底=n(动x/晚y)`、`dmorph ... 动画中/动画后`、`详情玻璃=ok.../兜底n`、`vwhiteswap` 是否仍为 0。若 `动=0` 且白段仍在，即证明剩余白层在系统转场/Surface，需要另行批准转场专项。
+
+## §19.308 dev-1155 两段间隙白卡换详情玻璃色 #74D9A9E3（仅展开前/回收两时段）
+
+日期：2026-12-26（dev-1154 12:42 诊断 + 0.1x 录屏截帧分析后，用户确认“只要替换这两个时序的白卡成我们的玻璃色”，并批准 5 条拟改项）
+
+1) **口径与范围**：只处理两段详情窗间隙的白色半透明形变卡：①展开前 `DOWN → ty2017 addView`（含 DOWN 后 900ms 上限）；②回收 `removeView → closeRestore(+900ms)`。颜色与 dev-1154 详情形变统一为 **`#74D9A9E3`**（`detailMorphColor`），写入 alpha 取 `min(0x74, 原 alpha)`，保留原 `GradientDrawable/ColorDrawable` 形状与圆角（就地 `setColor`，不替换对象），原色登记 `morphTintOrig`，由 `restoreMorphTint()` 在 closeRestore 或下一次 ty2017 开窗时统一还原。
+2) **扫描范围与命中**：`scanGapWhite(stage)` 复用 `collectWhiteTreeRoots()`（2017/2024/2038/2040 窗根 + gesture 根 + 详情 DecorView），BFS ≤1400 节点/根、子节点≤36；候选要求宽高均 ≥300px、面积（含 scale）≥ 全屏 5%（约 129,600px²）、非 `isDetailSubstrateView()`（详情 substrate 仍由 dev-1154 `dmorph` 负责）；对内层浅白 `GD/CD`（`isMorphSubstrateColor`：alpha≥4、min(rgb)≥182、spread≤52）写入玻璃色。排除名单 `isGapWhiteExcluded()`：类名/资源名含 `QSTile/Connectivity/QsMedia/UnifiedQSTile/TileView/SeekBar/Slider/PageIndicator/LoadingView/MediaGlassLayerView/Flower/EdgeBack/Scroll/Recycler/Notification`、NBV 实例及其 4 层内祖先、背景为 `RippleDrawable`；根节点本身不做排除，避免 `NotificationShadeWindowView` 被误跳过。通知卡/媒体卡玻璃色 `#AAD9A9E3`（min(rgb)=169）天然不落入白卡判定。
+3) **拍点与停止**：DOWN 时 `cancelGapWhiteTasks()` + `scheduleGapWhiteOpen()`，拍点 `60/110/160/210/260/310/350/390/420/460/520/600ms`，`lastDetailDecor != null`（addView）即停；removeView 识别为详情窗时 `scheduleGapWhiteClose()`，拍点 `32/80/130/190/250/320/400/480/560/660/760/860ms`，`closeRestoreRunnable` 内 `cancelGapWhiteTasks()`。日志：`gapwhite <展开/回收+ms> <viewTraceId> <w>x<h> #from->#to n=`（≤16 条），未命中记 `gapwhite miss <stage> 扫=<n>`（≤8 条）；summary 在 `染底=` 后新增 `隙白=<总>(扫<扫描次数>/中<命中次数>)(最近命中)`。DOWN 时重置 `gapWhiteLoggedCnt/gapWhiteMissLogged/gapWhiteInfo`。
+4) **顺带修 dev-1154 两处口径 bug**：①`registerDetailSubstrateBackground()` 顶部加 `if (whiteSwapSuppressed) return`，closeRestore 置位后 `restoreDetailAncBg()` 换回原 `InsetDrawable` 时不再被 setBackground 钩子立刻重染（dev-1154 53.700 的 `morphcolor restore` 后 `dmorph bgset 动画后+1142ms n=9` 不再发生），下次 DOWN / 新 ty2017 开窗仍照旧解除抑制；②`detailMorphPhase()` 展开参考点由 `lastDetailDecorAt` 改为 `gestureDownAt`（>0 时），addView 前的首次命中不再落「未知」，阶段可正确记 `动画中`。
+5) **未改**：未动 QS 磁贴/滑块/Ripple/触摸/长按阈值、系统转场/starting window/transition leash、窗口动画时长与布局、通知卡 `#AAD9A9E3` 与浅色字口径、详情 AGSL shader 与兜底色、胶囊光学、设置项；未恢复 dev-1142/1143 B4′ 整树换色；未 commit/tag/push。
+6) **构建交付**：`BuildTag.DIAG_BUILD="dev-1155"`，版本维持 1.06.08（vc608）；APK `气泡胶囊 1.06.08 dev-1155.apk`，sha256 `7fedc373d2bd74baf06f06e9cd7edffe9026086b2aba82a8dfb6869769d07bbe`，1780956 字节，主下载 `https://aka.doubaocdn.com/s/hT9yvKQujn`，备用下载 `https://aka.doubaocdn.com/s/nOJZh1H0IV`，dex dev-1155 计数 11（另 dex 内 `gapwhite` 字面量 2 处），v2/v3 签名通过。
+7) **复测**：覆盖安装并重启 SystemUI；长按 Wi-Fi/蓝牙，看展开前白卡是否变玻璃紫；等详情完全打开 1 秒后关闭，紧盯回收白卡是否也变玻璃紫，回 QS 后连接组磁贴应保持正常（不被染色）；回传诊断重点看 `隙白=<n>(扫…/中…)`、`gapwhite …` 或 `gapwhite miss …`、`染底=n(动x/晚y)`、`详情玻璃=ok…`。若 `隙白=0` 且 `扫>0`，说明这两段白卡不在 View.background 可命中的树里（大概率系统自定义 onDraw/位图或转场层），需按只读探针另定位。
+
+## §19.309 dev-1156 两段间隙白卡系统侧只读探针（转场图层创建栈/几何轨迹 + SystemUI 窗口表）
+
+日期：2026-12-26（dev-1155 13:12 诊断复盘后，用户确认「在系统窗口侧加只读探针定位白卡载体」并回复「开始」）
+
+1) **dev-1155 诊断复盘**：13:12 诊断 `隙白=0(扫135/中0)`；展开段拍点 `gapwhite miss 展开+160/+210/+260/+310/+350/+390 扫=272`（全树 701 节点，约 60% 被 `isGapWhiteExcluded` 整枝跳过：connectivity 磁贴子树 + 通知栈）；唯一命中仍是 `dmorph 动画中+427ms LaunchableFrameLayout #AAFFFFFF→#74D9A9E3 n=2`（addView +436ms 前 9ms，即详情窗内部 substrate，两段白卡不是它）；本次关闭走「收起整栏」（`removeDetailLayer → scheduleCloseRestore(900ms)`，19.675 `wbg restore`），日志无 `removeView ty=2017`，`回收+` 扫描 0 条。dev-1143 红卡同层证据：08:12:54.484 `vwhiteswap bg LaunchableFrameLayout 980x1408 from=#AAFFFFFF to=#FF6E6B`（形变rm2017+900）、08:15:36.935 `vwhiteswap restore n=1 ok=1`（恢复的即该层）；`ConnectivityQSTileViewImpl 430x429 #FFFFFFFF→#FF6E6B` 为 B4′ 误换（dev-1144 已禁）；`earlyCoralBeforeAdd` 1143 零命中。
+2) **SurfaceLayerProbe（只读）**：
+   - `recordTransitionName()`（名称命中 snapshotstartingwindow/startingwindow/task-snapshot/transition-leash 等）事件串追加创建栈（`shortStack()`，跳过本模块/Thread/Handler/SurfaceControl 自身帧，最多 3 帧），记 `gaplyr` 用。
+   - build 命中转场名的 SurfaceControl 登记 `watchedTrans`；Transaction 的 `setPosition/setScale/setAlpha/setCornerRadius` 对 `watchedTrans` 记几何轨迹（每键去重、≤36 条），`drainTransGeo()` 取走；`clearTransitionEvents()` 一并清空轨迹。
+3) **ShadeGlassSkin（SystemUI 只读探针 + 回收入口补齐）**：
+   - `gapWindowProbe(stage)`：间隙拍点枚举 `systemUiWindowInfos()`（≤14 扇），签名变化才记一行 `gapwin <stage> <ty>:<类名>#id <w>x<h> v=<0/1> bg=<DecorView背景> fb=<Window.mBackgroundFallbackDrawable> ; …`（≤10 条）。
+   - `gapLayerProbe(stage)`：间隙拍点取走转场图层事件与几何轨迹，记 `gaplyr <stage> …`（≤10 条）、`gaptgeo <stage> …`（≤12 条）。
+   - `scheduleCloseRestore()` 内补挂 `scheduleGapWhiteClose()`：收起整栏/面板收起路径（不经 removeView）也进入回收间隙扫描与探针；DOWN 重置 `gapProbeLoggedCnt/gapLyrLoggedCnt/gapPosLoggedCnt/lastGapWinSig`。
+4) **未改**：未改任何换色/视觉/触摸/转场/动画行为；`scanGapWhite` 的排除名单与替换逻辑、详情 AGSL、通知卡口径、QS 磁贴/滑块/Ripple、设置项均未动；未放宽 `isGapWhiteExcluded`（等探针先定载体）；未 commit/tag/push。
+5) **构建交付**：`BuildTag.DIAG_BUILD="dev-1156"`，版本维持 1.06.08（vc608）；APK `气泡胶囊 1.06.08 dev-1156.apk`，sha256 `3764737e12252171ad4b567e0b646dcf2c7e4d2aecf1a35d2084ea665b1358d8`，1780956 字节，主下载 `https://aka.doubaocdn.com/s/FIUAiMUCT4`，备用下载 `https://aka.doubaocdn.com/s/IA8TbgEkg6`，dex dev-1156 计数 11（`gapwin`/`gaptgeo` 字面量各 1），v2/v3 签名通过。
+6) **复测**：覆盖安装并重启 SystemUI；长按 Wi-Fi/蓝牙等详情打开约 1 秒后关闭，回传诊断重点看 `gaplyr/gaptgeo`（哪段代码在间隙里建了 SnapshotStartingWindow/transition-leash 层、随拍点的 pos/scale/alpha 是否对应白卡从磁贴放大）、`gapwin`（间隙内是否有新窗口/兜底底图颜色）、`隙白=`（回收段是否开始出现 `回收+` 扫描）。
+
+## §19.310 dev-1157 两段间隙白卡载体只读追查（排除子树全树白底 / 磁贴子树结构 / 像素采样 / gapwin 压缩）
+
+日期：2026-12-26（dev-1156 13:27:53 诊断后，用户批准 4 条后执行）
+
+1) **dev-1156 诊断结论**：`隙白=0(扫112/中0)`；展开段 `gapwhite miss 展开+160..+390 扫=271`、回收段 `回收+32 扫=271`（本次关闭发生 removeView，回收扫描链路确认跑通，零命中）；`gaplyr/gaptgeo` 全程 0 条、整份诊断无 `surf` 行 → 无 SystemUI 侧 starting/snapshot/leash 转场图层；`gapwin` 仅 2 条（49.856 展开+60、50.459 回收+32，均被 420 字截断）、addView 前无新窗；时间线：DOWN 44.65 → +427ms `pcolor #AAFFFFFF ← GradientDrawable.setColor:1221` → +577ms `dmorph #AAFFFFFF→#74D9A9E3` → +590ms `addw ty=2017 DecorView#333e096 0x0` → anim350（`xf` 显示 `LaunchableFrameLayout 980x1408 a=1.00 s=1.00 t=0,0`，窗口 Surface 级形变）；49.896 白树仍有 `ConnectivityQSTileViewImpl 430x429 bg=#FFFFFFFF`；50.167 `wbg restore n=1 fb=1` + `pcolor #AAFFFFFF`（restore）。
+2) **只读探针（不改色、不放宽 `isGapWhiteExcluded` 换色规则）**：
+   - `gapExcludedTreeProbe(stage)`：间隙拍点对 `collectWhiteTreeRoots()` 全部子树（含 connectivity/通知栈等被 1143 白树与 1155 间隙扫描跳过的节点）做不剪枝只读遍历；命中条件 `isShown && alpha>0.05 && w,h≥180 && 面积≥全屏1%` 且 bg/fg 浅白（`gapWhiteishColor`：alpha≥8、min(rgb)≥170、spread≤70；BitmapDrawable 取 1x1 平均色），输出 `gaptree <stage> hit=n/扫数 类#id:resName w×h@x,y s= a= bg=/fg=`（签名变化才记，≤10 条）。
+   - `gapTileSubtreeDump(stage)`：对 `qsTileTargets` 中首个已附着的 Connectivity 磁贴做只读子树 dump（磁贴自身 + 3 层父链 + ≤10 子节点，含屏幕坐标/尺寸/scale/alpha/可见/bg 色），记 `gaptile <stage> …`（签名变化才记，≤6 条）。
+   - `gapPixelProbe(stage)`：`SurfaceControl.screenshot(Rect,int,int,int)` 反射裁中心带（22%~78% x × 26%~68% y）缩 56×70，统计平均 RGB、浅白(min≥200)像素占比、中心像素，记 `gappx <stage> …`（变化才记，≤16 条）；取不到方法/失败降级只记 `gappx <stage> noapi|fail`。
+   - `gapWindowProbe` 压缩格式（`n=总数` + ≤8 扇窗、每窗类名 ≤12 字、id ≤5 位、bg ≤20 字、fb ≤10 字），保证 420 字内不被截断（≤14 条）；`addView ty==2017` 当下补记 `gapwin addw` 与 `gaptree addw`。
+   - 拍点挂载：展开 +60..+600 每拍 `gapExcludedTreeProbe`/`gapTileSubtreeDump`，+110/+260/+390 加 `gapPixelProbe`；回收 +32..+860 同构，+80/+250/+400 加 `gapPixelProbe`；DOWN 复位 `gapExTreeLoggedCnt/gapTileDumpLoggedCnt/gapPxLoggedCnt/lastGapExTreeSig/lastGapTileSig/lastGapPxTxt`。
+3) **未改**：未改任何换色/视觉/触摸/转场/动画行为；`scanGapWhite`、`applyGapWhiteOne`、`isGapWhiteExcluded`、详情 AGSL、通知卡口径、QS 磁贴/滑块/Ripple、设置项均未动；未 commit/tag/push。
+4) **构建交付**：`BuildTag.DIAG_BUILD="dev-1157"`，版本维持 1.06.08（vc608）；APK `气泡胶囊 1.06.08 dev-1157.apk`，sha256 `93f067ff26028953f64a762fe7a1f5325e0e2330b14ecd413dbff2fc42f08334`，1785052 字节，主下载 `https://aka.doubaocdn.com/s/9jZjJ9c2kV`，备用下载 `https://aka.doubaocdn.com/s/GOWMWUTmh9`，dex 含 `gaptree/gaptile/gappx/gapwin` 字面量各 1，v2/v3 签名通过。
+5) **复测**：覆盖安装并重启 SystemUI；长按 Wi-Fi/蓝牙等详情打开约 1 秒后关闭，回传诊断重点看 `gaptree`（被排除子树里 0~590ms 有无浅白大块及屏幕坐标/scale）、`gaptile`（连接组磁贴子树长按期间结构变化）、`gappx`（0~590ms 屏幕中心带是否真的变白）、`gapwin`（不截断的完整窗口表 + `addw` 时刻是否含新详情窗）。
+
+## §19.311 dev-1158 间隙白卡只读追查二：像素采样修复 + gaptree 覆盖 + WM Shell 转场 dump
+
+日期：2026-12-26（dev-1157 13:38:25 诊断后，用户批准 4 条后执行）
+
+1) **dev-1157 诊断结论**：`形变控=` 首次落到实处——`dur=420 AccelerateDecelerateInterpolator L=com.android.wm.shell.transition.DefaultSurfaceAnimator$1 … mAnim=AnimationSet mHasAlpha=false mFlags=192 mLastEnd=420 mClipRect=(0,0-1080,2400) mRoundedContentBounds=TransitionAnimationHelper$RoundedContentPerDisplay bounds=(0,0-1080,2400)`，`anim-stk` 栈 `…<-android.os.<截>.start<-com.android.wm.shell.transition.DefaultTransitionHandler.lambda$startAnimation$2:681` → 形变是 **WM Shell 转场动画**（Surface/leash 级），UI 线程 View 不动（`xf` 恒 `a=1.00 s=1.00 t=0,0`）。`gappx` 5 条全 `noapi`（Android 16 无 `SurfaceControl.screenshot(Rect,int,int,int)`）；`gaptree` 仅 `回收+32 hit=0/1400`（撞上限没扫完，展开段条目被 260 条事件环挤掉、summary 无计数）；`gaptile 回收+32 tile=ConnectivityQSTile 430x430@88,340 v0 bg=#FFFFFFFF`（重建磁贴不可见时的原始白 Ripple 层，17.605 才被包成 MediaGlassDrawable）；`gapwin 回收+32/+80 n=11` 完整不截断、全 `fb=-`、无新窗；`隙白=0(扫123/中0)`；`vset` 仅 QS 收起磁贴 `setScale 0.85`；`sct` 仅 WallpaperWindowToken/notification_panel_dim setAlpha；`surf=0/gaplyr=0/layerOK=0`。
+2) **gappx 修复**：新增 `gapCaptureBitmap(crop,w,h)`——优先 `android.window.ScreenCapture.captureDisplay()`（无参静态 → `ScreenshotHardwareBuffer.asBitmap()` → 裁剪缩 56×70），备用反射 `SurfaceControl` 静态 `screenshot*/captureDisplay*`（按参数个数 2/3/4/5 猜参）；首次记 `gappx api=<来源或 none(sig=…)>`，失败记 `gappx <stage> fail api=…`；成功按中心带记 `gappx <stage> 56x70 avg=r,g,b lt=浅白% ctr=#色`（≤16 条）。`gapPxApiTxt` 记录 api。
+3) **gaptree 覆盖与计数**：`gapExcludedTreeProbe` 改为先扫 `qsTileTargets` 里已附着的 Connectivity 磁贴子树、再扫 `collectWhiteTreeRoots()`；每根 ≤500、总 ≤2400，签名带 `r[根=visits,…]` 与 `!` 满标；`gaptree big <stage>` 输出屏幕面积前 6 可见 View（类名/尺寸/屏幕坐标/scale/alpha/bg 色或类名，含 `bg=null` 自绘，签名变化 ≤8 条）；summary 新增 `隙探=展a/回b/中c/满d`。
+4) **WM Shell 转场只读 dump**：`hookShellTransitionTrace(cl)` hook `com.android.wm.shell.transition.DefaultTransitionHandler.startAnimation`（before，入参 `TransitionInfo`）：记 `transit type=… ch=N [i m=mode leak名 终点Rect snap?] …`（≤6 条）；找不到类/方法在安装期记一次 `transit nohook`；hook 成功写入 `挂=…+转场$n`。
+5) **未改**：换色/视觉/触摸/转场执行/详情 AGSL/通知卡/QS 磁贴/滑块/Ripple/设置项均未动；未放宽 `isGapWhiteExcluded`；未 commit/tag/push。
+6) **构建交付**：`BuildTag.DIAG_BUILD="dev-1158"`，版本维持 1.06.08（vc608）；APK `气泡胶囊 1.06.08 dev-1158.apk`，sha256 `d2b6c317879f57fcc9acb6b6d7a89dcc0cd03f1445594b290c4b552ae0ff0081`，1789148 字节，主下载 `https://aka.doubaocdn.com/s/4GCoRbrtyu`，备用下载 `https://aka.doubaocdn.com/s/yTF2w5nvx5`，dex 含 `gappx api=`/`gaptree big`/`transit `/`隙探=`/`gapCaptureBitmap`/`hookShellTransitionTrace`/`DefaultTransitionHandler` 字面量各 1，v2/v3 通过。
+7) **复测**：覆盖安装并重启 SystemUI；长按 Wi-Fi/蓝牙等详情打开约 1 秒关闭回 QS，回传诊断重点看 `隙探=`（展开/回收扫了多少、命中/满标次数）、`gappx api=`/`gappx 展开+… lt=%`（0~590ms 屏幕上是否真白）、`gaptree … hit=… r[…]`、`gaptree big`、`transit …`（转场 type/changes/leash/是否 snap）；若 `挂=` 无 `+转场` 且出现 `transit nohook`，说明 Shell 类不在当前进程 ClassLoader，下版改挂 SystemUI 侧的 Shell 类加载入口。
+
+## §19.312 dev-1159 间隙白卡只读追查三：screencap 像素采样 + 白树预算/摘要 + 形变层/磁贴逐拍探针
+
+日期：2026-12-26（dev-1158 14:54:42 诊断后，用户「开始」批准）
+
+1) **dev-1158 诊断结论**：`gappx` 9 条全 `fail api=none(noCaptureDisplay)`（Android 16 无无参 ScreenCapture.captureDisplay()、SurfaceControl 无静态 screenshot/captureDisplay）；`隙探=展156/回24/中0/满180`、`gaptree 展开+60 hit=0/549! r[…Notificat=500…]`——2040 单根吃满 500 上限（全树 1034 节点），180 次全满标，hit=0 无意义；`gaptree big` 额度跨手势累计第一手势用完；`挂=…转场1` 但 transit 0 条（`DefaultTransitionHandler.startAnimation` 未触发）；第一手势 animdump `dur=400 QuickSettingsControllerImpl$3`，sct 仅 SystemUI 自身 surface → QS→详情形变是 SystemUI 进程内 ValueAnimator；时间线 `+426ms pcolor=#AAFFFFFF(GradientDrawable.setColor:1221)` → `+637ms dmorph bgset LaunchableFrameLayout#4d49808 #AAFFFFFF→#74D9A9E3` → `+650ms addw ty=2017 DecorView#1f2cb4`（详情窗挂上前 13ms 底已换色）；`早=30中30`（root_tile_dialog 980x1408 详情层命中）；`wbg restore n=0 fb=0` 仍在；`gaptile` 见 `ConnectivityQSTile 430x430@88,340 v0 bg=#FFFFFFFF`（重建磁贴 isShown=false → 不进白树 hit）。
+2) **像素采样换可用路径（只读）**：删除 gapCaptureBitmap(ScreenCapture/SurfaceControl 反射)；新 `gapPixelProbe` 在独立单线程 `bc-gappx`（busy 标志防重入）跑 `gapExecRaw`：先 `/system/bin/screencap` raw，失败回退 `su -c screencap`，2 秒看门狗，读 stdout（≤40MB）不落盘；`gapParseRawHeader` 反推 12/16 字节头（w,h,format）；按 40px 网格统计全屏 avg / 浅白(min≥200)占比 / 浅白格(<50%)外接框 bbox / 详情卡区(居中 980x1408 比例)均色 / 中心像素；输出 `gappx <stage> WxH via=direct(rc=0 size=…) at=+Nms t=Nms avg=r,g,b lt=n% card=r,g,b ctr=#… lcells=n bbox=x,y-x,y`（≤16 条/手势）；结果摘要写 `gapPxApiTxt` → summary `像素探=`（如 `ok 展开+110 via=su(…) t=220ms lcells=3 bbox=…` 或 `fail 展开+110 direct:small(0),su:ERR:…`）。拍点：展开 110/310/520ms，回收 80/250/400ms（原 110/260/390）。
+3) **gaptree 预算与摘要**：每根上限 500→2000、总 2400→6000；扫描顺序 详情根(lastDetailDecor)→Connectivity 磁贴子树→其余窗口根（D=/T=/类名前缀 r[…]）；命中/根统计写 `gapTreeSummary` → summary `白树探=<stage> hit=…`（≤520 字，独立于 420 事件环）；异常写 `gapTreeErr` → `树异=`；`gapExTreeLoggedCnt`/`gapBigLoggedCnt`/`gapTileDumpLoggedCnt` 在 DOWN 复位（不再跨手势耗尽）；`gaptree` 每手势 ≤12 条、`gaptree big` 每手势 ≤8 条。
+4) **形变层/磁贴逐拍只读**：新增 `gapMorphLayerProbe`（去壳根 shadeRoot 子树 ≤1600 节点，列 `isShown && alpha>0.05 && 面积≥1%` 且 `|scaleX/Y−1|>0.02` 或 `alpha<0.95` 的可见 View，≤8 条，输出 `形变层 <stage> n=… 类名:res WxH@x,y s= a= bg=`，并写 summary `形变层=`）；新增 `gapTilePoseProbe`（第一个 Connectivity 磁贴的 WxH@x,y / scale / alpha / translation / v0|v1 / att / bg 类名+色，写 `磁贴探 …` 事件与 summary `磁贴探=`）。两者接进展开/回收每个拍点。
+5) **dmorph 补 owner 状态**：`dmorph …` 行尾加 `att1|att0 WxH root=<窗口根类名>`（确认 #AAFFFFFF 阶段 LaunchableFrameLayout 是否已挂树、在哪个窗）。
+6) **事件环**：`traceKeyEvents` 260 → 400。
+7) **未改**：换色/视觉/详情玻璃/QS 磁贴/触摸/长按/Ripple/转场执行/设置项；`isGapWhiteExcluded`、`scanGapWhite`、`applyGapWhiteOne` 未动。未 commit/tag/push。
+8) **构建交付**：`BuildTag.DIAG_BUILD="dev-1159"`，版本 1.06.08（vc608）；APK `气泡胶囊 1.06.08 dev-1159.apk`，sha256 `381944d8252f7ed734285127dcce6fc4392a848297919971169d50e5caab56c2`，1793244 字节，主 `https://aka.doubaocdn.com/s/LnfGtMVtVM`，备 `https://aka.doubaocdn.com/s/aCex2rceNJ`；dex 含 `白树探=`/`树异=`/`形变层=`/`磁贴探=`/`像素探=`/`lcells=`/`bc-gappx`/`/system/bin/screencap`/`dev-1159` 各 1，v2/v3 通过。
+9) **复测**：覆盖安装+重启 SystemUI；长按 Wi-Fi/蓝牙等详情打开约 1 秒后关闭回 QS；回传诊断重点看 `像素探=`/`gappx 展开+… lcells= bbox=`（哪一刻屏幕真的白、白区位置是 430×430 磁贴位还是 980×1408 卡位）、`白树探=`（是否扫完无 `!` + 有没有 `bg=#…` 命中）、`形变层=`/`磁贴探=`、`dmorph … att1/att0`。
+
+## §19.313 dev-1160 间隙白卡只读追查四：addView 后 350ms 形变窗补拍 + 进程内 PixelCopy + 命中常驻
+
+日期：2026-12-26（dev-1159 15:08:01 诊断后，用户回「开始」批准）
+
+1) **dev-1159 诊断结论**：`隙探=展48/回33/中45/满0`（81 次扫描跑完 0 截断，45 次有命中），但事件导出 30k 截断在 15:07:53.047，之前 展开+60..+300 的命中串丢了；`白树探=回收+860 hit=0/1567 r[T=29,FrameLayo=8,RegionInt=4,RegionInt=3,RegionInt=1,EdgeBackV=1,Notificat=1518,…]`；`形变层` 每拍 n=1518 全空（只扫了 2040 根，没扫详情窗根）；`磁贴探` 每拍 `ConnectivityQSTile 430x430@88,340 s=1.00/1.00 a=1.00 v0 att1 bg=RippleDrawable#FFFFFFFF`（磁贴没被放大）；`dmorph bgset … n=2 att0 0x0 root=LaunchableFrameLayout` → `addw ty=2017`，之后才是 `形变[anim350+270ms]` 至 `anim350+900ms`——**放大形变全在 addView 之后，而 展开 拍点在 addView 当下被 `cancelGapWhiteTasks()` 取消，从未拍过**；回收段 `+341ms wbg restore n=1 fb=1`、`pcolor=#AAFFFFFF(GradientDrawable.setColor:1195)`、`morphcolor restore n=1 ok=1 swaps=0`、`bg LaunchableFrameLayout 980x1408 [恢复]`——详情底被我们还原回 `#AAFFFFFF`；`像素探=fail 回收+400 direct:small(0),su:ERR:IOException`。
+2) **addView 后 350ms 形变窗补拍（只读）**：新增 `scheduleGapWhiteOpenAfterAdd()`（`addw ty=2017` 后调用，复用 `gapWhiteToken`/`gapWhiteTasks`，回收/取消时一并停）：`展后+40/+90/+150/+220/+300/+380/+460` 各拍 `gapWindowProbe` / `gapExcludedTreeProbe`（D= 详情根优先）/ `gapTilePoseProbe` / `gapMorphLayerProbe`；`展后+40/+150/+300/+460` 加 `gapPixelCopyProbe`。
+3) **形变层探针扩到详情窗根**：`gapMorphLayerProbe` 改为扫 `D=lastDetailDecor`（已附着）、`S=shadeRoot/qsShadeRootCached`、`G=gestureScanRoots` 三组根（去重，每根 ≤1200、总 ≤2400，输出 ≤8 条，行首带 `D:/S:/G:` 前缀，根自身缩放/半透也列 `ROOT`），只写 summary `形变层=`；`gapTilePoseProbe` 也只写 summary `磁贴探=`——两探针逐拍 `traceKey` 行撤掉（给 18k 事件预算腾位）。
+4) **进程内 PixelCopy 像素采样**：新增 `gapPixelCopyProbe(stage)` + `GapPx2Batch`（≤500ms 超时兜底）+ `gapPx2Stat`：对 `D=lastDetailDecor` 的 Window 与 `S=shadeRoot` 的 Window（`findWindowOf` 取 Window）各 `PixelCopy.request(win, Rect(0,0,w,h), ARGB_8888 全尺寸位图, 回调, mainHandler)`，≤180×240 抽样统计 `avg=r,g,b / lt=浅白%(min≥200) / lc=浅白格数(18×24, ≥50% 格) / bbox / ctr`，事件 `px2 <stage> D … ; S …`（≤24 条），summary 写 `像素2=`；无窗记 `nowin(WxH)`，失败记 `fail:code=N` 或 `fail:<异常类>:<msg前30>`。挂载：展后 +40/+150/+300/+460、回收 +80/+250/+400（回收同时保留 `gapPixelProbe`）。
+5) **screencap 失败原因外显**：`gapExecRaw` 异常串加 message（`ERR:<类>:<msg前36>`）；`gapScreenCaptureSample` 候选改 `direct(/system/bin/screencap) / su / /system/bin/su / /sbin/su`，失败串 take 150。
+6) **白树命中常驻**：`gapExcludedTreeProbe` 命中非空时写 `gapTreeLastHit=("<stage> <sig>").take(420)` → summary `白树中=`，不被后续 0 命中或导出截断覆盖；`白树探=` 仍为最新一次。
+7) **未改**：换色/视觉/还原时机/详情玻璃/QS 磁贴/触摸/长按/Ripple/转场执行/设置项均未动；`isGapWhiteExcluded`/`scanGapWhite`/`applyGapWhiteOne` 未动；未 commit/tag/push。
+8) **构建交付**：`BuildTag.DIAG_BUILD="dev-1160"`，版本 1.06.08（vc608）；APK `气泡胶囊 1.06.08 dev-1160.apk`，sha256 `8507ffde38ea2863eb8679d547fffebb65a400a0ec1a7e3ec1e749ff145e3933`，1797340 字节，主下载 `https://aka.doubaocdn.com/s/0jJOUop02k`；dex 含 `白树中=`/`像素2=`/`展后+`/`px2 `/`nowin(`/`/sbin/su`/`dev-1160`；v2/v3 通过。
+9) **复测**：覆盖安装+重启 SystemUI；长按 Wi-Fi/蓝牙等详情打开并等完全展开约 1 秒，再点底部收起整栏；回传诊断重点看 `白树中=`（形变窗里扫到的浅白 View 是谁、坐标尺寸）、`展后+… gaptree hit=`、`形变层=`（D: 前缀有无比例如 980x1408 被缩放/半透的层）、`像素2=`/`px2 展后+… D/S avg= lt= lc= bbox=`（详情窗/遮罩窗自身内容在 +40..+460ms 是紫粉还是白）。
+
+## §19.314 dev-1161 间隙白卡只读追查五：PixelCopy 选窗修复 + 每目标独立超时 + 白树命中留档 + 回收时序
+
+日期：2026-12-26（dev-1160 15:19:38 诊断后，用户回「开始吧」批准）
+
+1) **dev-1160 诊断结论**：`像素2=`/`px2` 四次全 `S fail:IllegalArgumentException:Only able to copy windows with…`（异常 message 被截 30 字，`findWindowOf` 退回“第一个候选 Window”疑似选到非硬件渲染器的窗）；`px2 展后+40 tmo`——D 窗回调 500ms 未回且全局 `gapPx2Busy` 把 +150/+300/+460 全跳过；`像素探=fail … su:IOException:Cannot run program "su": error=13`（SystemUI 域 EACCES，su 变体确认死路）；`白树中=展开+600 hit=1 … ConnectivityQSTileViewImpl 430x429@88,329 bg=#FFFFFFFF`（仅展开前段 QS 磁贴白底噪声）；`形变[anim350+270…900]` View 级 `DecorView 1080x2400 a=1.00 s=1.00`、`la 980x1408 a=1.00 s=1.00`；回收段 `wbg restore n=0 fb=0` 在 +1552ms，未提前还原；`回收+32` 窗口表已无详情 Decor（移除后系统退出动画只剩 leash）。
+2) **PixelCopy 选窗修复**：`gapPx2ResolveWindow(root)`——先从 DecorView(root) 自身及父类字段找 `decorView===root` 的 Window，找不到才退回 `findWindowOf`；`gapPx2WinInfo` 首见即记 `px2win <stage> <tag> win=<类> dec= vri= hw= att=`（≤8 条）；异常 message 截断 30→120 字。
+3) **去全局 busy，每目标独立 250ms 超时**：删 `GapPx2Batch`/`gapPx2Busy`；`gapPx2OneWindow(stage, tag, root, seq)` 单独 request + `tmo250` 兜底（超时**不 recycle**，避免渲染线程写已回收位图）；结果 `gapPx2Emit` 单窗一条事件（≤40 条），summary `像素2=` 同 stage 多窗以 ` ; ` 拼接。
+4) **白树命中留档**：`gapTreeHitList` 只收 `展后*/回收*/addw/remw` 非零命中，最多 3 条；summary `白树中=` 取最近 2 条 ` ‖ ` 拼接（≤420 字）；展开前段 QS 磁贴白底不再覆盖。
+5) **回收段补“移除前最后一帧”**：`removeView/removeViewImmediate` 新增 `hookMethodBefore`——详情 Decor 命中时 `gapCloseMark("rmv")` 并对 D/S 各抓一次 `回收前` PixelCopy；新增 `回收时序=`（`gapCloseUpAt` 以 UP 为基准，`rmv` / `wbg`(restoreWindowBgSaved 末尾) / `mint`(restoreMorphTint 末尾) 各打 +Nms，DOWN 清零）。
+6) **降噪**：`gapPixelProbe` 每手势只探一次 direct（`gapPxDirectTriedSeq`）；`gapScreenCaptureSample` 删 su/bsu/ssu 三条候选。
+7) **未改**：换色/视觉/还原时机/详情玻璃/QS 磁贴/触摸/长按/Ripple/转场执行/设置项均未动；未 commit/tag/push。
+8) **构建交付**：`BuildTag.DIAG_BUILD="dev-1161"`，版本 1.06.08（vc608）；APK `气泡胶囊 1.06.08 dev-1161.apk`，sha256 `594128abddd396c9d2fa9d04d70bb58ace3dc9e9860ab6960122f20f54960cbc`，1797340 字节，主下载 `https://aka.doubaocdn.com/s/cRRU7r93Ho`；dex 含 `px2win`/`回收前`/`回收时序=`/`tmo250`/`mint`/`dev-1161`；v2/v3 通过。
+9) **复测**：覆盖安装+重启 SystemUI；长按 Wi-Fi/蓝牙等详情打开约 1 秒后点底部收起整栏；回传诊断重点看 `px2win`（选的哪个窗、dec/vri/hw/att）、`px2 展后+… D/S …`（第一张真像素：avg/lt/lc/bbox）、`px2 回收前 D …`、`回收时序=`、`白树中=`。
+
+## §19.315 dev-1162 回退版：停用 PixelCopy 采样 + 撤 removeView before 钩子（dev-1161 卡死重启善后）
+
+日期：2026-12-26（dev-1161 15:32:03 诊断后，用户反馈「卡了然后 systemui 重启会锁屏界面」并回「开始」批准）
+
+1) **dev-1161 诊断结论**：这份诊断来自**重启后的新 SystemUI 进程**（`扫=4 触=8 根换=1`，宿主侧 `状态栏=深（47349ms前 … 钩=-）` → 旧进程状态栏通道约 15:31:16 断掉）；新进程 trace（15:31:51.237 DOWN `local=378,1937`）只做了 12 拍展开扫描（`隙探=展12/回0`），**`addw ty=2017` 0 条、无 `px2`/`px2win`/`回收时序=`** → dev-1161 新代码在该 trace 里从未跑到；旧进程崩溃前日志随进程消亡丢失。
+2) **卡死嫌疑**：dev-1161 唯一新增的重量级路径——① 删 `gapPx2Busy` 后展后 +40/+150/+300/+460 与回收 80/250/400 共 7 拍 × D/S 两窗，最多 14 个全尺寸 ARGB 位图（1080×2400≈10.4MB、980×1408≈5.5MB）**在主线程** `Bitmap.createBitmap`、`PixelCopy.request`、回调主线程 `gapPx2Stat` 逐行 `getPixels`，250ms 超时不回收；dev-1160 因选窗错误全部立刻 `IllegalArgumentException`（从未真正抓图），1161 修好选窗后首次真正执行。② `removeView/removeViewImmediate` 的 `hookMethodBefore` 在窗口拆除瞬间对即将销毁的窗发 PixelCopy。③ 双钩子（before+after）。
+3) **dev-1162 改动（只删探针，不动视觉/换色/还原时机）**：
+   - `scheduleGapWhiteOpenAfterAdd` 删 `展后+40/+150/+300/+460` 的 `gapPixelCopyProbe` 调度；`scheduleGapWhiteClose` 删 `回收+80/+250/+400` 的 `gapPixelCopyProbe` 调度。
+   - `gapPixelCopyProbe(stage)` 改为直接 `return` 空实现（不再创建位图、不再 `PixelCopy.request`、不再主线程统计）；`gapPx2OneWindow/gapPx2ResolveWindow/gapPx2WinInfo/gapPx2Emit/gapPx2Stat` 保留定义但零调用（dex 中已无 `回收前` 调用点）。
+   - 撤掉 `removeView/removeViewImmediate` 的 `hookMethodBefore`，恢复只挂 after 单钩子；`gapCloseMark("rmv")` 挪到 after 钩子 `isDetailWin` 分支开头（只写字符串）。
+   - 保留 dev-1161 零成本项：`白树中=`（`gapTreeHitList` ≤3 条 / summary 最近 2 条）、`回收时序=`（rmv/wbg/mint）、`gapPixelProbe` 每手势一次（后台 `gapPxExec` 单次 direct `screencap`，无位图分配）。
+4) **未改**：换色/视觉/还原时机/详情玻璃/QS 磁贴/触摸/长按/Ripple/转场执行/设置项均未动；未 commit/tag/push。
+5) **构建交付**：`BuildTag.DIAG_BUILD="dev-1162"`，版本 1.06.08（vc608）；APK `气泡胶囊 1.06.08 dev-1162.apk`，sha256 `f4fc89a082caf2bf8e6bdceacc9daf5fdd75c7fcf750c12bee296322261fd33d`，1797340 字节，主下载 `https://aka.doubaocdn.com/s/uV7v90YAiV`；dex 含 `dev-1162`/`白树中=`/`回收时序=`/`像素2=`，已无 `回收前`；v2/v3 通过。
+6) **复测**：覆盖安装 dev-1162（必要时重启 SystemUI）→ 重复之前会卡死的操作（长按 Wi-Fi/蓝牙等详情打开 → 等约 1 秒 → 点底部收起整栏），复测多次；确认不再卡死/重启后回传诊断看 `白树中=`/`回收时序=`/`白树探=`。若仍卡死，则说明与 PixelCopy 无关，下一步改为整包退回 dev-1160 探针集并逐项二分。
+
+## §19.316 dev-1163 后台单发 PixelCopy（展后+150 仅 D 窗）+ 回收时序按手势对齐 + ccr 打点
+
+日期：2026-12-26（dev-1162 15:42:59 诊断后，用户确认「白卡还在」并回「开始」批准）
+
+1) **dev-1162 诊断结论**：未复现卡死——同一份内存环形 trace 里同时含 15:42:49 蓝牙长按与 15:42:54 锁屏触摸（同一 SystemUI 进程，日志连续无空洞；`触=85 探针计=触8 隙探=展87/回24`）；15:42:51.227 `CANCEL` + 15:42:54.26 `hit=keyguard_message_area_container` 是中途锁屏再点亮（15:42:58.165 宿主 App pid 10784→19249 为解锁后重开宿主导出），非 SystemUI 重启。蓝牙长按时间线：`+439ms pcolor=#AAFFFFFF` → `+649ms dmorph bgset 动画中 LaunchableFrameLayout #AAFFFFFF→#74D9A9E3 n=1` → `+667ms addw ty=2017 DecorView` → 形变窗采样 +270…+900ms（详情 DecorView 1080×2400 a=1.00 s=1.00、la 980x1408 a=1.00 s=1.00、磁贴 bg=RippleDrawable）；摘要 `详情玻璃=ok1/gate0/gpu0/帧0/plan0/绘败0/兜底0`、`替底=LaunchableFrameLayout<-InsetDrawable GradientDrawable(-3)`、`染底=1(动1/晚0)`、`白树中=` 仍为 ConnectivityQSTileViewImpl `#FFFFFFFF` 噪声、`像素探=fail 展开+110 direct:small(0)`。
+2) **回收时序 rmv 缺失原因更正**：dev-1162 只看到 `回收时序=wbg=+1414ms`——该次回收不是 `removeView` 触发，而是锁屏 UP 后 NotificationPanel 收起走 `scheduleCloseRestore → scheduleGapWhiteClose`（`回收+32` 15:42:54.991），`rmv` 打点自然不出现；不是 DOWN 清零导致。
+3) **dev-1163 改动（只动探针，视觉/换色/还原时机/触摸/转场零改动）**：
+   - **后台单发 PixelCopy**：仅在 `scheduleGapWhiteOpenAfterAdd` 的 `展后+150` 一拍调 `gapPixelCopyProbe("展后+150")`（其余拍点、回收段一律不调）。新 `gapPx2ShotBg(stage, root)` 跑在 `gapPxExec`（bc-gappx）后台线程：`gapPx2ResolveWindow` 选窗 → `Bitmap.createBitmap(ww,wh,ARGB_8888)` → `PixelCopy.request(win, rect, bmp, cb, gapPx2CbHandler)`（回调线程 `HandlerThread("bc-gappx2")` 仅计数 + CountDownLatch.countDown）→ 本线程 `latch.await(600ms)` → 本线程 `gapPx2Stat` → `gapPx2Emit` → `recycle`；超时只报 `D <w> x <h> tmo600` 且**不 recycle**（交给 GC）；`gapPx2Busy`（AtomicBoolean）全局互斥同一时刻最多 1 张；`gapPx2ShotSeq` 每手势最多 1 张。只抓 D 详情窗（不抓 S 遮罩窗）。删旧 `gapPx2OneWindow`（主线程分配版）。
+   - **回收时序按手势对齐**：新增 `gapCloseUpSeq`（UP 时记 `traceGestureSeq`），`gapCloseMark` 只在 `gapCloseUpSeq == traceGestureSeq` 时打点；DOWN 不再清 `gapCloseUpAt`，只清 `gapCloseTimelineTxt`。
+   - **补 `ccr` 打点**：`scheduleCloseRestore` 入口打 `gapCloseMark("ccr")`（面板收起/收起整栏路径）。
+   - 沿用：`白树中=`（`gapTreeHitList`）、`回收时序=`（rmv/ccr/wbg/mint）、`gapPixelProbe` 每手势一次（后台 direct screencap）。
+4) **未改**：换色/视觉/还原时机/详情玻璃/QS 磁贴/触摸/长按/Ripple/转场执行/设置项均未动；未 commit/tag/push。
+5) **构建交付**：`BuildTag.DIAG_BUILD="dev-1163"`，版本 1.06.08（vc608）；APK `气泡胶囊 1.06.08 dev-1163.apk`，sha256 `79bf1c7c6ee0c0dfbaf3cb5ecc18f25603995d766a7dcb52170d9a28e3abc3c7`，1797340 字节，主下载 `https://aka.doubaocdn.com/s/XQ8SvjqTfF`；dex 含 `dev-1163`/`bc-gappx2`/`tmo600`/`px2win`/`白树中=`/`回收时序=`，无 `回收前`；v2/v3 通过。
+6) **复测**：覆盖安装 dev-1163 → 重启 SystemUI → 长按 Wi-Fi/蓝牙（等详情打开约 1 秒）→ 点底部收起整栏，做 2～3 次；回传诊断重点看：`px2 展后+150 D 980 x 1408 avg=… lt=…% lc=… bbox=… ctr=#…`（或 `tmo600`/`fail:code=`）、`px2win`、`回收时序=`（应同时有 `ccr`/`wbg`/`mint`，经 removeView 时有 `rmv`）、以及是否再次卡死。
+
+## §19.317 dev-1164 修 gapPx2Stat 格式串（UnknownFormatConversionException 'l'）
+
+日期：2026-12-26（dev-1163 15:50:11 诊断后）
+
+1) **dev-1163 诊断结论**：未再卡死（同进程 trace 15:50:01.7→15:50:10.6 连续；`触=139 探针计=触13 隙探=展139/回20`）；回收时序已能完整串起：`回收时序=wbg=+253ms mint=+253ms ccr=+334ms wbg=+1235ms`（`ccr` 补齐、按手势对齐生效）；蓝牙长按时间线 `+430ms pcolor=#AAFFFFFF → +622ms dmorph bgset 动画中 #AAFFFFFF→#74D9A9E3 → +636ms addw ty=2017 → 形变窗 +270…+900ms（详 a=1.00 s=1.00 / la a=1.00 s=1.00） → UP +1571ms → 收回 wbg restore n=1 fb=1 → morphcolor restore n=1 ok=1`；`白树中=` 仍为 ConnectivityQSTileViewImpl `#FFFFFFFF` 噪声。
+   **PixelCopy 已真正跑通**：`像素2=展后+150 D err:UnknownFormatConversionException:Conversion = 'l'`——`PixelCopy.request` 成功（code==SUCCESS）后进 `gapPx2Stat` 时被 dev-1160 遗留格式串 `"lt=${…}% lc=$lc bbox=$bbox ctr=#%08X".format(center)` 里的裸 `% l` 打断（`%` 被当转换符 → 'l' 非法）；说明后台单发链路（选窗/位图/请求/回调/统计入口）全部正常、无卡死。
+2) **dev-1164 改动（只修一行输出格式，别的一字未动）**：`gapPx2Stat` 返回改为分段 format——`val avgTxt = "%.0f,%.0f,%.0f".format(…)`、`val ctrTxt = "#%08X".format(center)`、`return "avg=$avgTxt lt=${light*100/cnt}% lc=$lc bbox=$bbox ctr=$ctrTxt"`（不再把含 `%` 的整句丢给 `String.format`）。
+3) **未改**：视觉/换色/还原时机/除格式串外的所有探针都未动；未 commit/tag/push。
+4) **构建交付**：`BuildTag.DIAG_BUILD="dev-1164"`，版本 1.06.08（vc608）；APK `气泡胶囊 1.06.08 dev-1164.apk`，sha256 `4ae9e146b589ab85ce7412e875fac682cf8d04c3d439d5a97f3354c60d04c971`，1797340 字节，主下载 `https://aka.doubaocdn.com/s/lvMFHsCPYv`；dex 含 `dev-1164`/`bc-gappx2`/`tmo600`/`avg=`；v2/v3 通过。
+5) **复测**：覆盖安装 dev-1164 → 重启 SystemUI → 长按 Wi-Fi/蓝牙（等详情打开约 1 秒）→ 收起，做 2～3 次；回传诊断看 `像素2=展后+150 D 980 x 1408 avg=R,G,B lt=…% lc=… bbox=x0,y0-x1,y1 ctr=#AARRGGBB`（或 `tmo600`/`fail:code=`）。
+
+## §19.318 dev-1165 像素采样加密到 3 拍（展后+60/+150/+260）+ 画窗/白源/配色 进 summary
+
+日期：2026-12-26（dev-1164 16:51:28 诊断后，用户回「开始」批准）
+
+1) **dev-1164 诊断结论**：PixelCopy 三次采样首次拿到真实数据（summary `像素2=展后+150 D 1080 x 2400 avg=16,16,17 lt=5% lc=31 bbox=60,300-540,800 ctr=#FF000000 ; D 1080 x 2400 avg=72,57,74 lt=0% lc=0 bbox=- ctr=#FFC591BE ; D 1080 x 2400 avg=67,53,70 lt=0% lc=0 bbox=- ct…`，第三条被 190 字截断）。
+   - ① 几乎全黑（`avg=16,16,17`、`ctr=#FF000000`），仅一块浅白 bbox `60,300-540,800`（浅白面积≈7.2%，与蓝牙磁贴 430×429@88,329 的面积 7.1% 一致）→ 「白卡」即一块**磁贴大小、磁贴位置**的白块，不是整窗 #AAFFFFFF 铺满、也不是 dialog 980×1408 形状。
+   - ②③ 已为紫粉玻璃（`ctr=#FFC591BE`，≈#D9A9E3 系），`lt=0%` 无白。
+   - 该白块位置/尺寸/颜色与 `白树中= ConnectivityQSTileViewImpl 430x429@88,329 bg=#FFFFFFFF` 完全一致 → 此前一直被当噪声丢掉的命中很可能就是载体本身（磁贴长按 RippleDrawable 白底被系统放大/快照，或替底 dmorph 漏抓）。
+   - 未卡死；`px2`/`px2win` 行仍从未出现在 trace（原因未查明，summary 有值）→ 选窗信息看不到。
+2) **dev-1165 改动（仍只读探针，视觉/换色/还原时机/触摸/转场零改动）**：
+   - **采样加密**：`scheduleGapWhiteOpenAfterAdd` 在 `展后+60/+150/+260` 三拍调 `gapPixelCopyProbe("展后+$d")`；`gapPixelCopyProbe` 放宽为每手势最多 3 张（新 `gapPx2ShotCnt`，换手势清零），仅接受 `展后+60/+150/+260` 三个 stage；仍只用 `bc-gappx` 后台单发 + `gapPx2Busy` 全局互斥 + 600ms 超时只报 `tmo600` 不 recycle。
+   - **`像素2=` 不截断/不覆盖**：`gapPx2Emit` 改为按手势（`traceGestureSeq`）累积 `gapPx2Entries`（≤4 条），每条带 stage 前缀，拼串上限 190→300 字；summary `像素2=${...take(320)}`（原 200）。
+   - **`像素窗=`**：`gapPx2ShotBg` 每次把 `gapPx2WinInfo`（win/dec/vri/hw/att）写入 `gapPx2WinTxt`（带 stage），summary 新增 ` 像素窗=`（≤140 字）。
+   - **`白源=`**：新 `gapPx2WhiteFinder(stage, root)`——某拍 `gapPx2Stat` 含浅白（`lc>0`）时立刻 `mainHandler.post` 在详情 DecorView 树只读扫描：可见、宽高≥120 且 bg/fg 为白系（`gapWhiteishColor`）的 View（类名:resName 尺寸@屏幕坐标 a bg fg，≤4 条，扫 ≤1200 节点）；结果写 `gapPx2WhiteTxt`，summary 新增 ` 白源=`（≤300 字）；扫不到记 `hit=0/<n> 无`（即白块不在详情窗 View 树内 → 来自系统快照/磁贴 Ripple）。
+   - **`配色=`**：`applyDetailMorphOne` 每次换色写 `gapDmorphTxt`（tag/phase/类名/原色→新色/n），summary 新增 ` 配色=`（≤160 字），不用翻 trace 也能对照白/紫与 dmorph 命中。
+   - trace `px2` 落环上限 40→60 条（仍可能看不到，以 summary 为准）。
+3) **未改**：视觉/换色/还原时机/详情玻璃/QS 磁贴/触摸/长按/Ripple/转场执行/设置项均未动；未 commit/tag/push。
+4) **构建交付**：`BuildTag.DIAG_BUILD="dev-1165"`，版本 1.06.08（vc608）；APK `气泡胶囊 1.06.08 dev-1165.apk`，sha256 `31486f2b0dedc9c329a3125992b6dfbddcfeb7cc48f798b4ecba3ec79a1d54a1`，1797340 字节，主下载 `https://aka.doubaocdn.com/s/92Dq5kddoI`；dex 含 `dev-1165`/`展后+60`/`展后+260`/`像素窗=`/`白源=`/`配色=`；v2/v3 通过。
+5) **复测**：覆盖安装 dev-1165 → 重启 SystemUI → 长按蓝牙/无线（等详情打开约 1 秒）→ 点底部收起整栏，做 2～3 次；回传诊断看 `像素2=`（应含 展后+60/+150/+260 三段）、`像素窗=`、`白源=`、`配色=`。
+
+## §19.319 dev-1166 补齐 +60/+260 像素拍点（dev-1165 延迟表漏了 60/260）+ 白块颜色（lrgb/bc）+ 同拍白源 + skip 标记
+
+日期：2026-12-26（dev-1165 17:02:51 诊断后）
+
+1) **dev-1165 诊断结论**：
+   - 白块**稳定复现**且数值与 dev-1164 第①次采样完全一致：`像素2=展后+150 D 1080 x 2400 avg=16,16,17 lt=5% lc=31 bbox=60,300-540,800 ctr=#FF000000`。
+   - `像素窗=展后+150 win=PhoneWindow dec=1 vri=1 hw=1 att=1` → 抓的确实是 **D 详情窗**（decorView===root、已附着）。
+   - `白源=展后+150 hit=0/79 无` → 详情窗 View 树（79 节点）里**没有**白底/白前景的大 View → 白块不是 View 的 background/foreground（是 Surface 级图层/系统"起点快照"或自绘）。
+   - `配色=bgset 动画中+419ms GradientDrawable #AAFFFFFF->#74D9A9E3 n=2`；`回收时序=rmv=+827ms ccr=+827ms wbg=+1735ms mint=+1736ms ccr=+2512ms wbg=+3413ms` 正常；未卡死。
+   - **只出了 1 拍（展后+150）的原因**：`scheduleGapWhiteOpenAfterAdd` 的延迟表还是 `40,90,150,220,300,380,460`，没有 60/260 → `if (d == 60L||150L||260L)` 只命中 150。
+2) **dev-1166 改动（仍只读探针，视觉/换色/还原时机/触摸/转场零改动）**：
+   - **延迟表补 60/260**：`longArrayOf(40,60,90,150,220,260,300,380,460)`；60/260 两拍**只跑** `gapPixelCopyProbe("展后+$d")` + 同拍白源扫描，不重复跑 window/excluded/tilepos/morph 重探针；150 拍照旧跑全套并在末尾额外跑 `gapPx2WhiteFinder("展后+150 同", lastDetailDecor)`（同拍主线程扫描）。
+   - **`白源=` 按手势累积**：新增 `gapPx2WhiteEntries`（≤3 条，换手势清空），"同拍"与"拍后回调"两次扫描共存，`‖` 拼接 ≤360 字；summary `白源=${...take(360)}`。
+   - **白块颜色**：`gapPx2Stat` 追加 `lrgb=r,g,b`（浅白像素平均色）与 `bc=#AARRGGBB`（bbox 中心实际像素），用于区分 #FFFFFFFF / #AAFFFFFF / #D9A9E3。
+   - **skip 标记**：`gapPixelCopyProbe` 遇 `gapPx2Busy` 占用→ `gapPx2Emit(stage,"S","skip-busy")`；`lastDetailDecor` 空/未附着 → `skip-noroot`（都进 `像素2=` 串，可看出哪拍被挤掉）。
+3) **未改**：视觉/换色/还原时机/详情玻璃/QS 磁贴/触摸/长按/Ripple/转场执行/设置项均未动；未 commit/tag/push。
+4) **构建交付**：`BuildTag.DIAG_BUILD="dev-1166"`，版本 1.06.08（vc608）；APK `气泡胶囊 1.06.08 dev-1166.apk`，sha256 `b508f01d8e655827ac88e03b7cf7be7b73cfa3d41fb3232f9110d204ed2551f7`，1797340 字节，主下载 `https://aka.doubaocdn.com/s/iSuPRebX8W`；dex 含 `dev-1166`/`skip-busy`/`lrgb=`/`白源=`；v2/v3 通过。
+5) **复测**：覆盖安装 dev-1166 → 重启 SystemUI → 长按蓝牙/无线（等详情打开约 1 秒）→ 点底部收起，做 2～3 次；回传诊断看 `像素2=`（应有 展后+60/+150/+260 三段或 skip 标记）、`白源=`（同拍/拍后两扫）、`lrgb=`/`bc=`。
+
+## §19.320 dev-1167 白块像素级包围盒（pb）+ 白块相交 View 转储（bgDesc/ImageView.drawable）找是谁在画白
+
+日期：2026-12-26（dev-1166 17:08:15 诊断后）
+
+1) **dev-1166 诊断结论（三拍都拿到了）**：
+   - `像素2=展后+60 D 1080 x 2400 avg=16,16,17 lt=5% lc=31 bbox=60,300-540,800 ctr=#FF000000 lrgb=255,255,255 bc=#FFFFFFFF ; 展后+150 …（与 +60 完全相同）; 展后+260 D 1080 x 2400 avg=54,54,54 lt=21% lc=96 bbox=60,400-720,1300 ctr=#FFFF…(截断)`。
+   - 即：addView 后 **+60 与 +150 时详情窗里就只有一块 430×430 的纯白块**（`lrgb=255,255,255`、`bc=#FFFFFFFF`，位置=磁贴 88,340–518,770，其余全黑 `avg=16,16,17`）；到 **+260 时已变大**（bbox 60,400-720,1300 ≈ 660×900，avg=54 灰）→ 正在从磁贴位置放大成形变卡。
+   - `像素窗=展后+260 win=PhoneWindow dec=1 vri=1 hw=1 att=1`；`白源=展后+150 hit=0/79 无 ‖ 展后+260 同 hit=0/79 无 ‖ 展后+260 hit=0/79 无` → 详情窗 View 树 79 节点三次都没有白底/白前景大 View。
+   - `配色=bgset 动画中+422ms GradientDrawable #AAFFFFFF->#74D9A9E3 n=3`；`回收时序=` 本轮为空；未卡死。
+   - 结论：白块是**详情窗自己缓冲里的纯白 430×430（磁贴位置）**，不是 View 的 background/foreground（但 ImageView.drawable、bgDesc 为 null 的自绘 View、Drawable 类未知的都还没扫）。
+2) **dev-1167 改动（仍只读探针，视觉/换色/还原时机/触摸/转场零改动）**：
+   - `gapPx2Stat` 追加**像素级浅白包围盒** `pb=x0,y0-x1,y1`（遍历时记录浅白像素 min/max x/y，不再只靠 60×100 网格的 `bbox=`）。
+   - `gapPx2WhiteFinder(stage, root, region)` 增第二种模式：带 `region`（=上一行的 pb）时，列**与白块相交**的可见 View（≥80，≤5 条）：`类名:resName w×h@屏幕x,y s alpha bg=bgDesc` + ImageView 另加 `dr=Drawable类名#色`；bg/fg/drawable 判定为白系的末尾加 `白`。`gapPx2ShotBg` 在 `lc>0` 时解析 pb 并 `mainHandler.post` 调该模式。
+   - 撤掉 `展后+60/+150/+260` 的「同拍白源扫描」（dev-1166 三次都 hit=0/79，无信息量）；`白源=` 按手势最多 3 条（每条 ≤240 字）、拼接 ≤420 字。
+   - 保留 3 拍（+60/+150/+260）、`像素窗=`/`配色=`/`lrgb=`/`bc=`/`skip-busy`。
+3) **未改**：视觉/换色/还原时机/详情玻璃/QS 磁贴/触摸/长按/Ripple/转场执行/设置项均未动；未 commit/tag/push。
+4) **构建交付**：`BuildTag.DIAG_BUILD="dev-1167"`，版本 1.06.08（vc608）；APK `气泡胶囊 1.06.08 dev-1167.apk`，sha256 `f2887f5ce6e614e130e82e43aaea29fcbe5cf39f22fff45e418d4a2667adec2e`，1797340 字节，主下载 `https://aka.doubaocdn.com/s/kMtqIoeORC`；dex 含 `dev-1167`/`pb=`；v2/v3 通过。
+5) **复测**：覆盖安装 dev-1167 → 重启 SystemUI → 长按蓝牙/无线（等详情打开约 1 秒）→ 点底部收起，做 2～3 次；回传诊断看 `像素2=`（新增 `pb=` 精确包围盒）、`白源=`（应与白块相交的 View 清单：类名/bgDesc/dr/白）。
+
+## §19.321 dev-1168 ViewOverlay（GhostView/共享元素快照）只读探针——白块不在 View 树，查 DecorView overlay
+
+日期：2026-12-26（dev-1167 17:14:09 诊断后）
+
+1) **dev-1167 诊断结论**：
+   - `像素2=展后+60 … pb=90,330-516,750 (lrgb=255,255,255 bc=#FFFFFFFF) ; 展后+150 … pb=90,330-516,750（同 +60）; 展后+260 D 1080 x 2400 avg=56,44,58 lt=0% …` → 白块精确为 **426×420 @ (90,330)**（磁贴 430×430@88,340），纯白，+260 已变紫玻璃（avg=56,44,58、lt=0%）。
+   - `白源=展后+60 hit=2/79 DecorView 1080x2400@0,0 s=1.00 a=1.00 bg=ColorDrawable=#0 ; FrameLayout 1080x2400@0,0 s=1.00 a=1.00 bg=null ‖ 展后+150 同` → 与白块相交的可见 View **只有 DecorView 和整屏 FrameLayout 两个**，都不是白底；其余 77 节点在 +60/+150 时还没尺寸（未布局）。→ **白块不是 D 窗 View 树里的任何 View 画出来的**。
+   - `配色=bgset 动画中+543ms #AAFFFFFF->#74D9A9E3 n=1`；`像素窗=展后+260 win=PhoneWindow dec=1 vri=1 hw=1 att=1`；未卡死。
+   - 推断：白块最可能是**共享元素转场的 GhostView 快照**——Android `android.view.GhostView` 是 add 到宿主（DecorView）的 **ViewOverlay** 里（不在 View 树，`getOverlay()` → `ViewOverlay.mOverlayViewGroup` → children），内容 = 源 View（QS 磁贴，按下去是 `#FFFFFFFF` Ripple 白底）的快照，从磁贴位置开始放大——与全部观测吻合。
+2) **dev-1168 改动（仍只读探针，视觉/换色/还原时机/触摸/转场零改动）**：
+   - 新增 `gapOverlayProbe(stage, root)`：遍历 D 树每个 View（≤300）取其 `getOverlay()`，反射 `mOverlayViewGroup` 取 children（非空的才记），输出 `类名.ov[overlay内类名全名] 宽x高@屏幕x,y a s v bg=bgDesc`；只写 summary 新增字段 ` 白层=`（每手势 ≤3 条、每条 ≤240、拼接 ≤420）。
+   - 调用点：`scheduleGapWhiteOpenAfterAdd` 的展后 +60/+150/+260 三拍各同步探一次；`gapPx2ShotBg` 拿到 `lc>0` 的采样后在主线程补探一次（stage 后缀「后」）。
+   - 其余沿用 dev-1167：`pb=` 精确包围盒、`白源=` 相交转储、`像素窗=`/`配色=`/`lrgb=`/`bc=`/`skip-busy`、三拍。
+3) **未改**：视觉/换色/还原时机/详情玻璃/QS 磁贴/触摸/长按/Ripple/转场执行/设置项均未动；未 commit/tag/push。
+4) **构建交付**：`BuildTag.DIAG_BUILD="dev-1168"`，版本 1.06.08（vc608）；APK `气泡胶囊 1.06.08 dev-1168.apk`，sha256 `7fe92378b2e9ef41fe8f03021cfd2cba69a13da7b7bbafdd740b5da5150d0694`，1801436 字节，主下载 `https://aka.doubaocdn.com/s/V0UPsUwtsX`；dex 含 `dev-1168`/`mOverlayViewGroup`/`白层=`；v2/v3 通过。
+5) **复测**：覆盖安装 dev-1168 → 重启 SystemUI → 长按蓝牙/无线（等详情打开约 1 秒）→ 点底部收起，做 2～3 次；回传诊断看 `白层=`（是否出现 `GhostView` 之类 overlay 条目 + 尺寸/位置/alpha）。
+
+## §19.322 dev-1169 ghost 快照改色——给 ViewOverlay 里的 GhostedViewTransition ghost 换玻璃紫 #74D9A9E3（首个视觉改动）
+
+日期：2026-12-26（dev-1168 17:24:46 诊断后，经用户「开始」批准）
+
+1) **dev-1168 诊断结论（白卡载体已找到）**：
+   - `白层=展后+150 n=79 ov=4 DecorView.ov[android.widget.FrameLayout] 430x429@88,329 a=1.00 s=1.00 v=0 bg=GhostedViewTransitionA ; DecorView.ov[android.widget.FrameLayout] 0x0@0,0 … ‖ 展后+150 后 n=79 ov=4 DecorView.ov[android.widget.FrameLayout] 477x513@85,344 …`。
+   - `形变控/animdump`：`controller=AnimatedDialog$startAnimation$controller$1 … $controller.$endController=GhostedViewTransitionAnimatorController … _ghostedView=V:ConnectivityQSTileViewImpl 430x429 a=1.00 s=1.00/1.00 vis=4 bg=RippleDrawable…`。
+   - 结论：白卡 = Flyme `AnimatedDialog` 的 `GhostedViewTransitionAnimator` 把 **QS 磁贴（ConnectivityQSTileViewImpl，按下为 RippleDrawable #FFFFFFFF）的快照 ghost**（`FrameLayout`，bg=GhostedViewTransition* Drawable）add 到**详情 DecorView 的 ViewOverlay**，从磁贴位置 88,329（430×429）放大到卡片；它不在 View 树，所以此前 View/背景/换底/白树探针全找不到。
+2) **dev-1169 改动（视觉：ghost 上色）**：
+   - 新增 `isGhostBgDrawable(d)`（类名含 `GhostedViewTransition`）、`ghostTintOne(d)`（递归 LayerDrawable/DrawableWrapper 内层+自身，`colorFilter==null` 才设 `PorterDuffColorFilter(#74D9A9E3, Mode.SRC_IN)`，每个 drawable 只设一次）、`ghostTintDrawable(d, where)`、`ghostTintUnit(view, where)`（取 view.background 判 ghost → 上色；首次见/改色写 `ghostTintTxt` 并 trace `ghost改 …`）。
+   - **即时触发**：`hookOverlayTrace` 里 `ViewGroupOverlay.add(View)` 的钩子加 after 回调 → ghost 一进 overlay 立刻上色（首帧生效，不等拍点）；`ViewOverlay.add(Drawable)` 的钩子也加 after 回调 → ghost drawable 直接 add 的情况同样上色。
+   - **兜底触发**：`gapOverlayProbe` 遍历 overlay children 时，对每个 child 调 `ghostTintUnit(ch, "ov:$stage")`，+60/+150/+260 拍及拍后补探都会补色。
+   - 诊断：summary 新增字段 ` ghost=${ghostTintTxt.take(200)}`（格式 `见n/改n 色n <bg类全名> 宽x高@x,y <where>`）；`白层=` 的 bgDesc 截断从 22 → 56 字（取全类名）。
+   - 范围：不动动画参数、不改 QS 磁贴 RippleDrawable、不改其它 overlay 内容；ghost 被系统移除即结束；回收方向若走同一 ghost 机制也会被同一入口上色。颜色 `#74D9A9E3`（与 dmorph/详情玻璃一致）；若该 Flyme drawable 不尊重 colorFilter，`像素2=` 的 `lrgb` 仍为 255 → 下一步改为给 ghost 叠颜色层。
+3) **未改**：详情玻璃/QS 磁贴/触摸/长按/转场执行/设置项均未动；未 commit/tag/push。
+4) **构建交付**：`BuildTag.DIAG_BUILD="dev-1169"`，版本 1.06.08（vc608）；APK `气泡胶囊 1.06.08 dev-1169.apk`，sha256 `6a9fc5d232033fc66e69207592c15165bca9a88178ef8f4a8593f27c762f75e2`，1801436 字节，主下载 `https://aka.doubaocdn.com/s/oCf9dzv2zN`；dex 含 `dev-1169`/`GhostedViewTransition`/`ghost=`；v2/v3 通过。
+5) **复测**：覆盖安装 dev-1169 → 重启 SystemUI → 长按蓝牙/无线（看展开前白卡是否变紫玻璃）→ 点底部收起（看回收是否也变色），做 2～3 次；回传诊断看 `ghost=`（见n/改n + bg 全类名）与 `像素2=` 的 `lrgb=`（是否从 255,255,255 变紫）及 `白层=`。
+
+### §19.322.1 dev-1169 复测结果（17:54:44 诊断）——展开白卡消失
+
+- `像素2=展后+60 avg=13,11,15 lt=0% lc=0 bbox=- ; 展后+150 同 ; 展后+260 avg=35,28,37 lt=0% lc=0` → 三拍均**无浅白像素**（dev-1167/1168 在 +60/+150 有 430×430 纯白块 pb=90,330-516,750）→ 白块已被滤色消掉，+260 为暗紫玻璃。
+- `ghost=见46/改118 色1 com.android.systemui.animation.GhostedViewTransitionAnim 0x0@0,0 ov:展后+260` → 命中 ghost 46 个视图、改色 118 次；ghost bg 全类名 = `com.android.systemui.animation.GhostedViewTransitionAnimatorController$WrappedDrawable`（全类名含 GhostedViewTransition，按全名匹配才命中）。
+- `白层=展后+60 n=79 ov=4 DecorView.ov[android.widget.FrameLayout] 430x430@88,340 … bg=GhostedViewTransitionAnimatorController$WrappedDrawable` 仍在（ghost 照常存在于 overlay），但像素不再白。
+- `配色=bgset 动画中+420ms #AAFFFFFF->#74D9A9E3 n=14`；`回收时序=ccr=+493ms wbg=+1394ms`；`详情玻璃=ok23`；未卡死。
+- 备注：改(118)>见(46) 说明同一批 ghost 的 WrappedDrawable 会被多次补设 colorFilter（内层/重绘后 colorFilter 为空时 ghostTintOne 会再设），无副作用；回收方向本次无像素证据（像素拍只覆盖展开三拍）。
+
+### §19.322.2 dev-1169 用户真机验收
+
+- 用户 2026-12-26 反馈：“展开和回收都好了”——展开前白卡、回收白卡均已消除，dev-1169 定为当前定稿基线（ghost 滤色 #74D9A9E3 SRC_IN 口径不动）。
+
+## §19.323 正式版 1.06.08（vc608）· dev-1169 基线
+
+日期：2026-12-26（dev-1169 真机验收「展开和回收都好了」后由用户确认定正式版）
+
+1) **发布口径**：在 §19.193 正式版之后累计 dev-1036～dev-1169 的改动，以 dev-1169 为基线定稿。`BuildTag.DIAG_BUILD="1.06.08"`，versionName `1.06.08`、versionCode `608`（`module.prop` 同步 1.06.08/608）。
+2) **本周期主要内容**：
+   - 材质：Qyin 液态光感/清透度/指尖光晕（§19.194~§19.202）、厚玻璃/枕形造型与三档质感、设置页入口收敛；
+   - 宿主：宿主独占入场、镜像归属修复（`HostBigMirror` owner 绑定、`BigCapsulePanelHost` 取实例、收窗清镜像武装态）、壁纸帧原尺寸不放大、锁屏/桌面壁纸区分；
+   - 通知中心/QS：QS 磁贴与滑块玻璃、文案与字色判定、折叠/展开/横屏/锁屏兜底、透明档锁屏白闪兜底；
+   - 详情大卡：详情玻璃与染底 `#74D9A9E3`、形变早拍换底、**展开/回收白卡修复**——白卡载体为 Flyme `AnimatedDialog` 的 `GhostedViewTransitionAnimator` ghost（`FrameLayout`，bg=`GhostedViewTransitionAnimatorController$WrappedDrawable`）add 到详情 DecorView 的 ViewOverlay；dev-1169 给该 bg 设 `PorterDuffColorFilter(#74D9A9E3, SRC_IN)`（`ViewGroupOverlay.add(View)`/`ViewOverlay.add(Drawable)` after 钩子即时上色 + overlay 探针补色），真机验收展开与回收均不再闪白（§19.322、§19.322.1、§19.322.2）。
+3) **发布前检查**：`gradle :app:assembleRelease` EXIT=0；`apksigner verify` v2/v3 通过；dex 含 `1.06.08`/`GhostedViewTransition`/`ghost=`，不含 `dev-1169` 标记；`morphWriteEnabled=false`、`broadWhiteTreeSwapEnabled=false` 未动；关键颜色常量 `detailMorphColor=0x74D9A9E3`、`whiteSwapColor=0xAAD9A9E3` 未动；未新增设置项。
+4) **构建与产物**：
+   - git 提交 `release: 1.06.08 (vc608) 正式版（dev-1169 基线）`，标签 `v1.06.08-d1169`；
+   - APK `气泡胶囊 1.06.08 正式版（dev-1169）.apk`，1801436 字节，sha256 `9704429185e06f5e3844a3175161a44be286c512fb36490f9d47e8ebe0840ab6`，主下载 `https://aka.doubaocdn.com/s/YmVoXQpIw9`；
+   - 正式版源码包 `气泡胶囊 1.06.08 正式版源码包.zip`（`git archive v1.06.08-d1169`，前缀 `BubbleCapsule-Flyme-v1.06.08-d1169/`）。
+5) **资料库清理**：旧 dev 测试 APK（dev-1128～dev-1169）、旧 dev 源码包（dev-1044/1045/1046/1110～1119）、旧源码快照（测241/dev893/dev894/dev930/dev-968/bundle）已删除；保留历史正式版、正式版源码包、回溯点与规则说明。

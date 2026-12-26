@@ -247,7 +247,7 @@ class IslandNotificationListener : NotificationListenerService() {
             onTap: () -> Unit
         ): Boolean {
             val svc = instance ?: return false
-            val island = svc.mediaIsland ?: BigCapsulePanelHost.obtain(svc).also { svc.mediaIsland = it }
+            val island = BigCapsulePanelHost.obtain(svc)
             val snapshot = IslandPrefs.load(svc)
             return if (island.hasWindow()) {
                 island.showMessage(message, count, onTap, durationMs)
@@ -270,7 +270,14 @@ class IslandNotificationListener : NotificationListenerService() {
         }
     }
 
-    private var mediaIsland: MediaIslandView? = null
+    /**
+     * 大胶囊实例永远从进程级唯一持有者现取，不在监听器里另存一份。
+     * 承载切换 / 建窗失败重建会调用 BigCapsulePanelHost.reset() 换掉实例；
+     * 旧缓存继续拿来 show() 就会画在一扇已被销毁的旧实例上，而诊断读的是新实例
+     * （表现为：大胶囊入场日志齐全，但「大胶囊面板：无窗口」、实况落位报“没有窗参”）。
+     */
+    private val mediaIsland: MediaIslandView?
+        get() = BigCapsulePanelHost.peek()
 
     // ---- 通话行（大胶囊） ----
     private var currentCallKey: String? = null
@@ -378,8 +385,8 @@ class IslandNotificationListener : NotificationListenerService() {
         AmapLinkNav.onUpdate = null
         AmapLinkNav.stop()
         LiveNavCapsule.clear(this)
-        mediaIsland?.destroy()
-        mediaIsland = null
+        // 统一走持有者销毁并清空引用，避免 BigCapsulePanelHost.peek() 留下已销毁旧实例
+        BigCapsulePanelHost.reset()
         instance = null
         super.onDestroy()
     }
@@ -451,7 +458,10 @@ class IslandNotificationListener : NotificationListenerService() {
             uiHandler.postDelayed({
                 if (vpnGoneAt[trackKey] == stamp) {
                     vpnGoneAt.remove(trackKey)
-                    if (vpnKey.isNotEmpty()) vpnSignature.remove(vpnKey)
+                    if (vpnKey.isNotEmpty()) {
+                        vpnSignature.remove(vpnKey)
+                        vpnDisplaySignature.remove(vpnKey)
+                    }
                     // 先撤再发且新通知仍处于连接中：不误收刚挂回去的状态行
                     if (activeVpnConnected(pkg)) return@postDelayed
                     val label = runCatching {
@@ -609,7 +619,7 @@ class IslandNotificationListener : NotificationListenerService() {
                 )
                 return false
             }
-        val island = mediaIsland ?: BigCapsulePanelHost.obtain(this).also { mediaIsland = it }
+        val island = BigCapsulePanelHost.obtain(this)
         // 用户点了花朵就是明确要看到音乐岛：强制展开，不受「收在花里」「已划走」影响
         val snapshot = IslandPrefs.load(this)
         // 现查一次这个播放器的通知：标题、歌词、封面基本都在里面，比缓存的更新
@@ -715,17 +725,20 @@ class IslandNotificationListener : NotificationListenerService() {
             )
             return
         }
-        val island = mediaIsland ?: BigCapsulePanelHost.obtain(this).also { mediaIsland = it }
+        val island = BigCapsulePanelHost.obtain(this)
         record("会话监听：${active.packageName} 活跃")
         island.showFromSession(active, active.packageName, snapshot)
     }
 
-    /** 会话是不是在播（含缓冲/连播状态） */
+    /** 会话是不是在播（含缓冲/连接/切歌过渡态；过渡态不触发暂停即收） */
     private fun isPlaying(controller: MediaController): Boolean {
         val state = controller.playbackState?.state ?: PlaybackState.STATE_NONE
         return state == PlaybackState.STATE_PLAYING ||
             state == PlaybackState.STATE_BUFFERING ||
-            state == PlaybackState.STATE_CONNECTING
+            state == PlaybackState.STATE_CONNECTING ||
+            state == PlaybackState.STATE_SKIPPING_TO_NEXT ||
+            state == PlaybackState.STATE_SKIPPING_TO_PREVIOUS ||
+            state == PlaybackState.STATE_SKIPPING_TO_QUEUE_ITEM
     }
 
     /** 包名 → 已挂上回调的控制器；会话状态一变就立刻重算，不再等轮询 */
@@ -961,7 +974,7 @@ class IslandNotificationListener : NotificationListenerService() {
             CallNotify.matches(callNotification, pkg)
         ) {
             // 通话改画进大胶囊（不再单独开窗）：一行「姓名/号码 + 状态 + 接听/挂断」
-            val island = mediaIsland ?: BigCapsulePanelHost.obtain(this).also { mediaIsland = it }
+            val island = BigCapsulePanelHost.obtain(this)
             val key = "$pkg|${sbn.key}"
             if (CallNotify.isEnded(callNotification)) {
                 island.hideCall("已结束")
@@ -1091,7 +1104,7 @@ class IslandNotificationListener : NotificationListenerService() {
             // 音乐固定自绘：实况通道只留给高德导航
             // 媒体不看通知白名单：QQ 音乐 / 番茄畅听这类只挂会话的也要能拉起胶囊
             record("$pkg 走音乐岛（媒体通知=$looksMedia，有会话=$sessionMedia）")
-            val island = mediaIsland ?: BigCapsulePanelHost.obtain(this).also { mediaIsland = it }
+            val island = BigCapsulePanelHost.obtain(this)
             val prefs = IslandPrefs.load(this)
             var shown = island.show(notification, pkg, prefs)
             if (!shown) {
@@ -1492,6 +1505,7 @@ class IslandNotificationListener : NotificationListenerService() {
      */
     /** VPN / 代理状态通知的「状态指纹」：key -> 剥掉速率后的标题+正文 */
     private val vpnSignature = HashMap<String, String>()
+    private val vpnDisplaySignature = HashMap<String, String>()
     private val vpnGoneAt = HashMap<String, Long>()
     private val vpnLastPop = HashMap<String, Long>()
 
@@ -1554,6 +1568,7 @@ class IslandNotificationListener : NotificationListenerService() {
         // 永远等不到，表现就是「VPN 断了，胶囊还挂着」。
         if (VPN_OFF_WORDS.any { text.contains(it) } || VPN_OFF_WORDS.any { title.contains(it) }) {
             vpnSignature[key] = sig
+            vpnDisplaySignature.remove(key)
             vpnGoneAt.remove(key)
             vpnLastPop.remove(key)
             dispatchVpnGone(pkg, title, text)
@@ -1563,14 +1578,19 @@ class IslandNotificationListener : NotificationListenerService() {
         val old = vpnSignature[key]
         vpnSignature[key] = sig
         vpnGoneAt.remove(key)
-        if (vpnSignature.size > 16) vpnSignature.clear()
-        // 指纹只用来判「这条要不要推」：速率/时长每变一次就推一次，让行里的数字跟着走；
-        // 指纹没变（同一份文案重复贴）就不发，省一次跨进程。
-        // 会不会把胶囊反复顶出来由下载行的状态机管：收起来以后只更新留存，不再自己弹。
-        if (old == sig) return true
+        if (vpnSignature.size > 16) {
+            vpnSignature.clear()
+            vpnDisplaySignature.clear()
+        }
+        val line2 = vpnLine2(text)
+        val displaySig = vpnDisplaySignature(text, sig)
+        // 状态指纹不变时，仍允许上下行速率文案变化刷新同一行；速率也没变才跳过。
+        // 提取不到速率时 displaySig 退回状态指纹，连接时长等裸数字不会造成每秒刷新。
+        if (old == sig && vpnDisplaySignature[key] == displaySig) return true
+        vpnDisplaySignature[key] = displaySig
         dispatchVpnCapsule(
             title.ifBlank { "VPN" },
-            vpnLine2(text),             // 只留 ↑ 上行 / ↓ 下行两条速率，够短不会被省略号吞
+            line2,
             pkg,
             key,
             runCatching { sbn.notification.contentIntent }.getOrNull()
@@ -1603,7 +1623,7 @@ class IslandNotificationListener : NotificationListenerService() {
         }
     }
 
-    private fun vpnLine2(text: String): String {
+    private fun vpnRates(text: String): Pair<String?, String?> {
         fun pick(sym: String): String? {
             Regex("$sym\\s*(\\d+(?:\\.\\d+)?\\s*[KMGT]?B/s)")
                 .find(text)?.let { return it.groupValues[1].replace(" ", "") }
@@ -1611,14 +1631,23 @@ class IslandNotificationListener : NotificationListenerService() {
                 .find(text)?.let { return it.groupValues[1].replace(" ", "") }
             return null
         }
-        val up = pick("↑")
-        val down = pick("↓")
+        return pick("↑") to pick("↓")
+    }
+
+    private fun vpnLine2(text: String): String {
+        val (up, down) = vpnRates(text)
         return when {
             up != null && down != null -> "↑ $up   ↓ $down"
             up != null -> "↑ $up"
             down != null -> "↓ $down"
             else -> text
         }
+    }
+
+    /** 只有提取到明确速率时才按速率增量刷新；否则退回连接状态指纹，避免时长每秒触发。 */
+    private fun vpnDisplaySignature(text: String, stateSignature: String): String {
+        val (up, down) = vpnRates(text)
+        return if (up != null || down != null) "rates|$up|$down" else "state|$stateSignature"
     }
 
     private fun vpnFingerprint(title: String, text: String): String {
@@ -1770,7 +1799,7 @@ class IslandNotificationListener : NotificationListenerService() {
         val n = sbn.notification ?: return
         val key = downloadKey ?: return
         val pkg = sbn.packageName ?: downloadPkg
-        val island = mediaIsland ?: BigCapsulePanelHost.obtain(this).also { mediaIsland = it }
+        val island = BigCapsulePanelHost.obtain(this)
         val onOpen = {
             runCatching { IslandLaunch.open(this, n.contentIntent, pkg, false) }
             Unit

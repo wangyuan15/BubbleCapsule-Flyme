@@ -90,7 +90,7 @@ object DockBus {
         var bottom = 0
         val snapshot = synchronized(liveBigViews) { liveBigViews.toList() }
         for (v in snapshot) {
-            val b = runCatching { v.visibleBottomPx() }.getOrDefault(0)
+            val b = runCatching { v.liveBottomPxValid() }.getOrDefault(0)
             if (b > bottom) bottom = b
         }
         bottom
@@ -518,13 +518,15 @@ object DockBus {
      * 队列里还有消息时宿主会自己把花留着（只撤音乐那一份）。
      */
     fun clearMediaDock(context: Context) {
-        if (!mediaDocked) return
+        // 大胶囊展开时 mediaDocked=false，但 musicLive 仍可能为 true（花是音乐盒）。
+        // 不能只看 mediaDocked 提前返回，否则暂停后要等 5 秒轮询才切应用盒。
+        if (!mediaDocked && !musicLive) return
         mediaDocked = false
         mediaTap = null
         val ctx = context.applicationContext ?: context
         // 只撤音乐那一份：有消息就换成纯消息花，没消息就收花。
         // 开还是收交给 FlowerCarrier 的同一个判据，不再在这里重写分支。
-        DockBus.musicLive = false
+        musicLive = false
         FlowerCarrier.refresh(ctx, "媒体停")
         Log.d(TAG, "media dock cleared (nothing playing)")
     }

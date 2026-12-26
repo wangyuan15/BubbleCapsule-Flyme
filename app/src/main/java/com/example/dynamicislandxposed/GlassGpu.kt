@@ -22,7 +22,7 @@ import android.os.SystemClock
  * 几条踩过的坑都写在下面：
  * - 作为 `Paint.setShader` 编译等于 shader 阶段，**不允许 discard**，出界要返回全透明；
  * - `setInputBuffer` 要求 BitmapShader 是 CLAMP 且没有 localMatrix，采样坐标自己换算；
- * - 弯折带必须窄于半高的 0.85，否则上下两条带在垂直中线打架，出现横向错位接缝。
+ * - 弯折带必须窄于半高的 0.42（dev-1079 §19.245 起），否则上下两条带在垂直中线打架，出现横向错位接缝。
  */
 internal object GlassGpu {
 
@@ -102,7 +102,11 @@ internal object GlassGpu {
         alpha: Float = 1f,
         disp: Float = 0.020f,
         hard: Float = 0f,
-        tintColor: Int = 0
+        tintColor: Int = 0,
+        /** dev-1036 §19.195：Qyin 清透度 0..1；0 = 与 1.06.08 完全同一公式 */
+        clarity: Float = 0f,
+        /** dev-1077 §19.243：纹理档（玻璃内流纹/水波纹）0=关 1=开 */
+        ripple: Float = 0f
     ): Boolean {
         if (!available()) return false
         val rs = ensureShader(bmp) ?: return false
@@ -134,19 +138,33 @@ internal object GlassGpu {
             val tintG = ((tintColor ushr 8) and 255) / 255f
             val tintB = (tintColor and 255) / 255f
             rs.setFloatUniform("uTint", tintR, tintG, tintB, tintA)
+            rs.setFloatUniform("uClarity", clarity.coerceIn(0f, 1f))
+            // dev-1076 §19.240：厚玻璃多层厚边强度 = 厚度滑条比例（0..1）
+            val slab = (thickDp / GlassStyle.GPU_THICK_MAX_DP).coerceIn(0f, 1f)
+            rs.setFloatUniform("uSlab", slab)
+            // dev-1077 §19.243：纹理档（流纹）开关
+            val ripIn = ripple.coerceIn(0f, 1f)
+            rs.setFloatUniform("uRipple", ripIn)
 
             val nowDiag = SystemClock.elapsedRealtime()
             if (lastUniforms.isEmpty() || nowDiag - lastDiagAt >= 200L) {
                 lastDiagAt = nowDiag
                 val kNow = (thickDp * density) * (1f - 1f / ior.coerceAtLeast(1.001f))
+                // dev-1079 §19.245：生效弯折带（与 shader 内 band 同式，封顶 hb*0.42）
+                val hbPx = minOf(rect.width(), rect.height()) * 0.5f
+                val bandPx = minOf(
+                    maxOf(bandDp * density, thickDp * density * 0.5f), hbPx * 0.42f
+                )
                 val uni = "sz=${"%.0f".format(rect.width())}x${"%.0f".format(rect.height())}" +
                     " fb=${if (fullBand) 1 else 0}" +
                     " r=${"%.1f".format(rClamped)}" +
                     " th=${"%.1f".format(thickDp * density)}" +
                     " n=${"%.2f".format(ior)}" +
                     " k=${"%.1f".format(kNow)}" +
-                    " band=${"%.1f".format(bandDp * density)}" +
+                    " band=${"%.1f".format(bandPx)}" +
                     " den=${"%.2f".format(density)}" +
+                    " slab=${"%.2f".format(slab)}" +
+                    " rip=${if (ripIn > 0.5f) 1 else 0}" +
                     " off=${"%.0f".format(offsetX)},${"%.0f".format(offsetY)}" +
                     " tint=#${"%06X".format(tintColor and 0xFFFFFF)}@${"%.2f".format(tintA)}"
                 lastUniforms = uni
@@ -217,6 +235,9 @@ uniform float uTexScale;
 uniform float uEdgeOnly;
 uniform float uFullBand;
 uniform float4 uTint;
+uniform float uClarity;
+uniform float uSlab;
+uniform float uRipple;
 
 float sdRoundBox(float2 p, float2 b, float r) {
     float2 q = abs(p) - b + r;
@@ -243,14 +264,16 @@ half4 main(float2 p) {
 
     float dist = max(-d, 0.0);
     // dev-895：和「液态玻璃实验台」物理胶囊（GlassLabView）完全同一套公式：
-    // 弯折带从胶囊边缘起算，带宽不超过半高的 0.85；偏移 = -法线 × 厚度 × (1 - 1/n)，
+    // 弯折带从胶囊边缘起算，带宽不超过半高的 0.42（dev-1079 §19.245）；偏移 = -法线 × 厚度 × (1 - 1/n)，
     // 沿内法线向胶囊内侧取样（只取胶囊压住的背景），边缘最强、带尾衰减到 0；
     // RGB 用 +uDisp / 0 / -uDisp 三个偏移分开采样做出色散。
     // 之前 dev-888~894 的「sampleDepth = edgeDist*(1-m)」是向边缘方向采样，
     // 方向反了且没有色散，结果像把被压住的背景放大贴回边缘，形变很弱；
     // 实验台那颗是经典的边缘压缩式液态弯折，这里直接对齐它。
     float hb = min(hs.x, hs.y);
-    float band = min(uBand, hb * 0.85);
+    // dev-1076 §19.240：厚度也撑开弯折带（默认 45%→18dp < 带宽 20dp 不变；调厚后带宽跟着涨）
+    // dev-1079 §19.245：新枕形下弯折带与贴边斜面环统一成一条带（封顶 0.85→0.42 hb）
+    float band = min(max(uBand, uThick * 0.5), hb * 0.42);
     float t = clamp(dist / max(band, 0.001), 0.0, 1.0);
     float bend = 1.0 - smoothstep(0.0, 1.0, t);
 
@@ -261,7 +284,10 @@ half4 main(float2 p) {
     // 折射率 1.4 上下正好跨过这个临界点，表现为阈值两侧字方向不一样）。
     // 把 k 限到 0.55*band：最大导数 0.825<1，任何折射率/厚度/带宽下都保持单调，不再翻字；
     // 折射强度到顶后饱和，只增强高光/色散，不越过折叠临界点。
-    float k = min(kRaw, band * 0.55);
+    // dev-1036 §19.195（Qyin clarity）：清透度只削边缘弯折与菲涅尔提亮，不放大；
+    // clarity=0 时与原式完全一致，clarity 越高边缘越柔、中心越干净。
+    float clarity = clamp(uClarity, 0.0, 1.0);
+    float k = min(kRaw * (1.0 - 0.20 * clarity), band * 0.55);
     float2 off = -n * (k * bend);
     float maxOff = hb * 0.55;
     float offLen = length(off);
@@ -277,6 +303,20 @@ half4 main(float2 p) {
     }
 
     float2 base = p + uOffset;
+    // dev-1077 §19.243：纹理档——玻璃内流纹/水波纹（三组正弦叠加的等效流纹，屏幕坐标不随窗移动）。
+    // 梯度同时驱动采样偏移（越大越像厚纹理砖的扭曲）与 3D 法线扰动；强度随厚度↑、清透度↓。
+    float2 ripG = float2(0.0);
+    if (uRipple > 0.5) {
+        float ra = base.x * 0.045 + base.y * 0.021;
+        float rb = base.x * 0.028 - base.y * 0.052 + 1.7;
+        float rc = base.x * 0.071 + base.y * 0.063 + 0.9;
+        ripG = float2(
+            0.045 * cos(ra) + 0.028 * cos(rb) + 0.043 * cos(rc),
+            0.021 * cos(ra) - 0.052 * cos(rb) + 0.038 * cos(rc)
+        );
+        float thickF = 0.30 + 0.70 * clamp(uSlab, 0.0, 1.0);
+        off += ripG * (80.0 * thickF * (1.0 - 0.45 * clarity));
+    }
     half4 cr = content.eval((base + off * (1.0 + uDisp)) * uTexScale);
     half4 cg = content.eval((base + off) * uTexScale);
     half4 cb = content.eval((base + off * (1.0 - uDisp)) * uTexScale);
@@ -303,20 +343,71 @@ half4 main(float2 p) {
     sg = sg * (1.0 - tintA) + tintG * tintA;
     sb = sb * (1.0 - tintA) + tintB * tintA;
 
-    // dev-917：半圆柱玻璃的立体明暗 —— 上半部受光提亮、中部柔和高光带、下半部压暗
+    // dev-917：半圆柱玻璃的立体明暗（dev-1077 起弱化为 30%，主明暗交给下面 3D 法线打光）
     float ny = clamp(lp.y / max(hs.y, 1.0), -1.0, 1.0);
     float topLit = smoothstep(0.15, -1.0, ny);
     float bottomDark = smoothstep(0.12, 1.0, ny);
     float domeSpec = exp(-pow((ny + 0.58) / 0.17, 2.0));
-    float domeK = 1.0 + 0.10 * topLit - 0.15 * bottomDark;
-    sr = clamp(sr * domeK + 0.05 * domeSpec, 0.0, 1.0);
-    sg = clamp(sg * domeK + 0.05 * domeSpec, 0.0, 1.0);
-    sb = clamp(sb * domeK + 0.05 * domeSpec, 0.0, 1.0);
+    float domeK = 1.0 + (0.10 * topLit - 0.15 * bottomDark) * 0.30;
+    float domeAdd = 0.05 * domeSpec * 0.35;
+    sr = clamp(sr * domeK + domeAdd, 0.0, 1.0);
+    sg = clamp(sg * domeK + domeAdd, 0.0, 1.0);
+    sb = clamp(sb * domeK + domeAdd, 0.0, 1.0);
 
-    float fres = pow(1.0 - t, 3.0);
-    sr = sr + fres * uFres + 0.02;
-    sg = sg + fres * uFres + 0.02;
-    sb = sb + fres * uFres + 0.02;
+    // ==== dev-1077 §19.242 / dev-1078 §19.244 / dev-1079 §19.245：枕形 / 梯台厚玻璃造型 ====
+    // 弯折带 band 已封顶 hb*0.42（与贴边斜面环同一条带），t 同时驱动位移折射与枕形几何。
+    // 截面按「枕形」塑形且贴边：外圆弧倒角(t 0→0.12) → 线性斜面(0.12→0.42) → 内圆弧收口(0.42→0.62) → 平面。
+    // 斜面只占外缘 ≤0.62*band（≤0.26*hb），中间保留平面，短卡片不再在中线合拢出折线。
+    float slab = clamp(uSlab, 0.0, 1.0);
+    float sAtt = slab * (1.0 - 0.35 * clarity);
+    float slOuter = smoothstep(0.0, 0.12, t);
+    float slInner = 1.0 - smoothstep(0.42, 0.62, t);
+    float slope = slOuter * slInner;
+    float tilt = clamp(uThick / max(band, 1.0) * 0.45, 0.0, 1.15);
+    float3 N = normalize(float3(
+        n.x * tilt * slope + ripG.x * 9.0,
+        n.y * tilt * slope + ripG.y * 9.0,
+        1.0
+    ));
+    float3 Lv = normalize(float3(-0.55, -0.83, 0.60));
+    float3 Hv = normalize(Lv + float3(0.0, 0.0, 1.0));
+    float diff = max(dot(N, Lv), 0.0);
+    float spec = pow(max(dot(N, Hv), 0.0), 48.0);
+    float liteAtt = (0.35 + 0.65 * slab) * (1.0 - 0.35 * clarity);
+    float shadeK = 1.0 + (diff - 0.47) * 0.55 * liteAtt;
+    sr *= shadeK;
+    sg *= shadeK;
+    sb *= shadeK;
+    float specAdd = spec * 0.50 * liteAtt;
+    sr += specAdd;
+    sg += specAdd;
+    sb += specAdd;
+
+    // dev-1076 §19.240：厚玻璃多层厚边（强度 ∝ 厚度 uSlab，清透度越高削得越多）：
+    // 外倒角柔光 → 内壁暗带 → 焦散亮带（方向光已由上面 3D 法线接管）
+    float wt = (t - 0.16) / 0.09;
+    float wall = exp(-wt * wt) * 0.22 * sAtt;
+    sr *= (1.0 - wall);
+    sg *= (1.0 - wall);
+    sb *= (1.0 - wall);
+    float ct = (t - 0.46) / 0.12;
+    float caustic = exp(-ct * ct) * 0.085 * sAtt;
+    sr += caustic;
+    sg += caustic;
+    sb += caustic;
+    float bt = (t - 0.035) / 0.035;
+    float bevel = exp(-bt * bt) * 0.18 * sAtt;
+    sr += bevel;
+    sg += bevel;
+    sb += bevel;
+
+    // dev-1077：菲涅尔改按 3D 法线 1-N.z（斜面越陡越亮），不再只看距边距离
+    float fresN = clamp(1.0 - N.z, 0.0, 1.0);
+    float fres = pow(fresN, 1.5);
+    float fresAdd = fres * uFres * (1.0 - 0.36 * clarity);
+    sr = sr + fresAdd + 0.02;
+    sg = sg + fresAdd + 0.02;
+    sb = sb + fresAdd + 0.02;
     // dev-896：最外 2px 硬亮线强度由 uHard 控制（0 = 完全去掉，外侧字与带内折射字无缝拼接）
     float rim = (1.0 - smoothstep(0.0, 2.0, dist)) * uHard;
     sr = sr + rim;

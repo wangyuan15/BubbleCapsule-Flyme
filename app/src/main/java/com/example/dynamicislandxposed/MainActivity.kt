@@ -152,6 +152,7 @@ class MainActivity : AppCompatActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         runCatching { GlassStyle.ensureLabPreset(this) }
+        runCatching { GlassStyle.ensureSlabPreset(this) }
         CrashLog.install(this)
         super.onCreate(savedInstanceState)
         BlurProbe.load(this)
@@ -739,31 +740,16 @@ class MainActivity : AppCompatActivity() {
         blurRadius.onTrackingStop = {
             IslandBridge.updateConfig(this@MainActivity, IslandPrefs.load(this@MainActivity))
         }
-        // 折射手感：厚度 / 折射率 / 弯折带 / 边缘提亮。默认值等于原来写死那组常量，
-        // 不动就是旧观感；拨一下就能看出每一维各自在干什么。
+        // dev-1112 §19.265：玻璃厚度/折射率/弯折带宽三滑杆合并为单「玻璃厚度」；
+        // 内部仍写回原 KEY_GPU 三字段（折射率 130+round(s*0.29)，带宽 max(1, 厚度dp×0.5)），
+        // 边缘提亮/硬亮线/色散三项保持独立。
         val gp0 = GlassStyle.gpuParams(this@MainActivity)
         val thick = Ui.SliderRow(this@MainActivity, "玻璃厚度", 100, gp0.thickPct) { "$it" }
         thick.onValueChanged = { v ->
-            GlassStyle.saveGpu(sp, thickPct = v)
+            GlassStyle.saveGpuForThick(sp, v)
             RowWindowCore.refreshAll()
         }
         thick.onTrackingStop = {
-            IslandBridge.updateConfig(this@MainActivity, IslandPrefs.load(this@MainActivity))
-        }
-        val iorRow = Ui.SliderRow(this@MainActivity, "折射率 ×100", 200, gp0.iorX100 - 0) { "$it" }
-        iorRow.onValueChanged = { v ->
-            GlassStyle.saveGpu(sp, iorX100 = v.coerceAtLeast(100))
-            RowWindowCore.refreshAll()
-        }
-        iorRow.onTrackingStop = {
-            IslandBridge.updateConfig(this@MainActivity, IslandPrefs.load(this@MainActivity))
-        }
-        val bandRow = Ui.SliderRow(this@MainActivity, "弯折带宽", 40, gp0.bandDp) { "${it}dp" }
-        bandRow.onValueChanged = { v ->
-            GlassStyle.saveGpu(sp, bandDp = v.coerceAtLeast(1))
-            RowWindowCore.refreshAll()
-        }
-        bandRow.onTrackingStop = {
             IslandBridge.updateConfig(this@MainActivity, IslandPrefs.load(this@MainActivity))
         }
         val fresRow = Ui.SliderRow(this@MainActivity, "边缘提亮", 100, gp0.fresPct) { "$it" }
@@ -792,8 +778,6 @@ class MainActivity : AppCompatActivity() {
             IslandBridge.updateConfig(this@MainActivity, IslandPrefs.load(this@MainActivity))
         }
         addView(thick)
-        addView(iorRow)
-        addView(bandRow)
         addView(fresRow)
         addView(hardRow)
         addView(dispRow)
@@ -982,38 +966,83 @@ class MainActivity : AppCompatActivity() {
                     }
                 }
             )
-            addView(divider())
-            addView(
-                settingRow(
-                    "🫧", "胶囊磨砂（中间磨砂层）",
-                    "只控制胶囊中间：开=系统模糊磨砂，关=透明；折射由下面「透镜边缘」开关控制",
-                    sw(GlassStyle.KEY_ENABLED, false) {
-                        // dev-832：不再借抓帧来「刷新」，直接让在屏胶囊按新开关重画。
-                        // dev-865：AppRowPanel 行窗（小胶囊）和大胶囊主窗不在 RowWindowCore.allRows 里，
-                        // 必须再走一遍 CONFIG 下发，由 ACTION_CONFIG 调 refreshMaterials() 重铺材质，
-                        // 否则拨这个开关只有注入行会变，小胶囊没有任何反应。
-                        // dev-935/936：磨砂开关参与「三开关全关→固定白字」判定，先重算字色再重铺
+            // dev-1077 §19.243 / dev-1080 §19.247：玻璃质感三选一（透明 / 磨砂 / 纹理），磨砂唯一入口
+            val matBtns = LinearLayout(this@MainActivity).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+            }
+            val matBtnList = ArrayList<Pair<Int, TextView>>()
+            fun refreshMatButtons() {
+                val cur = GlassStyle.material(this@MainActivity)
+                matBtnList.forEach { (m, btn) ->
+                    val on = m == cur
+                    btn.setTextColor(if (on) Color.WHITE else 0xFF4A4F5C.toInt())
+                    btn.background = GradientDrawable().apply {
+                        cornerRadius = dp(10).toFloat()
+                        setColor(if (on) 0xFF2F6BFF.toInt() else 0xFFEEF1F7.toInt())
+                        setStroke(dp(1), if (on) 0xFF2F6BFF.toInt() else 0xFFDCE1EB.toInt())
+                    }
+                }
+            }
+            listOf(
+                GlassStyle.MATERIAL_CLEAR to "透明",
+                GlassStyle.MATERIAL_FROSTED to "磨砂",
+                GlassStyle.MATERIAL_TEXTURE to "纹理"
+            ).forEachIndexed { idx, (m, label) ->
+                val btn = TextView(this@MainActivity).apply {
+                    text = label
+                    textSize = 13f
+                    gravity = Gravity.CENTER
+                    setPadding(dp(12), dp(6), dp(12), dp(6))
+                    layoutParams = LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.WRAP_CONTENT,
+                        ViewGroup.LayoutParams.WRAP_CONTENT
+                    ).apply { if (idx > 0) leftMargin = dp(6) }
+                    setOnClickListener {
+                        // 磨砂档仍写既有 KEY_ENABLED（内部口径不变）：选磨砂=开，选透明/纹理=关
+                        sp.edit()
+                            .putInt(GlassStyle.KEY_GLASS_MATERIAL, m)
+                            .putBoolean(GlassStyle.KEY_ENABLED, m == GlassStyle.MATERIAL_FROSTED)
+                            .apply()
                         GlassStyle.forgetAllTone()
                         RowWindowCore.refreshAll()
                         BigCapsulePanelHost.peek()?.refreshMaterials()
                         IslandBridge.updateConfig(this@MainActivity, IslandPrefs.load(this@MainActivity))
-                    }, null
+                        refreshMatButtons()
+                        Toast.makeText(
+                            this@MainActivity,
+                            "玻璃质感：" + GlassStyle.materialName(m),
+                            Toast.LENGTH_SHORT
+                        ).show()
+                    }
+                }
+                matBtnList.add(m to btn)
+                matBtns.addView(btn)
+            }
+            refreshMatButtons()
+            addView(
+                settingRow(
+                    "🪞", "玻璃质感",
+                    "透明=清透整面折射；磨砂=中间系统模糊磨砂；纹理=玻璃内流纹/水波纹",
+                    matBtns, null
                 )
             )
             addView(divider())
+            // dev-1080 §19.247：取消独立「胶囊磨砂」开关，磨砂统一由上面「玻璃质感」三选一控制
+            // （内部仍写 KEY_ENABLED，enabled()/宿主下发口径不变）
             addView(
                 settingRow(
                     "📷", "折射桌面壁纸",
-                    "开=非root统一用桌面壁纸做折射和字色采样，不抓屏；关=清除壁纸快照、不折射。经典玻璃、磨砂、本开关三者全关时字色固定白色，否则自适应",
+                    "开=使用干净桌面壁纸作为玻璃背景源；关=不读壁纸，root/系统框架低延迟实时条带可用时继续折射，无实时帧则保留系统磨砂与底色。透镜只控制位移折射；字色仍可由壁纸、状态栏和低速取色判定",
                     sw(GlassStyle.KEY_SNAPSHOT, false) { checked ->
                         ToneSignal.clearShot()
-                        if (!checked) {
-                            GlassSnapshot.clearFrames()
-                        } else {
+                        // dev-1044：切换来源时清掉另一来源的残留帧；开则立即加载壁纸，关则等待实时条带。
+                        GlassSnapshot.clearFrames()
+                        if (checked) {
                             GlassSnapshot.noteContext(this@MainActivity)
                             GlassSnapshot.ensureFresh(this@MainActivity)
                         }
-                        // dev-935/936：快照开关参与「三开关全关→固定白字」判定，立即重刷字色/材质
+                        // 来源切换会改变可用帧与字色判定，立即重刷字色/材质
                         GlassStyle.forgetAllTone()
                         RowWindowCore.refreshAll()
                         BigCapsulePanelHost.peek()?.refreshMaterials()
@@ -1040,6 +1069,22 @@ class MainActivity : AppCompatActivity() {
             addView(divider())
             addView(
                 settingRow(
+                    "🧪", "多系统灵动岛样式实验台",
+                    "静态预览：HyperOS / iOS / Material / ColorOS / Liquid 玻璃，不接真实胶囊",
+                    null, null
+                ).also { row ->
+                    row.setOnClickListener {
+                        runCatching {
+                            startActivity(android.content.Intent(this@MainActivity, IslandStyleLabActivity::class.java))
+                        }.onFailure {
+                            Toast.makeText(this@MainActivity, "打不开：${it.message}", Toast.LENGTH_SHORT).show()
+                        }
+                    }
+                }
+            )
+            addView(divider())
+            addView(
+                settingRow(
                     "🔍", "透镜/折射（物理折射）",
                     "折射开关：开=胶囊做 AGSL 折射（磨砂开只画四周，磨砂关整块折射）；关=不折射，直接用胶囊底色",
                     sw(GlassStyle.KEY_EDGE_LENS, GlassStyle.DEFAULT_EDGE_LENS) {
@@ -1052,22 +1097,32 @@ class MainActivity : AppCompatActivity() {
                 )
             )
             addView(divider())
+            // dev-1072 §19.235：通知中心玻璃皮肤（实验，默认关）
             addView(
                 settingRow(
-                    "🧩", "每行各自一枚胶囊",
-                    "一扇窗里按行切开圆角模糊区域（关掉就是整窗一块板）",
-                    sw(GlassStyle.KEY_ROW_REGIONS, true), null
+                    "🪟", "通知中心玻璃皮肤（实验）",
+                    "开=通知卡片背景层叠画胶囊同款 AGSL 折射玻璃（磨砂开只画边缘带，磨砂关整面）；文字/图标/点击仍原生，滑动或展开动画中回退原生；关=原样",
+                    sw(GlassStyle.KEY_SHADE_GLASS, false) {
+                        IslandBridge.updateConfig(this@MainActivity, IslandPrefs.load(this@MainActivity))
+                    }, null
                 )
             )
             addView(divider())
+            // dev-1036 §19.194/§19.195：Qyin Liquid Glass 选择性移植（MIT Android 光学思路）
             addView(
                 settingRow(
-                    "⏱", "在屏期间实时补拍",
-                    "胶囊在屏时按约 0.65s 重拍背景；关掉退回弹一次拍一张（更省电）",
-                    sw(GlassStyle.KEY_LIVE, true), null
+                    "🫧", "Qyin 液态光感",
+                    "默认开：在现有折射上叠加定向主高光与背光侧反光；关掉回到 1.06.08 原材质",
+                    sw(GlassStyle.KEY_QYIN, GlassStyle.DEFAULT_QYIN_ON) {
+                        RowWindowCore.refreshAll()
+                        BigCapsulePanelHost.peek()?.refreshMaterials()
+                        IslandBridge.updateConfig(this@MainActivity, IslandPrefs.load(this@MainActivity))
+                    }, null
                 )
             )
             addView(divider())
+            // dev-1112 §19.265：清透度/按压光晕+光晕强度/每行各自一枚胶囊/在屏期间实时补拍入口已删除；
+            // 前三项固定为 100% / 开启100% / 逐行开，在屏补拍旧开关本就无消费者，帧源由事件唤醒+root条带+壁纸帧接管。
             addView(
                 settingRow(
                     "📱", "华为/荣耀窗口模糊",
@@ -1147,7 +1202,7 @@ class MainActivity : AppCompatActivity() {
             strip.addView(pill, lp)
         }
         val note = TextView(ctx).apply {
-            text = "点一枚直接选档 · 真机看效果请开「胶囊磨砂」后回桌面"
+            text = "点一枚直接选档 · 真机看效果请在「玻璃质感」选「磨砂」后回桌面"
             textSize = 11f
             setTextColor(0xCCFFFFFF.toInt())
             gravity = Gravity.CENTER
@@ -2693,11 +2748,11 @@ class MainActivity : AppCompatActivity() {
         return out.toString()
     }
 
-    private fun showNotificationDiagNow() {
+    private fun buildNotificationDiagText(): String {
         val granted = isNotificationAccessGranted()
         val list = IslandNotificationListener.activeSummary()
         val allowed = IslandPrefs.allowedPackages(this)
-        val diagText = buildString {
+        return buildString {
             // 精简模式：只留定位问题必看的十几行。用户默认看这个，完整版在诊断页切。
             if (IslandPrefs.diagBrief(this@MainActivity)) {
                 appendLine(if (granted) "通知使用权：已开启" else "通知使用权：未开启")
@@ -2706,6 +2761,15 @@ class MainActivity : AppCompatActivity() {
                     "监听器：${if (IslandNotificationListener.connected) "已连接" else "未连接"}" +
                         " ｜ 作用域：${ScopeBridge.stateText()}" +
                         " ｜ root：${if (RootShell.suAvailable()) "可用" else "无"}"
+                )
+                // dev-1085：精简诊断会超过复制上限被截在 1 万字，宿主自检里最关键的「通知玻璃=」必须提前露头
+                val hostSelfBrief = getSharedPreferences(IslandPrefs.PREFS_NAME, MODE_PRIVATE)
+                    .getString(IslandPrefs.KEY_HOST_DIAG, null).orEmpty()
+                val shadeGlassBrief = Regex("通知玻璃=([^｜\\n]+)").find(hostSelfBrief)?.groupValues?.get(1).orEmpty()
+                val hostBuildBrief = Regex("构建=([^｜\\s]+)").find(hostSelfBrief)?.groupValues?.get(1).orEmpty()
+                appendLine(
+                    "通知玻璃：${shadeGlassBrief.ifEmpty { "宿主未回传(hostDiag=${hostSelfBrief.length})" }}" +
+                        " ｜ 宿主构建=${hostBuildBrief.ifEmpty { "?" }}"
                 )
                 appendLine(ShizukuFrames.diag())
                 appendLine(ToneSignal.diag())
@@ -2746,6 +2810,7 @@ class MainActivity : AppCompatActivity() {
                         " ｜ 透镜=${if (GlassStyle.lensOn(this@MainActivity)) "开" else "关"}" +
                         " ｜ 玻璃=${if (GlassStyle.classicGlass(this@MainActivity)) "经典(正式版)" else "AGSL折射"}" +
                         " ｜ 折参=${GlassStyle.gpuRaw(this@MainActivity)}" +
+                        " ｜ Qyin=${if (GlassStyle.qyinOn(this@MainActivity)) "开" else "关"}/清${GlassStyle.qyinClarity(this@MainActivity)}/晕${if (GlassStyle.qyinGlint(this@MainActivity)) GlassStyle.qyinShine(this@MainActivity) else 0}" +
                         " ｜ 快照=${if (GlassSnapshot.ready()) "就绪" else "待抓"}"
                 )
                 appendLine(
@@ -2956,8 +3021,10 @@ class MainActivity : AppCompatActivity() {
             appendLine("材质分层：${bigPanel?.materialDiag().orEmpty()}")
             appendLine(
                 "玻璃开关：磨砂=${GlassStyle.enabled(this@MainActivity)} " +
+                    "材质=${GlassStyle.materialName(GlassStyle.material(this@MainActivity))} " +
                     "透镜=${GlassStyle.lensOn(this@MainActivity)} " +
-                    "快照=${GlassStyle.snapshotEnabled(this@MainActivity)} " +
+                    "壁纸源=${GlassStyle.wallpaperSourceEnabled(this@MainActivity)} " +
+                    "实时条带=${GlassStyle.lowLatencyStripEnabled(this@MainActivity)} " +
                     "经典=${GlassStyle.classicGlass(this@MainActivity)} " +
                     "玻璃路径=${GlassStyle.glassPath(this@MainActivity)}"
             )
@@ -3027,9 +3094,16 @@ class MainActivity : AppCompatActivity() {
                 list.forEach { appendLine("· $it") }
             }
         }
-        // 正文可长按选词复制；另给一键整段复制。长文包 ScrollView，避免撑爆对话框。
+    }
+
+    private fun showNotificationDiagNow() {
+        showNotificationDiagDialog(buildNotificationDiagText())
+    }
+
+    private fun showNotificationDiagDialog(initialBody: String) {
+        // 正文可长按选词复制；点「复制」时现场 ping 宿主并等新自检落盘后重算正文，避免导出旧缓存。
         val diagView = TextView(this).apply {
-            text = diagText
+            text = initialBody
             textSize = 11f
             typeface = android.graphics.Typeface.MONOSPACE
             setTextIsSelectable(true)
@@ -3039,34 +3113,82 @@ class MainActivity : AppCompatActivity() {
         }
         val diagScroll = ScrollView(this).apply { addView(diagView) }
         diagViewRef = diagView
-        // 复制时按面板当前正文拼：input 窗表可能刚补进来，不能拿开面板那刻的旧串
-        fun copyBodyNow(): String = buildString {
-            appendLine("气泡胶囊诊断 ｜ ${BuildConfig.VERSION_NAME}（vc${BuildConfig.VERSION_CODE}）｜ ${BuildTag.DIAG_BUILD}" +
-                " ｜ ${java.text.SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.getDefault()).format(java.util.Date())}")
-            appendLine("Device: ${RomCompat.platformLabel}")
-            append(diagViewRef?.text ?: diagText)
+        fun hostSelfTime(): String {
+            val s = getSharedPreferences(IslandPrefs.PREFS_NAME, MODE_PRIVATE)
+                .getString(IslandPrefs.KEY_HOST_DIAG, null).orEmpty()
+            return Regex("自检=(\\d{2}:\\d{2}:\\d{2})").find(s)?.groupValues?.get(1).orEmpty()
         }
-        androidx.appcompat.app.AlertDialog.Builder(this)
+        fun formatExport(body: String, freshPong: Boolean): String = buildString {
+            val exportAt = java.text.SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.getDefault())
+                .format(java.util.Date())
+            val hostSelf = getSharedPreferences(IslandPrefs.PREFS_NAME, MODE_PRIVATE)
+                .getString(IslandPrefs.KEY_HOST_DIAG, null).orEmpty()
+            val fullGlass = Regex("通知玻璃=(.*?)｜签名=", RegexOption.DOT_MATCHES_ALL)
+                .find(hostSelf)?.groupValues?.get(1).orEmpty()
+            appendLine("气泡胶囊诊断 ｜ ${BuildConfig.VERSION_NAME}（vc${BuildConfig.VERSION_CODE}）｜ ${BuildTag.DIAG_BUILD}" +
+                " ｜ 宿主自检=${hostSelfTime().ifBlank { "未知" }}")
+            appendLine("导出时间=$exportAt ｜ 快照方式=${if (freshPong) "已等新PONG回传" else "等待PONG超时/未变化，取最新缓存"}")
+            appendLine("Device: ${RomCompat.platformLabel}")
+            if (fullGlass.isNotBlank() && !body.contains("SystemUI 宿主：")) {
+                appendLine("通知玻璃完整快照=$fullGlass")
+            }
+            append(body)
+        }
+        val dialog = androidx.appcompat.app.AlertDialog.Builder(this)
             .setTitle(if (IslandPrefs.diagBrief(this)) "通知诊断（精简）" else "通知诊断（完整）")
             .setView(diagScroll)
-            .setNegativeButton("复制") { _, _ ->
-                val body = copyBodyNow()
-                val ok = runCatching {
-                    val cm = getSystemService(android.content.ClipboardManager::class.java)
-                    cm.setPrimaryClip(
-                        android.content.ClipData.newPlainText("气泡胶囊诊断", body)
-                    )
-                }.isSuccess
-                Toast.makeText(
-                    this@MainActivity,
-                    if (ok) "诊断已复制（${body.length} 字）" else "复制被系统拦，请长按正文选择",
-                    Toast.LENGTH_LONG
-                ).show()
-            }
+            .setNegativeButton("复制", null)
             .setNeutralButton("时间链路") { _, _ -> showTimelineDialog() }
             .setPositiveButton("知道了", null)
             .setOnDismissListener { diagViewRef = null }
-            .show()
+            .create()
+        dialog.setOnShowListener {
+            val copyBtn = dialog.getButton(androidx.appcompat.app.AlertDialog.BUTTON_NEGATIVE)
+            copyBtn?.setOnClickListener {
+                if (!copyBtn.isEnabled) return@setOnClickListener
+                copyBtn.isEnabled = false
+                copyBtn.text = "刷新中…"
+                val prefs = getSharedPreferences(IslandPrefs.PREFS_NAME, MODE_PRIVATE)
+                val initialHostDiag = prefs.getString(IslandPrefs.KEY_HOST_DIAG, null).orEmpty()
+                runCatching { IslandBridge.pingHost(this@MainActivity) }
+                val startedAt = android.os.SystemClock.uptimeMillis()
+                val uiHandler = android.os.Handler(android.os.Looper.getMainLooper())
+                val poll = object : Runnable {
+                    override fun run() {
+                        if (!dialog.isShowing) return
+                        val cur = prefs.getString(IslandPrefs.KEY_HOST_DIAG, null).orEmpty()
+                        val elapsed = android.os.SystemClock.uptimeMillis() - startedAt
+                        val fresh = cur.isNotBlank() && cur != initialHostDiag
+                        if (fresh || elapsed >= 1500L) {
+                            val freshBody = buildNotificationDiagText()
+                            diagView.text = freshBody
+                            val body = formatExport(freshBody, fresh)
+                            val ok = runCatching {
+                                val cm = getSystemService(android.content.ClipboardManager::class.java)
+                                cm.setPrimaryClip(
+                                    android.content.ClipData.newPlainText("气泡胶囊诊断", body)
+                                )
+                            }.isSuccess
+                            val selfTime = hostSelfTime().ifBlank { "未知" }
+                            Toast.makeText(
+                                this@MainActivity,
+                                when {
+                                    !ok -> "复制被系统拦，请长按正文选择"
+                                    fresh -> "已复制最新诊断（宿主自检 $selfTime，${body.length} 字）"
+                                    else -> "等待新自检超时，已复制最新缓存（宿主自检 $selfTime）"
+                                },
+                                Toast.LENGTH_LONG
+                            ).show()
+                            dialog.dismiss()
+                        } else {
+                            uiHandler.postDelayed(this, 100L)
+                        }
+                    }
+                }
+                uiHandler.postDelayed(poll, 100L)
+            }
+        }
+        dialog.show()
     }
 
     private fun showTimelineDialog() {

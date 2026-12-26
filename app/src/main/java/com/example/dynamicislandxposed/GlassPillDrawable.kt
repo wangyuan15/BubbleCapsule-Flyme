@@ -95,6 +95,8 @@ class GlassPillDrawable(
     /** AGSL 边缘：系统模糊做底时，弯折带由它填满 */
     private val edgeRim = Paint(Paint.ANTI_ALIAS_FLAG)
     private val rimClip = Path()
+    /** dev-1036：Qyin 光感层（定向高光/背光侧反光/指尖光晕），开关关时不参与绘制 */
+    private val qyinFx = QyinGlassFx()
     private val rect = RectF()
     private val posLoc = IntArray(2)
     private val posScratch = IntArray(2)
@@ -133,6 +135,9 @@ class GlassPillDrawable(
     @Volatile
     var lastDrawPos: String = "未画"
         private set
+
+    /** 最近一次 screenPos 是否走到了调用方提供的 posProvider（diagnostics only） */
+    private var lastPosViaProvider = false
 
     /** 玻璃折射率 n（Demo 范围 1.05–2.0；胶囊玻璃取偏实的一档） */
     private val refrN = 1.45f
@@ -178,11 +183,13 @@ class GlassPillDrawable(
      */
     private fun screenPos(): IntArray {
         // dev-1007：复用数组，拖动每帧不再 new IntArray
+        lastPosViaProvider = false
         posProvider?.let { provider ->
             runCatching {
                 val p = provider()
                 posScratch[0] = p[0]
                 posScratch[1] = p[1]
+                lastPosViaProvider = true
                 return posScratch
             }
         }
@@ -300,6 +307,19 @@ class GlassPillDrawable(
         // 经典玻璃：整条回到 v1.05.16 正式版（条带重映射 + sheen/gloss/颗粒），
         // 不跑 AGSL、不画 EdgeRim、也不谈系统模糊。开关切换，两套并存。
         val classic = runCatching { GlassStyle.classicGlass(host.context) }.getOrDefault(false)
+        // dev-1036 §19.194：Qyin 光感层默认开；关掉即逐像素回退 1.06.08。经典玻璃不参与。
+        val qyinOn = !classic && runCatching { GlassStyle.qyinOn(host.context) }.getOrDefault(false)
+        val qyinClarity = if (qyinOn) {
+            runCatching { GlassStyle.qyinClarity(host.context) }.getOrDefault(GlassStyle.DEFAULT_QYIN_CLARITY)
+        } else 0
+        val qyinGlint = qyinOn && runCatching { GlassStyle.qyinGlint(host.context) }.getOrDefault(false)
+        val qyinShine = if (qyinGlint) {
+            runCatching { GlassStyle.qyinShine(host.context) }.getOrDefault(GlassStyle.DEFAULT_QYIN_SHINE)
+        } else 0
+        if (qyinGlint && !glowRegistered) {
+            glowRegistered = true
+            GlassTouchGlow.register(this)
+        }
         // 窗外是真模糊时，中心交给系统模糊，快照只留给「边缘折射」当素材
         // dev-880（用户确认回退出 dev-854 大胶囊口径）：
         // live = 窗外有窗级真模糊时，中间磨砂交给合成器 60fps 实时模糊，AGSL 只画四周边缘窄带；
@@ -315,13 +335,17 @@ class GlassPillDrawable(
         // 之前它只门控程序化 GlassEdgeRim，GPU 折射带/整面折射照画，开关拨了没反应。
         // 关掉 = 平面玻璃：不弯折、不位移，只保留实时模糊 + 着色。
         val lensOn = runCatching { GlassStyle.lensOn(host.context) }.getOrDefault(false)
-        // dev-867：背景快照开关默认关；关了就不读快照/条带，live 只靠系统模糊+底色+程序化边缘
-        val snapOn = runCatching { GlassStyle.snapshotEnabled(host.context) }.getOrDefault(false)
+        // dev-1044：壁纸源与 root 实时条带是两条互斥背景来源；透镜开关只决定拿到帧后是否位移。
+        val wallpaperOn = runCatching { GlassStyle.wallpaperSourceEnabled(host.context) }.getOrDefault(false)
+        val liveStripOn = runCatching { GlassStyle.lowLatencyStripEnabled(host.context) }.getOrDefault(false)
+        val frameSourceOn = wallpaperOn || liveStripOn
         // dev-926：只认新鲜帧。抓帧停了还拿着旧 strip 当背景，页面一滑动就是一层「残影」；
-        // 条带 3 秒、bitmap 2 秒内有效，过期就退回干净兜底底色。
-        val stripBmp = if (useStrip && snapOn) GlassSnapshot.strip?.takeIf { GlassSnapshot.stripFresh() } else null
-        val bitmapBmp = if (snapOn) GlassSnapshot.bitmap?.takeIf { GlassSnapshot.bitmapUsable() } else null
+        // 条带 3 秒、bitmap 2 秒内有效，过期就退回干净兜底底色。壁纸常驻帧由 bitmapUsable 放行。
+        val stripBmp = if (useStrip && liveStripOn) GlassSnapshot.strip?.takeIf { GlassSnapshot.stripFresh() } else null
+        val bitmapBmp = if (frameSourceOn) GlassSnapshot.bitmap?.takeIf { GlassSnapshot.bitmapUsable() } else null
         val snapshot = stripBmp ?: bitmapBmp
+        // dev-1090：壁纸源开启但宿主手里没帧（切源清帧/宿主重启/帧被清）时，主动向 App 索要当前壁纸帧
+        if (snapshot == null && wallpaperOn) GlassSnapshot.requestReshareIfNeeded(host.context)
         // dev-886：只有应用窗干净帧 + 非条带时，胶囊身后的背景才完整，可以把折射铺满整段弯折带宽
         val fullBand = stripBmp == null && GlassSnapshot.cleanFrame
         // dev-903：宿主 overlay 行窗拿不到系统模糊（fb=0）。磨砂打开时用快照的模糊副本
@@ -336,7 +360,7 @@ class GlassPillDrawable(
         lastFrostedMode = if (fakeLive) "快照" else if (live) "系统" else ""
         if (debugTag == "win" || debugTag == "small-row") {
             winLastPos = "$posX,$posY"
-            winLastMode = "live=$live fake=$fakeLive lens=$lensOn snap=$snapOn " +
+            winLastMode = "live=$live fake=$fakeLive lens=$lensOn wp=$wallpaperOn stripSrc=$liveStripOn " +
                 "classic=$classic frosted=$frostedOn 帧=${when {
                     stripBmp != null -> "条带${stripBmp.width}x${stripBmp.height}"
                     bitmapBmp != null -> "位图${bitmapBmp.width}x${bitmapBmp.height}"
@@ -350,6 +374,11 @@ class GlassPillDrawable(
             bigRowDrawCount++
             bigRowLastW = r.width()
             bigRowLastH = r.height()
+            // dev-1042：记下宿主行玻璃真正 draw 时的屏幕坐标与坐标来源（provider/fallback）。
+            // 只写诊断静态字段，不改绘制与采样逻辑，不影响 API 自绘大胶囊。
+            bigRowLastDrawPos = "$posX,$posY"
+            bigRowLastPosSrc = if (lastPosViaProvider) "prov" else "fb"
+            bigRowLastDrawAt = android.os.SystemClock.uptimeMillis()
         }
         var edgeByGpu = false
         var motionSkip = false
@@ -513,7 +542,9 @@ class GlassPillDrawable(
                             fullBand = fullBand,
                             disp = gp.disp,
                             hard = gp.hard,
-                            tintColor = capsuleTint
+                            tintColor = capsuleTint,
+                            clarity = qyinClarity / 100f,
+                            ripple = if (GlassStyle.rippleOn(host.context)) 1f else 0f
                         )
                     }
                     if (ok) {
@@ -539,7 +570,9 @@ class GlassPillDrawable(
                 fullBand = fullBand,
                 disp = gp.disp,
                 hard = gp.hard,
-                tintColor = capsuleTint
+                tintColor = capsuleTint,
+                clarity = qyinClarity / 100f,
+                ripple = if (GlassStyle.rippleOn(host.context)) 1f else 0f
             )
             gpuThisDraw = gpuDone
             lastPath = if (gpuDone) "gpu" else ""
@@ -614,6 +647,22 @@ class GlassPillDrawable(
         // dev-917：玻璃胶囊立体罩层放在折射带之后、描边之前 —— 顶部弧形高光压在最上层，
         // 底部内阴影+两端柱面微光让整颗胶囊像半圆截面的玻璃管，而不是一块平色板
         if (!classic) drawCylinderGlass(canvas, r, radius)
+
+        // dev-1036 §19.194/§19.196：Qyin 光感层与指尖光晕叠在罩层之上、描边之下，文字仍由内容层覆盖
+        if (qyinOn) {
+            qyinFx.drawCoat(canvas, r, pillPath)
+            if (qyinGlint && qyinShine > 0) {
+                val glowIntensity = GlassTouchGlow.intensity()
+                if (glowIntensity > 0.002f) {
+                    val tx = GlassTouchGlow.pointerX() - posX
+                    val ty = GlassTouchGlow.pointerY() - posY
+                    qyinFx.drawGlint(
+                        canvas, r, pillPath, tx, ty,
+                        host.resources.displayMetrics.density, glowIntensity, qyinShine
+                    )
+                }
+            }
+        }
 
         if (strokeWidth > 0) canvas.drawRoundRect(r, radius, radius, stroke)
 
@@ -980,6 +1029,7 @@ class GlassPillDrawable(
 
     /** 本次 draw 是否真的画出了 AGSL 玻璃（gpuDone 是块内局部变量，后面要用） */
     private var gpuThisDraw = false
+    private var glowRegistered = false
 
     companion object {
         /** 最近一次真正的绘制路径，只给诊断看：gpu / strip / affine / empty */
@@ -1003,6 +1053,13 @@ class GlassPillDrawable(
         var bigRowLastW = 0f
         @Volatile
         var bigRowLastH = 0f
+        /** dev-1042：宿主行 bigrow 最近一次真正 draw 的屏幕坐标 / 坐标来源（prov=posProvider，fb=旧 fallback） */
+        @Volatile
+        var bigRowLastDrawPos = "未画"
+        @Volatile
+        var bigRowLastPosSrc = "-"
+        @Volatile
+        var bigRowLastDrawAt = 0L
 
         /** 行级（窄胶囊）被画了多少次、其中多少次没图 —— 只给诊断看 */
         @Volatile

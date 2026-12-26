@@ -186,6 +186,21 @@ class IslandOverlayService : Service() {
          * 拖动帧只做业务分发，日志降频；其余事件照旧一条一记。
          */
         fun dispatchHostBigEvent(ctx: Context, rev: Long, row: String, event: String, via: String) {
+            if (event.startsWith("blur=")) {
+                IslandTapDiag.recordEvent(ctx, "BLUR", "宿主大胶囊", "HostBigCapsule", event.removePrefix("blur="))
+                return
+            }
+            if (event.startsWith("row_exit_start:")) {
+                val parts = event.split(':')
+                val startAt = parts.getOrNull(1)?.toLongOrNull() ?: 0L
+                val count = parts.getOrNull(2)?.toIntOrNull() ?: 0
+                val handled = self?.onHostBigRowExitStart(startAt, count) == true
+                IslandTapDiag.recordEvent(
+                    ctx, "BIGINJ", "宿主大胶囊", "HostBigCapsule",
+                    "EVENT rev=$rev row=panel event=row_exit_start 行=$count via=$via 已执行=$handled"
+                )
+                return
+            }
             val handled = HostBigMirror.dispatch(row, event)
             val noisy = event.startsWith("drag_v")
             val now = android.os.SystemClock.uptimeMillis()
@@ -1173,53 +1188,113 @@ class IslandOverlayService : Service() {
     }
     /** 小面板每次新露面/重推都递增：延迟收起只能收发起时那一代，不能误伤延迟窗口内新来的面板 */
     private var hostPanelEpoch = 0
+
+    /** 等宿主回报真实退场起点的待收起记录（整组到点错峰收小面板用） */
+    private class PendingPanelExit(
+        val epoch: Int,
+        val reason: String,
+        val exitRows: Int,
+        val hideNow: (Long, String) -> Unit
+    )
+    private var pendingPanelExit: PendingPanelExit? = null
+    private var pendingPanelExitFallback: Runnable? = null
+
+    private fun cancelPendingPanelExit() {
+        pendingPanelExitFallback?.let { handler.removeCallbacks(it) }
+        pendingPanelExitFallback = null
+        pendingPanelExit = null
+    }
+
+    /**
+     * 宿主大胶囊真正开始逐行右出的时刻（宿主 uptimeMillis）。
+     * 小面板以它为锚点：最后一行起跑 + PANEL_EXIT_GAP_MS 再收，避免宿主主线程忙时小面板先消失。
+     */
+    private fun onHostBigRowExitStart(startAtUptime: Long, count: Int): Boolean {
+        val p = pendingPanelExit ?: return false
+        if (p.epoch != hostPanelEpoch) return false
+        cancelPendingPanelExit()
+        val rows = if (count > 0) count else p.exitRows
+        val anchorAt = startAtUptime +
+            (rows - 1).coerceAtLeast(0) * CapsuleSwipe.EXIT_STEP_MS +
+            CapsuleSwipe.PANEL_EXIT_GAP_MS
+        val remain = (anchorAt - android.os.SystemClock.uptimeMillis()).coerceAtLeast(0L)
+        IslandTapDiag.recordEvent(
+            this, "EXIT", "宿主小面板", "CapsuleLifecycle",
+            "退场锚点=宿主退场 行数=$rows 起点=$startAtUptime 剩余=${remain}ms reason=${p.reason}"
+        )
+        handler.postDelayed({
+            if (hostPanelEpoch == p.epoch && hostPanelActive) p.hideNow(remain, "宿主退场")
+        }, remain)
+        return true
+    }
     /**
      * 处理宿主发来的 CLOSE 时，禁止 App 再把 panelHide/hideCapsule 发回宿主。
      * 大面板收起回调可能晚于 closeBigCarriers() 返回，所以用时间窗而不是一次性布尔。
      */
     private var hostEchoSuppressedUntil = 0L
 
-    /** 上一次推给宿主的面板几何：只在变化时发，避免每帧广播 */
+    /** 上一次真正推给宿主的面板几何：只在 y/w 变化时发，避免重复广播/直连 */
     private var lastHostGeomY = -1
     private var lastHostGeomW = -1
+    /** 宿主大胶囊收起后的几何重推：可取消合并，只保留最后一轮 0/140/420ms 检查 */
+    private val hostResyncRunnable = Runnable { resyncHostPanelGeometry() }
+    private val carrierSeenAt = HashMap<String, Long>()
 
-    /** 大胶囊几何一变就推一次；宿主拿到后把面板窗平滑挪到新位置 */
-    private fun syncHostPanelGeometry() {
-        if (!hostPanelActive) return
-        val y = hostPanelY()
-        val w = hostPanelWidth()
-        if (y <= 0) return
+    private fun scheduleHostPanelResync() {
+        handler.removeCallbacks(hostResyncRunnable)
+        resyncHostPanelGeometry()
+        handler.postDelayed(hostResyncRunnable, 140L)
+        handler.postDelayed(hostResyncRunnable, 420L)
+    }
+
+    private fun resyncHostPanelGeometry() {
+        // 不再依赖 hostPanelActive：面板由宿主画时 App 这份标记可能没跟上，
+        // 直接推 panelGeom；宿主 HostInboxPanel 自己会按在屏面板消费或存兜底。
+        // pushHostPanelGeometry 会按 y/w 去重，连续 3 拍拿到同一几何只实际发 1 次。
+        pushHostPanelGeometry(hostPanelY(), hostPanelWidth(), "宿大收后重推")
+        if (rowPanel?.isShowing() == true) {
+            lastRowGeomY = -1
+            scheduleRowPanelGeometry()
+        }
+    }
+
+    private fun pushHostPanelGeometry(y: Int, w: Int, source: String) {
+        if (y <= 0 || w <= 0) return
         if (y == lastHostGeomY && w == lastHostGeomW) return
         lastHostGeomY = y
         lastHostGeomW = w
         IslandTapDiag.recordEvent(
-            this, "GEOM", "宿主小面板", "IslandOverlayService",
-            "y=$y w=$w 大高=${DockBus.bigPanelHeightDp}dp 记录底=${DockBus.bigPanelBottomPx} " +
-                "实底=${runCatching { DockBus.liveBigBottomPx() }.getOrDefault(0)}"
+            this, "GEOM", "宿主小面板", source,
+            "y=$y w=$w active=$hostPanelActive 大高=${DockBus.bigPanelHeightDp}dp " +
+                "记录底=${DockBus.bigPanelBottomPx} 实底=${runCatching { DockBus.liveBigBottomPx() }.getOrDefault(0)}"
         )
         IslandBridge.panelGeom(this, y, w)
+    }
+
+    /** 大胶囊几何一变就推一次；宿主拿到后把面板窗平滑挪到新位置 */
+    private fun syncHostPanelGeometry() {
+        if (!hostPanelActive) return
+        pushHostPanelGeometry(hostPanelY(), hostPanelWidth(), "IslandOverlayService")
+    }
+
+    private var panelGeomTicksLeft = 0
+    private val panelGeomTickRunnable = object : Runnable {
+        override fun run() {
+            if (!hostPanelActive || panelGeomTicksLeft <= 0) return
+            panelGeomTicksLeft--
+            pushHostPanelGeometry(hostPanelY(), hostPanelWidth(), "补对齐")
+            if (panelGeomTicksLeft > 0) handler.postDelayed(this, 150L)
+        }
     }
 
     /** 拆窗/让位后大胶囊高度会变，面板要在几个时间点重新对齐，不能压住消息胶囊 */
     private fun scheduleHostPanelGeom() {
         if (!hostPanelActive) return
-        // 面板开着的时候大胶囊还可能拆窗/让位（消息晚到、音乐收起），所以持续对齐一小段时间
-        var lastY = -1
-        for (tick in 0 until 10) {
-            handler.postDelayed({
-                if (!hostPanelActive) return@postDelayed
-                val y = hostPanelY()
-                if (y != lastY) {
-                    lastY = y
-                    IslandTapDiag.recordEvent(
-                        this, "GEOM", "宿主小面板", "补对齐",
-                        "y=$y 大高=${DockBus.bigPanelHeightDp}dp 记录底=${DockBus.bigPanelBottomPx} " +
-                            "实底=${runCatching { DockBus.liveBigBottomPx() }.getOrDefault(0)}"
-                    )
-                    IslandBridge.panelGeom(this, y, hostPanelWidth())
-                }
-            }, 120L + tick * 150L)
-        }
+        // 面板开着的时候大胶囊还可能拆窗/让位（消息晚到、音乐收起），所以持续对齐一小段时间；
+        // 同一时刻只保留一条自驱链，旧的待跑补对齐先取消，避免多次 panelShow 叠加出重复 GEOM
+        handler.removeCallbacks(panelGeomTickRunnable)
+        panelGeomTicksLeft = 10
+        handler.postDelayed(panelGeomTickRunnable, 120L)
     }
 
     /**
@@ -1290,6 +1365,7 @@ class IslandOverlayService : Service() {
         // 先记「已让宿主画」，再让闸门算入场：顺序不能反，反了这一拍宿主快照会读到 false
         hostPanelActive = true
         hostPanelEpoch++
+        cancelPendingPanelExit()
         // 新开一层必须重排 5s；只有队列变化后的原地重推才沿用原 deadline。
         // 以前 app_rows 在收到新消息后 2s 就关，就是继承了上一条消息大胶囊的倒计时。
         resumeSharedTimerForHost(fresh = resetTimer)
@@ -1317,6 +1393,7 @@ class IslandOverlayService : Service() {
         lastHostGeomW = gw
         hostPanelActive = true
         hostPanelEpoch++
+        cancelPendingPanelExit()
         // 联系人层和撤回恢复都算一次新露面：旧 owner 的 panelAction 可能还在
         // （清空时只收了宿主窗，没撤整组计时），showPanel 会判定“原地刷新”而沿用旧 deadline。
         resumeSharedTimerForHost(fresh = true)
@@ -1598,12 +1675,12 @@ class IslandOverlayService : Service() {
                 CapsuleSwipe.PANEL_EXIT_GAP_MS
         } else 0L
         val epoch = hostPanelEpoch
-        val hideNow = {
+        val hideNow: (Long, String) -> Unit = { usedDelay, anchor ->
             // 延迟窗口内可能来新通知并重新 panelShow：旧一代的延迟收起不能把新面板收掉。
             if (hostPanelActive && hostPanelEpoch == epoch) {
                 IslandTapDiag.recordEvent(
                     this, "HIDE", "宿主小面板", "CapsuleLifecycle",
-                    "统一收起 reason=$reason exitRows=$exitRows delay=${delay}ms"
+                    "统一收起 reason=$reason exitRows=$exitRows delay=${usedDelay}ms 锚点=$anchor"
                 )
                 IslandBridge.panelHide(this)
                 hostPanelActive = false
@@ -1614,7 +1691,23 @@ class IslandOverlayService : Service() {
                 )
             }
         }
-        if (delay > 0L) handler.postDelayed(hideNow, delay) else hideNow()
+        if (delay > 0L) {
+            // 正常路径等宿主回报真实退场起点后再按剩余时间排；宿主未回/旧链路时按原 180ms 兜底。
+            cancelPendingPanelExit()
+            pendingPanelExit = PendingPanelExit(epoch, reason, exitRows, hideNow)
+            val fallback = Runnable {
+                val p = pendingPanelExit
+                if (p != null && p.epoch == epoch && hostPanelEpoch == epoch) {
+                    pendingPanelExit = null
+                    pendingPanelExitFallback = null
+                    p.hideNow(delay, "请求兜底")
+                }
+            }
+            pendingPanelExitFallback = fallback
+            handler.postDelayed(fallback, delay)
+        } else {
+            hideNow(0L, "立即")
+        }
         CapsuleCountdown.hidePanel(hostPanelOwner)
     }
 
@@ -3387,6 +3480,13 @@ class IslandOverlayService : Service() {
         }
         if (action == IslandBridge.ACTION_CARRIER_STATE) {
             val snapshot = CarrierSnapshot.fromIntent(intent) ?: return
+            // 接收端按发布时间戳丢弃过期/重复帧：直连与广播兜底可能乱序到达，
+            // 旧帧（例如大胶囊收起前的 y=920）绝不能把新帧盖回去
+            val ck = "${snapshot.process}/${snapshot.role}/${snapshot.kind}/${snapshot.owner}/${snapshot.tag}"
+            val seenAt = carrierSeenAt[ck]
+            if (seenAt != null && snapshot.at > 0L && snapshot.at <= seenAt) return
+            if (carrierSeenAt.size > 32) carrierSeenAt.clear()
+            if (snapshot.at > 0L) carrierSeenAt[ck] = snapshot.at
             CarrierState.update(snapshot)
             // dev-844：这份快照是「发布那一刻」的矩形，广播可能迟到几百毫秒
             // （进程在后台时 BroadcastQueue 会排队）。迟到 >100ms 单独记一条，
@@ -3405,6 +3505,13 @@ class IslandOverlayService : Service() {
             if (snapshot.process == "APP" && snapshot.role == "BIG_PANEL") {
                 scheduleRowPanelGeometry()
             }
+            if (snapshot.process == "HOST" && snapshot.role == "BIG_PANEL" && !snapshot.visible) {
+                // 宿主大胶囊收起后 CarrierState 才清掉旧底边。若小面板恰好在退场 230ms 里
+                // 刚打开（或此前的补对齐已经用完），onMediaLayoutChanged 那几拍会拿到旧底边，
+                // 面板就停在原大胶囊下方空出一整行。收到收起快照立刻按新底边再推一次几何，
+                // 并在宿主真正摘完退场窗后补推两拍（合并可取消，按 y/w 去重）
+                scheduleHostPanelResync()
+            }
             return
         }
         if (action == IslandBridge.ACTION_HOST_BIG_CLOSED) {
@@ -3413,6 +3520,15 @@ class IslandOverlayService : Service() {
                 intent.getStringExtra(IslandBridge.EXTRA_REASON).orEmpty(),
                 notifyHost = false
             )
+            return
+        }
+        if (action == IslandBridge.ACTION_GLASS_REQUEST) {
+            runCatching { GlassSnapshot.reshareToHost(this@IslandOverlayService) }
+            return
+        }
+        if (action == IslandBridge.ACTION_LOCK_STATE) {
+            val locked = intent.getBooleanExtra(IslandBridge.EXTRA_LOCKED, false)
+            runCatching { GlassSnapshot.onLockState(locked, "SystemUI", this@IslandOverlayService) }
             return
         }
         if (action == IslandBridge.ACTION_HOST_BLUR_PROBE) {
@@ -3715,6 +3831,7 @@ class IslandOverlayService : Service() {
             addAction(IslandBridge.ACTION_OPEN_INBOX)
             addAction(IslandBridge.ACTION_MINI_JUMP_ACK)
             addAction(IslandBridge.ACTION_HOST_FLOWER_STATE)
+            addAction(IslandBridge.ACTION_LOCK_STATE)
             addAction(IslandBridge.ACTION_REQUEST_CONFIG)
             addAction(IslandBridge.ACTION_CLEAR_INBOX)
             addAction(IslandBridge.ACTION_GAME_SUPPRESS)

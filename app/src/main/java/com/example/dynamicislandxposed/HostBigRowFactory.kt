@@ -34,7 +34,10 @@ internal object HostBigRowFactory {
             else -> HostBigMessageRow(context, onEvent)
         }
         row.clipToOutline = true
-        row.background = GlassStyle.capsulePlate(row, blurBacked, useStrip = true)
+        // dev-1042：不在这里挂没有 posProvider 的玻璃底。宿主行窗会在 attach()/show()
+        // 里通过 HostRowWindow.applyBackdrop() 统一挂带实时窗口坐标的 bigrow 背景；
+        // 这里若先建一枚无坐标底，任何漏走 applyBackdrop 的路径都会退回 root.layoutParams
+        // 的旧 y（折射背景停在旧位置）。此改动仅宿主行工厂，不影响 App 自绘（API）路径。
         row.contentDescription = if (state.title.isBlank()) state.type else state.title
         return row
     }
@@ -80,7 +83,8 @@ internal object HostBigRowFactory {
             is HostBigMessageRow -> row.bind(state, onEvent)
         }
         row.clipToOutline = true
-        row.background = GlassStyle.capsulePlate(row, blurBacked, useStrip = true)
+        // dev-1042：背景统一交给 HostRowWindow.applyBackdrop() 的实时坐标 provider 设置，
+        // bind() 不再覆盖成无 posProvider 的胶囊底（原因同上，仅宿主行工厂）。
         row.contentDescription = buildString {
             append(state.type)
             if (state.title.isNotBlank()) append("，").append(state.title)

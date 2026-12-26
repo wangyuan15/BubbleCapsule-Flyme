@@ -44,6 +44,9 @@ object GlassStyle {
 
     const val KEY_ENABLED = "window_blur_enabled"
 
+    /** dev-1072 §19.235：通知中心玻璃皮肤（实验，默认关）。只作用于通知卡片背景层。 */
+    const val KEY_SHADE_GLASS = "shade_glass_skin_enabled"
+
     /** dev-930：背景条带抓帧采样精度（50 / 75 / 100，百分比）。默认 50：性能优先。 */
     const val KEY_STRIP_SCALE_PCT = "glass_strip_scale_pct"
 
@@ -56,12 +59,27 @@ object GlassStyle {
         }
     }
 
-    /** dev-867：背景快照总开关（默认关：不截屏、不抓帧，胶囊只用窗级模糊+底色） */
+    /**
+     * dev-867 初版为背景快照总开关；dev-1044（§19.208）起 UI 语义改为「桌面壁纸背景源」。
+     * 键名保持不变以继承用户配置：true=玻璃位图使用常驻壁纸；false=不使用壁纸，
+     * root/system_server 低延迟条带可按 [lowLatencyStripEnabled] 继续供折射。
+     */
     const val KEY_SNAPSHOT = "glass_snapshot_enabled"
 
-    fun snapshotEnabled(context: Context): Boolean =
+    fun snapshotEnabled(context: Context): Boolean = wallpaperSourceEnabled(context)
+
+    /** 「折射桌面壁纸」开关：只决定壁纸背景源，不等同于透镜/磨砂/字色总闸。 */
+    fun wallpaperSourceEnabled(context: Context): Boolean =
         if (hostProcess && hostGlassReceived) hostSnapshotOn
         else prefs(context)?.getBoolean(KEY_SNAPSHOT, false) ?: false
+
+    /**
+     * dev-1044：system_server/root 低延迟实时条带是否允许作为玻璃帧源。
+     * 壁纸源开启时优先干净壁纸并停掉实时条带，避免两套坐标/帧新鲜度互相覆盖；
+     * 壁纸源关闭且透镜需要采样位图时放行。是否真的有 root/探针帧由条带新鲜度兜底。
+     */
+    fun lowLatencyStripEnabled(context: Context): Boolean =
+        !wallpaperSourceEnabled(context) && glassPath(context)
     /** 逐行圆角模糊区域：一扇窗里把每行各糊成一枚胶囊（需要宿主进程里的 setBlurRegions） */
     const val KEY_ROW_REGIONS = "row_blur_regions"
     const val KEY_RADIUS_DP = "window_blur_radius_dp"
@@ -176,8 +194,8 @@ object GlassStyle {
         else -> 0x33FFFFFF
     }
 
-    /** 实时通道：胶囊在屏时每 0.8 秒重拍一次顶部条带（关掉就退回「弹一次拍一张」） */
-    const val KEY_LIVE = "glass_live_frames"
+    // dev-1112 §19.265：「在屏期间实时补拍」开关已删除（KEY_LIVE=glass_live_frames）。
+    // 当前帧源为 root 低延迟条带 + 壁纸帧 + 事件唤醒，不再按固定 0.65s 定时补拍。
 
     /** 华为/荣耀（EMUI、MagicOS）的窗级模糊通道：只在那些 ROM 上有效，Flyme 上开关不做事 */
     const val KEY_HW_BLUR = "glass_hw_window_blur"
@@ -223,7 +241,11 @@ object GlassStyle {
     // "厚度% , 折射率x100 , 弯折带宽dp , 边缘提亮% , 硬亮线% , 色散‰"
     // 默认值就是原来那组常量（43dp / 1.55 / 20dp / 0.22 / 硬亮0.45 / 色散0.020）。
     const val KEY_GPU = "glass_gpu_params"
-    const val GPU_DEFAULT = "45,145,20,0,100,20"
+    // dev-1076 §19.240：默认改成「厚玻璃」一档（厚 56dp / n1.50 / 带宽 28dp / 边缘提亮 30% / 色散 30‰），
+    // 配合新版多层厚边；老默认串在 ensureSlabPreset 里一次性迁移，用户自己调过的值不动。
+    const val GPU_DEFAULT = "70,150,28,30,100,30"
+    /** dev-1076 之前的默认值（迁移判断用） */
+    const val GPU_DEFAULT_OLD = "45,145,20,0,100,20"
     /** 硬亮线滑杆上限：100 = 0.45，对应旧版写死的 2px 硬亮线强度 */
     const val GPU_HARD_MAX = 0.45f
     /** 色散滑杆上限 60（‰ → 0.060），和实验台同口径 */
@@ -233,6 +255,29 @@ object GlassStyle {
     const val GPU_THICK_MAX_DP = 80f
     /** 边缘提亮上限：滑条 0..100 映射到 0..0.50 */
     const val GPU_FRES_MAX = 0.50f
+
+    /** dev-1112 §19.265：单滑杆「玻璃厚度」→ 折射率的固定曲线（70→150，100→159） */
+    fun derivedIorX100(thickPct: Int): Int {
+        val s = thickPct.coerceIn(0, 100)
+        return 130 + (s * 29 + 50) / 100
+    }
+
+    /** dev-1112 §19.265：单滑杆「玻璃厚度」→ 弯折带宽 = max(1, round(厚度dp × 0.5))（70→28，100→40） */
+    fun derivedBandDp(thickPct: Int): Int {
+        val s = thickPct.coerceIn(0, 100)
+        return maxOf(1, (s * 4 + 5) / 10)
+    }
+
+    /** dev-1112 §19.265：滑杆拖动时三项一起写回，其余三项保持原值 */
+    fun saveGpuForThick(sp: android.content.SharedPreferences, thickPct: Int) {
+        val s = thickPct.coerceIn(0, 100)
+        saveGpu(
+            sp,
+            thickPct = s,
+            iorX100 = derivedIorX100(s),
+            bandDp = derivedBandDp(s)
+        )
+    }
 
     class GpuParams(
         val thickPct: Int,
@@ -319,6 +364,19 @@ object GlassStyle {
 
     private const val KEY_GPU_PRESET = "glass_gpu_preset_lab1"
 
+    /** dev-1076 §19.240：厚玻璃默认一次性迁移——只把「没存过/还是老默认」的升级到新默认 */
+    private const val KEY_GPU_VER = "glass_gpu_ver"
+    private const val GPU_VER = 2
+
+    fun ensureSlabPreset(context: Context) {
+        val sp = prefs(context) ?: return
+        if (sp.getInt(KEY_GPU_VER, 1) >= GPU_VER) return
+        val raw = sp.getString(KEY_GPU, null)
+        val ed = sp.edit().putInt(KEY_GPU_VER, GPU_VER)
+        if (raw == null || raw == GPU_DEFAULT_OLD) ed.putString(KEY_GPU, GPU_DEFAULT)
+        ed.apply()
+    }
+
     fun saveGpu(
         sp: android.content.SharedPreferences,
         thickPct: Int? = null,
@@ -348,6 +406,32 @@ object GlassStyle {
 
     /** 先渲染后弹出：等背景快照就绪的时限（毫秒）；超时不再等，按纯色兜底弹出 */
     const val READY_WAIT_MS = 300L
+
+    /**
+     * dev-1036 §19.194：Qyin Liquid Glass 选择性移植（只取 MIT 的 Android 光学思路）。
+     * 默认开：在现有 AGSL 折射/三开关语义之上叠加光感层，不改原有公式；关闭时逐像素回退。
+     */
+    const val KEY_QYIN = "glass_qyin_light"
+    const val DEFAULT_QYIN_ON = true
+    // dev-1112 §19.265：清透度/按压光晕入口删除，固定 100% + 开启 + 强度 100%，旧存档值不再生效。
+    const val DEFAULT_QYIN_CLARITY = 100
+    const val KEY_QYIN_CLARITY = "glass_qyin_clarity"
+    const val KEY_QYIN_GLINT = "glass_qyin_glint"
+    const val KEY_QYIN_SHINE = "glass_qyin_shine"
+    const val DEFAULT_QYIN_SHINE = 100
+
+    fun qyinOn(context: Context): Boolean =
+        if (hostProcess && hostGlassReceived) hostQyinOn
+        else prefs(context)?.getBoolean(KEY_QYIN, DEFAULT_QYIN_ON) ?: DEFAULT_QYIN_ON
+
+    /** 清透度固定 100%（旧存档里的自定义值不再读取） */
+    fun qyinClarity(context: Context): Int = DEFAULT_QYIN_CLARITY
+
+    /** 按压光晕固定开启 */
+    fun qyinGlint(context: Context): Boolean = true
+
+    /** 按压光晕强度固定 100%（旧存档里的自定义值不再读取） */
+    fun qyinShine(context: Context): Int = DEFAULT_QYIN_SHINE
 
     /**
      * 宿主进程（SystemUI）里读不到 App 的 SharedPreferences：这三项由 App 随 CONFIG 广播带过来，
@@ -381,10 +465,28 @@ object GlassStyle {
     @Volatile
     private var hostClassic = false
 
+    /** dev-1072：通知中心玻璃皮肤（实验）的宿主副本；宿主读不到 App prefs，随 CONFIG 带过来 */
+    @Volatile
+    private var hostShadeGlass = false
+
+    /** dev-1077 §19.243：玻璃质感（0=透明 1=磨砂 2=纹理）的宿主副本 */
+    @Volatile
+    private var hostMaterial = 0
+
     /** 背景快照总开关的宿主副本：宿主读不到 App prefs，不随配置带过来就会恒为 false，
      *  导致宿主行窗每帧都判「无图」、玻璃折射永远不画（dev-900 修正） */
     @Volatile
     private var hostSnapshotOn = false
+
+    /** dev-1036 §19.194：Qyin 液态光感在宿主进程里的副本（宿主读不到 App prefs） */
+    @Volatile
+    private var hostQyinOn = DEFAULT_QYIN_ON
+    @Volatile
+    private var hostQyinClarity = DEFAULT_QYIN_CLARITY
+    @Volatile
+    private var hostQyinGlint = true
+    @Volatile
+    private var hostQyinShine = DEFAULT_QYIN_SHINE
 
     /** 宿主收到 App 下发的磨砂配置 */
     fun applyHostConfig(
@@ -400,10 +502,23 @@ object GlassStyle {
         lensOn: Boolean = false,
         classic: Boolean = false,
         gpu: String = GPU_DEFAULT,
-        snapshotOn: Boolean = false
+        snapshotOn: Boolean = false,
+        qyinOn: Boolean = DEFAULT_QYIN_ON,
+        qyinClarity: Int = DEFAULT_QYIN_CLARITY,
+        qyinGlint: Boolean = true,
+        qyinShine: Int = DEFAULT_QYIN_SHINE,
+        shadeGlass: Boolean = false,
+        material: Int = 0
     ) {
         val hadCfg = hostGlassReceived
-        val oldForceWhite = !hostClassic && !hostGlassOn && !hostSnapshotOn
+        val oldForceWhite = !hostClassic && !hostGlassOn && !hostSnapshotOn &&
+            hostStyle != 2 &&
+            !runCatching { GlassSnapshot.stripFresh(3_000L) }.getOrDefault(false) &&
+            ToneSignal.current() == null
+        val oldWallpaperOn = hostSnapshotOn
+        val oldLensOn = hostLensOn
+        val oldGlassOn = hostGlassOn
+        val oldClassic = hostClassic
         val oldTone = intArrayOf(hostStyle, hostBrightness, hostTintRgb, hostTintCustom.hashCode(),
             hostTintOriginal.hashCode(), hostDensity)
         hostStyle = style.coerceIn(0, STYLE_NAMES.size - 1)
@@ -414,20 +529,35 @@ object GlassStyle {
         hostTintOriginal = tintOriginal
         hostTintCustom = tintCustom
         hostDensity = density.coerceIn(0, 100)
-        hostRowRegions = rows
+        hostRowRegions = true
         hostLensOn = lensOn
         hostClassic = classic
         hostSnapshotOn = snapshotOn
+        hostQyinOn = qyinOn
+        // dev-1112 §19.265：清透度/按压光晕固定口径，宿主侧同样忽略旧配置值
+        hostQyinClarity = DEFAULT_QYIN_CLARITY
+        hostQyinGlint = true
+        hostQyinShine = DEFAULT_QYIN_SHINE
+        hostShadeGlass = shadeGlass
+        hostMaterial = material.coerceIn(0, 2)
         hostGpuRaw = gpu
         // 实时帧不在这里自动接：连不上时会一直重试，还平白多一条后台线程。
         // 只在用户明确开了「实时背景」后由 HostBigCapsule 按需接（dev-734）。
         hostGlassReceived = true
-        if (!hostSnapshotOn) runCatching { GlassSnapshot.clearFrames() }
+        // dev-1044：只在壁纸来源开关真正切换时清对应帧；密度/颜色等配置刷新不能反复清空玻璃。
+        if (hadCfg && oldWallpaperOn != hostSnapshotOn) runCatching { GlassSnapshot.clearFrames() }
         if (hadCfg) {
             val newTone = intArrayOf(hostStyle, hostBrightness, hostTintRgb, hostTintCustom.hashCode(),
                 hostTintOriginal.hashCode(), hostDensity)
-            val newForceWhite = !hostClassic && !hostGlassOn && !hostSnapshotOn
-            if (!oldTone.contentEquals(newTone) || oldForceWhite != newForceWhite) forgetAllTone()
+            val sourceChanged = oldWallpaperOn != hostSnapshotOn || oldLensOn != hostLensOn ||
+                oldGlassOn != hostGlassOn || oldClassic != hostClassic
+            val newForceWhite = !hostClassic && !hostGlassOn && !hostSnapshotOn &&
+                hostStyle != 2 &&
+                !runCatching { GlassSnapshot.stripFresh(3_000L) }.getOrDefault(false) &&
+                ToneSignal.current() == null
+            if (!oldTone.contentEquals(newTone) || oldForceWhite != newForceWhite || sourceChanged) {
+                forgetAllTone()
+            }
         }
     }
 
@@ -474,14 +604,50 @@ object GlassStyle {
         if (hostProcess && hostGlassReceived) hostGlassOn
         else prefs(context)?.getBoolean(KEY_ENABLED, false) ?: false
 
-    /** 逐行区域模糊：默认开；失败会退回整窗模糊，观感上最多是「又变回一块板」 */
-    fun rowRegions(context: Context): Boolean =
-        if (hostProcess && hostGlassReceived) hostRowRegions
-        else prefs(context)?.getBoolean(KEY_ROW_REGIONS, true) ?: true
+    /** 逐行区域模糊：固定开启（dev-1112 §19.265 起设置页开关删除，忽略旧存档） */
+    fun rowRegions(context: Context): Boolean = true
 
     fun classicGlass(context: Context): Boolean =
         if (hostProcess && hostGlassReceived) hostClassic
         else prefs(context)?.getBoolean(KEY_CLASSIC, false) ?: false
+
+    /** dev-1072 §19.235：通知中心玻璃皮肤（实验，默认关；宿主未收到配置时按关） */
+    fun shadeGlassSkin(context: Context): Boolean =
+        if (hostProcess && hostGlassReceived) hostShadeGlass
+        else prefs(context)?.getBoolean(KEY_SHADE_GLASS, false) ?: false
+
+    /** 诊断用：宿主进程里通知玻璃开关的实际状态（不依赖 Context） */
+    fun hostShadeGlassOn(): Boolean = hostShadeGlass
+
+    // ==== dev-1077 §19.243：玻璃质感三选一（透明 / 磨砂 / 纹理）====
+    // KEY_GLASS_MATERIAL 存原始档位；「磨砂」与既有 KEY_ENABLED 同值（enabled 为真即磨砂档），
+    // 选磨砂时把 KEY_ENABLED 置开，选透明/纹理时置关，不再新增第二个磨砂开关。
+    const val KEY_GLASS_MATERIAL = "glass_material"
+    const val MATERIAL_CLEAR = 0
+    const val MATERIAL_FROSTED = 1
+    const val MATERIAL_TEXTURE = 2
+
+    /** 原始档位（0/1/2）：宿主用下发副本，App 用 prefs */
+    fun materialRaw(context: Context): Int =
+        if (hostProcess && hostGlassReceived) hostMaterial.coerceIn(0, 2)
+        else (prefs(context)?.getInt(KEY_GLASS_MATERIAL, MATERIAL_CLEAR) ?: MATERIAL_CLEAR).coerceIn(0, 2)
+
+    /** 生效档位：磨砂开关开 -> 磨砂；否则按原始档位（纹理/透明） */
+    fun material(context: Context): Int = when {
+        enabled(context) -> MATERIAL_FROSTED
+        materialRaw(context) == MATERIAL_TEXTURE -> MATERIAL_TEXTURE
+        else -> MATERIAL_CLEAR
+    }
+
+    fun materialName(m: Int): String = when (m) {
+        MATERIAL_FROSTED -> "磨砂"
+        MATERIAL_TEXTURE -> "纹理"
+        else -> "透明"
+    }
+
+    /** 纹理档：玻璃内流纹/水波纹（整面扭曲 + 3D 法线扰动） */
+    fun rippleOn(context: Context): Boolean = material(context) == MATERIAL_TEXTURE
+
 
     fun radiusDp(context: Context): Int =
         if (hostProcess && hostGlassReceived) hostRadiusDp
@@ -616,15 +782,19 @@ object GlassStyle {
     }
 
     /**
-     * dev-935 引入、dev-936 修正：经典玻璃关 + 胶囊磨砂关 + 背景快照关三者同时成立时，
-     * 胶囊底为纯黑，关闭字体自适应，标题/副标题/自绘滚动字幕固定纯白，不再采样快照/状态栏/ToneSignal。
-     * 任一开关打开或经典玻璃打开，恢复原来的字色自适应。
+     * dev-935 引入、dev-936 修正；dev-1044（§19.208）修订：壁纸开关不再是折射/自适应总闸。
+     * 经典玻璃或磨砂开启、壁纸源开启、存在新鲜实时玻璃帧，或已有字色信号时恢复自适应；
+     * 仅在材质本身接近实色、且没有任何可用于判色的背景/明暗信号时固定白字。
      */
     fun forceWhiteText(context: Context): Boolean {
         if (hostProcess && !hostGlassReceived) return false
         // C 奶油预设底板是暖乳白，纯黑兜底分支不能继续把字钉成白色
         if (style(context) == 2 && !tintCustom(context) && !tintOriginal(context)) return false
-        return !classicGlass(context) && !enabled(context) && !snapshotEnabled(context)
+        if (classicGlass(context) || enabled(context)) return false
+        if (wallpaperSourceEnabled(context)) return false
+        if (runCatching { GlassSnapshot.stripFresh(3_000L) }.getOrDefault(false)) return false
+        if (ToneSignal.current() != null) return false
+        return true
     }
 
     fun textColor(context: Context, small: Boolean = false): Int =

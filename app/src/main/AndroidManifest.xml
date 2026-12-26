@@ -166,6 +166,11 @@
             android:name=".GlassLabActivity"
             android:exported="false"
             android:theme="@android:style/Theme.DeviceDefault.NoActionBar" />
+        <!-- 多系统灵动岛样式实验台：只读静态样张，不接真实胶囊/通知/媒体 -->
+        <activity
+            android:name=".IslandStyleLabActivity"
+            android:exported="false"
+            android:theme="@android:style/Theme.DeviceDefault.NoActionBar" />
 <!-- 实况通知上的按钮回调（自己发自己的广播，不导出） -->
         <receiver
             android:name=".MediaCommandReceiver"

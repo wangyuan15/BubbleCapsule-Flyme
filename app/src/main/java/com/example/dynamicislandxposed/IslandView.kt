@@ -1461,6 +1461,7 @@ class IslandView(
         val touchSlop = ViewConfiguration.get(context).scaledTouchSlop
 
         view.setOnTouchListener { v, event ->
+            GlassTouchGlow.onTouch(event)
             when (event.actionMasked) {
                 MotionEvent.ACTION_DOWN -> {
                     downRawX = event.rawX

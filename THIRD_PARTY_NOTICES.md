@@ -43,6 +43,7 @@
 | [NymphQAQ/mback-for-coloros](https://github.com/NymphQAQ/mback-for-coloros) | 未声明许可（默认保留所有权利） | 设置页菜单的按压反馈、错峰出现与轻量动效语言参考；未复制其代码 |
 | [xuanshenikun/flycaps](https://github.com/xuanshenikun/xuanshenikun-flycaps) | 未声明许可 | Flyme 实况通知子 Bundle 字段协议（`protocol.md`）逐字段对照 |
 | [EX3124/ClassicPanel](https://github.com/EX3124/ClassicPanel) | 未声明许可 | Flyme 状态栏 / 控制中心视图结构对照 |
+| [Qyin24/qyin-liquid-glass](https://github.com/Qyin24/qyin-liquid-glass) | Android 部分 MIT；其余 GPL-3.0 | dev-1036 仅参考其 `assets/android/` 的液态玻璃光学与指尖光晕思路：定向主高光、背光侧次级反光、清透度（clarity）和 `glint` 跟随触点；按本仓库结构用 Kotlin 独立重写，未复制其 Java 源码，也未引入 GPL 的 Skill/文档/脚本 |
 | HyperCar（`refs/hypercar`，本地参考副本，未入库） | GPL-3.0 | 车载导航结构化取数与通知文案分析备忘；未引用其源码 |
 
 ### 关于 GPL 项目的说明
@@ -50,6 +51,12 @@
 上表中 flymebobo-next、flymebobo、FlymeIsland、HyperCar 为 GPL-3.0 项目。本模块对它们的使用
 仅限于思路、反射手法、协议字段与结构上的对照，未复制其受 GPL 保护的源码；本仓库自身代码以 MIT
 发布。如果后续发现有代码片段直接来自上述 GPL 项目，应在对应文件头标注出处并重新评估许可证兼容性。
+
+### Qyin Liquid Glass MIT 声明
+
+> Qyin Liquid Glass — Android assets (`assets/android/`), Copyright (c) 2026 Qyin24, SPDX-License-Identifier: MIT.
+>
+> MIT 许可允许使用、复制、修改、合并、发布、分发、再许可及销售软件副本，前提是在所有副本或重要部分中保留版权声明与许可声明。本仓库仅参考其 Android 光学/交互思路并独立实现，完整许可见 <https://github.com/Qyin24/qyin-liquid-glass/blob/main/LICENSE-MIT>；该仓库其余内容按其 GPL-3.0 许可处理，本仓库未复制。
 
 ## 三、致谢
 

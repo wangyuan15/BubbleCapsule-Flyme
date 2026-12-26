@@ -47,6 +47,21 @@ internal object SurfaceLayerProbe {
     private val posHist = ArrayList<String>(POS_MAX)
     private var lastPosKey = ""
 
+    // dev-1134：长按详情转场期间的 starting/snapshot/leash 图层名事件，供 Shade 动画时间线取走。
+    private val transitionEvents = ArrayDeque<String>()
+    private var lastTransitionKey = ""
+    private var lastTransitionAt = 0L
+    private val transitionFmt = java.text.SimpleDateFormat("HH:mm:ss.SSS", java.util.Locale.US)
+    private val TRANSITION_KEYS = arrayOf(
+        "snapshotstartingwindow", "startingwindow", "task-snapshot",
+        "transition-leash", "animation leash", "screenshot rotation",
+        "bounds for - notificationShade"
+    )
+    // dev-1156 §19.309：转场图层（starting/snapshot/leash）的位移/缩放/透明度轨迹，供间隙白卡探针（gaptgeo）取走。
+    private val transGeo = ArrayDeque<String>(40)
+    private var lastGeoKey = ""
+    private val watchedTrans: MutableSet<Any> = Collections.newSetFromMap(WeakHashMap<Any, Boolean>())
+
     @Volatile
     private var setPosCalls = 0
 
@@ -108,6 +123,8 @@ internal object SurfaceLayerProbe {
                     watchedCount[name] = (watchedCount[name] ?: 0) + 1
                 }
             }
+            // dev-1156 §19.309：转场类图层（starting/snapshot/leash）登记到 watchedTrans，用来记位移/缩放轨迹。
+            if (isTransitionName(name)) watchedTrans.add(sc)
         }
 
         // 3) 只盯关注图层的位移
@@ -138,6 +155,15 @@ internal object SurfaceLayerProbe {
                 if (pt[0].name != "android.view.SurfaceControl") continue
                 if (Hooks.hookMethod(m) { p -> onSetBufferSize(p) }) n++
             }
+            // dev-1156 §19.309：转场图层的缩放/透明度/圆角轨迹（只记 watchedTrans 里的图层）。
+            for (m in runCatching { txCls.declaredMethods }.getOrNull().orEmpty()) {
+                val nm = m.name
+                if (nm != "setScale" && nm != "setAlpha" && nm != "setCornerRadius") continue
+                val pt = m.parameterTypes
+                if (pt.isEmpty() || pt[0].name != "android.view.SurfaceControl") continue
+                if (pt.size < 2 || pt[1] != Float::class.javaPrimitiveType) continue
+                if (Hooks.hookMethod(m) { p -> onTransGeo(p, nm) }) n++
+            }
         }
 
         Hooks.log("层探针：hooks=$n builder=${builderCls.name} scvh=${scvhCls?.name ?: "无"}")
@@ -146,6 +172,12 @@ internal object SurfaceLayerProbe {
     private fun onSetPosition(p: HookParam) {
         setPosCalls++
         val sc = p.args?.getOrNull(0) ?: return
+        // dev-1156 §19.309：转场图层（starting/snapshot/leash）的位移单独记，供间隙白卡探针取走。
+        if (watchedTrans.contains(sc)) {
+            val tx = (p.args?.getOrNull(1) as? Float) ?: 0f
+            val ty = (p.args?.getOrNull(2) as? Float) ?: 0f
+            recordGeo(sc, "pos", "${tx.toInt()},${ty.toInt()}")
+        }
         // 绝大多数调用在这里就被挡掉：watched 里只有几扇
         if (!watched.contains(sc)) return
         val x = (p.args?.getOrNull(1) as? Float) ?: 0f
@@ -243,10 +275,90 @@ internal object SurfaceLayerProbe {
                 nameCount[name] = (nameCount[name] ?: 0) + 1
             } else if (nameCount.size < NAME_MAX) {
                 nameCount[name] = 1
-            } else {
-                return
             }
         }
+        recordTransitionName(name)
+    }
+
+    private fun recordTransitionName(name: String) {
+        val lower = name.lowercase(java.util.Locale.US)
+        if (TRANSITION_KEYS.none { lower.contains(it) }) return
+        val now = android.os.SystemClock.uptimeMillis()
+        // 同一 leash/starting 层可能在短时间内重复 setName，保留首次与间隔超过 1s 的重建。
+        if (name == lastTransitionKey && now - lastTransitionAt < 1000L) return
+        lastTransitionKey = name
+        lastTransitionAt = now
+        // dev-1156 §19.309：附带创建该图层的调用栈（跳过本模块与 SurfaceControl 自身帧），用来指名道姓建层的人。
+        val stk = shortStack()
+        val line = "${transitionFmt.format(java.util.Date())} $name" +
+            (if (stk.isNotEmpty()) " <- $stk" else "")
+        synchronized(transitionEvents) {
+            transitionEvents.addLast(line)
+            while (transitionEvents.size > 40) transitionEvents.removeFirst()
+        }
+    }
+
+    /** dev-1156 §19.309：转场图层的位移/缩放/透明度轨迹事件。 */
+    private fun onTransGeo(p: HookParam, what: String) {
+        val sc = p.args?.getOrNull(0) ?: return
+        if (!watchedTrans.contains(sc)) return
+        val v1 = (p.args?.getOrNull(1) as? Float) ?: return
+        val v2 = p.args?.getOrNull(2) as? Float
+        val valStr = if (v2 != null && what == "setScale") "%.3f,%.3f".format(v1, v2)
+        else "%.3f".format(v1)
+        recordGeo(sc, what.removePrefix("set").lowercase(java.util.Locale.US), valStr)
+    }
+
+    private fun recordGeo(sc: Any, what: String, valStr: String) {
+        val nm = scName[sc] ?: "?"
+        val key = "$nm|$what|$valStr"
+        synchronized(transGeo) {
+            if (key == lastGeoKey) return
+            lastGeoKey = key
+            transGeo.addLast("${transitionFmt.format(java.util.Date()).substring(0, 12)} ${nm.take(34)} $what=$valStr")
+            while (transGeo.size > 36) transGeo.removeFirst()
+        }
+    }
+
+    /** dev-1156 §19.309：间隙探针取走转场图层几何轨迹。 */
+    fun drainTransGeo(): List<String> = synchronized(transGeo) {
+        if (transGeo.isEmpty()) emptyList()
+        else transGeo.toList().also { transGeo.clear() }
+    }
+
+    private fun isTransitionName(name: String): Boolean {
+        val lower = name.lowercase(java.util.Locale.US)
+        return TRANSITION_KEYS.any { lower.contains(it) }
+    }
+
+    private fun shortStack(): String = runCatching {
+        val st = Throwable().stackTrace
+        val out = ArrayList<String>(3)
+        for (e in st) {
+            val cn = e.className
+            if (cn.startsWith("com.example.dynamicislandxposed")) continue
+            if (cn.contains("SurfaceLayerProbe")) continue
+            if (cn.startsWith("java.lang.Thread") || cn.startsWith("android.os.")) continue
+            if (cn.startsWith("android.view.SurfaceControl")) continue
+            out.add("${cn.substringAfterLast('.')}.${e.methodName}:${e.lineNumber}")
+            if (out.size >= 3) break
+        }
+        out.joinToString("<-")
+    }.getOrDefault("")
+
+    /** dev-1134：Shade 动画探针轮询后取走转场图层事件，避免同一事件重复刷时间线。 */
+    fun drainTransitionEvents(): List<String> = synchronized(transitionEvents) {
+        if (transitionEvents.isEmpty()) emptyList()
+        else transitionEvents.toList().also { transitionEvents.clear() }
+    }
+
+    /** dev-1135：新手势 DOWN 时丢弃上一轮残留 leash/starting surface 事件。 */
+    fun clearTransitionEvents() {
+        synchronized(transitionEvents) { transitionEvents.clear() }
+        synchronized(transGeo) { transGeo.clear() }
+        lastGeoKey = ""
+        lastTransitionKey = ""
+        lastTransitionAt = 0L
     }
 
     private fun looksInteresting(name: String): Boolean =

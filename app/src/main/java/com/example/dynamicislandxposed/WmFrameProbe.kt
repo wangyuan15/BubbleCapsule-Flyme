@@ -2,7 +2,10 @@ package com.example.dynamicislandxposed
 
 import android.content.Context
 import android.graphics.Bitmap
+import android.graphics.Canvas
+import android.graphics.Paint
 import android.graphics.Rect
+import android.graphics.RectF
 import android.hardware.HardwareBuffer
 import android.os.Bundle
 import android.os.Handler
@@ -298,11 +301,12 @@ object WmFrameProbe {
         return interactive
     }
 
-    /** 只有宿主胶囊窗（title=bubblecapsule_*）在屏时才需要高刷新帧；否则待机 */
+    /** 宿主胶囊窗（title=bubblecapsule_*）在屏，或（dev-1073 §19.236）通知玻璃开且通知面板在屏，才需要高刷新帧；否则待机 */
     private fun captureDemand(): Boolean {
         if (!screenOn()) {
             stripState = "息屏"
             stripSeenHost = false
+            shadeGlassDemand = false
             return false
         }
         val ctx = context ?: return false
@@ -313,14 +317,18 @@ object WmFrameProbe {
             }
         }
         stripSeenHost = has
-        if (!has) {
+        // dev-1073 §19.236：通知玻璃开关 + 通知面板可见性也要参与需求判断，所以先把配置取回来（1s 缓存）
+        queryGlassConfig(ctx)
+        val shadeGlass = shadeGlassOn && shadePanelVisible()
+        shadeGlassDemand = shadeGlass
+        if (!has && !shadeGlass) {
             stripState = "待机"
             return false
         }
-        // dev-937：背景快照开关关闭时不停抓帧（设置页承诺：关=不截屏不抓帧）
-        queryGlassConfig(ctx)
-        if (!stripSnapshotOn) {
-            stripState = "快照关"
+        // dev-1044：这里只控制 root/system_server 低延迟条带；壁纸源开启或透镜关闭时不抓。
+        // dev-1080 §19.246：通知中心不再作为例外（壁纸源开时通知中心跟随壁纸，不空转抓条带）。
+        if (!stripLiveOn) {
+            stripState = "实时帧关"
             return false
         }
         // dev-914：前台没有普通应用窗时，桌面/应用抽屉改为抓「壁纸层 + 启动器层」合成，
@@ -335,6 +343,12 @@ object WmFrameProbe {
         }
         stripState = "抓帧"
         return true
+    }
+
+    /** dev-1073 §19.236：通知面板（ty2040，既有 shadeWs 弱引用）当前是否在屏 */
+    private fun shadePanelVisible(): Boolean {
+        val sw = shadeWs?.get() ?: return false
+        return runCatching { visible(sw) }.getOrDefault(false)
     }
 
     /** 老版本/ROM 可能不给 title：SystemUI 的顶部 2038 窄条窗也当宿主胶囊窗 */
@@ -390,6 +404,12 @@ object WmFrameProbe {
     /** dev-908：最近一次选窗的候选列表，写进 wm 诊断，排查「抓到了后台旧窗」 */
     @Volatile
     private var appCandDiag = "-"
+
+    /** dev-1082 §19.250：本拍合成进条带的其他应用悬浮窗/PiP 小窗 */
+    @Volatile
+    private var overlayDiag = "-"
+    @Volatile
+    private var stripComposeCount = 0
 
     private fun pickAppWindow(): AppWindow? {
         val ctx = context ?: return null
@@ -642,7 +662,11 @@ object WmFrameProbe {
     private var deskOutBmp: Bitmap? = null
 
     @Volatile private var stripScalePctCache = 50
-    @Volatile private var stripSnapshotOn = true
+    @Volatile private var stripLiveOn = true
+    /** dev-1073 §19.236：通知中心玻璃皮肤开关（来自 App glass_query 的 shade_glass_enabled，旧 App 按关） */
+    @Volatile private var shadeGlassOn = false
+    /** dev-1073 §19.236：本拍抓帧需求是否由「通知玻璃 + 通知面板在屏」贡献（仅用于诊断标记） */
+    @Volatile private var shadeGlassDemand = false
     private var stripScaleQueryAt = 0L
 
     /**
@@ -665,8 +689,16 @@ object WmFrameProbe {
             75 -> 75
             else -> 50
         }
-        // 旧版 App 没这个 key 时保持原行为，避免升级过程中误停
-        if (b.containsKey("snapshot_enabled")) stripSnapshotOn = b.getBoolean("snapshot_enabled")
+        // dev-1044：优先读实时条带独立开关；旧 App 只有 snapshot_enabled 时沿用旧字段。
+        stripLiveOn = if (b.containsKey("live_strip_enabled")) {
+            b.getBoolean("live_strip_enabled")
+        } else if (b.containsKey("snapshot_enabled")) {
+            b.getBoolean("snapshot_enabled")
+        } else {
+            stripLiveOn
+        }
+        // dev-1073 §19.236：通知中心玻璃开关；旧 App 没有这个字段 → 按关
+        shadeGlassOn = b.getBoolean("shade_glass_enabled", false)
     }
 
     private fun currentStripScale(ctx: Context): Float {
@@ -707,6 +739,9 @@ object WmFrameProbe {
             stripImgDiag = imageProbe(bytes, w, h)
 
             val actualScale = if (win.w > 0) w.toFloat() / win.w.toFloat() else scale
+            // dev-1082 §19.250：把主应用窗上方其他应用的悬浮窗/PiP 小窗也合成进条带
+            runCatching { compositeOverlayWindows(win, bytes, w, h, actualScale) }
+                .onFailure { stripNote = "叠窗失败:${it.javaClass.simpleName}" }
             stripTarget = "${win.pkg.substringAfterLast('.').take(16)} ${win.w}x${win.h}@${win.l},${win.t} L${win.layer}"
             val tShort = "${win.pkg.substringAfterLast('.').take(12)}@${win.w}x${win.h}"
             noteTarget(tShort)
@@ -830,6 +865,148 @@ object WmFrameProbe {
     }
 
     /** 公共收尾：把像素经管道 fd 送给 App 的 probe_state role=glass_strip */
+    /**
+     * dev-1082 §19.250：实时条带原本只截主应用窗一层，其他应用的悬浮窗（PiP 小窗 / TYPE_APPLICATION_OVERLAY）
+     * 不在图层子树里 → 胶囊/通知玻璃折射不到它们。这里把主窗上方、可见且非 SystemUI/桌面/本模块胶囊的
+     * 其他应用窗按图层从低到高解码并叠画到底图上（裁在主窗范围，保留小窗自身透明角）。
+     */
+    private class OverlayWin(
+        val ws: Any,
+        val pkg: String,
+        val l: Int,
+        val t: Int,
+        val w: Int,
+        val h: Int,
+        val layer: Int,
+        val type: Int,
+        val title: String
+    )
+
+    private fun isOwnOrSystemPkg(pkg: String): Boolean {
+        if (pkg.isEmpty()) return true
+        if (pkg == "android") return true
+        if (pkg == BuildConfig.APPLICATION_ID) return true
+        if (pkg == "com.android.systemui" || pkg == "com.flyme.systemui" || pkg == "com.flyme.systemuiex") return true
+        if (pkg.contains("launcher", ignoreCase = true)) return true
+        if (pkg.contains("wallpaper", ignoreCase = true)) return true
+        return false
+    }
+
+    private fun collectOverlayWindows(base: AppWindow, skipDiag: StringBuilder? = null): List<OverlayWin> {
+        val out = ArrayList<OverlayWin>()
+        synchronized(lock) {
+            for ((ws, e) in entries) {
+                if (isOwnOrSystemPkg(e.pkg)) continue
+                if (e.title.startsWith("bubblecapsule") || legacyCapsuleOverlay(e)) continue
+                if (e.b <= 0 || e.r <= e.l || e.b <= e.t) continue
+                val w = e.r - e.l
+                val h = e.b - e.t
+                if (w <= 0 || h <= 0) continue
+                val layer = (Hooks.getObjectField(ws, "mLayer") as? Int) ?: 0
+                // 只收主应用窗上方的其他应用窗：PiP/小窗（type 1..99）或应用悬浮窗（2000..2038 段）
+                val typeOk = e.type in 1..99 || (e.type in 2000..2038 && e.type != 2011 && e.type != 2013)
+                val vis = visible(ws)
+                // mLayer 在 Flyme 上未必对所有窗口都赋值（主窗常见 L0），所以悬浮/小窗不靠 layer 判断在上方：
+                // type>=2000 或明显小于主窗的可见应用窗（PiP/小窗）一律视为浮在主窗之上
+                val floating = e.type >= 2000 || w < base.w * 0.65f || h < base.h * 0.35f
+                val pass = typeOk && vis && (floating || layer > base.layer)
+                if (pass) {
+                    out.add(OverlayWin(ws, e.pkg, e.l, e.t, w, h, layer, e.type, e.title))
+                } else if (skipDiag != null && skipDiag.length < 110) {
+                    skipDiag.append(e.pkg.substringAfterLast('.').take(10)).append("|ty").append(e.type)
+                        .append('|').append(w).append('x').append(h)
+                        .append('|').append(if (vis) "v" else "隐")
+                        .append("|L").append(layer).append(' ')
+                }
+            }
+        }
+        out.sortWith(compareBy<OverlayWin> { it.layer }.thenBy { it.type }.thenBy { it.w * it.h })
+        return out
+    }
+
+    private fun compositeOverlayWindows(base: AppWindow, bytes: ByteArray, w: Int, h: Int, scale: Float) {
+        val skip = StringBuilder()
+        val ows = collectOverlayWindows(base, skip)
+        if (ows.isEmpty()) {
+            overlayDiag = if (skip.isEmpty()) "-" else "0跳[${skip.toString().take(100)}]"
+            stripComposeCount = 0
+            return
+        }
+        var bmp: Bitmap? = null
+        try {
+            bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+            bmp.copyPixelsFromBuffer(java.nio.ByteBuffer.wrap(bytes))
+            val canvas = Canvas(bmp)
+            val paint = Paint(Paint.FILTER_BITMAP_FLAG)
+            val diag = StringBuilder()
+            var drawn = 0
+            for (ov in ows) {
+                val rect = Rect(0, 0, ov.w, ov.h)
+                val dx = (ov.l - base.l) * scale
+                val dy = (ov.t - base.t) * scale
+                val dw = ov.w * scale
+                val dh = ov.h * scale
+                val cands = resolveSurfaces(ov.ws)
+                var ok = false
+                for ((_, layer) in cands) {
+                    val got = runCatching {
+                        drawLayerBitmap(canvas, layer, rect, scale, dx, dy, dx + dw, dy + dh, paint)
+                    }.getOrNull() ?: false
+                    if (got) { ok = true; break }
+                }
+                if (ok) {
+                    drawn++
+                    if (diag.length < 90) {
+                        diag.append(ov.pkg.substringAfterLast('.').take(12)).append('|')
+                            .append(ov.type).append('|').append(ov.w).append('x').append(ov.h)
+                            .append('@').append(ov.l).append(',').append(ov.t).append(' ')
+                    }
+                }
+            }
+            if (drawn > 0) {
+                bmp.copyPixelsToBuffer(java.nio.ByteBuffer.wrap(bytes))
+            }
+            stripComposeCount = drawn
+            overlayDiag = if (drawn > 0) "叠$drawn[$diag]" else "无命中(${ows.size})${if (skip.isNotEmpty()) "跳[${skip.toString().take(70)}]" else ""}"
+            noteTarget("叠窗$drawn")
+        } finally {
+            runCatching { bmp?.recycle() }
+        }
+    }
+
+    private fun drawLayerBitmap(
+        canvas: Canvas,
+        layer: Any,
+        rect: Rect,
+        scale: Float,
+        dx: Float,
+        dy: Float,
+        dx2: Float,
+        dy2: Float,
+        paint: Paint
+    ): Boolean {
+        val buf = captureLayerBuffer(layer, rect, scale)
+        var bmp: Bitmap? = null
+        var soft: Bitmap? = null
+        var hb: HardwareBuffer? = null
+        try {
+            hb = buf.javaClass.getMethod("getHardwareBuffer").invoke(buf) as? HardwareBuffer ?: return false
+            val cs = runCatching {
+                buf.javaClass.getMethod("getColorSpace").invoke(buf) as? android.graphics.ColorSpace
+            }.getOrNull()
+            bmp = Bitmap.wrapHardwareBuffer(hb, cs) ?: return false
+            if (bmp.width <= 0 || bmp.height <= 0) return false
+            soft = runCatching { bmp.copy(Bitmap.Config.ARGB_8888, false) }.getOrNull() ?: return false
+            val dst = RectF(dx, dy, dx2, dy2)
+            canvas.drawBitmap(soft, Rect(0, 0, soft.width, soft.height), dst, paint)
+            return true
+        } finally {
+            runCatching { if (soft != null && soft !== bmp) soft.recycle() }
+            runCatching { bmp?.recycle() }
+            runCatching { hb?.close() }
+        }
+    }
+
     private fun finishStrip(ctx: Context, bytes: ByteArray, w: Int, h: Int, ox: Int, oy: Int, actualScale: Float): Boolean {
         val pipe = android.os.ParcelFileDescriptor.createPipe()
         val read = pipe[0]
@@ -1089,9 +1266,9 @@ object WmFrameProbe {
         }
         // 开头打构建号：system_server 只能靠「重启 Zygote」换代码，光看 hooks 数分不清新旧，
         // 有这个 v= 就能一眼判断这行到底是哪个版本吐出来的。
-        val stripInfo = "抓窗=${stripState} 宿主窗=${if (stripSeenHost) "有" else "无"} " +
+        val stripInfo = "抓窗=${stripState}${if (shadeGlassDemand) "(通知玻璃)" else ""} 宿主窗=${if (stripSeenHost) "有" else "无"} " +
             "成=$stripOk 败=$stripFail ${stripFps}fps 耗=${stripCostMs}ms " +
-            "源=${stripMode.ifBlank { "-" }} 仅窗=${stripOnlyWindow.take(170)} 表=${stripSurfaceSrc.ifBlank { "-" }} 图=${stripImgDiag.ifBlank { "-" }} " +
+            "源=${stripMode.ifBlank { "-" }} 叠窗=${overlayDiag.take(110)} 仅窗=${stripOnlyWindow.take(170)} 表=${stripSurfaceSrc.ifBlank { "-" }} 图=${stripImgDiag.ifBlank { "-" }} " +
             "目标=${stripTarget.ifBlank { "-" }} 目标史=${stripTargetHist.ifBlank { "-" }} 候选窗=${appCandDiag.take(140)} 注=${stripNote.take(90)}"
         val note = "v=${BuildTag.DIAG_BUILD} hooks=$hookCount $stripInfo 候选=$seen 卡底=$best 卡窗=[$sb] 大窗=[$bigs] 自定义窗=[$cust] 遮罩=" +
             (if (!shadeSeen) "没见" else (if (shadeVis) "显" else "隐")) + " " + shadeFrame

@@ -47,6 +47,10 @@ internal class HostRowWindow(private val context: Context) {
         /** 宿主大胶囊行窗最近一次区域模糊流转（诊断用，摘窗后仍保留） */
         @Volatile
         var lastRegionDiag = "无"
+
+        /** dev-1042：最近一次挪窗后的目标 y 与该次重绘后的行玻璃采样坐标（诊断用） */
+        @Volatile
+        var lastMoveDiag = "未动"
     }
 
     private val wm = context.getSystemService(Context.WINDOW_SERVICE) as WindowManager
@@ -63,6 +67,7 @@ internal class HostRowWindow(private val context: Context) {
      */
     val root: FrameLayout = object : FrameLayout(context) {
         override fun dispatchTouchEvent(ev: android.view.MotionEvent): Boolean {
+            GlassTouchGlow.onTouch(ev)
             if (HostBigGesture.dispatch(this@HostRowWindow, ev)) return true
             return super.dispatchTouchEvent(ev)
         }
@@ -805,10 +810,31 @@ internal class HostRowWindow(private val context: Context) {
      * AGSL 着色器里的 uOffset/坐标还是旧位置的，拖动时胶囊就会失去随位置变化的折射
      *（看起来像「一拽就不折射」）。每帧重画后 posProvider 读到新 params.y，边缘才跟着背景走。
      */
+    private var moveInvalidatePosted = false
+
     private fun invalidateGlassForMove() {
-        row?.let { v ->
-            v.background?.invalidateSelf()
-            v.invalidate()
+        val v = row ?: return
+        // dev-1042：宿主行窗在 Flyme 上 updateViewLayout 后只 invalidate 行 View 时，
+        // 行背景的 GlassPillDrawable 仍可能不重录；refreshGlass() 同款补 root.invalidate()，
+        // 强制这一帧重新 draw 行背景，AGSL 的 uOffset 才会跟着新 params.y 走。
+        // 仅宿主注入行窗，不涉及 App 自绘（API）大胶囊的采样与背景链路。
+        v.background?.invalidateSelf()
+        v.invalidate()
+        root.invalidate()
+        lastMoveDiag = "窗y=${params.y} 行顶=${rowTop()} 采=" +
+            GlassPillDrawable.bigRowLastDrawPos + "(" + GlassPillDrawable.bigRowLastPosSrc + ")"
+        // dev-1043：同一帧 updateViewLayout + invalidate 在 Flyme 上仍可能被 WM transaction
+        // 吞掉，下一帧再补一次重画（每帧最多补一次），确保窗口挪动后的第一帧就采新坐标。
+        if (!moveInvalidatePosted) {
+            moveInvalidatePosted = true
+            root.post {
+                moveInvalidatePosted = false
+                row?.let { rv ->
+                    rv.background?.invalidateSelf()
+                    rv.invalidate()
+                    root.invalidate()
+                }
+            }
         }
     }
 

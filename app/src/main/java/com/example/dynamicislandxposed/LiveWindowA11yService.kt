@@ -4,6 +4,7 @@ import android.accessibilityservice.AccessibilityService
 import android.accessibilityservice.AccessibilityServiceInfo
 import android.accessibilityservice.AccessibilityService.TakeScreenshotCallback
 import android.accessibilityservice.AccessibilityService.ScreenshotResult
+import android.app.KeyguardManager
 import android.app.WallpaperManager
 import android.graphics.Bitmap
 import android.graphics.Canvas
@@ -42,6 +43,9 @@ import android.view.accessibility.AccessibilityWindowInfo
 class LiveWindowA11yService : AccessibilityService() {
 
     companion object {
+        /** dev-1115：壁纸帧像素预算：约 500 万像素（1080×2400≈260 万，2K 壁纸≈500 万），只缩不放 */
+        private const val MAX_WP_PIXELS = 5_000_000L
+
         /** 服务活着 = 可以拿整屏截图（`canTakeScreenshot`），这是唯一的「实时背景」来源 */
         @Volatile
         var alive = false
@@ -107,18 +111,38 @@ class LiveWindowA11yService : AccessibilityService() {
          *
          * dev-955：`origin` 只用于诊断，区分「建行前 prefetch」和「5 秒轮询」两条触发源。
          */
+        // dev-1050：无障碍截屏调用本身会等系统（横屏游戏/切屏时可卡 4 秒）；以前从主线程
+        // （点花前字色预取、ensureFresh）直接调 s.grab() → takeScreenshot 会冻结整个 App 主线程，
+        // 展开/收起/点按事件全排队。所有截屏调用统一丢到独立线程，回调仍走 mainExecutor。
+        private val shotExec: java.util.concurrent.ExecutorService by lazy {
+            java.util.concurrent.Executors.newSingleThreadExecutor { r ->
+                Thread(r, "bc-a11y-shot-call").apply { isDaemon = true }
+            }
+        }
+        private val shotCallbackExec: java.util.concurrent.ExecutorService by lazy {
+            java.util.concurrent.Executors.newSingleThreadExecutor { r ->
+                Thread(r, "bc-a11y-shot-cb").apply { isDaemon = true }
+            }
+        }
+        private val grabRunning = java.util.concurrent.atomic.AtomicBoolean(false)
+        private val shotLock = Any()
+
         fun requestToneShot(origin: String = "轮询"): Boolean {
             // dev-1005：非 root 完全不抓屏，字色改由壁纸快照采样
             if (ToneSignal.wallpaperOnly()) return false
             val s = inst ?: return false
             val now = SystemClock.elapsedRealtime()
-            if (now - lastToneShotAt < 2000L) return false
-            lastToneShotAt = now
-            lastToneShotOrigin = origin
-            return runCatching {
-                s.takeScreenshot(Display.DEFAULT_DISPLAY, s.mainExecutor, s.toneShotCallback())
-                true
-            }.getOrDefault(false)
+            synchronized(shotLock) {
+                if (now - lastToneShotAt < 2000L) return false
+                lastToneShotAt = now
+                lastToneShotOrigin = origin
+            }
+            shotExec.execute {
+                runCatching {
+                    s.takeScreenshot(Display.DEFAULT_DISPLAY, shotCallbackExec, s.toneShotCallback())
+                }
+            }
+            return true
         }
 
         /** dev-892：上一拍是否还在路上（避免高帧率时回调/发布堆积） */
@@ -174,21 +198,32 @@ class LiveWindowA11yService : AccessibilityService() {
         /** 请求一张快照；返回 false 表示暂时拿不了（没开 / 太快 / 还在路上 / 服务不在） */
         fun requestShot(): Boolean {
             val s = inst ?: return false
-            if (shotInFlight) return false
-            val now = SystemClock.elapsedRealtime()
-            // dev-892：窗口帧可走 LSPosed 解除 333ms 限流后的 ~10fps 快节拍；
-            // 整屏/没窗口/被系统拒绝时保持 360ms 慢档。
-            // dev-994/995：只有 system_server 钩子确认生效（条带在流）才走 85ms 快档；
-            // 普通无障碍没有钩子，从 360ms 起步，遇限流退到 500ms。
-            val canWin = A11yWindows.appWindowId > 0
-            val hookActive = canWin && GlassSnapshot.stripFresh(3_000L)
-            val gap = if (hookActive && !fastBlocked) 85L else slowGapMs
-            if (now - lastShotAt < gap) return false
-            lastShotAt = now
-            shotInFlight = true
-            shotStartedAt = now
+            synchronized(shotLock) {
+                if (shotInFlight) return false
+                val now = SystemClock.elapsedRealtime()
+                // dev-892：窗口帧可走 LSPosed 解除 333ms 限流后的 ~10fps 快节拍；
+                // 整屏/没窗口/被系统拒绝时保持 360ms 慢档。
+                // dev-994/995：只有 system_server 钩子确认生效（条带在流）才走 85ms 快档；
+                // 普通无障碍没有钩子，从 360ms 起步，遇限流退到 500ms。
+                val canWin = A11yWindows.appWindowId > 0
+                val hookActive = canWin && GlassSnapshot.stripFresh(3_000L)
+                val gap = if (hookActive && !fastBlocked) 85L else slowGapMs
+                if (now - lastShotAt < gap) return false
+                lastShotAt = now
+                shotInFlight = true
+                shotStartedAt = now
+            }
             clearClientShotThrottle(s)
-            s.grab()
+            shotExec.execute {
+                // grab() 内部的 takeScreenshot/takeScreenshotOfWindow 可能同步等系统；
+                // 放到工作线程，主线程调用方立刻返回。已有一次在跑时不再排队堆积。
+                if (!grabRunning.compareAndSet(false, true)) {
+                    finishShot()
+                    return@execute
+                }
+                runCatching { s.grab() }.onFailure { finishShot() }
+                grabRunning.set(false)
+            }
             return true
         }
 
@@ -339,25 +374,32 @@ class LiveWindowA11yService : AccessibilityService() {
      * dev-841：5×3 个点的平均亮度 → 浅底 true / 深底 false。
      * 优先量无障碍窗口表认出来的胶囊矩形；没有就取屏幕顶部中间一条（胶囊默认就在那）。
      */
-    private fun sampleToneLight(bmp: Bitmap): Boolean? {
+    private fun sampleToneLight(
+        bmp: Bitmap, ox: Int = 0, oy: Int = 0, coverW: Int = 0
+    ): Boolean? {
         val w = bmp.width
         val h = bmp.height
         if (w < 8 || h < 8) return null
+        val dm = resources.displayMetrics
+        // dev-1115 §19.268：壁纸帧按原尺寸保存，屏幕矩形要按 origin/coverW 映射回壁纸像素坐标
+        val scl = if (coverW > 0) w.toFloat() / coverW else w.toFloat() / dm.widthPixels.coerceAtLeast(1)
+        fun mapX(sx: Int) = ((sx - ox) * scl).toInt().coerceIn(0, w - 1)
+        fun mapY(sy: Int) = ((sy - oy) * scl).toInt().coerceIn(0, h - 1)
         val r = runCatching { A11yWindows.capsuleRects.firstOrNull() }.getOrNull()
         val l: Int
         val t: Int
         val rr: Int
         val bb: Int
         if (r != null && r.width() > 4 && r.height() > 4) {
-            l = r.left.coerceIn(0, w - 1)
-            t = r.top.coerceIn(0, h - 1)
-            rr = r.right.coerceIn(l + 1, w)
-            bb = r.bottom.coerceIn(t + 1, h)
+            l = mapX(r.left)
+            t = mapY(r.top)
+            rr = mapX(r.right).coerceIn(l + 1, w)
+            bb = mapY(r.bottom).coerceIn(t + 1, h)
         } else {
-            l = (w * 0.25f).toInt()
-            rr = (w * 0.75f).toInt().coerceIn(l + 1, w)
-            t = 0
-            bb = (h * 0.05f).toInt().coerceIn(8, h)
+            l = mapX((dm.widthPixels * 0.25f).toInt())
+            rr = mapX((dm.widthPixels * 0.75f).toInt()).coerceIn(l + 1, w)
+            t = mapY(0)
+            bb = mapY((dm.heightPixels * 0.05f).toInt()).coerceIn(t + 1, h)
         }
         var sum = 0.0
         var n = 0
@@ -459,18 +501,20 @@ class LiveWindowA11yService : AccessibilityService() {
                     shotError = "窗err=$errorCode"
                     val fallbackRects = GlassSnapshot.captureObscurerRects()
                     val fallbackSeq = GlassSnapshot.capsuleMoveSeq
-                    val ok = runCatching {
-                        takeScreenshot(
-                            Display.DEFAULT_DISPLAY, mainExecutor,
-                            shotCallback(
-                                windowMode = false, preRects = fallbackRects,
-                                homeLayer = false, saveHomeBase = homeLayer || saveHomeBase,
-                                homeSeedSeq = fallbackSeq
-                            )
-                        )
-                        true
-                    }.getOrDefault(false)
-                    if (!ok) finishShot()
+                    val cb = shotCallback(
+                        windowMode = false, preRects = fallbackRects,
+                        homeLayer = false, saveHomeBase = homeLayer || saveHomeBase,
+                        homeSeedSeq = fallbackSeq
+                    )
+                    // 失败回调在主线程；第二次 takeScreenshot 调用也可能同步等系统，
+                    // 继续丢到截屏工作线程，别把主线程再卡 4 秒。
+                    shotExec.execute {
+                        val ok = runCatching {
+                            takeScreenshot(Display.DEFAULT_DISPLAY, mainExecutor, cb)
+                            true
+                        }.getOrDefault(false)
+                        if (!ok) finishShot()
+                    }
                 } else {
                     shotError = "err=$errorCode"
                     if (errorCode == 3) {
@@ -491,6 +535,16 @@ class LiveWindowA11yService : AccessibilityService() {
         val t = Thread {
             while (alive) {
                 try {
+                    // dev-1115 §19.268：宿主锁屏状态过期/未到时，App 侧 KeyguardManager 兜底
+                    if (GlassSnapshot.lockStateStale()) {
+                        val locked = runCatching {
+                            (applicationContext.getSystemService(Context.KEYGUARD_SERVICE)
+                                as? KeyguardManager)?.isKeyguardLocked
+                        }.getOrNull()
+                        if (locked != null) {
+                            GlassSnapshot.onLockState(locked, "App", applicationContext)
+                        }
+                    }
                     val wait = if (GlassSnapshot.needsFrames()) {
                         // dev-892：窗口帧走钩子解除限流后的快节拍（目标 ~8-10fps）；
                         // 还在等回调/发布时短等，上一拍失败（比如被限流）稍等。
@@ -570,27 +624,41 @@ class LiveWindowA11yService : AccessibilityService() {
             recordGrab("选 壁纸 前景=" + appWindowPkg.ifEmpty { "-" } + "/" +
                 A11yWindows.appWindowTitle.ifEmpty { "-" } + "/home=" + A11yWindows.appWindowIsHome)
             Thread {
-                val tryLoad = runCatching { loadDesktopWallpaperBitmap(applicationContext) }
+                val tryLoad = runCatching { loadWallpaperForState(applicationContext) }
                 val wp = tryLoad.getOrNull()
                 if (wp != null) {
-                    // 字色跟壁纸走：先按壁纸采样一份全局明暗信号
-                    val toneLight = runCatching { sampleToneLight(wp) }.getOrNull()
+                    // 读取期间锁屏状态变了：这张按旧状态读的壁纸直接丢弃，下一拍重读
+                    if (GlassSnapshot.lockScreenNow() != wp.lockMode) {
+                        runCatching { wp.bitmap.recycle() }
+                        recordGrab("壁纸丢弃(锁屏态变了 ${wp.tag})")
+                        finishShot()
+                        return@Thread
+                    }
+                    // 字色跟壁纸走：先按壁纸采样一份全局明暗信号（含 origin/coverW 映射）
+                    val toneLight = runCatching {
+                        sampleToneLight(wp.bitmap, wp.ox, wp.oy, wp.coverW)
+                    }.getOrNull()
                     if (toneLight != null) {
                         ToneSignal.setShot(toneLight)
                         runCatching { HostBigDirect.pushTone(toneLight) }
                     }
                     shotCount++
                     shotError = ""
-                    lastGrabMode = "壁纸 ${wp.width}x${wp.height}"
+                    lastGrabMode = "${wp.tag} ${wp.bitmap.width}x${wp.bitmap.height} 覆盖${wp.coverW} 原点${wp.ox},${wp.oy}"
                     GlassSnapshot.publishA11y(
-                        applicationContext, wp,
+                        applicationContext, wp.bitmap,
+                        ox = wp.ox,
+                        oy = wp.oy,
+                        coverW = wp.coverW,
                         takeOwnership = true,
-                        sourceTag = "桌面壁纸",
+                        sourceTag = wp.tag,
                         rectsOverride = emptyList(),
                         desktopFrame = true,
                         cleanFrame = true,
+                        nativeWallpaper = true,
+                        lockScreenMode = wp.lockMode,
                         onDone = {
-                            recordGrab("成 壁纸 底图=" + (if (GlassSnapshot.homeBaseReady()) "有" else "无") +
+                            recordGrab("成 ${wp.tag} 底图=" + (if (GlassSnapshot.homeBaseReady()) "有" else "无") +
                                 " 末帧=" + GlassSnapshot.lastFinishDiag)
                             finishShot()
                         }
@@ -646,51 +714,90 @@ class LiveWindowA11yService : AccessibilityService() {
         }
     }
 
+    private class WallpaperLoad(
+        val bitmap: Bitmap,
+        val ox: Int,
+        val oy: Int,
+        val coverW: Int,
+        val lockMode: Boolean,
+        val tag: String
+    )
+
     /**
-     * dev-1002：读取系统桌面壁纸，按当前屏幕比例居中裁切填满。
-     * WallpaperManager 给的是完整壁纸图，不含桌面图标/时间，也不含我们的胶囊浮窗，
-     * 作为折射底图最干净；静态壁纸直接绘制到屏幕尺寸 ARGB_8888。
+     * dev-1115 §19.268：按当前锁屏状态读壁纸，并尽量保留原尺寸（只缩不放）。
+     *
+     * - 锁屏：优先 `WallpaperManager.getDrawable(FLAG_LOCK)`，没有则回退桌面壁纸；
+     * - 桌面：`FLAG_SYSTEM`（再兜底 `wm.drawable`）。
+     * - 位图输出保留源像素（仅超过像素预算时等比缩小），屏幕摆放用 `min(1, cover)`
+     *   居中映射，小壁纸保持 1:1 不放大；映射关系靠 origin/coverW + GlassSnapshot.scale
+     *   交给 GPU，取样不会退回 1080 宽缩略图。
      */
-    private fun loadDesktopWallpaperBitmap(ctx: Context): Bitmap? {
+    private fun loadWallpaperForState(ctx: Context): WallpaperLoad? {
         // dev-1004：resources.displayMetrics 在该机返回 1080x2247（不含系统栏），
         // 壁纸帧必须和整屏 1080x2400 坐标一致，用 maximumWindowMetrics 取完整屏幕尺寸。
         val dm = ctx.resources.displayMetrics
-        var w = dm.widthPixels
-        var h = dm.heightPixels
+        var sw = dm.widthPixels
+        var sh = dm.heightPixels
         if (Build.VERSION.SDK_INT >= 30) {
             runCatching {
                 val b = ctx.getSystemService(WindowManager::class.java).maximumWindowMetrics.bounds
-                if (b.width() > 1 && b.height() > 1) { w = b.width(); h = b.height() }
+                if (b.width() > 1 && b.height() > 1) { sw = b.width(); sh = b.height() }
             }
         }
-        if (w <= 1 || h <= 1) return null
+        if (sw <= 1 || sh <= 1) return null
         if (Build.VERSION.SDK_INT >= 30 && !runCatching { Environment.isExternalStorageManager() }.getOrDefault(false)) {
             throw IllegalStateException("未授予所有文件访问权限")
         }
         val wm = WallpaperManager.getInstance(ctx)
-        val d = runCatching { wm.getDrawable(WallpaperManager.FLAG_SYSTEM) }.getOrNull()
-            ?: runCatching { wm.drawable }.getOrNull()
-            ?: return null
+        val wantLock = GlassSnapshot.lockScreenNow()
+        var d: android.graphics.drawable.Drawable? = null
+        var tag = "桌面壁纸"
+        if (wantLock) {
+            d = runCatching { wm.getDrawable(WallpaperManager.FLAG_LOCK) }.getOrNull()
+            if (d != null) tag = "锁屏壁纸"
+        }
+        if (d == null) {
+            d = runCatching { wm.getDrawable(WallpaperManager.FLAG_SYSTEM) }.getOrNull()
+                ?: runCatching { wm.drawable }.getOrNull()
+                ?: return null
+            tag = if (wantLock) "锁屏壁纸(回退桌面)" else "桌面壁纸"
+        }
         val iw = d.intrinsicWidth
         val ih = d.intrinsicHeight
-        val out = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+        if (iw <= 0 || ih <= 0) {
+            val out = Bitmap.createBitmap(sw, sh, Bitmap.Config.ARGB_8888)
+            val cv = Canvas(out)
+            cv.drawColor(Color.BLACK)
+            d.setBounds(0, 0, sw, sh)
+            d.draw(cv)
+            return WallpaperLoad(out, 0, 0, sw, wantLock, tag)
+        }
+        // 保留原像素尺寸；仅超大图按 500 万像素预算等比缩小（只缩不放）
+        var ow = iw
+        var oh = ih
+        val px = iw.toLong() * ih.toLong()
+        if (px > MAX_WP_PIXELS) {
+            val f = kotlin.math.sqrt(MAX_WP_PIXELS.toDouble() / px)
+            ow = (iw * f).toInt().coerceAtLeast(1)
+            oh = (ih * f).toInt().coerceAtLeast(1)
+        }
+        val out = Bitmap.createBitmap(ow, oh, Bitmap.Config.ARGB_8888)
         val cv = Canvas(out)
         cv.drawColor(Color.BLACK)
-        if (iw > 0 && ih > 0) {
-            val sc = maxOf(w.toFloat() / iw, h.toFloat() / ih)
-            val dx = (w - iw * sc) / 2f
-            val dy = (h - ih * sc) / 2f
-            cv.save()
-            cv.translate(dx, dy)
-            cv.scale(sc, sc)
-            d.setBounds(0, 0, iw, ih)
+        runCatching {
+            d.setBounds(0, 0, ow, oh)
             d.draw(cv)
-            cv.restore()
-        } else {
-            d.setBounds(0, 0, w, h)
-            d.draw(cv)
+        }.onFailure {
+            runCatching { out.recycle() }
+            throw it
         }
-        return out
+        // 屏幕上的覆盖尺寸：居中等比裁切，但小图不放大（scale ≤ 1）
+        val fit = minOf(1f, maxOf(sw.toFloat() / ow, sh.toFloat() / oh))
+        val dw = (ow * fit).toInt().coerceAtLeast(1)
+        val dh = (oh * fit).toInt().coerceAtLeast(1)
+        val left = (sw - dw) / 2
+        val top = (sh - dh) / 2
+        return WallpaperLoad(out, left, top, dw, wantLock, tag)
     }
 
     override fun onUnbind(intent: Intent?): Boolean {

@@ -77,11 +77,35 @@ data class CarrierSnapshot(
 internal object CarrierState {
     private val app = LinkedHashMap<String, CarrierSnapshot>()
     private val host = LinkedHashMap<String, CarrierSnapshot>()
+    /** 每个承载键最近一次收到的快照时间：乱序/迟到的旧帧不能覆盖新帧 */
+    private val lastAt = HashMap<String, Long>()
+    /** 每个承载键最近一次真正广播出去的状态：完全相同不重复广播 */
+    private val lastSent = LinkedHashMap<String, CarrierSnapshot>()
 
-    fun update(snapshot: CarrierSnapshot) {
+    private fun keyOf(snapshot: CarrierSnapshot): String =
+        "${snapshot.process}/${snapshot.role}/${snapshot.kind}/${snapshot.owner}/${snapshot.tag}"
+
+    private fun sameState(a: CarrierSnapshot, b: CarrierSnapshot): Boolean =
+        a.process == b.process && a.role == b.role && a.kind == b.kind &&
+            a.owner == b.owner && a.tag == b.tag && a.frame == b.frame &&
+            a.visible == b.visible
+
+    /** 返回状态是否真的发生变化（同一承载键、同矩形/可见性/归属都不算） */
+    fun update(snapshot: CarrierSnapshot): Boolean {
         val target = if (snapshot.process == "HOST") host else app
-        val key = "${snapshot.role}/${snapshot.kind}/${snapshot.owner}/${snapshot.tag}"
-        if (snapshot.visible) target[key] = snapshot else target.remove(key)
+        val key = keyOf(snapshot)
+        val prevAt = lastAt[key]
+        if (prevAt != null && snapshot.at > 0L && snapshot.at < prevAt) return false
+        if (snapshot.at > 0L) lastAt[key] = snapshot.at
+        val prev = target[key]
+        if (snapshot.visible) {
+            if (prev != null && sameState(prev, snapshot)) return false
+            target[key] = snapshot
+        } else {
+            if (prev == null) return false
+            target.remove(key)
+        }
+        return true
     }
 
     fun publish(
@@ -105,6 +129,10 @@ internal object CarrierState {
             at = android.os.SystemClock.uptimeMillis()
         )
         update(snapshot)
+        val key = keyOf(snapshot)
+        val last = lastSent[key]
+        if (last != null && sameState(last, snapshot)) return
+        lastSent[key] = snapshot
         runCatching { IslandBridge.carrierState(context, snapshot) }
     }
 

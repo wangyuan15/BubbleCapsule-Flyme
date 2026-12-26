@@ -56,6 +56,8 @@ internal object HostBigMirror {
     private var retryExhaustedLogged = false
     private var appContext: Context? = null
     private var provider: (() -> Model?)? = null
+    /** 当前 provider 属于哪一个 MediaIslandView：重建实例后旧 provider 不能继续为宿主供数 */
+    private var boundOwner: Any? = null
     /** 面板本身还开着吗（窗口在、没在收）：行级换手不该把宿主窗关掉 */
     private var stillOpen: (() -> Boolean)? = null
     private var dispatcher: ((String, String) -> Boolean)? = null
@@ -95,6 +97,13 @@ internal object HostBigMirror {
             // 有一次成功就立刻恢复：宿主能画，之前的失败只是抖动
             failCount = 0
             failed = false
+            // dev-1114 §19.267：ACK 到达后立刻驱动一次 App 隐身/拆窗清理，
+            // 不再等 App 自己 320ms 入场加果冻结束后的 mirrorTick，避免两套入场重叠。
+            if (path == "host_big") {
+                handler.post {
+                    runCatching { BigCapsulePanelHost.peek()?.refreshHostMirror() }
+                }
+            }
             return
         }
         if (reason == "hidden") return
@@ -177,15 +186,30 @@ internal object HostBigMirror {
     }
 
     fun bind(
+        owner: Any,
         ctx: Context,
         provider: () -> Model?,
         stillOpen: (() -> Boolean)? = null,
         dispatcher: (String, String) -> Boolean
     ) {
+        boundOwner = owner
         this.stillOpen = stillOpen
         appContext = ctx.applicationContext ?: ctx
         this.provider = provider
         this.dispatcher = dispatcher
+    }
+
+    fun isBoundTo(owner: Any): Boolean = boundOwner === owner && provider != null
+
+    /** 旧实例销毁时解绑：避免 HostBigMirror.poke 仍调用已销毁实例的模型提供者 */
+    fun unbind(owner: Any) {
+        if (boundOwner !== owner) return
+        boundOwner = null
+        provider = null
+        stillOpen = null
+        dispatcher = null
+        cancelPendingHide()
+        cancelModelRetry()
     }
 
     /** 状态变了：下一帧统一发一次（同一帧内多次调用只发一条） */
@@ -242,11 +266,13 @@ internal object HostBigMirror {
         cancelModelRetry()
         val ctx = appContext ?: context.applicationContext ?: context
         val m = lastModel
+        // 收起快照里的媒体态取当下 DockBus，而不是上一帧展示模型：横滑暂停先清了 DockBus，
+        // 若仍带旧 live=true，宿主 showFlowerOnly 会把花重画回音乐盒，拖到下一次轮询才切应用盒。
         val snap = HostBigSnapshot(
             ++revision, false, 0, 0, emptyList(),
             badge = m?.badge ?: 0,
-            mediaDocked = m?.mediaDocked ?: false,
-            mediaLive = m?.mediaLive ?: false,
+            mediaDocked = DockBus.mediaDocked,
+            mediaLive = DockBus.musicLive,
             exitFade = fade
         )
         // 收起也是一帧：发送时刻要跟着刷新，否则 ACK 日志会拿上一帧的时刻算，
@@ -352,11 +378,16 @@ internal object HostBigMirror {
                 scheduleModelRetry(ctx)
                 return
             }
-            // 已经发过空快照（hideNow 会把 lastSig 清空）就不再排一次兜底收窗：
-            // 排了只会多几条「ACK shown=false」的重复回执，收窗时序也更乱
+            // 面板已关：清掉任何残余补拍，避免关闭后还空转（45.172 flush 未发…补拍=…）
+            val retried = modelRetryCount
+            cancelModelRetry()
+            // 已经发过空快照（hideNow 会把 lastSig 清空），或这一局曾经发过真实模型后收窗：
+            // 后续迟到的 poke 直接静默返回，不再刷「flush 未发」也不再排补拍
             if (lastSig.isEmpty()) {
-                // dev-958：这条以前静默 return——「模型空 + 面板已关 + 从没发过」= 宿主这边永远空白
-                quietNote(ctx, "flush 未发：模型为空且面板已关（stillOpen=false lastSig=空 补拍=${modelRetryCount}次）")
+                if (lastModel == null) {
+                    // dev-958：这条以前静默 return——「模型空 + 面板已关 + 从没发过」= 宿主这边永远空白
+                    quietNote(ctx, "flush 未发：模型为空且面板已关（stillOpen=false lastSig=空 补拍=${retried}次）")
+                }
                 return
             }
             // 行全没了 = 面板整块收掉，但先等 220ms 再收：
@@ -425,6 +456,7 @@ internal object HostBigMirror {
             IslandTapDiag.recordEvent(
                 ctx, "BIGINJ", "宿主大胶囊", "HostBigMirror",
                 "首帧快照 rev=$revision 行=${model.rows.size} " +
+                    "通道=${if (HostBigDirect.available()) "直连" else "广播兜底"} " +
                     "入场推迟=${(model.enterAt - SystemClock.uptimeMillis()).coerceAtLeast(0L)}ms " +
                     "App侧=${if (arriveAt > 0L) SystemClock.uptimeMillis() - arriveAt else -1}ms"
             )
@@ -520,6 +552,11 @@ internal object HostBigMirror {
             )
             append(" ｜ 已判失败=").append(failed).append("(失败次=$failCount)")
             append(" ｜ 绑定=").append(if (provider != null) "是" else "否")
+            append(" ｜ 归属=").append(when {
+                boundOwner == null -> "无"
+                boundOwner === BigCapsulePanelHost.peek() -> "当前实例"
+                else -> "旧实例"
+            })
             append(" ｜ lastSig=").append(if (lastSig.isEmpty()) "空" else "有(${lastSig.length}字)")
             append(" ｜ 最近发送=").append(send)
             append(" ｜ 最近ACK=").append(ack)

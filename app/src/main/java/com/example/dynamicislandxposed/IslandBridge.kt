@@ -148,12 +148,19 @@ object IslandBridge {
     /** App → 宿主：实时帧通道开/关（MediaProjection 那边起来或停了） */
     const val ACTION_GLASS_LIVE = "com.example.dynamicislandxposed.GLASS_LIVE"
     const val EXTRA_GLASS_SHARE_PATH = "extra_glass_share_path"
+    /** dev-1117 §19.270：跨进程壁纸帧改传只读 fd，避免大 JPEG 占满 Binder 事务缓冲 */
+    const val EXTRA_GLASS_SHARE_FD = "extra_glass_share_fd"
     const val EXTRA_GLASS_SHARE_SCALE = "extra_glass_share_scale"
 
     const val EXTRA_GLASS_LIVE_ON = "extra_glass_live_on"
 
     /** 宿主大胶囊：App 推完整快照，宿主画单窗四行；点击/按钮/手势回事件 */
     const val ACTION_HOST_BIG_SNAPSHOT = "com.example.dynamicislandxposed.HOST_BIG_SNAPSHOT"
+    /** dev-1090：宿主（SystemUI）手里缺壁纸玻璃帧时向 App 索要当前帧 */
+    const val ACTION_GLASS_REQUEST = "com.example.dynamicislandxposed.GLASS_REQUEST"
+    /** dev-1115 §19.268：SystemUI 宿主 → App：当前是否锁屏（决定读锁屏壁纸还是桌面壁纸） */
+    const val ACTION_LOCK_STATE = "com.example.dynamicislandxposed.LOCK_STATE"
+    const val EXTRA_LOCKED = "extra_locked"
     const val ACTION_HOST_BIG_ACK = "com.example.dynamicislandxposed.HOST_BIG_ACK"
     const val ACTION_HOST_BIG_EVENT = "com.example.dynamicislandxposed.HOST_BIG_EVENT"
     /** 宿主画大胶囊、App 画小面板：下划要带动面板，跨进程把位移送过去（DockBus 是进程内静态） */
@@ -173,6 +180,7 @@ object IslandBridge {
     const val EXTRA_HOST_BIG_EXIT_FADE = "extra_host_big_exit_fade"
     const val EXTRA_HOST_BIG_DIM = "extra_host_big_dim"
     const val EXTRA_HOST_BIG_ENTER_AT = "extra_host_big_enter_at"
+    const val EXTRA_HOST_BIG_SENT_AT = "extra_host_big_sent_at"
     const val EXTRA_HOST_BIG_SHOWN = "extra_host_big_shown"
     const val EXTRA_HOST_BIG_ROW_COUNT = "extra_host_big_row_count"
     const val EXTRA_HOST_BIG_X = "extra_host_big_x"
@@ -199,12 +207,23 @@ object IslandBridge {
     /** 透镜边缘（物理折射）：宿主读不到 App prefs，随 CONFIG 带 */
     const val EXTRA_GLASS_LENS = "extra_glass_lens"
 
+    /** dev-1072 §19.235：通知中心玻璃皮肤（实验）；宿主读不到 App prefs，随 CONFIG 带 */
+    const val EXTRA_SHADE_GLASS = "extra_shade_glass"
+    /** dev-1077 §19.243：玻璃质感（0=透明 1=磨砂 2=纹理） */
+    const val EXTRA_GLASS_MATERIAL = "extra_glass_material"
+
     /** 经典玻璃（正式版：条带柱面重映射 + 假高光），和 AGSL 折射并存，用开关切 */
     const val EXTRA_GLASS_CLASSIC = "extra_glass_classic"
 
     /** 折射手感：厚度/折射率/弯折带/边缘提亮，打包成 "54,155,20,44" */
     const val EXTRA_GLASS_GPU = "extra_glass_gpu"
     const val EXTRA_GLASS_SNAPSHOT = "extra_glass_snapshot"
+
+    /** dev-1036 §19.194：Qyin 液态光感（宿主进程读不到 App prefs，随 CONFIG 一起下发） */
+    const val EXTRA_GLASS_QYIN = "extra_glass_qyin"
+    const val EXTRA_GLASS_QYIN_CLARITY = "extra_glass_qyin_clarity"
+    const val EXTRA_GLASS_QYIN_GLINT = "extra_glass_qyin_glint"
+    const val EXTRA_GLASS_QYIN_SHINE = "extra_glass_qyin_shine"
 
     /** App → SystemUI：通知被撤回，删掉对应收纳条目 */
     const val ACTION_REMOVE_MESSAGE = "com.example.dynamicislandxposed.REMOVE_MESSAGE"
@@ -642,6 +661,12 @@ object IslandBridge {
                 putExtra(EXTRA_GLASS_CLASSIC, GlassStyle.classicGlass(context))
                 putExtra(EXTRA_GLASS_GPU, GlassStyle.gpuRaw(context))
                 putExtra(EXTRA_GLASS_SNAPSHOT, GlassStyle.snapshotEnabled(context))
+                putExtra(EXTRA_GLASS_QYIN, GlassStyle.qyinOn(context))
+                putExtra(EXTRA_GLASS_QYIN_CLARITY, GlassStyle.qyinClarity(context))
+                putExtra(EXTRA_GLASS_QYIN_GLINT, GlassStyle.qyinGlint(context))
+                putExtra(EXTRA_GLASS_QYIN_SHINE, GlassStyle.qyinShine(context))
+                putExtra(EXTRA_SHADE_GLASS, GlassStyle.shadeGlassSkin(context))
+                putExtra(EXTRA_GLASS_MATERIAL, GlassStyle.materialRaw(context))
             }
         )
         // 进程内「配置变了」：直接派发本进程回调（宿主那份刚发走）
@@ -1056,11 +1081,32 @@ object IslandBridge {
     private var snapFallback = 0
 
     /** 给快照抹除用的宿主大胶囊矩形（宿主窗不归本进程注册，只能按它的几何自己算） */
-    internal fun glassShared(context: Context, bytes: ByteArray, scale: Float, ox: Int = 0, oy: Int = 0) {
+    /** dev-1090：宿主进程缺帧时向 App 喊一声，App 把当前壁纸帧重新推过去 */
+    internal fun requestGlassShare(context: Context) {
+        runCatching { sendToApp(context, Intent(ACTION_GLASS_REQUEST)) }
+    }
+
+    /** dev-1115 §19.268：把 SystemUI 侧看到的锁屏状态推给 App（直连优先、广播兜底） */
+    internal fun lockState(context: Context, locked: Boolean) {
+        runCatching {
+            sendToApp(
+                context,
+                Intent(ACTION_LOCK_STATE).apply { putExtra(EXTRA_LOCKED, locked) }
+            )
+        }
+    }
+
+    internal fun glassShared(
+        context: Context,
+        fd: android.os.ParcelFileDescriptor,
+        scale: Float,
+        ox: Int = 0,
+        oy: Int = 0
+    ) {
         sendToHost(
             context,
             Intent(ACTION_GLASS_SHARE).apply {
-                putExtra(EXTRA_GLASS_SHARE_BYTES, bytes)
+                putExtra(EXTRA_GLASS_SHARE_FD, fd)
                 putExtra(EXTRA_GLASS_SHARE_SCALE, scale)
                 putExtra(EXTRA_GLASS_SHARE_ORIGIN_X, ox)
                 putExtra(EXTRA_GLASS_SHARE_ORIGIN_Y, oy)
@@ -1140,6 +1186,7 @@ object IslandBridge {
             putBoolean(EXTRA_HOST_BIG_EXIT_FADE, snapshot.exitFade)
             putBoolean(EXTRA_HOST_BIG_DIM, snapshot.dim)
             putLong(EXTRA_HOST_BIG_ENTER_AT, snapshot.enterAtUptimeMs)
+            putLong(EXTRA_HOST_BIG_SENT_AT, android.os.SystemClock.uptimeMillis())
         }
     }
 
@@ -1163,7 +1210,8 @@ object IslandBridge {
             deadlineUptimeMs = intent.getLongExtra(EXTRA_HOST_BIG_DEADLINE, 0L),
             exitFade = intent.getBooleanExtra(EXTRA_HOST_BIG_EXIT_FADE, false),
             dim = intent.getBooleanExtra(EXTRA_HOST_BIG_DIM, false),
-            enterAtUptimeMs = intent.getLongExtra(EXTRA_HOST_BIG_ENTER_AT, 0L)
+            enterAtUptimeMs = intent.getLongExtra(EXTRA_HOST_BIG_ENTER_AT, 0L),
+            sentAtUptimeMs = intent.getLongExtra(EXTRA_HOST_BIG_SENT_AT, 0L)
         )
     }
 
@@ -1318,6 +1366,13 @@ object IslandBridge {
         }
     }
 
+    /** 跨进程承载状态专用直连线程：不和普通动作排队，避免面板 show 时的承载帧迟到 100ms+ */
+    private val carrierToAppExec: java.util.concurrent.ExecutorService by lazy {
+        java.util.concurrent.Executors.newSingleThreadExecutor { r ->
+            Thread(r, "capsule-carrier-to-app").apply { isDaemon = true }
+        }
+    }
+
     /**
      * dev-854：App → SystemUI 宿主的动作统一入口。
      * 先走 HostBigDirect（Messenger 直连）；宿主还没注册 sink（旧宿主/没起）才退广播兜底。
@@ -1342,8 +1397,9 @@ object IslandBridge {
         val extras = Bundle(intent.extras ?: Bundle())
         extras.putString(CapsuleClockProvider.EXTRA_ACTION, action)
         val fallback = Runnable { broadcast(context, intent) }
+        val exec = if (action == ACTION_CARRIER_STATE) carrierToAppExec else bridgeToAppExec
         val queued = runCatching {
-            bridgeToAppExec.execute {
+            exec.execute {
                 val ok = runCatching {
                     context.contentResolver.call(
                         CapsuleClockProvider.URI, CapsuleClockProvider.METHOD_ACTION, null, extras

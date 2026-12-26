@@ -207,6 +207,8 @@ class DynamicIslandHook {
         hookClockTap(cl)
         hookStatusBarTone(cl)
         LiveWindows.install(cl, resolveContext(null))
+        // dev-1115 §19.268：SystemUI 进程里读锁屏状态（KeyguardManager），变化时通知 App 换壁纸源
+        resolveContext(null)?.let { runCatching { HostLockWatcher.ensure(it) } }
         // 只读图层探针：实况卡片是 SurfaceControlViewHost 画的，不走 WindowManagerGlobal，
         // 想绕过无障碍直接定位它只能盯图层名。这里只记账，不改任何行为。
         SurfaceLayerProbe.install(cl)
@@ -215,6 +217,9 @@ class DynamicIslandHook {
         LiveCardProbe.install(cl)
         // dev-956：本包实况通知的 RemoteViews 兜底（装包瞬间资源取不到不再带崩 SystemUI）
         RemoteViewsGuard.install(cl)
+        // dev-1072 §19.235：通知中心玻璃皮肤（实验，默认关）——这里只记 ClassLoader，
+        // 等 CONFIG 里开关真正打开才挂 NotificationBackgroundView 的 onDraw，关闭时零安装
+        ShadeGlassSkin.prepare(cl)
 
         installHostBootstrap(cl)
     }
@@ -1054,9 +1059,37 @@ class DynamicIslandHook {
                                         ),
                                         snapshotOn = intent.getBooleanExtra(
                                             IslandBridge.EXTRA_GLASS_SNAPSHOT, false
+                                        ),
+                                        qyinOn = intent.getBooleanExtra(
+                                            IslandBridge.EXTRA_GLASS_QYIN,
+                                            GlassStyle.DEFAULT_QYIN_ON
+                                        ),
+                                        qyinClarity = intent.getIntExtra(
+                                            IslandBridge.EXTRA_GLASS_QYIN_CLARITY,
+                                            GlassStyle.DEFAULT_QYIN_CLARITY
+                                        ),
+                                        qyinGlint = intent.getBooleanExtra(
+                                            IslandBridge.EXTRA_GLASS_QYIN_GLINT, true
+                                        ),
+                                        qyinShine = intent.getIntExtra(
+                                            IslandBridge.EXTRA_GLASS_QYIN_SHINE,
+                                            GlassStyle.DEFAULT_QYIN_SHINE
+                                        ),
+                                        shadeGlass = intent.getBooleanExtra(
+                                            IslandBridge.EXTRA_SHADE_GLASS, false
+                                        ),
+                                        material = intent.getIntExtra(
+                                            IslandBridge.EXTRA_GLASS_MATERIAL, 0
                                         )
                                     )
                                 }
+                            }
+                            // dev-1072 §19.235：开关首次打开时才挂通知背景 hook；切换后立即重画在屏通知卡片
+                            runCatching {
+                                ShadeGlassSkin.onHostConfig(
+                                    intent.getBooleanExtra(IslandBridge.EXTRA_SHADE_GLASS, false)
+                                )
+                                ShadeGlassSkin.invalidateObserved()
                             }
                             handler.post { IslandSystemUiHost.updateConfig(config, pkgs, icons, full = true) }
                             // dev-841：App 可能刚重启过（静态状态清零）——把宿主手里最新的
@@ -1105,16 +1138,26 @@ class DynamicIslandHook {
                         IslandBridge.ACTION_GLASS_SHARE -> {
                             val bytes = intent.getByteArrayExtra(IslandBridge.EXTRA_GLASS_SHARE_BYTES)
                             val path = intent.getStringExtra(IslandBridge.EXTRA_GLASS_SHARE_PATH)
+                            @Suppress("DEPRECATION")
+                            val fd = runCatching {
+                                intent.getParcelableExtra<android.os.ParcelFileDescriptor>(IslandBridge.EXTRA_GLASS_SHARE_FD)
+                            }.getOrNull()
                             val scale = intent.getFloatExtra(IslandBridge.EXTRA_GLASS_SHARE_SCALE, 1f)
                             val ox = intent.getIntExtra(IslandBridge.EXTRA_GLASS_SHARE_ORIGIN_X, 0)
                             val oy = intent.getIntExtra(IslandBridge.EXTRA_GLASS_SHARE_ORIGIN_Y, 0)
                             val gc = ctx ?: appContext ?: currentApp()
-                            if (bytes != null || !path.isNullOrBlank()) {
+                            if (bytes != null || !path.isNullOrBlank() || fd != null) {
                                 Thread {
                                     runCatching {
-                                        if (bytes != null) GlassSnapshot.adoptBitmapBytes(bytes, scale, ox, oy, gc)
-                                        else GlassSnapshot.adoptShared(path!!, scale, ox, oy, gc)
-                                    }.onFailure { log("glass share failed: ${it.message}") }
+                                        when {
+                                            fd != null -> GlassSnapshot.adoptBitmapFd(fd, scale, ox, oy, gc)
+                                            bytes != null -> GlassSnapshot.adoptBitmapBytes(bytes, scale, ox, oy, gc)
+                                            else -> GlassSnapshot.adoptShared(path!!, scale, ox, oy, gc)
+                                        }
+                                    }.onFailure {
+                                        runCatching { fd?.close() }
+                                        log("glass share failed: ${it.message}")
+                                    }
                                     handler.post { runCatching { HostBigCapsule.refreshAfterSnapshot() } }
                                 }.apply { isDaemon = true }.start()
                             }
@@ -1401,6 +1444,8 @@ class DynamicIslandHook {
             "｜大胶囊窗=${BigCapsulePanelHost.peek()?.windowDiag() ?: "无"}" +
             "｜模糊探测=${BlurSweep.report(BigCapsulePanelHost.peek()?.sweepRoot(), BigCapsulePanelHost.peek()?.sweepWindow()).joinToString("；")}" +
             "｜逐行区域=${RowBlurRegions.lastResult}" +
+            "｜通知皮肤探针=${ShadeSkinProbe.summary()}" +
+            "｜通知玻璃=${ShadeGlassSkin.summary()}" +
             "｜签名=${BlurSweep.signatures().joinToString("；").take(260)}" +
             "｜活窗探测=${BlurSweep.lastLive.ifBlank { "未跑" }}" +
             "｜自检=${java.text.SimpleDateFormat("HH:mm:ss", java.util.Locale.US).format(java.util.Date())}" +

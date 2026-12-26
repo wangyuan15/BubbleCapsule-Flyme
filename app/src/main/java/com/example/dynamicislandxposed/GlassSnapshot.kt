@@ -10,6 +10,7 @@ import android.graphics.Rect
 import android.graphics.RectF
 import android.os.Handler
 import android.os.Looper
+import android.os.ParcelFileDescriptor
 import android.os.Build
 import android.os.SystemClock
 import android.util.Log
@@ -248,7 +249,44 @@ object GlassSnapshot {
 
     fun sourceDiag(): String {
         val src = if (lastSource.isEmpty()) "无" else lastSource
-        return "帧源=$src 源宽=$lastSrcW " + (if (sceneStill()) "背景=静" else "背景=动")
+        val lock = " 锁屏=" + (if (lockScreen) "是" else "否") +
+            "(" + lockStateSrc.ifEmpty { "?" } + ")" +
+            (if (lastLockEvent.isNotEmpty()) " 锁变[" + lastLockEvent + "]" else "")
+        return "帧源=$src 源宽=$lastSrcW " + (if (sceneStill()) "背景=静" else "背景=动") + lock
+    }
+
+    fun lockScreenNow(): Boolean = lockScreen
+
+    /** 宿主锁屏状态超过 maxMs 没心跳（或还没收到）时，App 侧用 KeyguardManager 兜底 */
+    fun lockStateStale(maxMs: Long = 4_000L): Boolean {
+        val at = lockStateAt
+        return !lockStateKnown || at <= 0L || SystemClock.elapsedRealtime() - at > maxMs
+    }
+
+    /**
+     * dev-1115 §19.268：锁屏/解锁状态变化。
+     * 只标记「壁纸要重读」并唤醒读取，不立刻清掉旧帧：新帧就绪前旧帧继续顶住画面。
+     */
+    fun onLockState(locked: Boolean, source: String, ctx: Context? = null) {
+        val now = SystemClock.elapsedRealtime()
+        val changed: Boolean
+        synchronized(this) {
+            changed = !lockStateKnown || locked != lockScreen
+            lockScreen = locked
+            lockStateKnown = true
+            lockStateAt = now
+            lockStateSrc = source
+        }
+        if (changed) {
+            wallpaperDirty = true
+            wallpaperFailUntil = 0L
+            lastLockEvent = "锁=${if (locked) "是" else "否"} 源=$source"
+            val c = ctx?.applicationContext ?: ctx
+            if (c != null) {
+                lastCtx = c
+                runCatching { LiveWindowA11yService.requestShot() }
+            }
+        }
     }
 
     /**
@@ -363,9 +401,10 @@ object GlassSnapshot {
         ctx: Context? = null
     ) {
         if (w <= 0 || h <= 0) return
-        // dev-937：快照开关关闭时丢弃在途条带，不再更新 strip/sharp、不再转发宿主
+        // dev-1044：实时条带只受低延迟实时源策略门控；壁纸源开启时不接收条带。
         val gateCtx = ctx ?: lastCtx
-        if (gateCtx != null && !GlassStyle.snapshotEnabled(gateCtx)) {
+        // dev-1080 §19.246：只按低延迟实时源策略门控（壁纸源开启时不接收条带）
+        if (gateCtx != null && !GlassStyle.lowLatencyStripEnabled(gateCtx)) {
             runCatching { pfd.close() }
             return
         }
@@ -390,9 +429,9 @@ object GlassSnapshot {
                         }
                     }
                     if (!ok) return@runCatching
-                    // 读图期间开关可能刚关：再判一次，丢弃这一帧
+                    // 读图期间来源策略可能变化：再判一次，丢弃这一帧
                     val gate2 = ctx ?: lastCtx
-                    if (gate2 != null && !GlassStyle.snapshotEnabled(gate2)) return@runCatching
+                    if (gate2 != null && !GlassStyle.lowLatencyStripEnabled(gate2)) return@runCatching
                     val cur = strip
                     var dst: Bitmap? = null
                     val a = stripBufA
@@ -509,6 +548,26 @@ object GlassSnapshot {
     @Volatile
     private var wallpaperFailUntil = 0L
 
+    /** dev-1115 §19.268：锁屏状态（决定读 FLAG_LOCK 还是 FLAG_SYSTEM 壁纸） */
+    @Volatile
+    private var lockScreen = false
+
+    @Volatile
+    private var lockStateKnown = false
+
+    @Volatile
+    private var lockStateAt = 0L
+
+    @Volatile
+    private var lockStateSrc = ""
+
+    @Volatile
+    private var lastLockEvent = ""
+
+    /** dev-1115：最近一次线程共享给宿主的投递诊断（字节/质量/缩放） */
+    @Volatile
+    var lastShareDiag = ""
+
     private const val WALLPAPER_RETRY_MS = 15_000L
 
     @Volatile
@@ -531,6 +590,7 @@ object GlassSnapshot {
     private var extraRects: List<Rect> = emptyList()
 
     private val views = ArrayList<WeakReference<View>>()
+    private val viewsLock = Any()
     private val main = Handler(Looper.getMainLooper())
     private val readyActions = ArrayList<() -> Unit>()
 
@@ -702,8 +762,10 @@ object GlassSnapshot {
     }
 
     fun register(view: View) {
-        views.removeAll { it.get() == null }
-        if (views.none { it.get() === view }) views.add(WeakReference(view))
+        synchronized(viewsLock) {
+            views.removeAll { it.get() == null }
+            if (views.none { it.get() === view }) views.add(WeakReference(view))
+        }
     }
 
     /** 有没有可用的快照（决定胶囊画不画磨砂） */
@@ -732,13 +794,11 @@ object GlassSnapshot {
      * 现在再补一条：无障碍窗口表里只要还有胶囊窗在屏，就一直抓（系统限速本来就 2~3fps）。
      */
     fun needsFrames(): Boolean {
-        // dev-867：背景快照开关默认关 —— 关了就不抓帧、不截屏
+        // dev-1044：无障碍/Shizuku 慢帧不再作为实时玻璃来源；本入口只服务桌面壁纸帧。
+        // root/system_server 条带由 WmFrameProbe 与 adoptStrip 按 lowLatencyStripEnabled 独立控制。
         val ctx0 = lastCtx ?: return false
-        if (!GlassStyle.snapshotEnabled(ctx0)) return false
-        // dev-855：条带（system_server captureLayers）在流时不再走无障碍快照 —— 快照 ~3fps，太慢
-        if (stripFresh(3_000L)) return false
-        // dev-1005：非 root / 无条带时统一用桌面壁纸快照，不分前景是否桌面。
-        // 读一次常驻；只有换壁纸/配置变化/重新打开开关才重读。
+        if (!GlassStyle.wallpaperSourceEnabled(ctx0)) return false
+        // 壁纸帧常驻：已加载且未脏时不重复读取，失败退避由 wallpaperNeeded 共用。
         if (wallpaperFrame && !wallpaperDirty) return false
         if (SystemClock.elapsedRealtime() < wallpaperFailUntil) return false
         return true
@@ -783,11 +843,13 @@ object GlassSnapshot {
         homeSeedSeq: Long = -1L,
         desktopFrame: Boolean = false,
         cleanFrame: Boolean = false,
+        nativeWallpaper: Boolean = false,
+        lockScreenMode: Boolean = false,
         onDone: (() -> Unit)? = null
     ) {
-        // dev-867：快照开关关闭时整条抓帧链直接丢弃，不产生任何快照
+        // dev-1044：无障碍/Shizuku 慢帧不再进入玻璃纹理；该入口只接收开关允许的桌面壁纸帧。
         lastCtx = context.applicationContext ?: context
-        if (!GlassStyle.snapshotEnabled(context)) {
+        if (!GlassStyle.wallpaperSourceEnabled(context) || !desktopFrame) {
             if (takeOwnership && !reuseSrc) runCatching { src.recycle() }
             onDone?.invoke()
             return
@@ -828,7 +890,7 @@ object GlassSnapshot {
         lastSource = sourceTag
         Thread {
             try {
-                if (finish(soft, context, rects, ox, oy, recycleSrc = !reuseSrc, coverW = coverW, cleanFrame = cleanFrame || windowMode || desktopFrame, homeLayer = homeLayer, saveHomeBase = saveHomeBase, homeSeedSeq = homeSeedSeq, desktopFrame = desktopFrame)) {
+                if (finish(soft, context, rects, ox, oy, recycleSrc = !reuseSrc, coverW = coverW, cleanFrame = cleanFrame || windowMode || desktopFrame, homeLayer = homeLayer, saveHomeBase = saveHomeBase, homeSeedSeq = homeSeedSeq, desktopFrame = desktopFrame, nativeWallpaper = nativeWallpaper, lockScreenMode = lockScreenMode)) {
                     // 必须推给宿主：注入行的胶囊在别的进程，它只认这条路送过去的图。
                     // dev-757 接无障碍帧时漏了这一句，App 这边快照一直是新的，
                     // 宿主那边永远「快照=待抓」→ 画不出来折射，只剩一层透明色。
@@ -856,8 +918,8 @@ object GlassSnapshot {
      */
     fun ensureFresh(context: Context, delayMs: Long = 0L, force: Boolean = false) {
         lastCtx = context.applicationContext ?: context
-        // dev-867：快照开关默认关，关闭时直接不抓
-        if (!GlassStyle.snapshotEnabled(context)) return
+        // dev-1044：非壁纸模式不通过无障碍/Shizuku 慢帧刷新玻璃；root 条带由 WmFrameProbe 独立驱动。
+        if (!GlassStyle.wallpaperSourceEnabled(context)) return
         // dev-871：胶囊出现/刷新时唤醒一小段抓帧窗口，画面停稳后自动停
         wakeFrames(1500L)
         // dev-855：条带在流时，玻璃不再拍无障碍快照（3fps 太慢，条带 5fps 已够用）
@@ -893,6 +955,32 @@ object GlassSnapshot {
      */
     private var lastShareAt = 0L
     private var lastHostBroadcastAt = 0L
+    private var lastReshareAskAt = 0L
+
+    /**
+     * dev-1090：宿主（SystemUI）没有可用帧时向 App 索取当前壁纸帧。
+     * 只在宿主进程调用；1.2s 节流，避免每帧 draw 都跨进程喊。
+     */
+    fun requestReshareIfNeeded(ctx: Context?) {
+        val c = ctx ?: return
+        if (!GlassStyle.hostProcess) return
+        val now = SystemClock.elapsedRealtime()
+        if (now - lastReshareAskAt < 1_200L) return
+        lastReshareAskAt = now
+        IslandBridge.requestGlassShare(c)
+    }
+
+    /** dev-1090：App 侧响应宿主索要：把当前壁纸帧立即重推一次（没有帧就重新抓壁纸） */
+    fun reshareToHost(ctx: Context) {
+        noteContext(ctx)
+        lastShareAt = 0L
+        lastHostBroadcastAt = 0L
+        if (sharp == null) {
+            runCatching { ensureFresh(ctx, force = true) }
+            return
+        }
+        shareToHost(ctx)
+    }
 
     /** dev-903：宿主行窗吃不到系统模糊，这里按每帧快照在宿主进程糊一张 1/4 缩略图做中间磨砂层 */
     @Volatile private var hostBlur: Bitmap? = null
@@ -918,6 +1006,32 @@ object GlassSnapshot {
         return !b.isRecycled && at > 0L && SystemClock.elapsedRealtime() - at <= maxAgeMs
     }
 
+    /** dev-1112 §19.265：磨砂中心层可用的宿主模糊帧；常驻桌面壁纸帧不按 1.5s 老化 */
+    fun hostBlurUsable(maxAgeMs: Long = 1_500L): Boolean {
+        val b = hostBlur ?: return false
+        if (b.isRecycled || hostBlurAt <= 0L) return false
+        return wallpaperFrame || SystemClock.elapsedRealtime() - hostBlurAt <= maxAgeMs
+    }
+
+    private var hostBlurEnsureAt = 0L
+
+    /**
+     * dev-1113 §19.266：切过 磨砂→透明→磨砂 后，透明期间若有新帧到达会把 hostBlur 清掉，
+     * 切回磨砂时壁纸帧已是常驻帧不会再 adopt，hostBlur 就永远为空 → QS 全部退回整面。
+     * 这里在需要磨砂中心层时用宿主现成的 wallpaper 位图按需重建一次（1s 失败节流）。
+     */
+    fun ensureHostBlur(ctx: Context?): Boolean {
+        if (hostBlurUsable()) return true
+        val bmp = bitmap
+        if (bmp == null || bmp.isRecycled) return false
+        if (!wallpaperFrame && !bitmapUsable()) return false
+        val now = SystemClock.elapsedRealtime()
+        if (now - hostBlurEnsureAt < 1_000L) return false
+        hostBlurEnsureAt = now
+        runCatching { publishHostBlur(bmp, scale.coerceAtLeast(0.0001f), ctx) }
+        return hostBlurUsable()
+    }
+
     /** 两秒内到过 bitmap 才算可用快照（旧图不能长期当背景，否则就是一层残影） */
     fun bitmapFresh(maxAgeMs: Long = 2_000L): Boolean {
         val b = bitmap ?: return false
@@ -935,12 +1049,12 @@ object GlassSnapshot {
         val b = bitmap ?: return false
         val at = bitmapAt
         if (b.isRecycled || at <= 0L) return false
-        // dev-1005：非 root / 无条带时统一用常驻桌面壁纸帧，桌面/App 都可用，不按时间过期。
-        if (!stripFresh(3_000L)) {
-            return wallpaperFrame
-        }
+        // dev-1005：桌面壁纸帧常驻；dev-1044：宿主共享的实时帧在无本地条带时按新鲜度使用，
+        // 不能因 wallpaperFrame=false 被直接判废。
+        if (wallpaperFrame) return true
         val age = SystemClock.elapsedRealtime() - at
         if (age <= freshMs) return true
+        if (!stripFresh(3_000L)) return false
         if (!sceneStill()) return false
         if (lastFrameDesktop) return true
         return age <= stillMs
@@ -1034,40 +1148,111 @@ object GlassSnapshot {
         if (now - lastShareAt < 90L) return
         lastShareAt = now
         runCatching {
-            val bos = java.io.ByteArrayOutputStream()
-            sharpBmp.compress(Bitmap.CompressFormat.JPEG, 82, bos)
-            val bytes = bos.toByteArray()
-            val direct = runCatching {
-                HostBigDirect.pushGlass(
-                    bytes, sharpBmp.width, sharpBmp.height, scale, originX, originY
-                )
-            }.getOrDefault(false)
-            if (!direct && now - lastHostBroadcastAt >= 1_200L) {
-                lastHostBroadcastAt = now
-                IslandBridge.glassShared(context, bytes, scale, originX, originY)
+            val enc = encodeHostJpeg(sharpBmp) ?: return
+            val shareScale = scale * enc.scaleMul
+            // dev-1117 §19.270：原尺寸 JPEG 动辄 600KB+，不能直接塞 Messenger/广播
+            // （Binder 事务缓冲被写满 -28，AMS 杀 SystemUI -> LSPosed 安全模式）。
+            // 写进 cacheDir 临时文件后只传只读 fd，宿主解码完关闭；文件随即 unlink，
+            // fd 仍指向原 inode，不占缓存目录，也避免多个帧互相覆盖。
+            val tmp = File(context.cacheDir, "bc-glass-share-${SystemClock.elapsedRealtimeNanos()}.jpg")
+            var fd: ParcelFileDescriptor? = null
+            try {
+                tmp.outputStream().use { it.write(enc.bytes) }
+                fd = ParcelFileDescriptor.open(tmp, ParcelFileDescriptor.MODE_READ_ONLY)
+                runCatching { tmp.delete() }
+                val direct = runCatching {
+                    HostBigDirect.pushGlass(fd, enc.w, enc.h, shareScale, originX, originY)
+                }.getOrDefault(false)
+                lastShareDiag = "${enc.w}x${enc.h} q=${enc.q} 缩=${"%.2f".format(enc.scaleMul)} 字节=${enc.bytes.size} " +
+                    (if (direct) "直连FD" else "广播FD")
+                if (!direct && now - lastHostBroadcastAt >= 1_200L) {
+                    lastHostBroadcastAt = now
+                    IslandBridge.glassShared(context, fd, shareScale, originX, originY)
+                }
+            } finally {
+                runCatching { fd?.close() }
+                runCatching { if (tmp.exists()) tmp.delete() }
             }
         }.onFailure { Log.d(TAG, "share failed: ${it.message}") }
     }
 
-    /** 收到广播里的字节：解出来当自己的快照用（调用方负责切后台线程） */
+    private class HostJpeg(val bytes: ByteArray, val w: Int, val h: Int, val scaleMul: Float, val q: Int)
+
+    /**
+     * dev-1115 §19.268：壁纸帧按原尺寸保存后，大图 JPEG 可能超过 Binder 1MB 限制被静默丢弃。
+     * 先逐档降 JPEG 质量，仍过大再等比缩小并同步 scaleMul（宿主换算 scale 时乘回去）。
+     */
+    private fun encodeHostJpeg(src: Bitmap): HostJpeg? {
+        val limit = 700_000
+        for (q in intArrayOf(82, 72, 62, 52, 44)) {
+            val bos = java.io.ByteArrayOutputStream()
+            src.compress(Bitmap.CompressFormat.JPEG, q, bos)
+            val b = bos.toByteArray()
+            if (b.size <= limit) return HostJpeg(b, src.width, src.height, 1f, q)
+        }
+        var f = 0.75f
+        while (f >= 0.3f) {
+            val nw = (src.width * f).toInt().coerceAtLeast(64)
+            val nh = (src.height * f).toInt().coerceAtLeast(64)
+            val small = runCatching { Bitmap.createScaledBitmap(src, nw, nh, true) }.getOrNull() ?: return null
+            try {
+                for (q in intArrayOf(72, 60, 50, 42)) {
+                    val bos = java.io.ByteArrayOutputStream()
+                    small.compress(Bitmap.CompressFormat.JPEG, q, bos)
+                    val b = bos.toByteArray()
+                    if (b.size <= limit) return HostJpeg(b, nw, nh, f, q)
+                }
+            } finally {
+                if (small !== src) runCatching { small.recycle() }
+            }
+            f -= 0.15f
+        }
+        return null
+    }
+
+    /** 收到字节（兼容旧广播）：解出来当自己的快照用（调用方负责切后台线程） */
     fun adoptBitmapBytes(
         data: ByteArray, scaleF: Float, ox: Int = 0, oy: Int = 0, ctx: Context? = null
     ) {
         runCatching {
             val bmp = BitmapFactory.decodeByteArray(data, 0, data.size) ?: return
-            sharp = bmp
-            bitmap = bmp
-            scale = if (scaleF > 0f) scaleF else 1f
-            originX = ox
-            originY = oy
-            val nowAt = SystemClock.elapsedRealtime()
-            capturedAt = nowAt
-            bitmapAt = nowAt
-            lastFail = ""
-            unavailable = false
-            if (ctx != null) runCatching { publishHostBlur(bmp, scale, ctx) }
-            main.post { notifyViews(); fireReady() }
+            adoptDecodedBitmap(bmp, scaleF, ox, oy, ctx)
         }
+    }
+
+    /** dev-1117 §19.270：宿主从只读 fd 解出 App 传来的原尺寸壁纸帧；fd 由本方法负责关闭 */
+    fun adoptBitmapFd(
+        fd: ParcelFileDescriptor, scaleF: Float, ox: Int = 0, oy: Int = 0, ctx: Context? = null
+    ): Boolean {
+        try {
+            val bmp = runCatching { BitmapFactory.decodeFileDescriptor(fd.fileDescriptor) }.getOrNull()
+                ?: return false
+            adoptDecodedBitmap(bmp, scaleF, ox, oy, ctx)
+            return true
+        } catch (_: Throwable) {
+            return false
+        } finally {
+            runCatching { fd.close() }
+        }
+    }
+
+    private fun adoptDecodedBitmap(
+        bmp: Bitmap, scaleF: Float, ox: Int, oy: Int, ctx: Context?
+    ) {
+        sharp = bmp
+        bitmap = bmp
+        scale = if (scaleF > 0f) scaleF else 1f
+        originX = ox
+        originY = oy
+        wallpaperFrame = ctx != null && GlassStyle.wallpaperSourceEnabled(ctx)
+        cleanFrame = wallpaperFrame
+        val nowAt = SystemClock.elapsedRealtime()
+        capturedAt = nowAt
+        bitmapAt = nowAt
+        lastFail = ""
+        unavailable = false
+        if (ctx != null) runCatching { publishHostBlur(bmp, scale, ctx) }
+        main.post { notifyViews(); fireReady() }
     }
 
     /**
@@ -1090,6 +1275,8 @@ object GlassSnapshot {
                 scale = if (scaleF > 0f) scaleF else 1f
                 originX = ox
                 originY = oy
+                wallpaperFrame = ctx != null && GlassStyle.wallpaperSourceEnabled(ctx)
+                cleanFrame = wallpaperFrame
                 val nowAt = SystemClock.elapsedRealtime()
                 capturedAt = nowAt
                 bitmapAt = nowAt
@@ -1164,7 +1351,7 @@ object GlassSnapshot {
         // 窗口里它返回的不是真实屏幕坐标（实测 536,211），每帧会多抹错位的一大块。
         // 自绘玻璃由 GlassPillDrawable.draw 用准确坐标登记 selfRects；宿主行等无绘制的
         // 窗仍走 extraRects / 无障碍窗口表 capsuleRects。
-        views.removeAll { it.get() == null }
+        synchronized(viewsLock) { views.removeAll { it.get() == null } }
         out.addAll(extraRects)
         out.addAll(collectSelfRects())
         synchronized(fixedLock) { out.addAll(fixedSelf.values) }
@@ -1332,12 +1519,15 @@ object GlassSnapshot {
         homeLayer: Boolean = false,
         saveHomeBase: Boolean = false,
         homeSeedSeq: Long = -1L,
-        desktopFrame: Boolean = false
+        desktopFrame: Boolean = false,
+        nativeWallpaper: Boolean = false,
+        lockScreenMode: Boolean = false
     ): Boolean {
         val srcW = src.width
         if (srcW <= 1) return false
-        val w = TARGET_WIDTH
-        val h = (src.height.toFloat() * w / srcW).toInt().coerceAtLeast(1)
+        // dev-1115 §19.268：壁纸帧保留源像素尺寸（不强制缩到 1080 宽），由 origin/coverW 映射回屏幕坐标
+        val w = if (nativeWallpaper) srcW else TARGET_WIDTH
+        val h = if (nativeWallpaper) src.height else (src.height.toFloat() * w / srcW).toInt().coerceAtLeast(1)
         val scaleF = w.toFloat() / srcW
         // dev-820：sharp / bitmap 改成固定缓冲复用。
         // 原来每帧要新建一张 10MB 的缩放图 + 一张 10MB 的模糊图，旧的只能等 GC；
@@ -1404,8 +1594,9 @@ object GlassSnapshot {
         // 模糊强度跟着设置里的「模糊半径」走：把 dp 折算到缩略图坐标系
         val screenW = context.resources.displayMetrics.widthPixels
         val density = context.resources.displayMetrics.density
-        val radiusPx = (GlassStyle.radiusDp(context) * density * w / screenW)
-            .toInt().coerceIn(4, 60)
+        val scaleGuess = if (coverW > 0) w.toFloat() / coverW else w.toFloat() / srcW
+        val radiusPx = (GlassStyle.radiusDp(context) * density * scaleGuess)
+            .toInt().coerceIn(4, 160)
         val blurDst = ensureBuf(blurBuf, w, h).also { blurBuf = it }
         val blurred = SeparableBlur.blurInto(sharpDst, radiusPx, blurDst)
         // 两处缓冲都写完整后再一起发布
@@ -1434,6 +1625,7 @@ object GlassSnapshot {
         epoch++
         capturedAt = SystemClock.elapsedRealtime()
         lastFinishDiag = "源=" + srcW + "x" + src.height + " 模=" + (if (desktopFrame) "桌壁" else if (homeLayer) "桌窗" else if (cleanFrame) "窗" else "整屏") +
+            (if (nativeWallpaper) " 原生=是" else "") + (if (lockScreenMode) "/锁壁" else "") +
             " 用底=" + (if (usedHomeBase) "是" else "否") + " 存底=" + (if (savedBase) "是" else "否") +
             " 稳=" + settledNow + " 序=" + seqOk + " 抹=" + rects.size
         return true
@@ -1446,12 +1638,11 @@ object GlassSnapshot {
     }
 
     private fun notifyViews() {
-        views.removeAll { ref ->
-            val v = ref.get()
-            if (v == null) true else {
-                if (v.isShown) v.invalidate()
-                false
-            }
+        // dev-1041 §19.205：先锁内取快照，再锁外 invalidate，避免重入 register/后台清理导致越界
+        val snapshot = synchronized(viewsLock) {
+            views.removeAll { it.get() == null }
+            views.mapNotNull { it.get() }
         }
+        snapshot.forEach { v -> runCatching { if (v.isShown) v.invalidate() } }
     }
 }

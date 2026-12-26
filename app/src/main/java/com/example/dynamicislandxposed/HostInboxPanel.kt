@@ -213,8 +213,16 @@ internal object HostInboxPanel {
         return fallbackY
     }
 
+    /** 最近一次 App 推来的几何目标与时间：宿主大胶囊收起后优先认它，缺失时退回配置基位 */
+    private var lastGeomY = -1
+    private var lastGeomAt = 0L
+
     fun updateGeometry(yPx: Int, widthPx: Int) {
-        if (yPx > 0) fallbackY = yPx
+        if (yPx > 0) {
+            fallbackY = yPx
+            lastGeomY = yPx
+            lastGeomAt = android.os.SystemClock.uptimeMillis()
+        }
         val p = panel ?: return
         // 面板已经在收起动画里：迟到的 panelGeom / 宿主胶囊让位不能再把它报成“在屏”，
         // 否则日志会出现 54.548 收起、54.806 又“在屏”，屏上也会多一帧透明残影。
@@ -310,6 +318,44 @@ internal object HostInboxPanel {
 
     private fun dp(context: Context, value: Int): Int =
         (value * context.resources.displayMetrics.density).toInt()
+
+    /**
+     * 宿主大胶囊收起后的自主回位兜底（dev-1048）。
+     *
+     * 暂停即收时小面板可能刚好在退场 230ms 内新开，首帧按旧底边落到大胶囊下方；
+     * 若 App 的 panelGeom 没跟上（或抢在 panelShow 之前），面板会一直停在旧位留一行空槽。
+     * 宿主自己知道大胶囊已收，按 App 新鲜推来的几何目标或配置基位把面板挪上去。
+     */
+    fun rebaseAfterHostBigHidden(ctx: Context) {
+        val p = panel ?: return
+        if (!p.isShowing() || p.isHiding()) return
+        if (HostBigCapsule.isShowing()) return
+        if (CarrierState.appBigBottom() > 0) return
+        // 400ms 内 hostCapsuleBottom() 返回 -1 是故意不跟手的换手保护；这里只看正值
+        val hostBottom = hostCapsuleBottom()
+        if (hostBottom > 0) return
+        val cur = p.hostYNow()
+        if (cur <= 0) return
+        val hiddenAt = HostBigCapsule.lastHiddenAt()
+        val fresh = if (lastGeomAt >= hiddenAt && lastGeomY > 0) lastGeomY else -1
+        val base = IslandSystemUiHost.hostPanelBaseY(ctx)
+        // 优先用 App 新鲜的、确实更靠上的落点（可能含实况让位）；
+        // 若新鲜值仍等于旧位（App 还没清掉旧底边），退回配置基位。
+        val target = when {
+            fresh in 1 until cur -> fresh
+            base in 1 until cur -> base
+            else -> -1
+        }
+        if (target <= 0 || target == cur) return
+        p.setHostGeometry(target, -1)
+        p.applyHostGeometry()
+        runCatching {
+            IslandBridge.hostBigEvent(
+                ctx, 0, "panel",
+                "rebase y=$cur→$target src=${if (fresh in 1 until cur) "App" else "配置基位"} hiddenAt=$hiddenAt"
+            )
+        }
+    }
 
     private fun publishCarrier(p: InboxPanelView, visible: Boolean) {
         val ctx = appCtx ?: return

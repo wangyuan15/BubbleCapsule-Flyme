@@ -204,10 +204,21 @@ class CapsuleClockProvider : ContentProvider() {
                     return Bundle().apply {
                         putBoolean("ok", true)
                         putInt("strip_scale_pct", GlassStyle.stripScalePct(ctx))
-                        // dev-937：把背景快照开关透传给 system_server 条带循环，关了立刻停抓
+                        // dev-1044：壁纸源与低延迟实时条带分开；旧 system_server 探针只认 snapshot_enabled，
+                        // 因此旧字段返回“是否允许任一新旧玻璃帧源”，避免旧探针在实时模式被误停。
+                        val wallpaperOn = runCatching {
+                            GlassStyle.wallpaperSourceEnabled(ctx)
+                        }.getOrDefault(false)
+                        val liveStripOn = runCatching {
+                            GlassStyle.lowLatencyStripEnabled(ctx)
+                        }.getOrDefault(false)
+                        putBoolean("wallpaper_enabled", wallpaperOn)
+                        putBoolean("live_strip_enabled", liveStripOn)
+                        putBoolean("snapshot_enabled", wallpaperOn || liveStripOn)
+                        // dev-1073 §19.236：通知中心玻璃皮肤开关（独立字段，不改上面的旧字段）
                         putBoolean(
-                            "snapshot_enabled",
-                            runCatching { GlassStyle.snapshotEnabled(ctx) }.getOrDefault(false)
+                            "shade_glass_enabled",
+                            runCatching { GlassStyle.shadeGlassSkin(ctx) }.getOrDefault(false)
                         )
                     }
                 }

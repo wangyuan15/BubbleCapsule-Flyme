@@ -2210,6 +2210,7 @@ class InboxPanelView(
         var clearArmed = false
         var longPress: Runnable? = null
         pill.setOnTouchListener touch@{ v, event ->
+            GlassTouchGlow.onTouch(event)
             val p = params
             val r = root
             when (event.actionMasked) {

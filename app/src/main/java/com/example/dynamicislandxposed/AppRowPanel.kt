@@ -1614,6 +1614,7 @@ class AppRowPanel(private val context: Context) {
         }
 
         private fun onTouch(e: MotionEvent): Boolean {
+            GlassTouchGlow.onTouch(e)
             when (e.actionMasked) {
                 MotionEvent.ACTION_DOWN -> {
                     // 整组回弹 / 上滑淡出途中又被按住：先停掉那条整组动画并复活整组

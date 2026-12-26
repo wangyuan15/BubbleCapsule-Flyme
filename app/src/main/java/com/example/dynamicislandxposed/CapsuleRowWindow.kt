@@ -39,7 +39,7 @@ open class RowWindowCore(private val context: Context) {
      */
     init {
         @Suppress("LeakingThis")
-        runCatching { allRows.add(this) }
+        runCatching { synchronized(allRowsLock) { allRows.add(java.lang.ref.WeakReference(this)) } }
     }
 
     /**
@@ -1049,6 +1049,7 @@ open class RowWindowCore(private val context: Context) {
         var baseY = 0
         content.isClickable = true
         content.setOnTouchListener { _, e ->
+            GlassTouchGlow.onTouch(e)
             val w = dialog?.window ?: return@setOnTouchListener true
             val attr = w.attributes ?: return@setOnTouchListener true
             when (e.actionMasked) {
@@ -1311,6 +1312,8 @@ open class RowWindowCore(private val context: Context) {
 
         override fun dispatchTouchEvent(event: MotionEvent?): Boolean {
             if (event != null) {
+                // dev-1036 §19.196：窗口级兜底追踪，子按钮消费事件时也能拿到指尖光晕坐标
+                GlassTouchGlow.onTouch(event)
                 val action = when (event.actionMasked) {
                     MotionEvent.ACTION_DOWN -> "DOWN"
                     MotionEvent.ACTION_UP -> "UP"
@@ -1339,13 +1342,16 @@ open class RowWindowCore(private val context: Context) {
     )
 
     companion object {
-        /** 在屏的行窗（弱引用，窗关了自动掉，不会把 Activity 拖住） */
-        private val allRows: MutableSet<RowWindowCore> =
-            java.util.Collections.newSetFromMap(java.util.WeakHashMap<RowWindowCore, Boolean>())
+        /** dev-1041 §19.205：用加锁的弱引用列表替代 WeakHashMap 迭代，避免 GC 清理弱键时 toList() 抛 NoSuchElementException */
+        private val allRowsLock = Any()
+        private val allRows = ArrayList<java.lang.ref.WeakReference<RowWindowCore>>()
 
-        /** 设置页改完参数立刻让所有在屏胶囊重画一遍 */
+        /** 设置页改完参数立刻让所有在屏胶囊重画一遍（锁内只取快照，刷新回调在锁外执行） */
         fun refreshAll() {
-            val snapshot = allRows.toList()
+            val snapshot = synchronized(allRowsLock) {
+                allRows.removeAll { it.get() == null }
+                allRows.mapNotNull { it.get() }
+            }
             snapshot.forEach { runCatching { it.refreshBackground() } }
         }
 

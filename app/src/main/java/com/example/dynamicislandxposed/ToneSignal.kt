@@ -40,9 +40,15 @@ object ToneSignal {
     /** 截图信号的有效期：过期就再补拍一张 */
     private const val SHOT_TTL = 30_000L
 
-    /** dev-1005：非 root（无实时条带）时字色只看壁纸快照，不再靠截屏/状态栏信号 */
-    fun wallpaperOnly(): Boolean =
-        !RootShell.cachedSuAvailable() && !GlassSnapshot.stripFresh(3_000L)
+    /**
+     * dev-1005：非 root 且使用壁纸源时，字色只跟常驻壁纸走。
+     * dev-1044：关闭壁纸源后，无障碍单次取色/状态栏信号仍可服务字色；慢帧不进入玻璃纹理。
+     */
+    fun wallpaperOnly(): Boolean {
+        if (RootShell.cachedSuAvailable() || GlassSnapshot.stripFresh(3_000L)) return false
+        val ctx = runCatching { Hooks.currentApplicationOrNull() }.getOrNull() ?: return false
+        return runCatching { GlassStyle.wallpaperSourceEnabled(ctx) }.getOrDefault(false)
+    }
 
     /** 状态栏明暗（宿主钩子 / 宿主直连推过来） */
     fun setBar(light: Boolean, src: String) {
