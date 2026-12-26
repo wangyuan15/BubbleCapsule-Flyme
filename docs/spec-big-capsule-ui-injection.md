@@ -4978,3 +4978,4 @@ dev-1003 实测成功读到壁纸（`帧源=桌面壁纸`、`模=桌壁`、`源=
    - APK `气泡胶囊 1.06.08 正式版（dev-1169）.apk`，1801436 字节，sha256 `9704429185e06f5e3844a3175161a44be286c512fb36490f9d47e8ebe0840ab6`，主下载 `https://aka.doubaocdn.com/s/YmVoXQpIw9`；
    - 正式版源码包 `气泡胶囊 1.06.08 正式版源码包.zip`（`git archive v1.06.08-d1169`，前缀 `BubbleCapsule-Flyme-v1.06.08-d1169/`）。
 5) **资料库清理**：旧 dev 测试 APK（dev-1128～dev-1169）、旧 dev 源码包（dev-1044/1045/1046/1110～1119）、旧源码快照（测241/dev893/dev894/dev930/dev-968/bundle）已删除；保留历史正式版、正式版源码包、回溯点与规则说明。
+6) **发布（2026-12-26）**：`main` 已推送（含发布说明修订 commit）；标签 `v1.06.08-d1169` 已推送；GitHub Release「1.06.08 修订正式版（dev-1169）」已创建并标为 Latest（资产 `1.06.08.apk`，正文 = `docs/release-notes-1.06.08.md`），原 2026-12-23 的 1.06.08 Release 保留作回退。地址：`https://github.com/wangyuan15/BubbleCapsule-Flyme/releases/tag/v1.06.08-d1169`。
