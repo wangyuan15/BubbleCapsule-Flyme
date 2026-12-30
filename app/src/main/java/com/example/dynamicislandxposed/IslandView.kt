@@ -69,6 +69,12 @@ class IslandView(
     private var flowerPlate: View? = null
     private var flowerHitPad: View? = null
     private val flowerCarrierKey = Any()
+    /** dev-1302 §19.457：岛窗花防烧屏位移基准/偏移 */
+    private var burnBaseX = 0
+    private var burnBaseY = 0
+    private var burnDxPx = 0
+    private var burnDyPx = 0
+    private var burnOrientation = -1
     private var docked = false
 
     /** 窗口自己已经缩成顶部那朵花（单窗口方案），此时不再另开小花窗口 */
@@ -185,6 +191,10 @@ class IslandView(
         @Volatile
         var createdTotal = 0
             private set
+
+        /** dev-1301：最近一次岛窗摘窗失败原因（非空即表示屏上可能残留旧窗） */
+        @Volatile
+        var lastWindowCleanupFail: String = ""
 
         fun windowStat(): String = "窗口=$liveWindows/共建$createdTotal"
 
@@ -1000,7 +1010,20 @@ class IslandView(
         // 触条上下各分一半：窗口照样比热区高 touchExtra，但花心不再被整条推到下面去。
         // 以前是「只加下边 + 窗口居中」，花心固定低 touchExtra/2（30dp 触条就低 15dp），
         // 于是位置页预览、本地花窗、注入花三处对得上，只有岛窗这一朵偏低。
-        params.y = g.top - touchExtra / 2
+        val baseY = g.top - touchExtra / 2
+        val orientation = context.resources.configuration.orientation
+        val rotated = burnOrientation != -1 && burnOrientation != orientation
+        if (rotated) {
+            burnOrientation = orientation
+            burnDxPx = 0
+            burnDyPx = 0
+        } else if (burnOrientation == -1) {
+            burnOrientation = orientation
+        }
+        burnBaseX = g.xOffset(context.resources.displayMetrics.widthPixels)
+        burnBaseY = baseY
+        params.x = burnBaseX + burnDxPx
+        params.y = baseY + burnDyPx
         // 圆角只作用于底板那一层，窗口本身透明
         setIslandPlate(visible = false)
         view.setPadding(0, 0, 0, 0)
@@ -1023,6 +1046,8 @@ class IslandView(
         // 宿主进程里包名对不上时拿不到图标，就退回花瓣
         flower.setAppIcons(flowerAppIcons())
         flower.visibility = View.VISIBLE
+        flower.alpha = FlowerBurnIn.currentAlpha(context)
+        flowerPlate?.alpha = FlowerBurnIn.currentAlpha(context)
         val ok = runCatching { wm.updateViewLayout(view, params) }.isSuccess
         if (!ok) {
             flower.visibility = View.GONE
@@ -1044,9 +1069,43 @@ class IslandView(
             frame = { currentFlowerFrame() },
             dismiss = { dismissQuietly() }
         )
+        FlowerBurnIn.register(
+            flowerCarrierKey, context,
+            move = { dx, dy -> applyBurnMove(dx, dy) },
+            alpha = { a ->
+                flowerView?.alpha = a
+                flowerPlate?.alpha = a
+            },
+            pause = {
+                when {
+                    !flowerMode || islandView == null -> "非花态"
+                    isExpanded || isPreview -> "展开"
+                    docked -> "停靠"
+                    else -> null
+                }
+            }
+        )
+        if (rotated) FlowerBurnIn.resetPoint()
+        FlowerBurnIn.refreshAlpha(flowerCarrierKey)
         view.post { FlowerCarrier.update(flowerCarrierKey, true) }
         log("flower mode on island window size=${snap.dockDp}dp badge=$badgeCount")
         return true
+    }
+
+    /** dev-1302：防烧屏只挪窗口 x/y（基准位+微位移），不动花本身尺寸/样式 */
+    private fun applyBurnMove(dxDp: Float, dyDp: Float) {
+        val view = islandView ?: return
+        val params = wmParams ?: return
+        if (!flowerMode) return
+        val d = context.resources.displayMetrics.density
+        val dx = (dxDp * d).toInt()
+        val dy = (dyDp * d).toInt()
+        if (dx == burnDxPx && dy == burnDyPx) return
+        burnDxPx = dx
+        burnDyPx = dy
+        params.x = burnBaseX + dx
+        params.y = burnBaseY + dy
+        runCatching { wm.updateViewLayout(view, params) }
     }
 
     /** 花朵态底板：完全透明，应用图标直接浮在壁纸/状态栏上 */
@@ -1071,6 +1130,8 @@ class IslandView(
             return
         }
         flowerMode = false
+        FlowerBurnIn.unregister(flowerCarrierKey)
+        FlowerBurnIn.setTouchActive(flowerCarrierKey, false)
         FlowerCarrier.unregister(flowerCarrierKey, "岛窗退出花态")
         flowerView?.stopSpin()
         flowerView?.visibility = View.GONE
@@ -1222,6 +1283,8 @@ class IslandView(
     }
 
     private fun cleanupView() {
+        FlowerBurnIn.unregister(flowerCarrierKey)
+        FlowerBurnIn.setTouchActive(flowerCarrierKey, false)
         FlowerCarrier.unregister(flowerCarrierKey, "岛窗 cleanupView")
         RowWindowRegistry.unregister(this)
         publishCarrierHidden()
@@ -1229,10 +1292,45 @@ class IslandView(
         runCatching { ConfigWatch.unobserve(configHook) }
         stackAnimator?.cancel()
         val view = islandView ?: return
-        if (runCatching { wm.removeView(view) }.isSuccess) {
-            onWindowRemoved()
-            if (systemWindow) runCatching { IslandSystemUiHost.ackNow(context) }
+        val fl = flowerView
+        val ctx = context
+        val sys = systemWindow
+        var removedHandled = false
+        fun afterRemoved() {
+            if (removedHandled) return
+            removedHandled = true
+            lastWindowCleanupFail = ""
+            runCatching { onWindowRemoved() }
+            if (sys) runCatching { IslandSystemUiHost.ackNow(ctx) }
         }
+        fun detach() {
+            // dev-1301：先隐藏再摘，摘窗失败也不能留下可见的旧花窗；
+            // 以前 runCatching 失败后仍把 islandView 清空，变成诊断“无窗”但屏上仍在的孤儿窗。
+            runCatching { fl?.stopSpin() }
+            runCatching { fl?.visibility = View.GONE }
+            runCatching { view.visibility = View.GONE }
+            runCatching { view.alpha = 0f }
+            val first = runCatching { wm.removeViewImmediate(view); true }.onFailure {
+                log("island window removeImmediate failed: ${it.javaClass.simpleName}: ${it.message}")
+            }.getOrDefault(false)
+            if (first) {
+                afterRemoved()
+                return
+            }
+            val second = runCatching { wm.removeView(view); true }.onFailure {
+                log("island window removeView failed: ${it.javaClass.simpleName}: ${it.message}")
+            }.getOrDefault(false)
+            if (second) {
+                afterRemoved()
+                return
+            }
+            lastWindowCleanupFail = "viewGone=${view.visibility == View.GONE} sys=$sys"
+            handler.postDelayed({
+                runCatching { wm.removeViewImmediate(view) }
+                    .onSuccess { afterRemoved() }
+            }, 120L)
+        }
+        if (Looper.myLooper() == Looper.getMainLooper()) detach() else handler.postAtFrontOfQueue { detach() }
         islandView = null
         instanceRef = null
         appIconView = null
@@ -1464,6 +1562,7 @@ class IslandView(
             GlassTouchGlow.onTouch(event)
             when (event.actionMasked) {
                 MotionEvent.ACTION_DOWN -> {
+                    if (flowerMode) FlowerBurnIn.setTouchActive(flowerCarrierKey, true)
                     downRawX = event.rawX
                     downRawY = event.rawY
                     dragStartX = params.x
@@ -1532,6 +1631,7 @@ class IslandView(
                 }
 
                 MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                    if (flowerMode) FlowerBurnIn.setTouchActive(flowerCarrierKey, false)
                     if (flowerMode || docked) {
                         if (isSwiping) {
                             isSwiping = false

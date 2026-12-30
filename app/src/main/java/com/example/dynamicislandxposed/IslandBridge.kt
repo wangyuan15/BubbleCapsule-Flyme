@@ -211,6 +211,10 @@ object IslandBridge {
     const val EXTRA_SHADE_GLASS = "extra_shade_glass"
     /** dev-1077 §19.243：玻璃质感（0=透明 1=磨砂 2=纹理） */
     const val EXTRA_GLASS_MATERIAL = "extra_glass_material"
+    const val EXTRA_GLASS_CAPSULE_SQUARE = "extra_glass_capsule_square"
+    const val EXTRA_FLOWER_ALPHA_PCT = "extra_flower_alpha_pct"
+    const val EXTRA_FLOWER_BURN_IN = "extra_flower_burn_in"
+    const val EXTRA_FLOWER_ADJUST = "extra_flower_adjust"
 
     /** 经典玻璃（正式版：条带柱面重映射 + 假高光），和 AGSL 折射并存，用开关切 */
     const val EXTRA_GLASS_CLASSIC = "extra_glass_classic"
@@ -665,8 +669,16 @@ object IslandBridge {
                 putExtra(EXTRA_GLASS_QYIN_CLARITY, GlassStyle.qyinClarity(context))
                 putExtra(EXTRA_GLASS_QYIN_GLINT, GlassStyle.qyinGlint(context))
                 putExtra(EXTRA_GLASS_QYIN_SHINE, GlassStyle.qyinShine(context))
-                putExtra(EXTRA_SHADE_GLASS, GlassStyle.shadeGlassSkin(context))
+                // dev-1193 §19.347：字段名保留，语义改为「通知/QS 玻璃是否随胶囊路径激活」
+                putExtra(EXTRA_SHADE_GLASS, GlassStyle.shadeGlassActive(context))
                 putExtra(EXTRA_GLASS_MATERIAL, GlassStyle.materialRaw(context))
+                putExtra(EXTRA_GLASS_CAPSULE_SQUARE, GlassStyle.capsuleSquare(context))
+                putExtra(EXTRA_FLOWER_ALPHA_PCT, snapshot.flowerAlphaPercent.coerceIn(50, 100))
+                putExtra(EXTRA_FLOWER_BURN_IN, snapshot.flowerBurnIn)
+                putExtra(
+                    EXTRA_FLOWER_ADJUST,
+                    runCatching { DockBus.isAdjusting() }.getOrDefault(false)
+                )
             }
         )
         // 进程内「配置变了」：直接派发本进程回调（宿主那份刚发走）

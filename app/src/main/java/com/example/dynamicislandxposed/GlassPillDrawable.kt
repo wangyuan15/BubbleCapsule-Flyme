@@ -63,7 +63,7 @@ class GlassPillDrawable(
     private val posProvider: (() -> IntArray)? = null,
     /** dev-855：折射帧源优先用 system_server 直取的条带（GlassSnapshot.strip），大/小胶囊统一 */
     private val useStrip: Boolean = false
-) : Drawable() {
+) : Drawable() , SceneAlphaScalable {
 
     private val fill = Paint(Paint.ANTI_ALIAS_FLAG)
     private val frostedPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
@@ -124,7 +124,7 @@ class GlassPillDrawable(
     /** dev-1029 §19.186：横屏分层透明度下背景层的额外缩放；1 表示沿用原玻璃强度 */
     private var sceneAlphaScale = 1f
 
-    fun setSceneAlphaScale(scale: Float) {
+    override fun setSceneAlphaScale(scale: Float) {
         val s = scale.coerceIn(0f, 1f)
         if (kotlin.math.abs(sceneAlphaScale - s) < 0.0005f) return
         sceneAlphaScale = s
@@ -134,6 +134,11 @@ class GlassPillDrawable(
     /** dev-1019：最近一次真正 draw 时的屏幕坐标（诊断行窗位移后到底有没有重画） */
     @Volatile
     var lastDrawPos: String = "未画"
+        private set
+
+    /** dev-1317：小面板行最后一次绘制路径/帧源/着色，供收起后的区域冻结诊断读取 */
+    @Volatile
+    var drawDiag: String = "未画"
         private set
 
     /** 最近一次 screenPos 是否走到了调用方提供的 posProvider（diagnostics only） */
@@ -348,20 +353,37 @@ class GlassPillDrawable(
         if (snapshot == null && wallpaperOn) GlassSnapshot.requestReshareIfNeeded(host.context)
         // dev-886：只有应用窗干净帧 + 非条带时，胶囊身后的背景才完整，可以把折射铺满整段弯折带宽
         val fullBand = stripBmp == null && GlassSnapshot.cleanFrame
+        // dev-1197 §19.351：App/宿主行窗与 ShadeGlass 同源保护——横屏窗口仍拿到竖屏壁纸帧时，
+        // 不做没有旋转矩阵的快照 UV 位移；系统窗模糊、Qyin、程序边和纯色兜底仍在后续绘制。
+        val landFrameMismatch = snapshot != null && runCatching {
+            GameGuard.isLandscape(host.context) && snapshot.height > snapshot.width
+        }.getOrDefault(false)
+        if (landFrameMismatch) {
+            landFrameSkipCount++
+            val nowLand = android.os.SystemClock.elapsedRealtime()
+            if (landFrameLastInfo.isBlank() || nowLand - landSkipInfoAt >= 1000L) {
+                landSkipInfoAt = nowLand
+                val p = screenPos()
+                landFrameLastInfo = "${snapshot?.width}x${snapshot?.height}@${p[0]},${p[1]}" +
+                    " ${r.width().toInt()}x${r.height().toInt()} $debugTag"
+            }
+        }
+        val frameBmp = if (landFrameMismatch) null else snapshot
+        val usableSnapshot = frameBmp != null
         // dev-903：宿主 overlay 行窗拿不到系统模糊（fb=0）。磨砂打开时用快照的模糊副本
         // 铺中间磨砂层，再叠薄底色 + AGSL 边缘折射带：中间是糊的，边缘仍然折。
         val frostedOn = runCatching { GlassStyle.enabled(host.context) }.getOrDefault(false)
         val hostBlurBmp = GlassSnapshot.hostBlurFrame()?.takeIf { GlassSnapshot.hostBlurFresh() }
-        val blurFrame = if (snapshot != null && !live && frostedOn && !classic) {
+        val blurFrame = if (usableSnapshot && !live && frostedOn && !classic) {
             hostBlurBmp ?: (if (stripBmp == null) bitmapBmp?.takeIf { it !== GlassSnapshot.sharp } else null)
         } else null
-        val fakeLive = snapshot != null && blurFrame != null && !live && frostedOn && !classic
+        val fakeLive = usableSnapshot && blurFrame != null && !live && frostedOn && !classic
         val liveLike = live || fakeLive
         lastFrostedMode = if (fakeLive) "快照" else if (live) "系统" else ""
         if (debugTag == "win" || debugTag == "small-row") {
             winLastPos = "$posX,$posY"
             winLastMode = "live=$live fake=$fakeLive lens=$lensOn wp=$wallpaperOn stripSrc=$liveStripOn " +
-                "classic=$classic frosted=$frostedOn 帧=${when {
+                "classic=$classic frosted=$frostedOn 横跳=$landFrameMismatch 帧=${when {
                     stripBmp != null -> "条带${stripBmp.width}x${stripBmp.height}"
                     bitmapBmp != null -> "位图${bitmapBmp.width}x${bitmapBmp.height}"
                     else -> "无"
@@ -439,17 +461,17 @@ class GlassPillDrawable(
         // 底下的字会原样透出来，看起来也像残影。磨砂/折射开着时至少抬到 95% 不透明。
         // dev-931：live（系统 setBlurRegions 磨砂打底）即使条带短暂没到，也不能铺不透明兜底把
         // 系统磨砂盖死；中间继续透出系统模糊，四周由 GlassEdgeRim 兜高光。
-        val plateFallback = if (snapshot == null && (frostedOn || lensOn) && !live) {
+        val plateFallback = if ((snapshot == null || landFrameMismatch) && (frostedOn || lensOn) && !live) {
             val a = android.graphics.Color.alpha(fallbackColor)
             (maxOf(a, 0xF2) shl 24) or (fallbackColor and 0x00FFFFFF)
         } else fallbackColor
         // dev-916：先算一次胶囊当前底色，AGSL 折射染色和后面 fill 共用同一份颜色
         val capsuleTint = when {
             live && !classic -> tintProvider?.invoke(true) ?: liveTintColor
-            snapshot == null || (!lensOn && !fakeLive) -> plateFallback
+            !usableSnapshot || (!lensOn && !fakeLive) -> plateFallback
             else -> tintProvider?.invoke(liveLike) ?: (if (liveLike) liveTintColor else tintColor)
         }
-        if (snapshot != null) {
+        if (frameBmp != null) {
             // dev-878：用 screenPos 的真实屏幕坐标，不再用 overlay 下不准的 getLocationOnScreen
             // dev-862（用户定）：模糊就不用快照、折射就用透明原图 ——
             // live（窗级系统模糊）不再采快照画边缘带；折射一律吃 sharp 原图。
@@ -467,7 +489,7 @@ class GlassPillDrawable(
             // 糊图里细节已经被抹平，位移把同样的色块搬来搬去，肉眼分不出来 —— 这就是
             // 「折参拉满还是看不出弯」的原因。现在帧源是 takeScreenshotOfWindow，
             // 图里本来就没有胶囊，用清晰的底不会再出现自己透自己、邻行穿透。
-            val srcBit = stripBmp ?: GlassSnapshot.sharp ?: snapshot
+            val srcBit = stripBmp ?: GlassSnapshot.sharp ?: frameBmp
             val fullW = srcBit.width
             val fullH = srcBit.height
             // 快照可能是「只截应用窗」来的，原点不在屏幕 (0,0)，采样前先减掉
@@ -589,7 +611,7 @@ class GlassPillDrawable(
                 lastPath = "strip"
             } else if (lensOn && !gpuDone) {
                 // 条带太小/异常：退回整张快照的仿射取样，别把玻璃画没
-                val sh = shaderFor(snapshot)
+                val sh = shaderFor(frameBmp)
                 val m = Matrix()
                 m.setScale(1f / s, 1f / s)
                 m.postTranslate(-sx, -sy)
@@ -629,7 +651,8 @@ class GlassPillDrawable(
         // dev-870 整理（用户定）：
         // · 折射开关关 / 没有快照可取 → 不折射，直接用胶囊颜色（fallbackColor = 底色×浓度/明度）；
         // · 折射开着 → 磨砂开（live）叠用户底色（保色），磨砂关整块折射时只留 6% 压暗。
-        val colorOnly = if (live && !classic) false else snapshot == null || (!lensOn && !fakeLive)
+        val colorOnly = if (live && !classic) false else
+            (!usableSnapshot || (!lensOn && !fakeLive))
         fill.color = if (colorOnly) plateFallback else capsuleTint
         val tintA = android.graphics.Color.alpha(fill.color)
         val keep = if (colorOnly) tintA
@@ -638,6 +661,26 @@ class GlassPillDrawable(
             else tintA
         fill.color = (keep shl 24) or (fill.color and 0x00FFFFFF)
         canvas.drawRoundRect(r, radius, radius, fill)
+        if (debugTag == "small-row") {
+            val gpDiag = runCatching { GlassStyle.gpuParams(host.context) }.getOrNull()
+            val densityDiag = host.resources.displayMetrics.density
+            val halfMinDiag = minOf(r.width(), r.height()) / 2f
+            val bandDiag = gpDiag?.let {
+                maxOf(
+                    minOf(it.band * densityDiag, it.thickDp * densityDiag * 0.5f),
+                    halfMinDiag * 0.42f
+                )
+            } ?: -1f
+            drawDiag = "live=$live fake=$fakeLive lens=$lensOn " +
+                "edge=${if (liveLike) 1 else 0} gpu=$gpuThisDraw path=$lastPath " +
+                "full=$fullBand 横跳=$landFrameMismatch " +
+                "帧=${when {
+                    frameBmp != null -> "可用"
+                    snapshot != null -> "横屏弃帧"
+                    else -> "无"
+                }} tint=#${Integer.toHexString(capsuleTint)} a=$tintA keep=$keep " +
+                "band=${"%.1f".format(bandDiag)} r=${"%.1f".format(radius)}"
+        }
         fill.color = (tintA shl 24) or (fill.color and 0x00FFFFFF)
 
         // dev-881：磨砂开时，四周折射带最后画在标题底色之上，保持透明清晰折射；
@@ -1094,6 +1137,16 @@ class GlassPillDrawable(
         /** 窗口入口最后一次真正喂给 shader 的常量 */
         @Volatile
         var winUniforms = ""
+
+        /** dev-1197 §19.351：横屏宿主仍拿到竖屏帧时跳过快照/AGSL 采样的次数与末帧尺寸 */
+        @Volatile
+        var landFrameSkipCount = 0
+
+        @Volatile
+        var landFrameLastInfo = ""
+
+        @Volatile
+        var landSkipInfoAt = 0L
 
         /** dev-1020：窗口玻璃最近一次 draw 的屏幕坐标/材质分支/帧源，收起后仍保留 */
         @Volatile

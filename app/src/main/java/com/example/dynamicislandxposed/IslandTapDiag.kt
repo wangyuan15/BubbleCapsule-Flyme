@@ -108,6 +108,23 @@ object IslandTapDiag {
     @Volatile private var lastTouchSummary: String? = null
     @Volatile private var lastSceneSummary: String? = null
 
+    // dev-1197 §19.351：横屏拆窗/收窗/转屏短事件环；只存内存，避免高频几何写 SharedPreferences。
+    private val landEvents = ArrayDeque<String>()
+    private val landEventLock = Any()
+
+    fun noteLandEvent(context: Context?, text: String) {
+        if (context != null) ensureLoaded(context)
+        val line = "${SimpleDateFormat("HH:mm:ss.SSS", Locale.US).format(Date())} $text"
+        synchronized(landEventLock) {
+            landEvents.addLast(line.take(520))
+            while (landEvents.size > 12) landEvents.removeFirst()
+        }
+    }
+
+    fun landEventText(): String = synchronized(landEventLock) {
+        if (landEvents.isEmpty()) "无" else landEvents.joinToString(" ｜ ")
+    }
+
     fun noteTouch(target: String, text: String) {
         val line = "${SimpleDateFormat("HH:mm:ss.SSS", Locale.US).format(Date())} $target $text"
         lastTouchSummary = line

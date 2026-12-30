@@ -1911,6 +1911,13 @@ class AppRowPanel(private val context: Context) {
         onSwipeDelete: (IslandInbox.AppGroupInfo) -> Unit,
         onClearAll: () -> Unit
     ) {
+        if (CapsuleInterruptHold.active()) {
+            IslandTapDiag.recordEvent(
+                context, "SKIP", "小胶囊面板", "CapsuleInterrupt",
+                "面板/实况展开期间不弹回（${CapsuleInterruptHold.stateText()}）"
+            )
+            return
+        }
         val switched = layer == 2
         layer = 1
         bindGroupDrag()
@@ -1946,6 +1953,13 @@ class AppRowPanel(private val context: Context) {
         onSwipeDelete: (IslandInbox.IslandConversation) -> Unit,
         onClearAll: () -> Unit
     ) {
+        if (CapsuleInterruptHold.active()) {
+            IslandTapDiag.recordEvent(
+                context, "SKIP", "小胶囊面板", "CapsuleInterrupt",
+                "面板/实况展开期间不弹回（${CapsuleInterruptHold.stateText()}）"
+            )
+            return
+        }
         val switched = layer == 1
         layer = 2
         bindGroupDrag()

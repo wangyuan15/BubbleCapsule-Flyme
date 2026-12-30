@@ -151,7 +151,7 @@ open class RowWindowCore(private val context: Context) {
         }
         // 一行一窗：这扇窗的模糊区域就是这一枚胶囊，所以圆角固定按行高一半，
         // 模糊强度才用设置里的滑杆值（两者解耦，滑杆调小不会把胶囊调成方角）。
-        val cornerPx = rowHPx() / 2f
+        val cornerPx = GlassStyle.capsuleCornerPx(context, rowHPx().toFloat(), rowHPx().toFloat())
         val glassOn = GlassStyle.enabled(context)
         // 关键：这扇窗只有一行，材质只允许画一层。
         // 以前「行快照玻璃 + 窗快照玻璃」叠在一起，消息行会比音乐岛黑一档；
@@ -883,7 +883,7 @@ open class RowWindowCore(private val context: Context) {
     fun refreshBackground() {
         val w = dialog?.window ?: return
         val h = host ?: return
-        val cornerPx = rowHPx() / 2f
+        val cornerPx = GlassStyle.capsuleCornerPx(context, rowHPx().toFloat(), rowHPx().toFloat())
         val glassOn = GlassStyle.enabled(context)
         // 与 show() 同一口径：磨砂开着时材质只给窗背景一层，行必须透明，
         // 否则「窗快照玻璃 + 行快照玻璃」两层叠色，同组行会一行深一行浅。
@@ -925,6 +925,9 @@ open class RowWindowCore(private val context: Context) {
     }
 
     fun dismiss() {
+        if (GameGuard.isLandscape(context)) {
+            IslandTapDiag.noteLandEvent(context, "消息窗收 ${diag()}")
+        }
         CapsuleOverlapProbe.forget("大胶囊", tagLabel)
         CapsuleLayoutArbiter.forget(tagLabel)
         upAnimator?.cancel()
@@ -973,6 +976,9 @@ open class RowWindowCore(private val context: Context) {
 
     /** 无条件撤窗（show 复用实例前用）：不能用会推迟的那条路，否则旧窗留成透明幽灵 */
     private fun forceDismiss() {
+        if (GameGuard.isLandscape(context)) {
+            IslandTapDiag.noteLandEvent(context, "消息窗强拆 ${diag()}")
+        }
         // 窗口没了就把登记撤掉，否则快照会一直抹一块已经不存在的地方
         clearSelfRect()
         releaseTimerIfHeld()
@@ -1416,6 +1422,14 @@ open class RowWindowCore(private val context: Context) {
                     runCatching { w.setBackgroundBlurRadius(blurPx) }
                 }
                 dlg.show()
+                if (GameGuard.isLandscape(context)) {
+                    val la = w.attributes
+                    IslandTapDiag.noteLandEvent(
+                        context,
+                        "消息窗展 (${la.x},${la.y}) ${la.width}x${la.height}" +
+                            " a=${"%.2f".format(la.alpha)}/d=${"%.2f".format(w.decorView.alpha)}"
+                    )
+                }
                 var radiusFail: Throwable? = null
                 if (realBlur && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
                     runCatching { w.setBackgroundBlurRadius(blurPx) }.onFailure { radiusFail = it }

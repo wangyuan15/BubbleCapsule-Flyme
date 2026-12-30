@@ -47,9 +47,10 @@ object IslandLayout {
      * dev-1027 §19.184 起这是应用内绘制层的逻辑 alpha；窗口表面 alpha 提交时保持 1.0。
      * dev-1028 §19.185 按真机观感从 0.30 调到 0.50。
      */
+    // dev-1321 §19.480：恢复横屏分层透明（用户选 B：背景 30% / 内容 70%），窗口表面 alpha 恒 1.0
     const val LANDSCAPE_CAPSULE_ALPHA = 0.50f
 
-    /** dev-1029 §19.186：横屏分层透明度——玻璃背景 30%，文字/图标/按钮等内容层 70% */
+    /** dev-1321 §19.480：横屏分层透明度——玻璃背景 30%，文字/图标/按钮等内容层 70% */
     const val LANDSCAPE_BACKGROUND_ALPHA = 0.30f
     const val LANDSCAPE_FOREGROUND_ALPHA = 0.70f
 
@@ -97,7 +98,11 @@ object IslandLayout {
     }
 
     fun applyDrawableScale(d: Drawable?, context: Context) {
-        (d as? GlassPillDrawable)?.setSceneAlphaScale(backgroundDrawableScale(context))
+        applyDrawableScale(d, backgroundDrawableScale(context))
+    }
+
+    fun applyDrawableScale(d: Drawable?, scale: Float) {
+        (d as? SceneAlphaScalable)?.setSceneAlphaScale(scale)
     }
 
     fun applyWindowBackgroundScale(w: Window?, context: Context) {
@@ -106,4 +111,10 @@ object IslandLayout {
 
     /** 横屏时忽略竖屏的 X 微调，回到屏幕正中间 */
     fun xDp(context: Context, configured: Int): Int = if (isLandscape(context)) 0 else configured
+}
+
+
+/** dev-1324 §19.483：可乘背景场景透明度的 Drawable（GlassPillDrawable / MediaGlassDrawable 共用） */
+internal interface SceneAlphaScalable {
+    fun setSceneAlphaScale(scale: Float)
 }

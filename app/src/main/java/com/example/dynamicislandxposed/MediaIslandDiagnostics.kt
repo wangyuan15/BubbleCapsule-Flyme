@@ -107,10 +107,11 @@ internal class MediaIslandDiagnostics(private val host: Host) {
     fun persistLandscapeScene(reason: String) {
         if (host.params == null) return
         runCatching {
-            IslandTapDiag.noteScene(
-                host.context,
-                "$reason ${landscapeDiag()} ｜花窗=${DockBus.liveGeometry()}"
-            )
+            val line = "$reason ${landscapeDiag()} ｜花窗=${DockBus.liveGeometry()}"
+            IslandTapDiag.noteScene(host.context, line)
+            if (GameGuard.isLandscape(host.context)) {
+                IslandTapDiag.noteLandEvent(host.context, line)
+            }
         }
     }
 }

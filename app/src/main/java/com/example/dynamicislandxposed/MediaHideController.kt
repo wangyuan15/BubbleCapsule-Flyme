@@ -19,9 +19,12 @@ internal class MediaHideController(private val host: MediaIslandView) {
         if (exiting) {
             if (root == null) exiting = false else return
         }
+        // dev-1299：面板下拉/实况展开触发的强制右出，绕开通话常驻保护
+        val forceInterrupt = forceExitForInterrupt
+        forceExitForInterrupt = false
         // 通话胶囊不自动收：只要通话还在屏上、又不是「显式结束」这条路来的，
         // 任何自动收起（计时到点 / 宿主兜底 / 整组中继 / 上游 hide）都在这里挡掉。
-        if (callShowing && !callEndRequested) {
+        if (callShowing && !callEndRequested && !forceInterrupt) {
             IslandTapDiag.recordEvent(
                 context, "HIDE", "大胶囊面板", "MediaIslandView",
                 "通话常驻，忽略本次自动收起 keepMessage=$keepMessage " +

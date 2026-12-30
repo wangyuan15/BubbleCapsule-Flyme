@@ -142,6 +142,14 @@ class IslandPositionActivity : AppCompatActivity() {
             )
             "垂直偏移 ${FlowerSlot.labelDp(snapshot.dockYDp)}"
         }
+        addSlider(
+            parent, "胶囊盒不透明度", 50,
+            (snapshot.flowerAlphaPercent - 50).coerceIn(0, 50),
+            tickDp = 1f, fineUnit = "%"
+        ) { v ->
+            snapshot = snapshot.copy(flowerAlphaPercent = (v + 50).coerceIn(50, 100))
+            "不透明度 ${snapshot.flowerAlphaPercent}%"
+        }
     }
 
     // ------------------------------------------------------------ 胶囊
@@ -183,6 +191,7 @@ class IslandPositionActivity : AppCompatActivity() {
         max: Int,
         initial: Int,
         tickDp: Float = 1f,
+        fineUnit: String = "dp",
         applyValue: (Int) -> String
     ) {
         val row = Ui.SliderRow(this, title, max, initial.coerceIn(0, max), applyValue)
@@ -201,11 +210,11 @@ class IslandPositionActivity : AppCompatActivity() {
         parent.addView(row)
         // 滑杆拖不准的时候（0.5dp 一档，一屏 480 格）用这四个键一档一档点：点一下走一档，
         // 按住 420ms 后连发。宽度百分比没有 0.5 的概念，传 tickDp=0 就不挂这一行。
-        if (tickDp > 0f) addFineRow(parent, row, tickDp)
+        if (tickDp > 0f) addFineRow(parent, row, tickDp, fineUnit)
     }
 
     /** 一条微调行：−2档 −1档 +1档 +2档（0.5dp 的项就是 −1dp −0.5dp +0.5dp +1dp） */
-    private fun addFineRow(parent: LinearLayout, row: Ui.SliderRow, tickDp: Float) {
+    private fun addFineRow(parent: LinearLayout, row: Ui.SliderRow, tickDp: Float, unit: String = "dp") {
         val line = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             setPadding(
@@ -216,6 +225,7 @@ class IslandPositionActivity : AppCompatActivity() {
         intArrayOf(-2, -1, 1, 2).forEachIndexed { i, n ->
             val tv = TextView(this).apply {
                 text = (if (n > 0) "+" else "−") + FlowerSlot.labelDp(tickDp * kotlin.math.abs(n))
+                    .removeSuffix("dp") + unit
                 textSize = 13f
                 gravity = Gravity.CENTER
                 setTextColor(0xFF17181C.toInt())

@@ -125,6 +125,7 @@ object LiveReserve {
             lastBackDetectMs = android.os.SystemClock.elapsedRealtime() - probeShadeOffAt
             probeShadeOffAt = 0L
         }
+        val wasPositive = lastPx > 0
         if (value != lastPx) {
             lastPx = value
             lastPxAt = System.currentTimeMillis()
@@ -133,6 +134,11 @@ object LiveReserve {
                 pxHist.add("${pxFmt.format(java.util.Date(lastPxAt))} ${value}px${if (who.isBlank()) "" else " $who"}")
                 while (pxHist.size > 8) pxHist.removeAt(0)
             }
+        }
+        val nowPositive = value > 0
+        if (wasPositive != nowPositive) {
+            val cb = onLiveExpandedChanged
+            if (cb != null) rowHandler.post { runCatching { cb(nowPositive) } }
         }
         return value
     }
@@ -543,6 +549,14 @@ object LiveReserve {
     @Volatile
     var onTopPulledChanged: ((Boolean) -> Unit)? = null
 
+    /** dev-1299：通知面板/控制中心开始下拉（ty2040 在屏）与收起时翻转 */
+    @Volatile
+    var onShadeExpandedChanged: ((Boolean) -> Unit)? = null
+
+    /** dev-1299：实况卡片展开（让位 >0）与收起时翻转 */
+    @Volatile
+    var onLiveExpandedChanged: ((Boolean) -> Unit)? = null
+
     /**
      * 卡到底还在不在屏上 —— 唯一负责回答这个问题的函数。
      * 面板窗的可见性是硬信号：副本重建时窗「在屏 行=无」，真收起时窗「不在屏 行=无」。
@@ -694,11 +708,17 @@ object LiveReserve {
     fun onCardRow(bottom: Int, barH: Int = 0, shade: Int = -1, shadeOffAt: Long = 0L) {
         if (shade >= 0) {
             val before = topPulled()
+            val shadeBefore = shadeExpanded()
             cardRowShade = shade
             cardRowShadeAt = android.os.SystemClock.elapsedRealtime()
             // 窗没了 = 这一局彻底结束，下一张卡要从头认展开态
             if (shade == 0) { rowSawFull = false; rowShrunkAt = 0L; collapsedRound = false }
             if (shadeOffAt > 0L) probeShadeOffAt = shadeOffAt
+            val shadeAfter = shadeExpanded()
+            if (shadeBefore != shadeAfter) {
+                val cb = onShadeExpandedChanged
+                if (cb != null) rowHandler.post { runCatching { cb(shadeAfter) } }
+            }
             // dev-960：面板窗在屏态翻转（下拉 / 收起）→ 通知 App 侧（守护中按它落花 / 收花）
             // dev-964：统一成 topPulled() 的前后对比（状态栏可见 / 探针任一来源翻转都算）
             val after = topPulled()

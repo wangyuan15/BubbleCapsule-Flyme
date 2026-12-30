@@ -465,6 +465,10 @@ object IslandSystemUiHost {
             "%.0f".format(GlassPillDrawable.winLastH) + ")" +
             " 窗缺=" + GlassPillDrawable.winSnapMissing +
             " 板绘=" + GlassPillDrawable.plateDrawCount +
+            " 横跳=" + GlassPillDrawable.landFrameSkipCount +
+            (if (GlassPillDrawable.landFrameLastInfo.isNotBlank()) {
+                " 横跳末=" + GlassPillDrawable.landFrameLastInfo
+            } else "") +
             " 窗参:" + GlassPillDrawable.winUniforms
         val diag = "收:$flowerRxDiag ｜ 注模:${HostRowWindow.lastBlurDiag} ｜ $drawDiag ｜ 画:" +
             (runCatching { StatusBarIsland.diagText() }.getOrElse { "取不到(${it.javaClass.simpleName})" })

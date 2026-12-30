@@ -80,6 +80,33 @@ object GlassStyle {
      */
     fun lowLatencyStripEnabled(context: Context): Boolean =
         !wallpaperSourceEnabled(context) && glassPath(context)
+    /** dev-1298 §19.453：大胶囊形状选项：false=胶囊（短边一半圆角），true=方形（小圆角） */
+    const val KEY_CAPSULE_SQUARE = "capsule_shape_square"
+    @Volatile
+    private var hostCapsuleSquare = false
+
+    fun capsuleSquare(context: Context): Boolean =
+        if (hostProcess && hostGlassReceived) hostCapsuleSquare
+        else prefs(context)?.getBoolean(KEY_CAPSULE_SQUARE, false) ?: false
+
+    fun setCapsuleSquare(context: Context, square: Boolean) {
+        prefs(context)?.edit()?.putBoolean(KEY_CAPSULE_SQUARE, square)?.apply()
+    }
+
+    /** 大胶囊圆角：胶囊档取短边一半；方形档固定小圆角（8dp，旧横屏观感） */
+    fun capsuleCornerPx(context: Context, w: Float, h: Float): Float {
+        val short = minOf(w, h)
+        if (short <= 0f) return 0f
+        // dev-1316 §19.473：横屏下小胶囊/小面板也统一胶囊形（短边一半），忽略「胶囊形状：方形」档；
+        // 方形档只在竖屏生效。
+        if (context.resources.configuration.orientation ==
+            android.content.res.Configuration.ORIENTATION_LANDSCAPE
+        ) return short / 2f
+        if (!capsuleSquare(context)) return short / 2f
+        val d = context.resources.displayMetrics.density
+        return minOf(8f * d, short / 2f)
+    }
+
     /** 逐行圆角模糊区域：一扇窗里把每行各糊成一枚胶囊（需要宿主进程里的 setBlurRegions） */
     const val KEY_ROW_REGIONS = "row_blur_regions"
     const val KEY_RADIUS_DP = "window_blur_radius_dp"
@@ -473,6 +500,11 @@ object GlassStyle {
     @Volatile
     private var hostMaterial = 0
 
+    // dev-1195 §19.349：宿主配置到达序号/墙钟龄，用于判断 classic/lens 异常是否来自中途广播或旧拒绝计数。
+    private val hostConfigSeq = java.util.concurrent.atomic.AtomicLong(0)
+    @Volatile
+    private var hostConfigAt = 0L
+
     /** 背景快照总开关的宿主副本：宿主读不到 App prefs，不随配置带过来就会恒为 false，
      *  导致宿主行窗每帧都判「无图」、玻璃折射永远不画（dev-900 修正） */
     @Volatile
@@ -508,7 +540,8 @@ object GlassStyle {
         qyinGlint: Boolean = true,
         qyinShine: Int = DEFAULT_QYIN_SHINE,
         shadeGlass: Boolean = false,
-        material: Int = 0
+        material: Int = 0,
+        capsuleSquare: Boolean = false
     ) {
         val hadCfg = hostGlassReceived
         val oldForceWhite = !hostClassic && !hostGlassOn && !hostSnapshotOn &&
@@ -540,10 +573,13 @@ object GlassStyle {
         hostQyinShine = DEFAULT_QYIN_SHINE
         hostShadeGlass = shadeGlass
         hostMaterial = material.coerceIn(0, 2)
+        hostCapsuleSquare = capsuleSquare
         hostGpuRaw = gpu
         // 实时帧不在这里自动接：连不上时会一直重试，还平白多一条后台线程。
         // 只在用户明确开了「实时背景」后由 HostBigCapsule 按需接（dev-734）。
         hostGlassReceived = true
+        hostConfigAt = SystemClock.uptimeMillis()
+        hostConfigSeq.incrementAndGet()
         // dev-1044：只在壁纸来源开关真正切换时清对应帧；密度/颜色等配置刷新不能反复清空玻璃。
         if (hadCfg && oldWallpaperOn != hostSnapshotOn) runCatching { GlassSnapshot.clearFrames() }
         if (hadCfg) {
@@ -571,6 +607,17 @@ object GlassStyle {
         return "磨砂=$en 透镜=${if (hostLensOn) "开" else "关"} 收到配置=$hostGlassReceived " +
             "宿主开关=$hostGlassOn 浓度=$hostDensity 样式=${styleName(hostStyle)} 底色=$rgb " +
             "小胶囊提亮=+${smallBrightenPercent()}%"
+    }
+
+    /** dev-1195：QS 汇总行用的精简宿主配置时序，不改变任何门控读取口径。 */
+    fun hostConfigBrief(): String {
+        if (!hostProcess) return "App"
+        if (!hostGlassReceived) return "默认"
+        val age = (SystemClock.uptimeMillis() - hostConfigAt).coerceAtLeast(0L)
+        return "#${hostConfigSeq.get()}@${age}ms" +
+            "(磨${if (hostGlassOn) 1 else 0}/透${if (hostLensOn) 1 else 0}" +
+            "/经${if (hostClassic) 1 else 0}/皮${if (hostShadeGlass) 1 else 0}" +
+            "/材${hostMaterial.coerceIn(0, 2)})"
     }
 
     /** 透镜边缘（物理折射）开关：默认开，关掉就是平面玻璃（只着色，不弯折背景） */
@@ -615,6 +662,14 @@ object GlassStyle {
     fun shadeGlassSkin(context: Context): Boolean =
         if (hostProcess && hostGlassReceived) hostShadeGlass
         else prefs(context)?.getBoolean(KEY_SHADE_GLASS, false) ?: false
+
+    /**
+     * dev-1193 §19.347：通知中心/QS/滑块/编辑页不再使用「通知中心玻璃皮肤」独立实验总闸，
+     * 统一跟随胶囊玻璃路径（磨砂档 [enabled] 或透镜 [lensOn] 任一可用即注入）。
+     * 旧 [KEY_SHADE_GLASS] 存档、[hostShadeGlass] 下发字段与 glass_query 返回保留，
+     * 仅不再作为绘制门控；调用方需要旧实验值做迁移/诊断时仍可用 [shadeGlassSkin]。
+     */
+    fun shadeGlassActive(context: Context): Boolean = glassPath(context)
 
     /** 诊断用：宿主进程里通知玻璃开关的实际状态（不依赖 Context） */
     fun hostShadeGlassOn(): Boolean = hostShadeGlass
@@ -1330,11 +1385,33 @@ object GlassStyle {
         posProvider: (() -> IntArray)? = null,
         useStrip: Boolean = false,
         debugTag: String = "plate",
-        small: Boolean = false
+        small: Boolean = false,
+        forceCapsule: Boolean = false
     ): Drawable {
         val ctx = host.context
         val density = ctx.resources.displayMetrics.density
-        val radius = 1000f * density
+        val hostH = if (host.height > 0) host.height.toFloat() else 58f * density
+        // dev-1315 §19.472：横屏大胶囊行统一强制胶囊。显式嵌套判断，避免复合布尔被优化成相反结果；
+        // 同时在这里兜底，任何调用方建 HostBig/Call/Download 行背景都走胶囊半径。
+        var force = forceCapsule
+        val landscapeNow = host.resources.configuration.orientation ==
+            android.content.res.Configuration.ORIENTATION_LANDSCAPE
+        // dev-1316 §19.473：横屏下小胶囊/小面板（RowContent 等小胶囊底板）也统一胶囊半径，
+        // 与 capsuleCornerPx 同口径，方形档只在竖屏生效。
+        if (landscapeNow) force = true
+        if (!force) {
+            val cn = host.javaClass.simpleName
+            val isBigRow = cn == "HostBigMusicRow" || cn == "HostBigMessageRow" ||
+                cn == "HostBigCapsule" || cn == "CallCapsuleRow" || cn == "DownloadCapsuleRow"
+            if (isBigRow) {
+                if (landscapeNow) force = true
+            }
+        }
+        val radius = if (force) {
+            1000f * density
+        } else {
+            if (capsuleSquare(ctx)) minOf(8f * density, hostH / 2f) else 1000f * density
+        }
         val strokeWidth = density.toInt()
         // 这里不再用 glassPath 当闸门。
         //

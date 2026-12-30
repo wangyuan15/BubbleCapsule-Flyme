@@ -217,6 +217,17 @@ internal object HostBigMirror {
     fun bound(): Boolean = provider != null
 
     fun poke(context: Context) {
+        // dev-1299：面板下拉/实况展开期间不让宿主镜像把大胶囊重新推回屏上
+        if (CapsuleInterruptHold.active()) {
+            cancelPendingHide()
+            cancelModelRetry()
+            if (lastSig.isNotEmpty() || hidePending != null) {
+                lastSig = ""
+                postHide(context)
+            }
+            quietNote(context, "poke 未发：面板/实况展开保持退场（${CapsuleInterruptHold.stateText()}）")
+            return
+        }
         if (!active(context)) {
             // 关掉开关时要把宿主那扇窗收掉，否则它会一直停在屏上
             cancelModelRetry()

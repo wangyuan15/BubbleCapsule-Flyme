@@ -79,6 +79,10 @@ class IslandOverlayService : Service() {
     /** SystemUI 宿主的回执时间，用于判断要不要退回本地渲染 */
     @Volatile
     private var hostAckAt = 0L
+    /** dev-1319 §19.478：9999 ACK/PONG 触发「宿主心跳自愈」刷花的节流（防窗口增删 ACK ↔ hostFlower 闭环每 3 秒一轮） */
+    @Volatile
+    private var lastHealRefreshAt = 0L
+    private var lastHealRefreshKey = ""
     /** 宿主消息「真的画出来了」的专用回执，和心跳/存活回执分开 */
     @Volatile
     private var hostShowAckAt = 0L
@@ -448,6 +452,13 @@ class IslandOverlayService : Service() {
                     }
                 }
             }
+        }
+        // dev-1299：面板下拉 / 实况展开 → 所有展开的大小胶囊立即右出退场（花/胶囊盒不动）
+        LiveReserve.onShadeExpandedChanged = { open ->
+            handler.post { runCatching { onInterruptPanelExpanded(open) } }
+        }
+        LiveReserve.onLiveExpandedChanged = { open ->
+            handler.post { runCatching { onInterruptLiveExpanded(open) } }
         }
         super.onCreate()
         registerAckReceiver()
@@ -3674,7 +3685,9 @@ class IslandOverlayService : Service() {
         if (action == IslandBridge.ACTION_HOST_ACK ||
             action == IslandBridge.ACTION_PONG
         ) {
-            hostAckAt = System.currentTimeMillis()
+            val prevAckAt = hostAckAt
+            val nowWall = System.currentTimeMillis()
+            hostAckAt = nowWall
             val type = if (action == IslandBridge.ACTION_PONG ||
                 action == IslandBridge.ACTION_HOST_ACK
             ) {
@@ -3709,8 +3722,18 @@ class IslandOverlayService : Service() {
                 // 心跳自愈：宿主每 2 分钟回一条 ACK，这里把 App 的真实队列/音乐态
                 // 重新推给它。宿主进程被重启、上一次 -1 把 lastBadge 清掉、
                 // 或者收花广播丢了，都能靠这条把「16 条消息却没花 / 在播却没唱片」补回来。
+                // dev-1319 §19.478：宿主开/收花窗都会回 ACK，旧代码收到就无脑 refresh → 又发 hostFlower →
+                // 宿主再回 ACK，形成约 3 秒一轮「开花直连/画布注册」。改为只在三种情况补一次：
+                // 宿主沉默 >5s 后重新回话（重启/心跳）、队列或播放态变化、或距上次自愈 ≥30s。
                 if (type == 9999) {
-                    FlowerCarrier.refresh(this@IslandOverlayService, "宿主心跳自愈")
+                    val nowMono = android.os.SystemClock.elapsedRealtime()
+                    val healKey = "${IslandInbox.size}|${DockBus.mediaDocked}|${DockBus.musicLive}"
+                    val hostQuiet = prevAckAt == 0L || nowWall - prevAckAt > 5000L
+                    if (hostQuiet || healKey != lastHealRefreshKey || nowMono - lastHealRefreshAt >= 30_000L) {
+                        lastHealRefreshKey = healKey
+                        lastHealRefreshAt = nowMono
+                        FlowerCarrier.refresh(this@IslandOverlayService, "宿主心跳自愈")
+                    }
                 }
             } else if (uiAllowed && hostWindows == 0) {
                 IslandTapDiag.record(this@IslandOverlayService, "宿主无活窗且非注入，App 补花")
@@ -3937,6 +3960,57 @@ class IslandOverlayService : Service() {
     private fun hostEchoSuppressed(): Boolean =
         android.os.SystemClock.uptimeMillis() < hostEchoSuppressedUntil
 
+    // ---------------- dev-1299：面板下拉 / 实况展开时展开胶囊全部右出 ----------------
+    private var interruptPanelOpen = false
+    private var interruptLiveOpen = false
+
+    private fun onInterruptPanelExpanded(open: Boolean) {
+        interruptPanelOpen = open
+        CapsuleInterruptHold.setPanel(open)
+        if (open) {
+            dismissExpandedCapsulesForInterrupt("面板下拉")
+        } else {
+            IslandTapDiag.recordEvent(
+                this, "INTERRUPT", "展开胶囊", "CapsuleInterrupt",
+                "面板收起，解除保持（${CapsuleInterruptHold.stateText()}）"
+            )
+        }
+    }
+
+    private fun onInterruptLiveExpanded(open: Boolean) {
+        interruptLiveOpen = open
+        CapsuleInterruptHold.setLive(open)
+        if (open) {
+            dismissExpandedCapsulesForInterrupt("实况展开")
+        } else {
+            IslandTapDiag.recordEvent(
+                this, "INTERRUPT", "展开胶囊", "CapsuleInterrupt",
+                "实况收起，解除保持（${CapsuleInterruptHold.stateText()}）"
+            )
+        }
+    }
+
+    /** 所有展开的大/小胶囊统一右出；花与胶囊盒保持原样 */
+    private fun dismissExpandedCapsulesForInterrupt(reason: String) {
+        IslandTapDiag.recordEvent(
+            this, "HIDE", "整组退出", "CapsuleInterrupt",
+            "触发=$reason 保持=${CapsuleInterruptHold.stateText()} 登记=${CapsuleRouter.registrySummary()}"
+        )
+        CapsuleCountdown.cancelAll()
+        // App 大胶囊（含通话常驻）：强制右出
+        runCatching { BigCapsulePanelHost.peek()?.exitAllRightForInterrupt(reason) }
+        // 旧独立大胶囊窗（非花态）按原收起
+        runCatching {
+            if (::island.isInitialized && island.hasWindow() && !island.isFlowerMode()) island.hide()
+        }
+        // App 小胶囊面板/行面板：既有 hide 即逐行右出
+        runCatching { panel?.hide(reason) }
+        runCatching { rowPanel?.hide(reason) }
+        // 宿主注入的大胶囊/小面板：宿主侧既有右出收起
+        runCatching { IslandBridge.hideCapsule(this) }
+        runCatching { IslandBridge.panelHide(this) }
+    }
+
     /**
      * 整组计时到点的统一兜底：不再直接 island.hide() / panel.hide() 各收各的。
      * 先收 App API 大面板，再收旧岛窗展开态（花态保留），小承载走 closeSmallCarriers，
@@ -4065,7 +4139,10 @@ class IslandOverlayService : Service() {
         runCatching { ConfigWatch.unobserve(rowPanelConfigHook) }
         runCatching { LiveReserve.unobserve(liveReserveHook) }
         runCatching { LiveReserve.onTopPulledChanged = null }
+        runCatching { LiveReserve.onShadeExpandedChanged = null }
+        runCatching { LiveReserve.onLiveExpandedChanged = null }
         runCatching { LiveReserve.onPullWindowArmed = null }
+        CapsuleInterruptHold.reset()
         guardPeekExpire?.let { handler.removeCallbacks(it) }
         guardPeekExpire = null
         GameGuard.clearRootPeek()

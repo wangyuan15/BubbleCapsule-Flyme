@@ -297,6 +297,9 @@ object GlassSnapshot {
     fun stripFresh(maxAgeMs: Long = 1_500L): Boolean =
         strip != null && stripAt > 0L && SystemClock.elapsedRealtime() - stripAt < maxAgeMs
 
+    /** dev-1184：玻璃源帧内容版本；同一 Bitmap 被实时条带原地覆写时也能让降采样缓存失效。 */
+    fun contentVersion(): Long = maxOf(bitmapAt, stripAt)
+
     /**
      * dev-925：字色采样用的当前帧。
      *
@@ -911,6 +914,30 @@ object GlassSnapshot {
     /** 诊断：快照多久了（毫秒），-1 = 还没有 */
     fun ageMs(): Long =
         if (capturedAt <= 0L) -1L else SystemClock.elapsedRealtime() - capturedAt
+
+    /** dev-1196 §19.350：壁纸/整屏 bitmap 自身帧龄，-1 = 还没有。 */
+    fun bitmapAgeMs(): Long =
+        if (bitmapAt <= 0L) -1L else SystemClock.elapsedRealtime() - bitmapAt
+
+    /** dev-1196 §19.350：实时条带帧龄，-1 = 还没有。 */
+    fun stripAgeMs(): Long =
+        if (stripAt <= 0L) -1L else SystemClock.elapsedRealtime() - stripAt
+
+    /** dev-1196 §19.350：当前 [ShadeGlassSkin] 会优先选用的帧类型与尺寸，供横屏方向诊断。 */
+    fun selectedFrameDiag(): String {
+        val now = SystemClock.elapsedRealtime()
+        val strip = strip
+        if (strip != null && !strip.isRecycled && stripFresh()) {
+            return "条${strip.width}x${strip.height}@${stripOriginX},${stripOriginY}龄${now - stripAt}"
+        }
+        val bmp = bitmap
+        if (bmp != null && !bmp.isRecycled) {
+            val kind = if (wallpaperFrame) "壁" else "图"
+            return "$kind${bmp.width}x${bmp.height}@$originX,$originY" +
+                "缩${"%.3f".format(scale)}龄${bitmapAgeMs()}"
+        }
+        return "无帧"
+    }
 
     /**
      * 确保有一张不太旧的快照。

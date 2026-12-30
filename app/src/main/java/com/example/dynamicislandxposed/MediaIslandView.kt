@@ -160,7 +160,7 @@ class MediaIslandView(internal val context: Context) {
         //  · 模糊强度才用滑杆值。
         val density = context.resources.displayMetrics.density
         val blurPx = GlassStyle.radiusDp(context) * density
-        val cornerPx = dp(HEIGHT_DP) / 2f
+        val cornerPx = GlassStyle.capsuleCornerPx(context, dp(HEIGHT_DP).toFloat(), dp(HEIGHT_DP).toFloat())
         val glassOn = GlassStyle.enabled(context)
 
         // 先问系统：跨窗模糊当前是否启用。省电模式 / 多媒体隧道 / ROM 关闭时为 false，
@@ -1314,6 +1314,9 @@ class MediaIslandView(internal val context: Context) {
     /** 正在右出：窗还在画，但对外一律按"已经不在"回答 */
     @Volatile
     internal var exiting = false
+
+    /** dev-1299：本次收起是面板下拉/实况展开触发的强制右出，绕开通话常驻拦收 */
+    internal var forceExitForInterrupt: Boolean = false
     /** 划走某一行时的飞出动画 */
     internal var rowFlyAnimator: android.animation.ValueAnimator? = null
     /** 收起时逐行走的那两条（音乐 → 消息） */
@@ -1709,6 +1712,24 @@ class MediaIslandView(internal val context: Context) {
                 .onFailure { android.util.Log.d("DynamicIsland", "buttons failed: ${it.message}") }
         }
         updateButtonsState(controller?.playbackState?.state ?: PlaybackState.STATE_NONE)
+    }
+
+    /**
+     * dev-1299：面板下拉 / 实况展开时，所有展开的大胶囊立即按右出退场。
+     * 绕开通话常驻保护；花/胶囊盒不动。
+     */
+    fun exitAllRightForInterrupt(reason: String) {
+        if (root == null || params == null || exiting) {
+            forceExitForInterrupt = false
+            return
+        }
+        gestureCloseAt = 0L
+        forceExitForInterrupt = true
+        IslandTapDiag.recordEvent(
+            context, "HIDE", "大胶囊面板", "CapsuleInterrupt",
+            "强制右出退场 原因=$reason 通话=$callShowing 消息=$messageShowing 音乐=${musicRowVisible()}"
+        )
+        dismissAll()
     }
 
     fun hide() = hide(keepMessage = true)
@@ -2361,6 +2382,13 @@ class MediaIslandView(internal val context: Context) {
      */
     fun showMessage(message: IslandMessage, count: Int, onTap: () -> Unit, durationMs: Long): Boolean {
         HostBigMirror.arrive()
+        if (CapsuleInterruptHold.active()) {
+            IslandTapDiag.recordEvent(
+                context, "SKIP", "消息大胶囊", "CapsuleInterrupt",
+                "面板/实况展开期间不弹回（${CapsuleInterruptHold.stateText()}）"
+            )
+            return false
+        }
         if (root == null || messageRow == null || params == null) return false
         // 调整页那条示例被真消息顶掉了：标记清掉，退出调整页时别把真消息一起收走
         if (!adjustInjecting) adjustSample = false
@@ -2583,6 +2611,13 @@ class MediaIslandView(internal val context: Context) {
         snapshot: IslandPrefs.Snapshot,
         onEntered: (() -> Unit)?
     ): Boolean {
+        if (CapsuleInterruptHold.active()) {
+            IslandTapDiag.recordEvent(
+                context, "SKIP", "附加行", "CapsuleInterrupt",
+                "面板/实况展开期间不弹回（${CapsuleInterruptHold.stateText()}）"
+            )
+            return false
+        }
         if (root == null) {
             // 已经收成花的时候来电话/下载：先把花的状态撤销，直接重建胶囊窗口
             if (docked) {
@@ -3675,7 +3710,7 @@ class MediaIslandView(internal val context: Context) {
             // 消息胶囊就既不能滑动，也只能靠它自己的 OnClick 抢事件。
             isClickable = false
         }
-        applyCapsuleBackground(row, dp(HEIGHT_DP) / 2f)
+        applyCapsuleBackground(row, GlassStyle.capsuleCornerPx(context, dp(HEIGHT_DP).toFloat(), dp(HEIGHT_DP).toFloat()))
 
         val icon = row.capsuleIcon()
         // 大胶囊不是队列，只展示最新一条；不再显示 ×N

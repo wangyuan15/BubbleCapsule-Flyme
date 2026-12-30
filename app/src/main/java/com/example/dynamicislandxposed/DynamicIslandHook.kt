@@ -469,6 +469,7 @@ class DynamicIslandHook {
                     val view = param.thisObject as? ViewGroup
                     val ctx = view?.context
                     if (view != null && ctx != null && !StatusBarIsland.isAttachedTo(view)) {
+                        runCatching { ShadeGlassSkin.healStatusBarContainer(view) }
                         if (StatusBarIsland.attach(view)) {
                             IslandSystemUiHost.bindStatusBarIsland(ctx)
                             // 横屏游戏守护：注入成功后开始轮询（每 900ms 一次）
@@ -1080,9 +1081,26 @@ class DynamicIslandHook {
                                         ),
                                         material = intent.getIntExtra(
                                             IslandBridge.EXTRA_GLASS_MATERIAL, 0
+                                        ),
+                                        capsuleSquare = intent.getBooleanExtra(
+                                            IslandBridge.EXTRA_GLASS_CAPSULE_SQUARE, false
                                         )
                                     )
                                 }
+                            }
+                            // dev-1302 §19.457：胶囊盒不透明度 / 防烧屏配置同步到 SystemUI 进程
+                            runCatching {
+                                FlowerBurnIn.applyHostConfig(
+                                    alphaPercent = intent.getIntExtra(
+                                        IslandBridge.EXTRA_FLOWER_ALPHA_PCT, 100
+                                    ),
+                                    burnIn = intent.getBooleanExtra(
+                                        IslandBridge.EXTRA_FLOWER_BURN_IN, true
+                                    ),
+                                    adjust = intent.getBooleanExtra(
+                                        IslandBridge.EXTRA_FLOWER_ADJUST, false
+                                    )
+                                )
                             }
                             // dev-1072 §19.235：开关首次打开时才挂通知背景 hook；切换后立即重画在屏通知卡片
                             runCatching {
@@ -1444,6 +1462,7 @@ class DynamicIslandHook {
             "｜大胶囊窗=${BigCapsulePanelHost.peek()?.windowDiag() ?: "无"}" +
             "｜模糊探测=${BlurSweep.report(BigCapsulePanelHost.peek()?.sweepRoot(), BigCapsulePanelHost.peek()?.sweepWindow()).joinToString("；")}" +
             "｜逐行区域=${RowBlurRegions.lastResult}" +
+            "｜小面板区史=${RowBlurRegions.panelTraceSummary()}" +
             "｜通知皮肤探针=${ShadeSkinProbe.summary()}" +
             "｜通知玻璃=${ShadeGlassSkin.summary()}" +
             "｜签名=${BlurSweep.signatures().joinToString("；").take(260)}" +

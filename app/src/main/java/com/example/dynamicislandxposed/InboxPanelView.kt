@@ -280,7 +280,8 @@ class InboxPanelView(
                 r, rows,
                 RowBlurRegions.PANEL_RADIUS_SCALE,
                 RowBlurRegions.PANEL_RADIUS_MAX_DP,
-                rowAlphas = alphas
+                rowAlphas = alphas,
+                traceTag = "sync"
             )
         }.getOrNull().orEmpty()
         setSystemRegionBlur(regionRes.startsWith("已下发"))
@@ -820,6 +821,13 @@ class InboxPanelView(
         /** 一键清空：下划超过 72dp 或长按任意一条时回调（数据由调用方清） */
         onClearAll: (() -> Unit)? = null
     ) {
+        if (CapsuleInterruptHold.active()) {
+            IslandTapDiag.recordEvent(
+                context, "SKIP", "小胶囊面板", "CapsuleInterrupt",
+                "面板/实况展开期间不弹回（${CapsuleInterruptHold.stateText()}）"
+            )
+            return
+        }
         if (groups.isEmpty()) {
             hide()
             return
@@ -854,6 +862,13 @@ class InboxPanelView(
 
     fun showHostRows(rows: List<View>, startElapsedMs: Long = 0L) {
         if (!bigMode) return
+        if (CapsuleInterruptHold.active()) {
+            IslandTapDiag.recordEvent(
+                context, "SKIP", "宿主行面板", "CapsuleInterrupt",
+                "面板/实况展开期间不弹回（${CapsuleInterruptHold.stateText()}）"
+            )
+            return
+        }
         hostEnterStartElapsed = startElapsedMs.coerceAtLeast(0L)
         if (rows.isEmpty()) {
             hide("宿主大胶囊空快照")
@@ -1190,7 +1205,8 @@ class InboxPanelView(
             dp(CAPSULE_H) / 2f,
             blurBacked = panelRealBlur || systemRegionBlur,
             useStrip = true,
-            small = true
+            small = true,
+            debugTag = "small-row"
         )
         GlassStyle.applyTextContrast(view)
     }

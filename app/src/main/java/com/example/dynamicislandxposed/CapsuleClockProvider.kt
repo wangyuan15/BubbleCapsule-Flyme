@@ -215,10 +215,11 @@ class CapsuleClockProvider : ContentProvider() {
                         putBoolean("wallpaper_enabled", wallpaperOn)
                         putBoolean("live_strip_enabled", liveStripOn)
                         putBoolean("snapshot_enabled", wallpaperOn || liveStripOn)
-                        // dev-1073 §19.236：通知中心玻璃皮肤开关（独立字段，不改上面的旧字段）
+                        // dev-1193 §19.347：字段名保留，语义改为胶囊玻璃路径（磨砂或透镜），
+                        // 供 WmFrameProbe 判断通知面板在屏时是否需要条带抓帧。
                         putBoolean(
                             "shade_glass_enabled",
-                            runCatching { GlassStyle.shadeGlassSkin(ctx) }.getOrDefault(false)
+                            runCatching { GlassStyle.shadeGlassActive(ctx) }.getOrDefault(false)
                         )
                     }
                 }

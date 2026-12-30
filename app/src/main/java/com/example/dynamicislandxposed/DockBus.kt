@@ -8,10 +8,12 @@ import android.graphics.drawable.GradientDrawable
 import android.os.Build
 import android.util.Log
 import android.view.Gravity
+import android.view.MotionEvent
 import android.view.View
 import android.view.WindowManager
 import android.widget.FrameLayout
 import android.os.SystemClock
+import kotlin.math.roundToInt
 
 /**
  * 共用的「收纳花朵」：音乐胶囊和消息胶囊收起来时都停靠到这里，全屏只有一个花。
@@ -31,6 +33,8 @@ object DockBus {
     private var systemWindow = false
     /** 宿主回传的「注入花收/画」诊断，诊断页直接读；宿主没回就是空串 */
     @Volatile var hostFlowerDiag: String = ""
+    /** dev-1301：最近一次本地花窗摘窗失败原因（非空即表示屏上可能残留旧窗） */
+    @Volatile var lastWindowCleanupFail: String = ""
     private var badge = 0
 
     private var previewView: View? = null
@@ -641,6 +645,14 @@ object DockBus {
             tap?.invoke()
         }
 
+        hitBox.setOnTouchListener { _, event ->
+            when (event.actionMasked) {
+                MotionEvent.ACTION_DOWN -> FlowerBurnIn.setTouchActive(flowerCarrierKey, true)
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL ->
+                    FlowerBurnIn.setTouchActive(flowerCarrierKey, false)
+            }
+            false
+        }
         val p = WindowManager.LayoutParams(
             g.w,
             g.h,
@@ -689,6 +701,25 @@ object DockBus {
         flowerBox = view
         flower = fv
         params = p
+        burnBaseX = p.x
+        burnBaseY = p.y
+        burnDxPx = 0
+        burnDyPx = 0
+        burnOrientation = appCtx.resources.configuration.orientation
+        FlowerBurnIn.register(
+            flowerCarrierKey, appCtx,
+            move = { dx, dy -> applyBurnMove(appCtx, dx, dy) },
+            alpha = { a -> flower?.alpha = a },
+            pause = {
+                when {
+                    adjustMode -> "位置调整"
+                    guardHidden || container == null -> "隐藏"
+                    LiveReserve.shadeExpanded() -> "面板"
+                    else -> null
+                }
+            }
+        )
+        FlowerBurnIn.refreshAlpha(flowerCarrierKey)
         guardHidden = hideAtAdd
         installGuardTouchRegion(hitBox)
         // dev-965：记录是否处于状态栏条避让态（诊断 / 后续翻转日志用）
@@ -755,6 +786,12 @@ object DockBus {
     private var configCtx: Context? = null
     private var flowerSizePx = 0
     private var flowerWidthPx = 0
+    /** dev-1302 §19.457：防烧屏位移基准与当前像素偏移 */
+    private var burnBaseX = 0
+    private var burnBaseY = 0
+    private var burnDxPx = 0
+    private var burnDyPx = 0
+    private var burnOrientation = -1
 
     /**
      * 设置改了（位置页拖完松手会发 ACTION_CONFIG）就地重排这朵花。
@@ -768,6 +805,24 @@ object DockBus {
         runCatching { IslandBridge.addLocalConfigHook(h) }
         configHook = h
         configCtx = appCtx
+    }
+
+    /** 防烧屏窗口位移：只改窗口 x/y（基准位 + 微位移），不动花尺寸/形态/玻璃 */
+    private fun applyBurnMove(appCtx: Context, dxDp: Float, dyDp: Float) {
+        val p = params ?: return
+        val c = container ?: return
+        val d = appCtx.resources.displayMetrics.density
+        val dx = (dxDp * d).roundToInt()
+        val dy = (dyDp * d).roundToInt()
+        if (dx == burnDxPx && dy == burnDyPx) return
+        burnDxPx = dx
+        burnDyPx = dy
+        val nx = burnBaseX + dx
+        val ny = burnBaseY + dy
+        if (p.x == nx && p.y == ny) return
+        p.x = nx
+        p.y = ny
+        runCatching { wm?.updateViewLayout(c, p) }
     }
 
     private fun layoutFlowerNoGuard() {
@@ -795,12 +850,26 @@ object DockBus {
             p.height = g.h
             windowChanged = true
         }
-        val nx = g.xOffset(appCtx.resources.displayMetrics.widthPixels)
-        if (p.x != nx) { p.x = nx; windowChanged = true }
+        val baseX = g.xOffset(appCtx.resources.displayMetrics.widthPixels)
         // dev-965：非 root 状态栏条下拉时避让到条下方；收起 / 面板展开 / 退出守护回原位
         val avoidY = stripAvoidY(appCtx)
-        val ny = avoidY ?: (g.top - pad)
+        val baseY = avoidY ?: (g.top - pad)
+        val orientation = appCtx.resources.configuration.orientation
+        val rotated = burnOrientation != -1 && burnOrientation != orientation
+        if (rotated) {
+            burnOrientation = orientation
+            burnDxPx = 0
+            burnDyPx = 0
+        }
+        val nx = baseX + burnDxPx
+        val ny = baseY + burnDyPx
+        burnBaseX = baseX
+        burnBaseY = baseY
+        if (p.x != nx) { p.x = nx; windowChanged = true }
         if (p.y != ny) { p.y = ny; windowChanged = true }
+        if (rotated) FlowerBurnIn.resetPoint()
+        FlowerBurnIn.refreshAlpha(flowerCarrierKey)
+        flower?.alpha = FlowerBurnIn.currentAlpha(appCtx)
         if ((avoidY != null) != stripShifted) {
             stripShifted = avoidY != null
             if (avoidY != null) noteStripShift(appCtx, avoidY)
@@ -1018,7 +1087,9 @@ object DockBus {
         FlowerIcons.drawables(context, FlowerIcons.ringBitmaps(context))
 
     fun setBadge(count: Int) {
-        badge = count.coerceIn(0, 99)
+        val nextBadge = count.coerceIn(0, 99)
+        if (nextBadge != badge) FlowerBurnIn.notifyActivity()
+        badge = nextBadge
         if (FlowerCarrier.isRegistered(FlowerCarrier.KIND_ISLAND)) return
         flower?.setBadge(badge)
         // 角标数变了不影响形态（胶囊只看有没有音乐），但窗口宽度可能刚从圆形变过来，顺手对齐一次
@@ -1048,7 +1119,10 @@ object DockBus {
         adjustPill = true
         adjustAt = android.os.SystemClock.elapsedRealtime()
         // 宿主在画的时候 App 不能开第二朵：那朵会跟着配置广播自己挪，这里只留状态
-        if (IslandPrefs.hostInjected(ctx)) return
+        if (IslandPrefs.hostInjected(ctx)) {
+            runCatching { IslandBridge.updateConfig(ctx, IslandPrefs.load(ctx)) }
+            return
+        }
         if (container == null) adjustTemp = true
         dock(ctx, IslandPrefs.load(ctx).dockDp, maxOf(badge, IslandInbox.size), useSystemWindow = false)
         applyAdjustTouchable(false)
@@ -1058,6 +1132,7 @@ object DockBus {
     fun endAdjust(context: Context) {
         val wasTemp = adjustTemp
         adjustMode = false
+        runCatching { IslandBridge.updateConfig(context, IslandPrefs.load(context)) }
         adjustPill = false
         adjustTemp = false
         adjustAt = 0L
@@ -1071,6 +1146,7 @@ object DockBus {
             flower?.setPill(musicLive)
             reflowForReserve()
         }
+        FlowerBurnIn.refreshAlpha(flowerCarrierKey)
     }
 
     /** 位置页每拖一格：真花就地重排（没窗就补一扇），拖动时看到的就是真实落点 */
@@ -1213,6 +1289,8 @@ object DockBus {
 
     /** 只摘掉 DockBus 自己的小花窗口，不动灵动岛那扇窗口。why 会进链路，撤花窗一律留痕 */
     fun removeOwnWindow(why: String = "") {
+        FlowerBurnIn.unregister(flowerCarrierKey)
+        FlowerBurnIn.setTouchActive(flowerCarrierKey, false)
         FlowerCarrier.unregister(flowerCarrierKey, why.ifBlank { "removeOwnWindow" })
         // dev-820：窗口没了就把登记撤掉，否则快照会一直抹一块不存在的区域
         runCatching { GlassSnapshot.clearSelfRect(this) }
@@ -1221,8 +1299,8 @@ object DockBus {
         configHook = null
         configCtx = null
         val view = container ?: return
-        flower?.stopSpin()
-        runCatching { wm?.removeView(view) }
+        val fl = flower
+        val w = wm
         container = null
         flowerBox = null
         flower = null
@@ -1230,6 +1308,36 @@ object DockBus {
         wm = null
         guardHidden = false
         guardTouchRegionHooked = false
+        val detach = Runnable {
+            // dev-1301：同岛窗清理——先隐藏再摘，失败退 removeView 并重试，绝不留可见孤儿窗。
+            runCatching { fl?.stopSpin() }
+            runCatching { fl?.visibility = View.GONE }
+            runCatching { view.visibility = View.GONE }
+            runCatching { view.alpha = 0f }
+            val first = if (w == null) false else runCatching {
+                w.removeViewImmediate(view); true
+            }.onFailure { Log.d(TAG, "dock flower removeImmediate failed: ${it.javaClass.simpleName}: ${it.message}") }
+                .getOrDefault(false)
+            if (first) {
+                lastWindowCleanupFail = ""
+                return@Runnable
+            }
+            val second = if (w == null) false else runCatching {
+                w.removeView(view); true
+            }.onFailure { Log.d(TAG, "dock flower removeView failed: ${it.javaClass.simpleName}: ${it.message}") }
+                .getOrDefault(false)
+            if (second) {
+                lastWindowCleanupFail = ""
+                return@Runnable
+            }
+            lastWindowCleanupFail = "wm=${w != null} viewGone=${view.visibility == View.GONE}"
+            mainHandler.postDelayed({
+                runCatching { w?.removeViewImmediate(view) }
+                    .onSuccess { lastWindowCleanupFail = "" }
+            }, 120L)
+        }
+        if (android.os.Looper.myLooper() == android.os.Looper.getMainLooper()) detach.run()
+        else mainHandler.postAtFrontOfQueue(detach)
         IslandTapDiag.recordEvent(
             lastCtx, "REMOVE", "花窗", "DockBus",
             "撤本地花窗 why=${why.ifBlank { "未注明" }} badge=$badge"

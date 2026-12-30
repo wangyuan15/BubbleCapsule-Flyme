@@ -252,6 +252,21 @@ object IslandPrefs {
     const val DEFAULT_DOCK_X_DP = 0
     const val DEFAULT_DOCK_Y_DP = 0
 
+    /** dev-1302 §19.457：胶囊盒（常驻花窗）样式不透明度 50%-100%，默认 100 */
+    const val KEY_FLOWER_ALPHA_PCT = "flower_alpha_pct"
+    /** dev-1302 §19.457：胶囊盒轻量防烧屏微位移/锁屏夜间降亮，默认开 */
+    const val KEY_FLOWER_BURN_IN = "flower_burn_in_enabled"
+
+    fun flowerAlphaPercent(context: Context): Int = runCatching {
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .getInt(KEY_FLOWER_ALPHA_PCT, 100).coerceIn(50, 100)
+    }.getOrDefault(100)
+
+    fun flowerBurnInEnabled(context: Context): Boolean = runCatching {
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .getBoolean(KEY_FLOWER_BURN_IN, true)
+    }.getOrDefault(true)
+
     data class Snapshot(
         val yDp: Int,
         val xDp: Int,
@@ -261,6 +276,10 @@ object IslandPrefs {
         val dockXDp: Float = DEFAULT_DOCK_X_DP.toFloat(),
         /** 花朵垂直偏移，单位 dp，0.5 为一档 */
         val dockYDp: Float = DEFAULT_DOCK_Y_DP.toFloat(),
+        /** dev-1302：胶囊盒不透明度（50%-100%，默认 100%） */
+        val flowerAlphaPercent: Int = 100,
+        /** dev-1302：胶囊盒防烧屏（默认开） */
+        val flowerBurnIn: Boolean = true,
         val mediaAutoPop: Boolean = true,
         /**
          * 大胶囊停留时长：**和 messageDwellMs 同一个值**。
@@ -396,6 +415,8 @@ object IslandPrefs {
                     -FlowerSlot.OFFSET_Y_DP.toFloat(),
                     FlowerSlot.OFFSET_Y_DOWN_DP.toFloat()
                 ),
+            flowerAlphaPercent = sp.getInt(KEY_FLOWER_ALPHA_PCT, 100).coerceIn(50, 100),
+            flowerBurnIn = sp.getBoolean(KEY_FLOWER_BURN_IN, true),
             mediaAutoPop = sp.getBoolean(KEY_MEDIA_AUTO_POP, true),
             // 一个值管到底：消息行 / 音乐行 / 收纳面板都读它；旧的 media_collapse_s 只留作兼容
             mediaCollapseMs = sp.getInt(KEY_MESSAGE_DWELL_S, DEFAULT_MESSAGE_DWELL_S)
@@ -417,6 +438,8 @@ object IslandPrefs {
             .putInt(KEY_X_DP, snapshot.xDp.coerceIn(-300, 300))
             .putInt(KEY_WIDTH_PERCENT, snapshot.widthPercent.coerceIn(60, 100))
             .putInt(KEY_DOCK_DP, snapshot.dockDp.coerceIn(14, 72))
+            .putInt(KEY_FLOWER_ALPHA_PCT, snapshot.flowerAlphaPercent.coerceIn(50, 100))
+            .putBoolean(KEY_FLOWER_BURN_IN, snapshot.flowerBurnIn)
             // 新键半 dp：0.5dp 精度从这里来；旧键同时写整 dp，兼容还没更新的注入侧
             .putInt(KEY_DOCK_X_HALF, (snapshot.dockXDp.coerceIn(-300f, 300f) * 2).roundToInt())
             .putInt(

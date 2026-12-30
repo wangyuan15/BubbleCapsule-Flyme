@@ -210,11 +210,12 @@ internal class CallCapsuleRow(context: Context) : FrameLayout(context) {
                 }
             )
         }
-        if (btnAnswer) {
-            buttons.addView(circleIconButton(R.drawable.ic_call_answer, "#FF23C15F", desc = "接听") { onAnswer?.invoke() })
-        }
+        // dev-1298 §19.453：来电横幅按钮顺序对齐系统：左挂断（红）、右接听（绿）。
         if (btnEnd) {
             buttons.addView(circleIconButton(R.drawable.ic_call_end, "#FFE5484D", desc = "挂断") { onEnd?.invoke() })
+        }
+        if (btnAnswer) {
+            buttons.addView(circleIconButton(R.drawable.ic_call_answer, "#FF23C15F", desc = "接听") { onAnswer?.invoke() })
         }
         if (!btnInCall && !btnAnswer && !btnEnd) {
             // 通知里没有任何动作（部分 Flyme 通话中通知）：点整条去通话界面

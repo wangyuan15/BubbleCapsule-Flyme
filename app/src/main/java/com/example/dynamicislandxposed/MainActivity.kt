@@ -874,6 +874,25 @@ class MainActivity : AppCompatActivity() {
             }
             addView(styleRow)
             addView(styleStrip(styleRow))
+            val shapeRow = settingRow(
+                "▢", "胶囊形状",
+                "当前 " + (if (GlassStyle.capsuleSquare(this@MainActivity)) "方形" else "胶囊") + "（点一下切换）",
+                null, null
+            )
+            shapeRow.setOnClickListener {
+                val next = !GlassStyle.capsuleSquare(this@MainActivity)
+                GlassStyle.setCapsuleSquare(this@MainActivity, next)
+                findStyleStatus(shapeRow)?.text =
+                    "当前 " + (if (next) "方形" else "胶囊") + "（点一下切换）"
+                RowWindowCore.refreshAll()
+                IslandBridge.updateConfig(this@MainActivity, IslandPrefs.load(this@MainActivity))
+                Toast.makeText(
+                    this@MainActivity,
+                    "胶囊形状：" + (if (next) "方形" else "胶囊") + "（重新弹一次胶囊生效）",
+                    Toast.LENGTH_SHORT
+                ).show()
+            }
+            addView(shapeRow)
             addView(divider())
             val capRow = settingRow(
                 "🖼", "玻璃快照来源",
@@ -1097,17 +1116,8 @@ class MainActivity : AppCompatActivity() {
                 )
             )
             addView(divider())
-            // dev-1072 §19.235：通知中心玻璃皮肤（实验，默认关）
-            addView(
-                settingRow(
-                    "🪟", "通知中心玻璃皮肤（实验）",
-                    "开=通知卡片背景层叠画胶囊同款 AGSL 折射玻璃（磨砂开只画边缘带，磨砂关整面）；文字/图标/点击仍原生，滑动或展开动画中回退原生；关=原样",
-                    sw(GlassStyle.KEY_SHADE_GLASS, false) {
-                        IslandBridge.updateConfig(this@MainActivity, IslandPrefs.load(this@MainActivity))
-                    }, null
-                )
-            )
-            addView(divider())
+            // dev-1193 §19.347：「通知中心玻璃皮肤（实验）」独立总闸取消，通知/QS/滑块/编辑统一跟随
+            // 胶囊「玻璃质感 + 透镜/折射」。KEY_SHADE_GLASS 与下发字段保留，旧配置不删、不影响宿主协议。
             // dev-1036 §19.194/§19.195：Qyin Liquid Glass 选择性移植（MIT Android 光学思路）
             addView(
                 settingRow(
@@ -2768,7 +2778,7 @@ class MainActivity : AppCompatActivity() {
                 val shadeGlassBrief = Regex("通知玻璃=([^｜\\n]+)").find(hostSelfBrief)?.groupValues?.get(1).orEmpty()
                 val hostBuildBrief = Regex("构建=([^｜\\s]+)").find(hostSelfBrief)?.groupValues?.get(1).orEmpty()
                 appendLine(
-                    "通知玻璃：${shadeGlassBrief.ifEmpty { "宿主未回传(hostDiag=${hostSelfBrief.length})" }}" +
+                    "通知/QS玻璃：${shadeGlassBrief.ifEmpty { "宿主未回传(hostDiag=${hostSelfBrief.length})" }}" +
                         " ｜ 宿主构建=${hostBuildBrief.ifEmpty { "?" }}"
                 )
                 appendLine(ShizukuFrames.diag())
@@ -2794,6 +2804,9 @@ class MainActivity : AppCompatActivity() {
                         " adjust=${if (DockBus.isAdjusting()) 1 else 0}" +
                         " 守隐=${if (DockBus.isGuardHidden()) "是" else "否"}）"
                 )
+                if (DockBus.lastWindowCleanupFail.isNotBlank() || IslandView.lastWindowCleanupFail.isNotBlank()) {
+                    appendLine("收窗失败：本地=${DockBus.lastWindowCleanupFail.ifBlank { "-" }} 岛窗=${IslandView.lastWindowCleanupFail.ifBlank { "-" }}")
+                }
                 appendLine(
                     "实况让位：状态栏 ${LiveReserve.rows} 位 ｜ 卡片在屏=" +
                         (if (LiveReserve.cardOnScreen()) "是" else "否") +
@@ -2845,12 +2858,14 @@ class MainActivity : AppCompatActivity() {
                 )
                 appendLine("最近触摸留存：${IslandTapDiag.lastTouchText(this@MainActivity)}")
                 appendLine("最后在屏几何：${IslandTapDiag.lastSceneText(this@MainActivity)}")
+                appendLine("横屏窗口史：${IslandTapDiag.landEventText()}")
                 appendLine(
                     "状态栏探针：${StatusBarProbe.diagText()}" +
                         " ｜ topPulled=${if (LiveReserve.topPulled()) "真" else "假"}" +
                         " ｜ 5秒窗=${LiveReserve.pullWindowDiag()}" +
                         " ｜ 花窗落位=${DockBus.liveGeometry()}" +
-                        " ｜ ${DockBus.healthDiag()}"
+                        " ｜ ${DockBus.healthDiag()}" +
+                        " ｜ ${FlowerBurnIn.diagText(this@MainActivity)}"
                 )
                 appendLine("状态栏原始（本轮）：")
                 appendLine(StatusBarProbe.rawDiagText())
@@ -3034,6 +3049,22 @@ class MainActivity : AppCompatActivity() {
                     "分支=${GlassPillDrawable.winLastMode} " +
                     "shader=${GlassPillDrawable.winUniforms.ifBlank { "无" }}"
             )
+            // dev-1325 §19.484：本进程大胶囊行（bigrow）与自绘 windowPill（win）分槽报时。
+            // UI 注入宿主时真正的行绘制在 SystemUI 进程，App 进程此槽为 0 属正常，宿主落位看
+            // 下方「宿主建窗实测」；不能把这里的「未画」误判成宿主行没绘制。
+            runCatching {
+                val bigAge = if (GlassPillDrawable.bigRowLastDrawAt > 0L)
+                    (android.os.SystemClock.uptimeMillis() - GlassPillDrawable.bigRowLastDrawAt)
+                        .coerceAtLeast(0L).toString() + "ms前"
+                else "未画（UI注入宿主时正常；宿主区域见宿主建窗实测）"
+                appendLine(
+                    "本进程大胶囊行玻璃：坐标=${GlassPillDrawable.bigRowLastDrawPos}" +
+                        "(${GlassPillDrawable.bigRowLastPosSrc}) " +
+                        "${GlassPillDrawable.bigRowLastW.toInt()}x${GlassPillDrawable.bigRowLastH.toInt()} " +
+                        "龄=$bigAge 膜=${GlassPillDrawable.lastBigRowFrostedMode.ifBlank { "-" }} " +
+                        "总绘=${GlassPillDrawable.bigRowDrawCount}"
+                )
+            }
             appendLine("胶囊窗矩形：${BigCapsulePanelHost.peek()?.windowDiag() ?: "无窗口"}")
             appendLine("承载原因：${GlassStyle.attachFail.ifBlank { "上次未记失败" }}")
             // App 进程里不一定有大胶囊（接管状态栏时它活在 SystemUI），无窗也要把类能力那几行打出来
@@ -3130,7 +3161,7 @@ class MainActivity : AppCompatActivity() {
             appendLine("导出时间=$exportAt ｜ 快照方式=${if (freshPong) "已等新PONG回传" else "等待PONG超时/未变化，取最新缓存"}")
             appendLine("Device: ${RomCompat.platformLabel}")
             if (fullGlass.isNotBlank() && !body.contains("SystemUI 宿主：")) {
-                appendLine("通知玻璃完整快照=$fullGlass")
+                appendLine("通知/QS玻璃完整快照=$fullGlass")
             }
             append(body)
         }

@@ -105,6 +105,9 @@ object HostLockWatcher {
         km.isKeyguardLocked
     }.getOrNull()
 
+    /** dev-1302：胶囊盒锁屏降亮用；只读最近一次轮询结果，不在主线程做 binder */
+    fun isLocked(): Boolean = lastLocked
+
     /** 给宿主回传诊断用，只读字段 */
     fun diag(): String {
         if (!started) return "未启"

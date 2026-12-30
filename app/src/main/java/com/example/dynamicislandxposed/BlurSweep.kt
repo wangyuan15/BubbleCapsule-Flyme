@@ -291,6 +291,37 @@ object BlurSweep {
      * NoSuchMethodException，哪怕 `methods` 里明明列着它（dev-46 的假失败）。
      * 改成从 `methods` 里按名字挑、按参数个数补位，再 invoke —— 已经拿到 Method 对象就不受这层限制。
      */
+    /** dev-1177：同一 Transaction 里连续调用多个方法，最后一次 apply，避免整窗模糊闪现一帧 */
+    fun transactionCalls(calls: List<Pair<String, Array<Any?>>>): String = runCatching {
+        val txCls = Class.forName("android.view.SurfaceControl\$Transaction")
+        val tx = txCls.getConstructor().newInstance()
+        val names = ArrayList<String>()
+        for ((name, args) in calls) {
+            if (name == "setBlurRegions") {
+                val arr = args.getOrNull(1)
+                if (arr is Array<*>) {
+                    arr.forEachIndexed { i, one ->
+                        val len = (one as? FloatArray)?.size ?: -1
+                        if (len != 10) return@runCatching "区域#$i 长度=$len（必须是 10）"
+                    }
+                }
+            }
+            val hit = txCls.methods.filter { it.name == name }
+            if (hit.isEmpty()) throw NoSuchMethodException("$name 不在 methods 里")
+            val m = hit.firstOrNull { it.parameterCount == args.size }
+                ?: throw IllegalArgumentException("$name 参数个数=${hit.map { it.parameterCount }}")
+            m.isAccessible = true
+            m.invoke(tx, *args)
+            names += m.name
+        }
+        txCls.methods.firstOrNull { it.name == "apply" && it.parameterCount == 0 }
+            ?.apply { isAccessible = true }?.invoke(tx)
+        "成功(${names.joinToString(",")})"
+    }.getOrElse { t ->
+        val c = (t as? java.lang.reflect.InvocationTargetException)?.targetException ?: t
+        "${c.javaClass.simpleName}:${c.message?.take(60) ?: ""}"
+    }
+
     fun transactionCall(name: String, args: Array<Any?>): String = runCatching {
         // 区域数组的格式错不起：native 按固定 10 个 float 读，长度不够会直接 abort 宿主进程
         // （上一版就是这么把 SystemUI 干进崩溃循环的），所以先自己验一遍。

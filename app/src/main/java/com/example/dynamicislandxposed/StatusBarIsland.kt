@@ -62,6 +62,7 @@ object StatusBarIsland {
     private var outBox: FrameLayout? = null
     private var outFlower: FlowerView? = null
     private var outWm: WindowManager? = null
+    private var overlayCleanupFail: String = ""
     private var outParams: WindowManager.LayoutParams? = null
     private var attachedFull = false
     private var background: android.graphics.drawable.Drawable? = null
@@ -180,6 +181,14 @@ object StatusBarIsland {
     /** 注入层最近一次真正生效的竖向几何：诊断用，核对 ±15dp 限位有没有落到窗上 */
     @Volatile
     private var injectDiag = "注入偏移=无"
+    /** dev-1302 §19.457：注入花窗防烧屏位移 */
+    private var burnBaseLeft = 0
+    private var burnBaseTop = 0
+    private var burnDxPx = 0
+    private var burnDyPx = 0
+    private var burnOrientation = -1
+    private var cutoutBaseLeft = 0f
+    private var cutoutBaseTop = 0f
     fun sizeDiag(): String {
         val fl = outFlower ?: flower ?: return "${lastSizePx}px 无视图"
         return "${lastSizePx}px 实宽=${fl.width} 形=${if (fl.isPill) "胶囊" else "圆"}" +
@@ -596,6 +605,7 @@ object StatusBarIsland {
             else -> "应在屏"
         }
         val pos = if (box != null && p != null) "${p.x},${p.y} ${p.width}x${p.height}" else "-"
+        val cleanFail = if (overlayCleanupFail.isBlank()) "" else " 收窗失败=$overlayCleanupFail"
         return "快照=$snap ready=$isReady 独立窗=${when {
             box == null -> "没建"
             box.visibility == android.view.View.VISIBLE -> "在"
@@ -606,7 +616,7 @@ object StatusBarIsland {
                 badge > 0 -> "消息"
                 mediaLive -> "唱片"
                 else -> "无"
-            }} 因=$why " +
+            }} 因=$why$cleanFail " +
             // 这一段说的是**本进程**（状态栏注入所在的进程）自己的玻璃绘制情况。
             // 注入行就是在这里画的，跟宿主 App 那份计数是两套，不能混着看。
             "本进程 行绘=${GlassPillDrawable.rowDrawCount}" +
@@ -623,19 +633,28 @@ object StatusBarIsland {
                 "%.0f".format(GlassPillDrawable.anyLastW) + "x" +
                 "%.0f".format(GlassPillDrawable.anyLastH) +
             " 缺图=${GlassPillDrawable.rowSnapMissing} " +
-            "参=${GlassGpu.lastUniforms.ifBlank { "-" }}"
+            "参=${GlassGpu.lastUniforms.ifBlank { "-" }} " +
+            (ctxFallback()?.let { "方=${GlassStyle.capsuleSquare(it)} " + FlowerBurnIn.diagText(it) } ?: "")
     }
 
+    private fun ctxFallback(): Context? = outBox?.context ?: flowerHit?.context ?: capsule?.context
+
     fun setMediaLive(live: Boolean) {
+        val changed = mediaLive != live
         mediaLive = live
+        if (changed) FlowerBurnIn.notifyActivity()
         showFlowerIfNeeded()
     }
 
     fun setBadge(count: Int) {
-        badge = count.coerceIn(0, 99)
-        if (disabled) return
-        flower?.setBadge(badge)
-        if (badge == 0 && !extraRow) flower?.setAppIcons(emptyList())
+        val nextBadge = count.coerceIn(0, 99)
+        if (nextBadge != badge) FlowerBurnIn.notifyActivity()
+        badge = nextBadge
+        if (!disabled) {
+            flower?.setBadge(badge)
+            if (badge == 0 && !extraRow) flower?.setAppIcons(emptyList())
+        }
+        // dev-1300：以前 disabled 直接 return，独立花窗不会被收；必须照样走一遍收花判定。
         showFlowerIfNeeded()
     }
 
@@ -713,7 +732,20 @@ object StatusBarIsland {
 
     /** badge 有值就把花朵摆出来，位置跟着「位置调整」里的花朵偏移走，允许负值挪到状态栏上面 */
     private fun showFlowerIfNeeded() {
-        val box = flowerHit ?: return
+        val box = flowerHit
+        if (box == null) {
+            // dev-1300：状态栏根视图已被摘（flowerHit=null）时以前直接 return，
+            // 已经建出来的独立花窗没人收，会一直留在屏幕上；这里补上收花清理。
+            if (disabled ||
+                ((gameHidden || GameGuard.isSuppressed()) && !GameGuard.rootPeekActive()) ||
+                (badge <= 0 && !mediaLive && !extraRow)
+            ) {
+                removeOverlayFlower()
+                removeTouchPad()
+                removeCutoutPad()
+            }
+            return
+        }
         // 大胶囊在屏也不藏（2026-12-09 统一口径）：原来这里 hostBigCovered 就整组 GONE
         if ((gameHidden || GameGuard.isSuppressed()) && !GameGuard.rootPeekActive()) {
             box.visibility = View.GONE
@@ -1061,11 +1093,33 @@ object StatusBarIsland {
         if (lp != null && (lp.width != sizePx || lp.height != sizePx)) {
             pad.layoutParams = ViewGroup.LayoutParams(sizePx, sizePx)
         }
-        pad.x = left.toFloat()
-        pad.y = top.toFloat()
+        cutoutBaseLeft = left.toFloat()
+        cutoutBaseTop = top.toFloat()
+        pad.x = cutoutBaseLeft + burnDxPx
+        pad.y = cutoutBaseTop + burnDyPx
         runCatching { pad.bringToFront() }
         // 位置/直径变了，装饰窗要重算一次 touchableRegion
         runCatching { cutoutHost?.requestLayout() }
+    }
+
+    /** dev-1302：防烧屏窗口/挖孔触摸板同步微位移 */
+    private fun applyBurnMove(ctx: Context, dxDp: Float, dyDp: Float) {
+        val p = outParams ?: return
+        val holder = outBox ?: return
+        val d = ctx.resources.displayMetrics.density
+        val dx = (dxDp * d).toInt()
+        val dy = (dyDp * d).toInt()
+        if (dx == burnDxPx && dy == burnDyPx) return
+        burnDxPx = dx
+        burnDyPx = dy
+        p.x = burnBaseLeft + dx
+        p.y = burnBaseTop + dy
+        runCatching { outWm?.updateViewLayout(holder, p) }
+        cutoutPad?.let { pad ->
+            pad.x = cutoutBaseLeft + dx
+            pad.y = cutoutBaseTop + dy
+            runCatching { cutoutHost?.requestLayout() }
+        }
     }
 
     private fun removeCutoutPad() {
@@ -1093,6 +1147,19 @@ object StatusBarIsland {
         icons: List<android.graphics.drawable.Drawable>
     ) {
         val wm = ctx.getSystemService(Context.WINDOW_SERVICE) as? WindowManager ?: return
+        val orientation = ctx.resources.configuration.orientation
+        val rotated = burnOrientation != -1 && burnOrientation != orientation
+        if (rotated) {
+            burnOrientation = orientation
+            burnDxPx = 0
+            burnDyPx = 0
+        } else if (burnOrientation == -1) {
+            burnOrientation = orientation
+        }
+        burnBaseLeft = left
+        burnBaseTop = top
+        val leftNow = left + burnDxPx
+        val topNow = top + burnDyPx
         if (outBox == null) {
             val fl = FlowerView(ctx).apply {
                 layoutParams = FrameLayout.LayoutParams(flowerW, flowerH, Gravity.CENTER)
@@ -1109,19 +1176,24 @@ object StatusBarIsland {
                     noteTouch("胶囊花", event)
                     when (event.actionMasked) {
                         MotionEvent.ACTION_DOWN -> {
+                            FlowerBurnIn.setTouchActive(flowerCarrierKey, true)
                             downX = event.rawX
                             downY = event.rawY
                             downAt = android.os.SystemClock.elapsedRealtime()
                             true
                         }
                         MotionEvent.ACTION_UP -> {
+                            FlowerBurnIn.setTouchActive(flowerCarrierKey, false)
                             val dx = abs(event.rawX - downX)
                             val dy = abs(event.rawY - downY)
                             val dt = android.os.SystemClock.elapsedRealtime() - downAt
                             if (dx < dp(ctx, 12) && dy < dp(ctx, 12) && dt < 450L) view.performClick()
                             true
                         }
-                        MotionEvent.ACTION_CANCEL -> true
+                        MotionEvent.ACTION_CANCEL -> {
+                            FlowerBurnIn.setTouchActive(flowerCarrierKey, false)
+                            true
+                        }
                         else -> true
                     }
                 }
@@ -1141,8 +1213,8 @@ object StatusBarIsland {
                 android.graphics.PixelFormat.TRANSLUCENT
             ).apply {
                 gravity = Gravity.TOP or Gravity.START
-                x = left
-                y = top
+                x = leftNow
+                y = topNow
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
                     runCatching { fitInsetsTypes = 0; fitInsetsSides = 0 }
                 }
@@ -1175,15 +1247,28 @@ object StatusBarIsland {
             outFlower = fl
             outWm = wm
             outParams = p
+            FlowerBurnIn.register(
+                flowerCarrierKey, ctx,
+                move = { dx, dy -> applyBurnMove(ctx, dx, dy) },
+                alpha = { a -> outFlower?.alpha = a },
+                pause = {
+                    when {
+                        expanded || mediaExpanded || previewShowing -> "展开"
+                        outBox == null || outBox?.visibility != View.VISIBLE -> "隐藏"
+                        (gameHidden || GameGuard.isSuppressed()) && !GameGuard.rootPeekActive() -> "守护"
+                        else -> null
+                    }
+                }
+            )
             Log.d(TAG, "overlay flower added type=$used ${boxW}x$boxH at $left,$top")
         } else {
             val holder = outBox ?: return
             val p = outParams ?: return
-            if (p.width != boxW || p.height != boxH || p.x != left || p.y != top) {
+            if (p.width != boxW || p.height != boxH || p.x != leftNow || p.y != topNow) {
                 p.width = boxW
                 p.height = boxH
-                p.x = left
-                p.y = top
+                p.x = leftNow
+                p.y = topNow
                 runCatching { wm.updateViewLayout(holder, p) }
             }
         }
@@ -1198,8 +1283,11 @@ object StatusBarIsland {
         fl.setPill(mediaLive)
         fl.setAppIcons(icons)
         fl.visibility = View.VISIBLE
+        fl.alpha = FlowerBurnIn.currentAlpha(ctx)
         fl.startSpin()
         outBox?.visibility = View.VISIBLE
+        if (rotated) FlowerBurnIn.resetPoint()
+        FlowerBurnIn.refreshAlpha(flowerCarrierKey)
         FlowerCarrier.register(
             flowerCarrierKey, FlowerCarrier.KIND_HOST, "状态栏注入花", ctx,
             visible = true,
@@ -1217,14 +1305,49 @@ object StatusBarIsland {
     }
 
     private fun removeOverlayFlower() {
-        FlowerCarrier.unregister(flowerCarrierKey, "removeOverlayFlower")
+        FlowerBurnIn.unregister(flowerCarrierKey)
+        FlowerBurnIn.setTouchActive(flowerCarrierKey, false)
         val box = outBox ?: return
-        outFlower?.stopSpin()
-        runCatching { outWm?.removeViewImmediate(box) }
+        val fl = outFlower
+        val wm = outWm
+        // 先摘字段，避免清理期间又有 syncOverlayFlower 复用同一扇正在摘的窗；
+        // 真正摘窗放到主线程并在摘之前把 View 隐藏，保证即使 remove 抛异常也不留残影。
         outBox = null
         outFlower = null
         outParams = null
         outWm = null
+        FlowerCarrier.unregister(flowerCarrierKey, "removeOverlayFlower")
+        val task = Runnable {
+            runCatching { fl?.stopSpin() }
+            runCatching { fl?.visibility = View.GONE }
+            runCatching { box.visibility = View.GONE }
+            runCatching { box.alpha = 0f }
+            val first = if (wm == null) false else runCatching {
+                wm.removeViewImmediate(box)
+                true
+            }.onFailure { Log.d(TAG, "overlay flower removeImmediate failed: ${it.javaClass.simpleName}: ${it.message}") }
+                .getOrDefault(false)
+            if (first) {
+                overlayCleanupFail = ""
+                return@Runnable
+            }
+            val second = if (wm == null) false else runCatching {
+                wm.removeView(box)
+                true
+            }.onFailure { Log.d(TAG, "overlay flower removeView failed: ${it.javaClass.simpleName}: ${it.message}") }
+                .getOrDefault(false)
+            if (second) {
+                overlayCleanupFail = ""
+                return@Runnable
+            }
+            overlayCleanupFail = "wm=${wm != null} boxGone=${box.visibility == View.GONE}"
+            // 最后再补一拍强制摘窗；即便仍失败，View 已 GONE/透明，不会留在屏幕上。
+            handler.postDelayed({
+                runCatching { wm?.removeViewImmediate(box) }
+                    .onSuccess { overlayCleanupFail = "" }
+            }, 120L)
+        }
+        if (Looper.myLooper() == Looper.getMainLooper()) task.run() else handler.post(task)
     }
 
     /**

@@ -120,15 +120,37 @@ internal class HostRowWindow(private val context: Context) {
         }
     }
 
-    /** 横屏视频守护：整窗按 30% 呈现但保持可点击（不加 FLAG_NOT_TOUCHABLE） */
+    /**
+     * dev-1302 §19.458：压暗改到内层 column 的绘制 alpha，窗口表面 alpha 恒为 1。
+     * Flyme 低 alpha overlay 窗不路由触摸（dev-1027 已验证），params.alpha=0.30 会让
+     * 音乐行既发暗又点不动；横屏场景已取消压暗，竖屏视频守护也保留可点击。
+     */
     private var dimAlpha = 1f
+    private var dimOn = false
+    private var dimBgScale = 1f
 
     fun setDim(on: Boolean) {
-        val want = if (on) 0.30f else 1f
-        if (dimAlpha == want) return
+        val land = IslandLayout.isLandscape(context)
+        // dev-1321 §19.480：横屏选 B 口径——内容层 70%（column alpha），玻璃背景再乘 30/70 落到 30%；
+        // 竖屏视频守护保持旧的列 30% 压暗；窗口表面 alpha 始终 1，避免 Flyme 低 alpha 失触。
+        val want = when {
+            land -> if (on) IslandLayout.LANDSCAPE_FOREGROUND_ALPHA else 1f
+            else -> if (on) 0.30f else 1f
+        }
+        val bgScale = if (land && on && IslandLayout.LANDSCAPE_FOREGROUND_ALPHA > 0.001f)
+            IslandLayout.LANDSCAPE_BACKGROUND_ALPHA / IslandLayout.LANDSCAPE_FOREGROUND_ALPHA else 1f
+        if (dimOn == on && dimAlpha == want && dimBgScale == bgScale) return
+        dimOn = on
         dimAlpha = want
-        params.alpha = want
+        dimBgScale = bgScale
+        column.alpha = want
+        row?.let { v -> IslandLayout.applyDrawableScale(v.background, bgScale) }
+        params.alpha = 1f
         relayout()
+    }
+
+    private fun applyDimToRow(v: View) {
+        IslandLayout.applyDrawableScale(v.background, dimBgScale)
     }
 
     var row: View? = null
@@ -336,6 +358,10 @@ internal class HostRowWindow(private val context: Context) {
     fun applyBackdrop() {
         val v = row ?: return
         val posOut = IntArray(2)
+        // dev-1315 §19.472：横屏下所有大胶囊行（音乐/消息/通话/下载）统一固定胶囊形（短边一半），
+        // 不再只处理音乐行；竖屏仍按「胶囊形状：方形」设置。
+        val landscapeCapsule = v.resources.configuration.orientation ==
+            android.content.res.Configuration.ORIENTATION_LANDSCAPE
         runCatching {
             v.background = GlassStyle.capsulePlate(
                 v, blurBacked,
@@ -353,8 +379,10 @@ internal class HostRowWindow(private val context: Context) {
                     posOut
                 },
                 useStrip = true,
-                debugTag = "bigrow"
+                debugTag = "bigrow",
+                forceCapsule = landscapeCapsule
             )
+            applyDimToRow(v)
             // dev-925：overlay 窗的 getLocationOnScreen 不可靠，用本窗自己的屏幕矩形采字色；
             // 这样浅色自定义底色在宿主、App 两边都能同步换深字。
             val dm = v.resources.displayMetrics
@@ -396,7 +424,8 @@ internal class HostRowWindow(private val context: Context) {
             params.width = sw
             params.x = 0
             params.height = WindowManager.LayoutParams.WRAP_CONTENT
-            params.alpha = dimAlpha
+            params.alpha = 1f
+            column.alpha = dimAlpha
             fullScreenWindow = true
             // addView 成功就算挂上：isAttachedToWindow 要等第一帧遍历后才为 true，
             // 用它当标志会让紧接着的回执判定成「没有窗在屏」，App 就一直等不到回执。

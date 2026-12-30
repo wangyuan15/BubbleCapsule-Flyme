@@ -61,6 +61,13 @@ internal class MediaShowGate(private val host: Host) {
         force: Boolean = false
     ): Boolean {
         HostBigMirror.arrive()
+        if (CapsuleInterruptHold.active()) {
+            IslandTapDiag.recordEvent(
+                host.context, "SKIP", "音乐胶囊", "CapsuleInterrupt",
+                "面板/实况展开期间不弹回 pkg=$pkg（${CapsuleInterruptHold.stateText()}）"
+            )
+            return false
+        }
         // 透镜档要拿背景快照才能折射；磨砂关着时以前这里不抓，结果行底板只有一层色，
         // 看着就是「小胶囊没变」。dev-725 起透镜开也补拍，并保持实时补帧。
         if (GlassStyle.lensOn(host.context)) {
@@ -271,6 +278,13 @@ internal class MediaShowGate(private val host: Host) {
         snapshot: IslandPrefs.Snapshot,
         force: Boolean = false
     ): Boolean {
+        if (CapsuleInterruptHold.active()) {
+            IslandTapDiag.recordEvent(
+                host.context, "SKIP", "音乐胶囊", "CapsuleInterrupt",
+                "面板/实况展开期间不弹回 会话 pkg=$pkg（${CapsuleInterruptHold.stateText()}）"
+            )
+            return false
+        }
         HostBigMirror.arrive()
         host.lastSnapshot = snapshot
         val wasShowing = host.root != null

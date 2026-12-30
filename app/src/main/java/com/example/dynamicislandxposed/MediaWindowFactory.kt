@@ -27,6 +27,14 @@ internal class MediaWindowFactory(private val host: MediaIslandView) {
         force: Boolean
     ): Boolean {
         return with(host) {
+        // dev-1299：面板下拉/实况展开期间禁止任何大胶囊重新建窗
+        if (CapsuleInterruptHold.active()) {
+            IslandTapDiag.recordEvent(
+                context, "SKIP", "大胶囊", "CapsuleInterrupt",
+                "面板/实况展开期间不建窗（${CapsuleInterruptHold.stateText()}）"
+            )
+            return false
+        }
         // 横屏游戏守护只拦自动弹出；用户明确点花/点按展开（force）必须放行，
         // 否则横屏游戏里点花永远走到「音乐岛建窗失败」，屏上什么也不出。
         if (!force && GameGuard.isSuppressed() && !GameGuard.isVideoScene()) return false
@@ -181,7 +189,7 @@ internal class MediaWindowFactory(private val host: MediaIslandView) {
             clipToOutline = true
             elevation = dp(22).toFloat()
         }
-        applyCapsuleBackground(musicBlock, dp(MediaIslandView.HEIGHT_DP) / 2f)
+        applyCapsuleBackground(musicBlock, GlassStyle.capsuleCornerPx(context, dp(MediaIslandView.HEIGHT_DP).toFloat(), dp(MediaIslandView.HEIGHT_DP).toFloat()))
         musicBlock.addView(inner, FrameLayout.LayoutParams(
             FrameLayout.LayoutParams.MATCH_PARENT,
             FrameLayout.LayoutParams.MATCH_PARENT
@@ -220,9 +228,10 @@ internal class MediaWindowFactory(private val host: MediaIslandView) {
         rootStack.addView(msgRow)
         rootStack.addView(nvRow)
         // 附加行也各挂一块自绘玻璃：它们和音乐/消息行同在一扇窗里，材质必须一致
-        applyCapsuleBackground(cRow, dp(MediaIslandView.HEIGHT_DP) / 2f)
-        applyCapsuleBackground(dlRow, dp(MediaIslandView.HEIGHT_DP) / 2f)
-        applyCapsuleBackground(nvRow, dp(MediaIslandView.HEIGHT_DP) / 2f)
+        val rowCorner = GlassStyle.capsuleCornerPx(context, dp(MediaIslandView.HEIGHT_DP).toFloat(), dp(MediaIslandView.HEIGHT_DP).toFloat())
+        applyCapsuleBackground(cRow, rowCorner)
+        applyCapsuleBackground(dlRow, rowCorner)
+        applyCapsuleBackground(nvRow, rowCorner)
         callRow = cRow
         downloadRow = dlRow
         navRow = nvRow

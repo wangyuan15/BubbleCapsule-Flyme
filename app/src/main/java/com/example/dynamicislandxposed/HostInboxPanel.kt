@@ -158,7 +158,8 @@ internal object HostInboxPanel {
         // 旧位置由这一轮的新区域直接覆盖；没有行时由面板的 pre-draw 统一 clear。
         val r = RowBlurRegions.applyOn(
             p.contentRoot(), rows,
-            RowBlurRegions.PANEL_RADIUS_SCALE, RowBlurRegions.PANEL_RADIUS_MAX_DP
+            RowBlurRegions.PANEL_RADIUS_SCALE, RowBlurRegions.PANEL_RADIUS_MAX_DP,
+            traceTag = "push"
         )
         p.setSystemRegionBlur(r.startsWith("已下发"))
         // 宿主进程的日志/prefs App 读不到：把结果广播回去落盘，诊断页直接看
@@ -173,7 +174,11 @@ internal object HostInboxPanel {
                 if (!p.isShowing() || p.rowsMoving()) return@postDelayed
                 val now = p.rowViews()
                 if (now.isEmpty()) return@postDelayed
-                val again = RowBlurRegions.applyOn(p.contentRoot(), now, RowBlurRegions.PANEL_RADIUS_SCALE, RowBlurRegions.PANEL_RADIUS_MAX_DP)
+                val again = RowBlurRegions.applyOn(
+                    p.contentRoot(), now,
+                    RowBlurRegions.PANEL_RADIUS_SCALE, RowBlurRegions.PANEL_RADIUS_MAX_DP,
+                    traceTag = "retry"
+                )
                 p.setSystemRegionBlur(again.startsWith("已下发"))
                 if (again != lastResult) {
                     lastResult = again
@@ -186,7 +191,11 @@ internal object HostInboxPanel {
             if (!p.isShowing() || p.rowsMoving()) return@watchRowLayout
             val now = p.rowViews()
             if (now.isNotEmpty()) {
-                val res = RowBlurRegions.applyOn(p.contentRoot(), now, RowBlurRegions.PANEL_RADIUS_SCALE, RowBlurRegions.PANEL_RADIUS_MAX_DP)
+                val res = RowBlurRegions.applyOn(
+                    p.contentRoot(), now,
+                    RowBlurRegions.PANEL_RADIUS_SCALE, RowBlurRegions.PANEL_RADIUS_MAX_DP,
+                    traceTag = "layout"
+                )
                 p.setSystemRegionBlur(res.startsWith("已下发"))
             }
         }
