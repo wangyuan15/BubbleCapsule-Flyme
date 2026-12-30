@@ -6531,3 +6531,11 @@ dev-1003 实测成功读到壁纸（`帧源=桌面壁纸`、`模=桌壁`、`源=
 - 源码包：`气泡胶囊 1.06.18 正式版源码包.zip`，由标签 `git archive` 生成，前缀 `BubbleCapsule-Flyme-v1.06.18-d1325/`。
 - 资料库清理：删除主目录 `气泡胶囊 1.06.08 dev-*.apk` 与对应 `.idsig`（dev-1304～dev-1325 测试产物）；保留 1.06.08/1.06.18 正式 APK、1.06.08 源码包、全部 `回溯点/`、回滚说明、规格与新源码包。
 - GitHub Release：标题 `1.06.18 正式版（dev-1325）`，资产 `1.06.18.apk`，正文使用 `docs/release-notes-1.06.18.md`。
+
+### 发布回执（2026-12-31 06:44）
+
+- release commit：`132ee4e`（`release: 1.06.18 (vc618) 正式版（dev-1325 基线）`），已推送 `origin/main`。
+- 标签：`v1.06.18-d1325`（annotated），已推送。
+- GitHub Release：<https://github.com/wangyuan15/BubbleCapsule-Flyme/releases/tag/v1.06.18-d1325>，非草稿/非预发布，资产 `1.06.18.apk`（1,928,412 字节）。
+- 本地源码包：`气泡胶囊 1.06.18 正式版源码包.zip`，3,075,457 字节，SHA256 `17a82ed98e45fb672c63facf21cc116dc63aba74eac411e3bf90cf264ec2c455`，前缀 `BubbleCapsule-Flyme-v1.06.18-d1325/`。
+- 资料库清理已执行：删除 dev-1316～dev-1325 APK 共 10 个，以及 dev-1304～dev-1325 `.idsig` 共 22 个；正式 APK、正式源码包、回溯点、回滚说明与规格保留。
