@@ -6539,3 +6539,13 @@ dev-1003 实测成功读到壁纸（`帧源=桌面壁纸`、`模=桌壁`、`源=
 - GitHub Release：<https://github.com/wangyuan15/BubbleCapsule-Flyme/releases/tag/v1.06.18-d1325>，非草稿/非预发布，资产 `1.06.18.apk`（1,928,412 字节）。
 - 本地源码包：`气泡胶囊 1.06.18 正式版源码包.zip`，3,075,457 字节，SHA256 `17a82ed98e45fb672c63facf21cc116dc63aba74eac411e3bf90cf264ec2c455`，前缀 `BubbleCapsule-Flyme-v1.06.18-d1325/`。
 - 资料库清理已执行：删除 dev-1316～dev-1325 APK 共 10 个，以及 dev-1304～dev-1325 `.idsig` 共 22 个；正式 APK、正式源码包、回溯点、回滚说明与规格保留。
+
+## §19.487（2026-12-31）LSPosed / Xposed Modules Repository 发布
+
+- 用户追加指令「同时发布 lsp」。
+- 按 Xposed Modules Repository 要求（tag=`versionCode-versionName`，release 至少一个 APK 资产），在镜像仓库 `Xposed-Modules-Repo/io.github.wangyuan15.bubblecapsule` 创建正式 Release：
+  - tag：`618-1.06.18`
+  - 标题：`1.06.18`
+  - 资产：`1.06.18.apk`（1,928,412 字节，SHA256 同主发布包 `9784ce6ac826c0c436694f17efaac833ffea30607b240fe9bbdd19afc1d83f37`）
+  - 地址：<https://github.com/Xposed-Modules-Repo/io.github.wangyuan15.bubblecapsule/releases/tag/618-1.06.18>
+- LSPosed 模块页由仓库机器人/索引同步，可能有缓存延迟：<https://modules.lsposed.org/module/io.github.wangyuan15.bubblecapsule/>。
