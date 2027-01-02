@@ -995,10 +995,15 @@ class MediaIslandView(internal val context: Context) {
         if (closing || exiting || (params?.height ?: 0) <= dp(1)) return
         val rows = visibleRowList()
         if (rows.isEmpty()) return
-        // 几何没变就别重复下发：这是每帧泵，一次 show 里会跑几十次
-        val sig = rows.joinToString("|") { "${it.top},${it.height}" } + "@${rows.size}"
-        if (sig == lastRegionSig) return
-        val result = RowBlurRegions.applyOn(root, rows, 1f, ROW_REGION_RADIUS_MAX_DP)
+        // dev-1344 §19.515：签名与实际提交规格同源，纳入坐标空间、根屏位置、行屏幕矩形与圆角形状；
+        // 大小胶囊行共用统一出口，几何/位置/形状没变才跳过。
+        val sig = RowBlurRegions.signatureFor(
+            root, rows, 1f, ROW_REGION_RADIUS_MAX_DP, bigCapsule = true
+        )
+        if (sig.isNotEmpty() && sig == lastRegionSig) return
+        val result = RowBlurRegions.applyOn(
+            root, rows, 1f, ROW_REGION_RADIUS_MAX_DP, reason = "泵", bigCapsule = true
+        )
         if (result.startsWith("失败") || result.startsWith("已下发 0") ||
             !result.startsWith("已下发")
         ) {
@@ -1747,6 +1752,11 @@ class MediaIslandView(internal val context: Context) {
         // 幂等：拆窗上滑是「先播完淡出再回调收行」，期间可能被别处再叫一次；
         // 已在退场队列里也不能再起第二条 230ms 右出（18:21:54.535 / .838 的重复音乐 EXIT）。
         if (!musicRowVisible() || isLeaving(musicBlock)) return
+        FlowerLoopDiag.event(
+            "Music", "收音乐行",
+            "r=$reason manual=$manual stopped=$playbackStopped live=${DockBus.musicLive} docked=${DockBus.mediaDocked}",
+            dedupeMs = 300L
+        )
         // 本轮手动结束：作废点花那次的整组截止时间，别让旧 deadline 给音乐续命/提前收
         CapsuleCountdown.clearSession()
         if (manual) {
@@ -2383,13 +2393,19 @@ class MediaIslandView(internal val context: Context) {
     fun showMessage(message: IslandMessage, count: Int, onTap: () -> Unit, durationMs: Long): Boolean {
         HostBigMirror.arrive()
         if (CapsuleInterruptHold.active()) {
+            // dev-1365 §19.536：把展示阶段的拒绝原因留给测试台失败事件。
+            BigCapsulePanelHost.lastFailReason = "展示保持:${CapsuleInterruptHold.stateText()}"
             IslandTapDiag.recordEvent(
                 context, "SKIP", "消息大胶囊", "CapsuleInterrupt",
                 "面板/实况展开期间不弹回（${CapsuleInterruptHold.stateText()}）"
             )
             return false
         }
-        if (root == null || messageRow == null || params == null) return false
+        if (root == null || messageRow == null || params == null) {
+            BigCapsulePanelHost.lastFailReason =
+                "视图未就绪 root=${root != null} row=${messageRow != null} params=${params != null}"
+            return false
+        }
         // 调整页那条示例被真消息顶掉了：标记清掉，退出调整页时别把真消息一起收走
         if (!adjustInjecting) adjustSample = false
         // 窗口里已经有内容（音乐行或上一条消息）：这一行是「新增」，要自己走一次左入，
@@ -2466,6 +2482,7 @@ class MediaIslandView(internal val context: Context) {
             )
         }
         mirrorTick()
+        BigCapsulePanelHost.lastFailReason = null
         return true
     }
 
@@ -2505,6 +2522,10 @@ class MediaIslandView(internal val context: Context) {
         if (root == null) {
             if (!ensureWindow(snapshot, onEntered)) {
                 if (holdPanel) DockBus.holdPanelYield = false
+                // dev-1365 §19.536：兜底补一条未知原因，避免测试台只看到 ok=false。
+                if (BigCapsulePanelHost.lastFailReason.isNullOrBlank()) {
+                    BigCapsulePanelHost.lastFailReason = "ensureWindow=false（未记录分支）"
+                }
                 return false
             }
             musicBlock?.visibility = View.GONE

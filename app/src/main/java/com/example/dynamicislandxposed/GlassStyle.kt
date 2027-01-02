@@ -80,7 +80,11 @@ object GlassStyle {
      */
     fun lowLatencyStripEnabled(context: Context): Boolean =
         !wallpaperSourceEnabled(context) && glassPath(context)
-    /** dev-1298 §19.453：大胶囊形状选项：false=胶囊（短边一半圆角），true=方形（小圆角） */
+    /**
+     * dev-1345 §19.516：「大胶囊形状」选项存储键。
+     * false=圆形（短边一半圆角），true=方形（8dp 小圆角）。
+     * 键名保留旧值以兼容已发布版本配置；该开关只作用于大胶囊，小胶囊固定圆形。
+     */
     const val KEY_CAPSULE_SQUARE = "capsule_shape_square"
     @Volatile
     private var hostCapsuleSquare = false
@@ -93,19 +97,33 @@ object GlassStyle {
         prefs(context)?.edit()?.putBoolean(KEY_CAPSULE_SQUARE, square)?.apply()
     }
 
-    /** 大胶囊圆角：胶囊档取短边一半；方形档固定小圆角（8dp，旧横屏观感） */
-    fun capsuleCornerPx(context: Context, w: Float, h: Float): Float {
+    // dev-1347 §19.518：撤销 isLandscapeNow/isLandscapeView 横屏形状判定；横屏不再有专属形状分支，
+    // 逐行模糊区与可见胶囊圆角都不再读显示旋转。
+
+    /**
+     * 大胶囊圆角（dev-1346 §19.517）：横竖屏统一按「大胶囊形状」设置——
+     * 圆形档取短边一半，方形档固定 8dp 小圆角；横屏不再强制圆形。
+     */
+    fun bigCapsuleCornerPx(context: Context, w: Float, h: Float): Float {
         val short = minOf(w, h)
         if (short <= 0f) return 0f
-        // dev-1316 §19.473：横屏下小胶囊/小面板也统一胶囊形（短边一半），忽略「胶囊形状：方形」档；
-        // 方形档只在竖屏生效。
-        if (context.resources.configuration.orientation ==
-            android.content.res.Configuration.ORIENTATION_LANDSCAPE
-        ) return short / 2f
         if (!capsuleSquare(context)) return short / 2f
         val d = context.resources.displayMetrics.density
         return minOf(8f * d, short / 2f)
     }
+
+    /**
+     * 小胶囊固定圆形（dev-1345 §19.516）：小面板通知行、小消息行等不读「大胶囊形状」开关，
+     * 可见 Drawable 与逐行模糊区都按完整胶囊轮廓走。
+     */
+    fun smallCapsuleCornerPx(w: Float, h: Float): Float {
+        val short = minOf(w, h)
+        return if (short <= 0f) 0f else short / 2f
+    }
+
+    /** 兼容旧调用名；新代码应按大小胶囊显式调用 [bigCapsuleCornerPx]/[smallCapsuleCornerPx]。 */
+    fun capsuleCornerPx(context: Context, w: Float, h: Float): Float =
+        bigCapsuleCornerPx(context, w, h)
 
     /** 逐行圆角模糊区域：一扇窗里把每行各糊成一枚胶囊（需要宿主进程里的 setBlurRegions） */
     const val KEY_ROW_REGIONS = "row_blur_regions"
@@ -1391,22 +1409,9 @@ object GlassStyle {
         val ctx = host.context
         val density = ctx.resources.displayMetrics.density
         val hostH = if (host.height > 0) host.height.toFloat() else 58f * density
-        // dev-1315 §19.472：横屏大胶囊行统一强制胶囊。显式嵌套判断，避免复合布尔被优化成相反结果；
-        // 同时在这里兜底，任何调用方建 HostBig/Call/Download 行背景都走胶囊半径。
-        var force = forceCapsule
-        val landscapeNow = host.resources.configuration.orientation ==
-            android.content.res.Configuration.ORIENTATION_LANDSCAPE
-        // dev-1316 §19.473：横屏下小胶囊/小面板（RowContent 等小胶囊底板）也统一胶囊半径，
-        // 与 capsuleCornerPx 同口径，方形档只在竖屏生效。
-        if (landscapeNow) force = true
-        if (!force) {
-            val cn = host.javaClass.simpleName
-            val isBigRow = cn == "HostBigMusicRow" || cn == "HostBigMessageRow" ||
-                cn == "HostBigCapsule" || cn == "CallCapsuleRow" || cn == "DownloadCapsuleRow"
-            if (isBigRow) {
-                if (landscapeNow) force = true
-            }
-        }
+        // dev-1345 §19.516：小胶囊固定圆形，「大胶囊形状」开关不作用于 small 路径。
+        // dev-1346 §19.517：大胶囊横竖屏同口径，不再横屏强制圆形；forceCapsule 仅保留给显式调用方。
+        val force = forceCapsule || small
         val radius = if (force) {
             1000f * density
         } else {
@@ -1539,7 +1544,9 @@ object GlassStyle {
         // dev-939：经典玻璃或磨砂/透镜都关 → 与 capsulePlate/windowPill 同一块 StylePlateDrawable；
         // 其余走 GlassPillDrawable（blurBacked 决定系统真模糊薄着色还是快照玻璃）。
         if (classicGlass(ctx) || !glassPath(ctx)) {
-            view.background = StylePlateDrawable(ctx, radiusPx, fixedRadius = false, small = small)
+            // dev-1345 §19.516：调用方传入的 radiusPx 就是当前可见轮廓（小胶囊=半高，
+            // 大胶囊按圆形/方形设置计算）；固定使用该值，不能在方形档仍被 Drawable 改成半高。
+            view.background = StylePlateDrawable(ctx, radiusPx, fixedRadius = true, small = small)
             return
         }
         view.background = GlassPillDrawable(
@@ -1551,6 +1558,7 @@ object GlassStyle {
             strokeColor = strokeColor(ctx),
             strokeWidth = strokeWidth,
             blurBacked = blurBacked,
+            fixedRadiusPx = radiusPx,
             trackSnapshot = !blurBacked,
             useStrip = useStrip,
             posProvider = posProvider,

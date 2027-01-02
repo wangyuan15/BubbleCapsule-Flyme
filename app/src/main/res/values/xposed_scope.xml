@@ -3,6 +3,6 @@
     <!-- 主作用域：SystemUI（所有通知都经过框架的 NotificationListenerWrapper） -->
     <string-array name="xposed_scope">
         <item>com.android.systemui</item>
-        <item>android</item>
+        <item>system</item>
     </string-array>
 </resources>

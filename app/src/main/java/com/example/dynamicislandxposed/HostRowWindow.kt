@@ -130,15 +130,10 @@ internal class HostRowWindow(private val context: Context) {
     private var dimBgScale = 1f
 
     fun setDim(on: Boolean) {
-        val land = IslandLayout.isLandscape(context)
-        // dev-1321 §19.480：横屏选 B 口径——内容层 70%（column alpha），玻璃背景再乘 30/70 落到 30%；
-        // 竖屏视频守护保持旧的列 30% 压暗；窗口表面 alpha 始终 1，避免 Flyme 低 alpha 失触。
-        val want = when {
-            land -> if (on) IslandLayout.LANDSCAPE_FOREGROUND_ALPHA else 1f
-            else -> if (on) 0.30f else 1f
-        }
-        val bgScale = if (land && on && IslandLayout.LANDSCAPE_FOREGROUND_ALPHA > 0.001f)
-            IslandLayout.LANDSCAPE_BACKGROUND_ALPHA / IslandLayout.LANDSCAPE_FOREGROUND_ALPHA else 1f
+        // dev-1347 §19.518：横屏整体退回 1.05.16——撤销 dev-1321 横屏 30/70 压暗，横屏不压暗；
+        // 竖屏视频守护保持列 30% 压暗；窗口表面 alpha 始终 1，避免 Flyme 低 alpha 失触。
+        val want = if (on && !IslandLayout.isLandscape(context)) 0.30f else 1f
+        val bgScale = 1f
         if (dimOn == on && dimAlpha == want && dimBgScale == bgScale) return
         dimOn = on
         dimAlpha = want
@@ -358,10 +353,7 @@ internal class HostRowWindow(private val context: Context) {
     fun applyBackdrop() {
         val v = row ?: return
         val posOut = IntArray(2)
-        // dev-1315 §19.472：横屏下所有大胶囊行（音乐/消息/通话/下载）统一固定胶囊形（短边一半），
-        // 不再只处理音乐行；竖屏仍按「胶囊形状：方形」设置。
-        val landscapeCapsule = v.resources.configuration.orientation ==
-            android.content.res.Configuration.ORIENTATION_LANDSCAPE
+        // dev-1346 §19.517：大胶囊形状横竖屏统一按「大胶囊形状」设置，不再横屏强制圆形。
         runCatching {
             v.background = GlassStyle.capsulePlate(
                 v, blurBacked,
@@ -379,8 +371,7 @@ internal class HostRowWindow(private val context: Context) {
                     posOut
                 },
                 useStrip = true,
-                debugTag = "bigrow",
-                forceCapsule = landscapeCapsule
+                debugTag = "bigrow"
             )
             applyDimToRow(v)
             // dev-925：overlay 窗的 getLocationOnScreen 不可靠，用本窗自己的屏幕矩形采字色；
@@ -809,7 +800,7 @@ internal class HostRowWindow(private val context: Context) {
         fadeUpNextEnd = null
         fadeUpAnimator?.cancel(); fadeUpAnimator = null
         if (attached) {
-            runCatching { RowBlurRegions.clearOn(root) }
+            runCatching { RowBlurRegions.clearOn(root, "大行摘窗") }
             runCatching { wm.removeViewImmediate(root) }
         }
         // dev-933：摘窗必须把生效计数退掉，不然收起后在诊断里会一直残留「系统区域=1」，
@@ -967,7 +958,7 @@ internal class HostRowWindow(private val context: Context) {
         if (v == null) {
             if (force || regionSig.isNotEmpty()) {
                 regionSig = ""
-                if (regionsOn) { regionsOn = false; RowBlurRegions.clearOn(root) }
+                if (regionsOn) { regionsOn = false; RowBlurRegions.clearOn(root, "大行空视图") }
             }
             releaseSystemBlur()
             return
@@ -975,16 +966,20 @@ internal class HostRowWindow(private val context: Context) {
         // 窗口位置也算进签名：拖动是整扇窗在动（params.y 每帧变），区域虽是层本地坐标、
         // 数值不变，但 SF 那边窗口几何一改就要重新 apply 才认这组区域 —— 不补这一下，
         // 模糊块会留在起手处、行已经走了，屏上就是拖影。
-        val sig = "${v.translationX.toInt()},${v.translationY.toInt()}," +
-            "${(v.alpha * 100).toInt()},${(root.alpha * 100).toInt()}," +
-            "${v.width}x${v.height},${params.x},${params.y},${params.width},${root.width}"
-        if (!force && !liveRegions && sig == regionSig) return
         val a = (v.alpha * root.alpha).coerceIn(0f, 1f)
+        // dev-1344 §19.515：大胶囊行与小胶囊共用逐行模糊规格；签名包含坐标空间、根屏位置、
+        // 行矩形/圆角/透明度形状，窗口跟手、样式圆方切换都会重发。
+        val geo = RowBlurRegions.signatureFor(
+            root, listOf(v), 1f, Float.MAX_VALUE, a, bigCapsule = true
+        )
+        val sig = "$geo|${(v.alpha * 100).toInt()},${(root.alpha * 100).toInt()}," +
+            "${params.x},${params.y},${params.width},${root.width}"
+        if (!force && !liveRegions && sig == regionSig) return
         // 磨砂总开关/逐行开关还没就绪（宿主进程刚起、配置还在路上）：这里绝不能把签名记死。
         // 记住了就只在「画面属性再变」时才重试，而入场动画一停属性就不再变 ——
         // 21:17 那局就是窗口出现后空了 650ms，落定那一下才突然糊上。
         if (!GlassStyle.enabled(context) || !GlassStyle.rowRegions(context)) {
-            if (regionsOn) { regionsOn = false; RowBlurRegions.clearOn(root) }
+            if (regionsOn) { regionsOn = false; RowBlurRegions.clearOn(root, "大行开关关") }
             if (systemBlurActive) { releaseSystemBlur(); runCatching { if (row != null) applyBackdrop() } }
             lastRegionDiag = "关闭 磨砂关/无逐行区域"
             lastBlurDiag = "系统区域=关 磨砂关/无逐行区域"
@@ -994,7 +989,7 @@ internal class HostRowWindow(private val context: Context) {
         }
         // 行几乎全透明时本来就不该糊，签名照记（变化少，不必每帧清）
         if (a < 0.02f) {
-            if (regionsOn) { regionsOn = false; RowBlurRegions.clearOn(root) }
+            if (regionsOn) { regionsOn = false; RowBlurRegions.clearOn(root, "大行透明") }
             releaseSystemBlur()
             lastRegionDiag = "透明暂不糊 a=${"%.2f".format(a)}"
             lastBlurDiag = "系统区域=关 行透明暂不糊"
@@ -1004,7 +999,9 @@ internal class HostRowWindow(private val context: Context) {
         regionsOn = true
         regionPushes++
         if (liveRegions) livePushes++
-        val r = RowBlurRegions.applyOn(root, listOf(v), regionAlpha = a)
+        val r = RowBlurRegions.applyOn(
+            root, listOf(v), regionAlpha = a, reason = "行窗跟随", bigCapsule = true
+        )
         // 下发改失败（窗还没量出尺寸 / SC 取不到）也留空，自己排下一帧接着试
         if (r.startsWith("已下发")) {
             lastRegionDiag = r.take(90)

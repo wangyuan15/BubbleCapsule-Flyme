@@ -13,6 +13,13 @@ internal object BigCapsulePanelHost {
     @Volatile
     private var view: MediaIslandView? = null
 
+    /**
+     * dev-1365 §19.536：最近一次大面板建窗/展示失败的具体原因（守护拦截/保持/窗口异常/视图未就绪），
+     * 供测试台「新消息大胶囊」失败时直接显示；成功建窗或手动复位时清空。只做诊断记录，不参与路由。
+     */
+    @Volatile
+    var lastFailReason: String? = null
+
     fun obtain(context: Context): MediaIslandView {
         view?.let { return it }
         synchronized(this) {
@@ -33,5 +40,10 @@ internal object BigCapsulePanelHost {
             runCatching { view?.destroy() }
             view = null
         }
+    }
+
+    /** 测试台复位/承载切换时清掉上一局失败原因，避免下次成功前读到旧异常。 */
+    fun clearFailReason() {
+        lastFailReason = null
     }
 }

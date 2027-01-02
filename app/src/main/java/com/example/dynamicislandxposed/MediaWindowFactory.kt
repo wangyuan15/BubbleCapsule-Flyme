@@ -29,15 +29,25 @@ internal class MediaWindowFactory(private val host: MediaIslandView) {
         return with(host) {
         // dev-1299：面板下拉/实况展开期间禁止任何大胶囊重新建窗
         if (CapsuleInterruptHold.active()) {
+            val why = CapsuleInterruptHold.stateText()
+            BigCapsulePanelHost.lastFailReason = "保持:$why"
             IslandTapDiag.recordEvent(
                 context, "SKIP", "大胶囊", "CapsuleInterrupt",
-                "面板/实况展开期间不建窗（${CapsuleInterruptHold.stateText()}）"
+                "面板/实况展开期间不建窗（$why）"
             )
             return false
         }
         // 横屏游戏守护只拦自动弹出；用户明确点花/点按展开（force）必须放行，
         // 否则横屏游戏里点花永远走到「音乐岛建窗失败」，屏上什么也不出。
-        if (!force && GameGuard.isSuppressed() && !GameGuard.isVideoScene()) return false
+        if (!force && GameGuard.isSuppressed() && !GameGuard.isVideoScene()) {
+            // dev-1365 §19.536：旧逻辑静默 return，测试台只看到 ok=false 无原因；补只读取证。
+            BigCapsulePanelHost.lastFailReason = "守护拦截 ${GameGuard.stateText()}"
+            IslandTapDiag.recordEvent(
+                context, "SKIP", "大胶囊", "GameGuard",
+                "守护态非视频，自动建窗被拦（测试台未传 force） ${GameGuard.stateText()}"
+            )
+            return false
+        }
         val restAlpha = windowRestAlpha()
         // 建窗这一拍就把「本局口径」定下来：mirrorModel 的首帧快照可能比 show() 先跑，
         // 那时 lastSnapshot 还是上一局的值（位置 90dp→62dp 就是 247px→170px 的一跳）
@@ -63,6 +73,7 @@ internal class MediaWindowFactory(private val host: MediaIslandView) {
                     runCatching { relayout(root, p) }
                 }
             }
+            BigCapsulePanelHost.lastFailReason = null
             return true
         }
 
@@ -288,8 +299,22 @@ internal class MediaWindowFactory(private val host: MediaIslandView) {
         if (!ok) {
             // 退回原生悬浮窗：承载容器同样透明，磨砂在每一行自己身上
             container.background = null
-            ok = runCatching { wm.addView(container, p) }.isSuccess
-            if (!ok) return false
+            var addErr: String? = null
+            ok = runCatching { wm.addView(container, p) }
+                .onFailure { addErr = "${it.javaClass.simpleName}:${it.message?.take(100)}" }
+                .isSuccess
+            if (!ok) {
+                // dev-1365 §19.536：Dialog 通道与兜底 addView 的异常以前不进测试台事件流，
+                // 只留在 GlassStyle.attachFail；这里汇总成明确失败原因。
+                val dialogErr = GlassStyle.attachFail.take(120)
+                BigCapsulePanelHost.lastFailReason =
+                    "窗口添加失败 dialog=${dialogErr.ifBlank { "-" }} addView=${addErr ?: "-"}"
+                IslandTapDiag.recordEvent(
+                    context, "CRASH", "大胶囊", "MediaWindow",
+                    "建窗失败 dialog=${dialogErr.ifBlank { "-" }} addView=${addErr ?: "-"}"
+                )
+                return false
+            }
         }
         // 材质分支如实记录：系统真模糊 / 行级快照兜底，别再写死一句旧文案
         if (GlassStyle.enabled(context)) {
@@ -387,6 +412,7 @@ internal class MediaWindowFactory(private val host: MediaIslandView) {
         // 不再等快照：真模糊是系统现算的，跟画面同步；兜底路径直接纯色，也没有可等的东西
         startEnterAnimation(container, p, inner, snapshot, onEntered)
         container.post { persistLandscapeScene("建窗后") }
+        BigCapsulePanelHost.lastFailReason = null
         return true
         }
     }

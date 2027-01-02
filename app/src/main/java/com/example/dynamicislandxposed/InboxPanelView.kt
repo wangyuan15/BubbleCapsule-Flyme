@@ -44,6 +44,9 @@ class InboxPanelView(
         const val KIND_APP = 0
         const val KIND_CONTACT = 1
         const val KIND_BIG = 2
+        /** dev-1363 §19.534：小行重挂底色时发现原底被外部包装（如 MediaGlassDrawable）顶替的计数/末条（只读诊断） */
+        @Volatile var rowBgResetCnt = 0L
+        @Volatile var rowBgResetInfo = ""
         // 层级区分的左侧细竖条保留（应用层蓝 / 联系人层粉），行内容排版仍与大胶囊同口径
         const val APP_STRIP = "#FF5AC8FA"
         const val CONTACT_STRIP = "#FFFF7A8C"
@@ -91,6 +94,8 @@ class InboxPanelView(
     private var rowRegionSig = ""
     /** 逐行区域开关的缓存：onPreDraw 每帧都会跑，不能每帧读 SharedPreferences */
     private var rowRegionsOn = false
+    /** dev-1358 §19.529：系统跨窗模糊开关监听（只读，翻转时记一条带时间戳事件） */
+    private var crossBlurListener: java.util.function.Consumer<Boolean>? = null
     private var autoHideRunnable: Runnable? = null
     /** 共享整组计时期间，面板自己不再挂 5 秒 autoHide */
     private var sharedTimer = false
@@ -169,16 +174,37 @@ class InboxPanelView(
             val w = dialog?.window
             if (w != null) w.attributes = p else wm.updateViewLayout(r, p)
         }
-        // 窗顶变化不需要清区域：区域坐标是窗内坐标，SurfaceControl 和窗口一起移动。
-        // 只在真正有行在动时让下一帧重新对位置，避免空刷。
+        // dev-1344 §19.515：横屏 setBlurRegions 按屏幕坐标落位，窗顶变化后必须用新根屏位置
+        // 重算签名并重发；竖屏虽按本窗本地坐标，也一起纳入签名，避免两套跟动逻辑分叉。
         if (systemWindow && p.y != lastRelayoutY) {
             lastRelayoutY = p.y
             noteRowsMotion()
+            // dev-1348 §19.519：Flyme 上窗口几何一改，SF 必须重新 setBlurRegions 才认这组区域；
+            // 手动拖动靠每帧触摸重绘触发 preDraw，自动移窗（回位/跟大胶囊让位）没有触摸，
+            // 这里像 HostRowWindow.invalidateGlassForMove() 一样强制下一帧重绘并强制重贴。
+            noteWindowMovedForRegions()
         }
     }
 
     private var lastRelayoutY = Int.MIN_VALUE
     private var rowsMotionEnd: Runnable? = null
+    /** dev-1348 §19.519：窗 y 改变后下一帧 preDraw 跳过签名去重，强制重发逐行区域 */
+    @Volatile private var forceRegionFrame = false
+    private var motionRepaintPosted = false
+
+    private fun noteWindowMovedForRegions() {
+        forceRegionFrame = true
+        val r = root ?: return
+        r.invalidate()
+        if (!motionRepaintPosted) {
+            motionRepaintPosted = true
+            r.post {
+                motionRepaintPosted = false
+                forceRegionFrame = true
+                root?.invalidate()
+            }
+        }
+    }
 
     /**
      * 逐行模糊区域是否由本面板自己跟：
@@ -205,24 +231,17 @@ class InboxPanelView(
         }
     }
 
-    /** 每帧按行真实位置算签名；签名不变就不重复反射调 SurfaceControl。 */
-    private fun rowRegionSignature(rows: List<View>): String {
-        val r = root ?: return ""
-        val base = IntArray(2)
-        val loc = IntArray(2)
-        r.getLocationInWindow(base)
-        val sb = StringBuilder(rows.size * 40)
-        rows.forEach { row ->
-            row.getLocationInWindow(loc)
-            sb.append(System.identityHashCode(row)).append(':')
-                .append(loc[0] - base[0]).append(',')
-                .append(loc[1] - base[1]).append(',')
-                .append(row.width).append(',')
-                .append(row.height).append(',')
-                .append((row.alpha * 100).toInt()).append(';')
-        }
-        return sb.toString()
-    }
+    /**
+     * 每帧按「实际要提交的模糊区规格」算签名（dev-1344 §19.515）：
+     * 坐标空间、根视图屏幕位置、行屏幕矩形、圆角形状、透明度与半径全部同源；
+     * 签名不变就不重复反射调 SurfaceControl。
+     */
+    private fun rowRegionSignature(rows: List<View>, alphas: List<Float>): String =
+        RowBlurRegions.signatureFor(
+            root, rows,
+            RowBlurRegions.PANEL_RADIUS_SCALE, RowBlurRegions.PANEL_RADIUS_MAX_DP,
+            1f, alphas, bigCapsule = false
+        )
 
     /**
      * 把逐行模糊区域对齐到当前行位置。
@@ -231,16 +250,20 @@ class InboxPanelView(
      * 停稳再贴又会在动画结尾闪一下。正确做法是每帧用新区域整体替换旧区域
      * （setBlurRegions 是原子替换），行飞到哪，磨砂就贴到哪。
      */
-    private fun syncRowRegions(force: Boolean = false) {
-        val r = root ?: return
+    private fun syncRowRegions(
+        force: Boolean = false,
+        reasonOverride: String? = null,
+        traceTag: String = "sync"
+    ): String {
+        val r = root ?: return ""
         // 撤回胶囊是实心救命按钮，不能挂磨砂；从普通面板切到撤回时把旧区域撤掉。
         if (!rowRegionsEnabled() || undoMode) {
             if (force || rowRegionSig.isNotEmpty()) {
                 rowRegionSig = ""
-                runCatching { RowBlurRegions.clearOn(r) }
+                runCatching { RowBlurRegions.clearOn(r, if (undoMode) "撤回模式" else "逐行开关关") }
             }
             setSystemRegionBlur(false)
-            return
+            return ""
         }
         // 淡出中的行（手势淡出 / 右出收尾 / 整块淡出）不能继续挂磨砂区域：
         // 区域是 SurfaceControl 上的矩形，没有 alpha 跟着 View 走，文字淡到 0 它还是一整块，
@@ -267,13 +290,18 @@ class InboxPanelView(
         if (rows.isEmpty()) {
             if (force || rowRegionSig.isNotEmpty()) {
                 rowRegionSig = ""
-                runCatching { RowBlurRegions.clearOn(r) }
+                runCatching { RowBlurRegions.clearOn(r, "无可见行") }
             }
             setSystemRegionBlur(false)
-            return
+            return ""
         }
-        val sig = rowRegionSignature(rows)
-        if (!force && sig == rowRegionSig) return
+        val sig = rowRegionSignature(rows, alphas)
+        if (!force && sig == rowRegionSig) return ""
+        val why = reasonOverride ?: when {
+            force -> "强制"
+            rowRegionSig.isEmpty() -> "首下"
+            else -> "位置/形状/透明度变"
+        }
         rowRegionSig = sig
         val regionRes = runCatching {
             RowBlurRegions.applyOn(
@@ -281,10 +309,214 @@ class InboxPanelView(
                 RowBlurRegions.PANEL_RADIUS_SCALE,
                 RowBlurRegions.PANEL_RADIUS_MAX_DP,
                 rowAlphas = alphas,
-                traceTag = "sync"
+                traceTag = traceTag,
+                reason = why,
+                bigCapsule = false,
+                pulse = force
             )
         }.getOrNull().orEmpty()
         setSystemRegionBlur(regionRes.startsWith("已下发"))
+        // dev-1362 §19.533：删行补位/移窗动画中签名逐帧变化，节流通知 App 侧抓一次 SF，
+        // 否则定时心跳（500ms 起）很可能整个 200ms 动画都抓不到。只读探针，不影响下发。
+        if (regionRes.startsWith("已下发")) maybeMotionBlurProbe()
+        return regionRes
+    }
+
+    /** dev-1362 §19.533：运动帧 SF 探针节流；App 进程内另有 5s 冷却，这里只减少跨进程发送。 */
+    private var lastMotionProbeAt = 0L
+    private fun maybeMotionBlurProbe() {
+        if (!systemWindow || hiding) return
+        if (!rowsMoving() && !swipeAnimating) return
+        val now = android.os.SystemClock.uptimeMillis()
+        if (now - lastMotionProbeAt < MOTION_PROBE_THROTTLE_MS) return
+        lastMotionProbeAt = now
+        runCatching {
+            val line = buildBlurHeartbeat(0L, "运动帧")
+            RowBlurRegions.recordEvent("mprobe", "运动帧触发SF探针")
+            IslandBridge.hostBlurProbe(context, line)
+        }
+    }
+
+    /** dev-1348 §19.519：窗口停稳/回位落定后无条件重贴一次逐行区域，不走 rowsMoving/签名去重。 */
+    fun forceRowRegionsNow(reason: String, traceTag: String = "force"): String =
+        syncRowRegions(force = true, reasonOverride = reason, traceTag = traceTag)
+
+    /** dev-1353 §19.524：稳定期只读心跳；只回传状态，不触发模糊下发 */
+    private val blurHeartbeatRuns = ArrayList<Runnable>()
+
+    /** dev-1362 §19.533：运动帧探针跨进程节流间隔（App 侧 SfBlurProbe 仍有 5s 冷却） */
+    private val MOTION_PROBE_THROTTLE_MS = 1_500L
+
+    fun scheduleBlurHeartbeat(trigger: String) {
+        cancelBlurHeartbeat()
+        if (!systemWindow) return
+        val delays = longArrayOf(500L, 1000L, 2000L, 3000L, 3800L, 5000L)
+        for (delay in delays) {
+            val run = Runnable {
+                if (!isShowing() || hiding) return@Runnable
+                runCatching {
+                    val line = buildBlurHeartbeat(delay, trigger)
+                    RowBlurRegions.recordHeartbeat(line)
+                    IslandBridge.hostBlurProbe(context, line)
+                }
+            }
+            blurHeartbeatRuns.add(run)
+            handler.postDelayed(run, delay)
+        }
+    }
+
+    private fun cancelBlurHeartbeat() {
+        for (r in blurHeartbeatRuns) handler.removeCallbacks(r)
+        blurHeartbeatRuns.clear()
+    }
+
+    /** dev-1356 §19.527：把 GP drawDiag 压成短键值，保留判定所需字段，减少宿主自检体积 */
+    private fun compactGp(diag: String): String {
+        val out = ArrayList<String>()
+        diag.split(' ').forEach { tok ->
+            val k = tok.substringBefore('=')
+            val v = tok.substringAfter('=', "")
+            when (k) {
+                "live" -> out += "L" + if (v == "true") "1" else "0"
+                "fake" -> out += "F" + if (v == "true") "1" else "0"
+                "lens" -> out += "N" + if (v == "true") "1" else "0"
+                "edge" -> out += "E$v"
+                "gpu" -> out += "G$v"
+                "path" -> out += "P" + v.take(10)
+                "full" -> out += "B$v"
+                "帧" -> out += "帧" + if (v == "可用") "1" else "0"
+                "tint" -> out += "T" + v.take(9)
+                "a" -> out += "A" + v.take(4)
+                "keep" -> out += "K" + v.take(4)
+                "band" -> out += "b" + v.take(5)
+                "r" -> out += "r" + v.take(4)
+            }
+        }
+        return out.joinToString(" ")
+    }
+
+    private fun describeBlurBg(bg: android.graphics.drawable.Drawable?): String {
+        if (bg == null) return "null"
+        if (bg is GlassPillDrawable) return "GP(${compactGp(bg.drawDiag)})"
+        var inner = ""
+        runCatching {
+            var cls: Class<*>? = bg.javaClass
+            var depth = 0
+            while (cls != null && depth < 3 && inner.isBlank()) {
+                for (f in cls.declaredFields) {
+                    if (!android.graphics.drawable.Drawable::class.java.isAssignableFrom(f.type)) continue
+                    f.isAccessible = true
+                    val d = f.get(bg)
+                    if (d is GlassPillDrawable) {
+                        inner = ">GP(${compactGp(d.drawDiag)})"
+                        break
+                    }
+                }
+                cls = cls.superclass
+                depth++
+            }
+        }
+        return bg.javaClass.simpleName.replace("MediaGlassDrawable", "MediaG") + inner
+    }
+
+    private fun buildBlurHeartbeat(delayMs: Long, trigger: String): String {
+        val now = android.os.SystemClock.uptimeMillis()
+        val r = root
+        val c = column
+        val rows = rowViews()
+        val rootA = r?.alpha ?: 1f
+        val colA = c?.alpha ?: 1f
+        val sigState = when {
+            rows.isEmpty() -> "空行"
+            rowRegionSig.isBlank() -> "空签"
+            else -> {
+                val alphas = rows.map { row ->
+                    (row.alpha * colA * rootA).coerceIn(0f, 1f)
+                }
+                if (rowRegionSignature(rows, alphas) == rowRegionSig) "同签" else "变签"
+            }
+        }
+        val rootLoc = IntArray(2)
+        r?.getLocationOnScreen(rootLoc)
+        val rowText = rows.take(2).joinToString(" || ") { row ->
+            val loc = IntArray(2)
+            row.getLocationOnScreen(loc)
+            val cb = android.graphics.Rect()
+            val hasClip = row.getClipBounds(cb)
+            val exit = if (row.getTag(TAG_EXIT) == true) 1 else 0
+            val fade = if (row.getTag(0x7f0f0002) == true) 1 else 0
+                "[${loc[0]},${loc[1]},${row.width}x${row.height}]" +
+                "a${"%.2f".format(row.alpha)}" +
+                "t${row.translationX.toInt()},${row.translationY.toInt()}" +
+                "退$exit 淡$fade 显${row.visibility} 附${if (row.isAttachedToWindow) 1 else 0}" +
+                " 裁${if (hasClip) "${cb.width()}x${cb.height()}" else "-"}" +
+                " 父=${row.parent?.javaClass?.simpleName ?: "-"}" +
+                " bg=${describeBlurBg(row.background)}"
+        }
+        val curPlan = RowBlurRegions.peekCurrentPlanText(
+            r, rows,
+            RowBlurRegions.PANEL_RADIUS_SCALE, RowBlurRegions.PANEL_RADIUS_MAX_DP,
+            rowAlphas = rows.map { row -> (row.alpha * colA * rootA).coerceIn(0f, 1f) },
+            bigCapsule = false
+        )
+        val lpDiag = runCatching {
+            val lp = r?.layoutParams as? WindowManager.LayoutParams
+            if (lp == null) "无" else "${lp.x},${lp.y},${lp.width}x${lp.height}"
+        }.getOrElse { "?" }
+        return "逐行心跳(${delayMs}ms,$trigger)：${rows.size}行" +
+            " 显=${if (isShowing()) 1 else 0} 藏=${if (hiding) 1 else 0}" +
+            " 区开关=${if (rowRegionsOn) 1 else 0} 系统糊=${if (systemRegionBlur) 1 else 0}" +
+            " 移=${if (rowsMoving()) 1 else 0}" +
+            "(末=${rowsMotionEnd != null} 滑=$swipeAnimating)" +
+            " 根a=${"%.2f".format(rootA)} 列a=${"%.2f".format(colA)}" +
+            " 根屏=${rootLoc.getOrElse(0) { 0 }},${rootLoc.getOrElse(1) { 0 }}" +
+            " 根=${r?.width ?: 0}x${r?.height ?: 0} $sigState" +
+            " 屏区=[${RowBlurRegions.lastApplyScreenRects}]" +
+            " 跨窗=${crossBlurNow()}" +
+            " 帧=${frameSrcDiag()}" +
+            " lp=$lpDiag" +
+            " 下发龄=${if (RowBlurRegions.lastApplyAt == 0L) -1 else now - RowBlurRegions.lastApplyAt}ms" +
+            " tag=${RowBlurRegions.lastApplyTag.ifBlank { "-" }}" +
+            " 因=${RowBlurRegions.lastApplyReason.ifBlank { "-" }}" +
+            " 次=${RowBlurRegions.applyCount}" +
+            " 清空龄=${if (RowBlurRegions.lastClearAt == 0L) -1 else now - RowBlurRegions.lastClearAt}ms" +
+            " 清次=${RowBlurRegions.clearCount}" +
+            " 末区=[${RowBlurRegions.lastApplyRects}]" +
+            (if (sigState == "同签") " 现区=同" else " 现区=[${curPlan.take(150)}]") +
+            " GPg[P${GlassPillDrawable.lastPath.take(10)} 板${GlassPillDrawable.plateDrawCount} 缺${GlassPillDrawable.winSnapMissing}" +
+            " 底重置${rowBgResetCnt}${if (rowBgResetInfo.isNotBlank()) ":$rowBgResetInfo" else ""}]" +
+            if (rowText.isBlank()) "" else "｜$rowText"
+    }
+    /** dev-1350：移窗后的补拍重贴任务，面板收起时统一取消 */
+    private val postMoveReapplyRuns = ArrayList<Runnable>()
+
+    private fun cancelPostMoveReapply() {
+        for (r in postMoveReapplyRuns) handler.removeCallbacks(r)
+        postMoveReapplyRuns.clear()
+    }
+
+    /**
+     * dev-1350 §19.521：窗口 updateViewLayout 后，Flyme 在随后落定的那几帧里会忽略/覆盖
+     * 与之前同值的逐行区域（dev-1349 诊断 rebase/settle/layout 全部「成功」但屏上无糊）。
+     * 落定后在后续帧再强制脉冲重贴几次（占位半径 +1px 打破 SF 去重，不闪），覆盖窗口
+     * 位置事务真正提交之后的时机，并把每次结果直接回传宿主诊断。
+     */
+    private fun schedulePostMoveReapply(tagBase: String) {
+        cancelPostMoveReapply()
+        val delays = longArrayOf(64L, 192L, 420L)
+        for ((i, delay) in delays.withIndex()) {
+            val run = Runnable {
+                if (!isShowing() || hiding) return@Runnable
+                val res = runCatching {
+                    forceRowRegionsNow("移窗后补拍${delay}ms", "re$i")
+                }.getOrDefault("")
+                runCatching {
+                    IslandBridge.hostBlurProbe(context, "逐行区域(${tagBase}补${delay}ms)：$res")
+                }
+            }
+            postMoveReapplyRuns.add(run)
+            handler.postDelayed(run, delay)
+        }
     }
 
     /** 淡出中换上的快照底；原底色存在 tag 里，淡回 1 时原样换回 */
@@ -355,14 +587,16 @@ class InboxPanelView(
 
     /** 绘制前对一次：入场/退场/横滑/补位/碎纸全都走这同一帧，不再为每种动画单独补区域。 */
     private val rowRegionPreDraw = ViewTreeObserver.OnPreDrawListener {
-        syncRowRegions()
+        val force = forceRegionFrame
+        forceRegionFrame = false
+        syncRowRegions(force)
         true
     }
 
     /**
      * 前景在动：只让下一帧 pre-draw 重新量一次，不先清空区域。
-     * 行 translation/位置没变时签名相同，不会重复调 SurfaceControl；
-     * 窗整体移动时区域是窗内坐标，本来就跟着 SurfaceControl 走。
+     * 行 translation/位置/窗口屏幕落位没变时签名相同，不会重复调 SurfaceControl；
+     * dev-1344 起签名包含根屏位置与圆角形状，窗整体移动或形状切换都会重下发。
      */
     private fun noteRowsMotion() {
         root?.invalidate()
@@ -392,7 +626,7 @@ class InboxPanelView(
         rowRegionsOn = systemWindow && GlassStyle.enabled(context) && GlassStyle.rowRegions(context)
         if (!rowRegionsOn) {
             rowRegionSig = ""
-            root?.let { runCatching { RowBlurRegions.clearOn(it) } }
+            root?.let { runCatching { RowBlurRegions.clearOn(it, "refresh开关关") } }
         } else {
             root?.invalidate()
         }
@@ -404,7 +638,48 @@ class InboxPanelView(
         runCatching { r.viewTreeObserver.removeOnPreDrawListener(rowRegionPreDraw) }
         rowRegionSig = ""
         systemRegionBlur = false
-        if (systemWindow) runCatching { RowBlurRegions.clearOn(r) }
+        unregisterCrossBlurWatch()
+        if (systemWindow) runCatching { RowBlurRegions.clearOn(r, "摘窗stop") }
+    }
+
+    /**
+     * dev-1358 §19.529：系统跨窗模糊开关（WindowManager.isCrossWindowBlurEnabled）翻转时记事件，
+     * 用来抓「磨砂短暂出现后 1–2 秒被系统关掉」。只读，不参与任何绘制/模糊判定。
+     */
+    private fun registerCrossBlurWatch() {
+        if (!systemWindow || crossBlurListener != null) return
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) return
+        runCatching {
+            val l = java.util.function.Consumer<Boolean> { on ->
+                runCatching { RowBlurRegions.recordEvent("xblur", "跨窗模糊=${if (on) "开" else "关"}") }
+            }
+            wm.addCrossWindowBlurEnabledListener(context.mainExecutor, l)
+            crossBlurListener = l
+        }
+    }
+
+    private fun unregisterCrossBlurWatch() {
+        val l = crossBlurListener ?: return
+        crossBlurListener = null
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) return
+        runCatching { wm.removeCrossWindowBlurEnabledListener(l) }
+    }
+
+    /** 当前系统跨窗模糊是否启用：1=开 0=关 */
+    private fun crossBlurNow(): Int = runCatching {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) 0
+        else if (wm.isCrossWindowBlurEnabled()) 1 else 0
+    }.getOrElse { 0 }
+
+    /** dev-1358 §19.529：当前折射帧源与帧龄（只读诊断） */
+    private fun frameSrcDiag(): String {
+        val strip = GlassSnapshot.strip
+        if (strip != null && !strip.isRecycled && GlassSnapshot.stripFresh()) {
+            return "条/${GlassSnapshot.stripAgeMs()}ms"
+        }
+        val bmp = GlassSnapshot.bitmap
+        if (bmp != null && !bmp.isRecycled) return "位/${GlassSnapshot.bitmapAgeMs()}ms"
+        return "无/-1ms"
     }
 
     /**
@@ -648,7 +923,7 @@ class InboxPanelView(
     private var hostGeomAnimator: android.animation.ValueAnimator? = null
 
     /** 宿主里只挪窗（大胶囊拆窗后让位），行和区域都跟着窗走，不用重建 */
-    fun applyHostGeometry(animated: Boolean = true) {
+    fun applyHostGeometry(animated: Boolean = true, onEnd: (() -> Unit)? = null) {
         // 手指正拖着宿主大胶囊：App 每 24ms 一帧快照都把 y 推回来，手感会变成「拖不动」
         if (hostGestureActive) return
         // 退场中的面板只做淡出/行退，不改窗位：边退边挪会撞进还在收高的大胶囊里
@@ -658,17 +933,26 @@ class InboxPanelView(
         if (groupDragActive || dragWinOpen) return
         val p = params ?: return
         val y = panelY()
-        if (p.y == y) return
-        hostGeomAnimator?.cancel()
+        if (p.y == y) {
+            onEnd?.invoke()
+            return
+        }
+        val prevAnim = hostGeomAnimator
         hostGeomAnimator = null
+        prevAnim?.cancel()
         if (!animated || !CapsuleAnimator.ENABLED) {
             p.y = y
             relayout()
+            root?.post {
+                forceRowRegionsNow("非动画移窗", "settle")
+                schedulePostMoveReapply("移窗落定")
+                onEnd?.invoke()
+            }
             return
         }
         // 大胶囊入场/收起是 190~280ms，面板跟着滑过去，别硬跳一格
         val from = p.y
-        hostGeomAnimator = android.animation.ValueAnimator.ofInt(from, y).apply {
+        val anim = android.animation.ValueAnimator.ofInt(from, y).apply {
             duration = CapsuleSwipe.Y_SHIFT_MS
             interpolator = android.view.animation.DecelerateInterpolator(1.5f)
             addUpdateListener { a ->
@@ -678,8 +962,22 @@ class InboxPanelView(
                     relayout()
                 }
             }
-            start()
+            addListener(object : android.animation.AnimatorListenerAdapter() {
+                override fun onAnimationEnd(animation: android.animation.Animator) {
+                    if (hostGeomAnimator !== animation) return
+                    hostGeomAnimator = null
+                    // dev-1348 §19.519：动画最后一帧的 updateViewLayout 之后，再落定重贴一次，
+                    // 不等签名去重、不被 rowsMoving 拦；此时 WMS 已按最终 y 排好窗。
+                    root?.post {
+                        forceRowRegionsNow("回位落定", "settle")
+                        schedulePostMoveReapply("回位落定")
+                        onEnd?.invoke()
+                    }
+                }
+            })
         }
+        hostGeomAnimator = anim
+        anim.start()
     }
 
     /** 和播放胶囊同一个宽度口径：屏幕宽 × widthPercent，封顶 320dp */
@@ -1195,6 +1493,16 @@ class InboxPanelView(
             GlassStyle.applyTextContrast(view)
             return
         }
+        // dev-1363 §19.534：行底色始终归 GlassPillDrawable（或 StylePlateDrawable）。
+        // 若原底已被外部包成别的 Drawable（历史诊断 GP ↔ MediaG>GP 来回切），记一笔再重挂。
+        runCatching {
+            val prev = view.background
+            if (prev != null && prev !is GlassPillDrawable && prev !is StylePlateDrawable) {
+                rowBgResetCnt++
+                rowBgResetInfo = "${prev.javaClass.simpleName}→GP " +
+                    "${view.width}x${view.height}@${android.os.SystemClock.uptimeMillis() % 100000}"
+            }
+        }
         // dev-939（§19.90）：小胶囊与大小胶囊共用 GlassStyle 同一条材质链路；
         // 描边由样式档统一（不再用应用层/联系人层两套冷蓝/粉描边），
         // 底色/浓度/透明度与大胶囊一致，只多一层 +8% HSV 明度提亮。
@@ -1636,6 +1944,7 @@ class InboxPanelView(
         // 宿主逐行区域：每帧绘制前用行的真实位置重下。入场、退场、横滑、补位
         // 共用这一条，不再为每种动画单独 clear/重贴，避免漏一帧就留残影。
         container.viewTreeObserver.addOnPreDrawListener(rowRegionPreDraw)
+        registerCrossBlurWatch()
         container.post { syncRowRegions(force = true) }
         // 大胶囊纵向拖动时整组联动：面板跟着同一偏移平移，松手一起回弹
         DockBus.panelGroupDrag = { applyGroupDrag(it) }
@@ -1930,6 +2239,8 @@ class InboxPanelView(
             return
         }
         // 摘窗前收掉最后的逐行区域；退场过程中由 pre-draw 跟着行飞，不提前清。
+        cancelPostMoveReapply()
+        cancelBlurHeartbeat()
         stopRowRegions()
         hideAnimator = null
         enterAnimator?.cancel()
@@ -3043,7 +3354,7 @@ class InboxPanelView(
         repaintColumnRows(col)
         // 撤回层不再用逐行磨砂区域：一行胶囊的糊底已经烘在行背景里，再糊一层会发灰
         rowRegionSig = ""
-        root?.let { runCatching { RowBlurRegions.clearOn(it) } }
+        root?.let { runCatching { RowBlurRegions.clearOn(it, "进撤回层") } }
         // 撤回行必须满不透明：上次是面板，行可能停在入场动画的半透明中间帧
         groupAnimator?.cancel()
         groupAnimator = null

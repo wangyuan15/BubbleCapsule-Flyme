@@ -101,7 +101,9 @@ internal class MediaRowMaterials(private val host: Host) {
 
     /** 窗口材质确定后，把各行的背景按同一个判定重刷一遍（窗糊则行透明，反之走兜底） */
     fun refreshRowMaterials() {
-        val r = host.dp(RowMetrics.ROW_H_DP) / 2f
+        // dev-1346 §19.517：大胶囊圆角跟随「大胶囊形状」设置（横竖同口径），不再固定半高。
+        val rowH = host.dp(RowMetrics.ROW_H_DP).toFloat()
+        val r = GlassStyle.bigCapsuleCornerPx(host.context, rowH, rowH)
         arrayOf(host.musicBlock, host.messageRow, host.callRow, host.downloadRow, host.navRow).forEach { v ->
             if (v != null) applyCapsuleBackground(v, r)
         }
@@ -232,8 +234,12 @@ internal class MediaRowMaterials(private val host: Host) {
         val px = (GlassStyle.radiusDp(host.context) * host.context.resources.displayMetrics.density).toInt()
         runCatching { d.window?.setBackgroundBlurRadius(if (want) px else 0) }
         runCatching {
+            val wh = host.dp(RowMetrics.ROW_H_DP).toFloat()
             d.window?.setBackgroundDrawable(
-                windowBackgroundDrawable(host.root ?: d.window!!.decorView, host.dp(RowMetrics.ROW_H_DP) / 2f)
+                windowBackgroundDrawable(
+                    host.root ?: d.window!!.decorView,
+                    GlassStyle.bigCapsuleCornerPx(host.context, wh, wh)
+                )
             )
             IslandLayout.applyWindowBackgroundScale(d.window, host.context)
         }
@@ -250,7 +256,8 @@ internal class MediaRowMaterials(private val host: Host) {
         // 先把「行数 → 窗级开关」重判一次，再铺窗背景：
         // 反过来的话多行场景会先用旧状态画一块板，下一拍才清掉，肉眼能看见闪一下
         syncWindowBlurForRows(force = true)
-        val r = host.dp(RowMetrics.ROW_H_DP) / 2f
+        val wh2 = host.dp(RowMetrics.ROW_H_DP).toFloat()
+        val r = GlassStyle.bigCapsuleCornerPx(host.context, wh2, wh2)
         host.root?.let { hostView ->
             // 宿主接管时这层窗背景必须保持透明：不然配置一刷新，屏上就多出一枚空磨砂盘
             if (!host.mirrorMode && !host.rowRegionsActive) runCatching {

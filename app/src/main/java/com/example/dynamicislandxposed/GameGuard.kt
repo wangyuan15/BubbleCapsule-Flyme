@@ -182,6 +182,9 @@ object GameGuard {
     fun rootPeekActive(): Boolean =
         rootPeekUntil > android.os.SystemClock.elapsedRealtime()
 
+    fun rootPeekRemainingMs(): Long =
+        (rootPeekUntil - android.os.SystemClock.elapsedRealtime()).coerceAtLeast(0L)
+
     fun clearRootPeek() {
         rootPeekUntil = 0L
     }
@@ -196,6 +199,20 @@ object GameGuard {
     private var appGame = false
     private var appGameExitAt = 0L
 
+    // dev-1338：下拉面板期间抢无障碍前台的系统 UI 容器；仅在面板/rootPeek 有效期内延迟退出。
+    private val panelOverlayPackages = setOf(
+        "com.flyme.systemuitools",
+        "com.flyme.systemuiex",
+        "com.flyme.systemui",
+        "com.android.systemui"
+    )
+    private var lastPanelHoldLogAt = 0L
+
+    fun isPanelOverlayPackage(pkg: String?): Boolean {
+        val p = pkg?.trim()?.lowercase().orEmpty()
+        return p.isNotEmpty() && p in panelOverlayPackages
+    }
+
     fun isSuppressed(): Boolean {
         if (android.os.SystemClock.elapsedRealtime() < peekUntil) return false
         return local || external || appVideo || appGame
@@ -203,6 +220,13 @@ object GameGuard {
 
     /** 隐藏的起因是不是横屏视频（App 侧由宿主广播带过来，宿主侧自己判；App 自判兜底也算） */
     fun isVideoScene(): Boolean = videoLocal || videoExternal || appVideo
+
+    /** dev-1365 §19.536：测试台建窗被守护静默拦截时，把各分量打出来定位是哪一路没退。 */
+    fun stateText(): String {
+        val peek = android.os.SystemClock.elapsedRealtime() < peekUntil
+        return "supp=${isSuppressed()} local=$local external=$external " +
+            "appGame=$appGame appVideo=$appVideo videoLocal=$videoLocal videoExternal=$videoExternal peek=$peek"
+    }
 
     // ---------------------------------------------------------------- dev-961：App 自判兜底
     //
@@ -249,6 +273,9 @@ object GameGuard {
     /** dev-967：诊断用——App 自判横屏视频守护是否生效 */
     fun appVideoActive(): Boolean = appVideo
 
+    /** dev-1336：诊断用——App 自判游戏状态是否为真（不改变守护判定） */
+    fun appGameActive(): Boolean = appGame
+
     /**
      * dev-1006：App 侧自判游戏守护。
      * 宿主（SystemUI）仍跑旧 dev-962，且其 getRunningTasks 偶尔抓不到游戏（本机 QQ 飞车实测
@@ -260,7 +287,8 @@ object GameGuard {
         now: Long,
         pkg: String?,
         cls: String?,
-        unknownFullscreenLandscape: Boolean
+        unknownFullscreenLandscape: Boolean,
+        deferPanelOverlayExit: Boolean = false
     ): Boolean {
         val p = pkg?.trim().orEmpty()
         val v = if (p.isEmpty()) null else classify(context, p, cls)
@@ -273,6 +301,12 @@ object GameGuard {
                 appGame = true
                 val src = if (byPkg) v?.source else "未知全屏窗"
                 report = "App自判 游戏 ${p.ifEmpty { "未知包名" }}［${src ?: "名单"}${shortCls(cls)}］→ 隐藏"
+                FlowerLoopDiag.event("Guard", "App进游戏", report, dedupeMs = 1000L)
+                PullDiag.event(
+                    "App", "Guard",
+                    "enter pkg=$p cls=${cls.orEmpty()} src=${src ?: "-"} unknown=$byUnknown",
+                    dedupeMs = 200L
+                )
             }
             return isSuppressed()
         }
@@ -280,26 +314,74 @@ object GameGuard {
             appGameExitAt = 0L
             return isSuppressed()
         }
+        if (deferPanelOverlayExit && isPanelOverlayPackage(p)) {
+            // dev-1338：下拉面板把无障碍前台短暂切成 systemuitools/systemuiex 时，
+            // 只要 shade/rootPeek 仍在面板手势窗口内，就不启动 1.6s 退出计时。
+            appGameExitAt = 0L
+            if (now - lastPanelHoldLogAt >= 900L) {
+                lastPanelHoldLogAt = now
+                PullDiag.event(
+                    "App", "Guard",
+                    "hold-panel pkg=$p cls=${cls.orEmpty()} shade/peek active",
+                    dedupeMs = 800L
+                )
+            }
+            return isSuppressed()
+        }
         if (appGameExitAt == 0L) {
             appGameExitAt = now
+            FlowerLoopDiag.event("Guard", "App游戏退出保持", p.ifEmpty { "未知包名" }, dedupeMs = 1000L)
+            PullDiag.event(
+                "App", "Guard",
+                "miss pkg=$p cls=${cls.orEmpty()} hold=${EXIT_HOLD_MS}ms",
+                dedupeMs = 200L
+            )
             return isSuppressed()
         }
         if (now - appGameExitAt < EXIT_HOLD_MS) return isSuppressed()
         appGameExitAt = 0L
         appGame = false
         report = "App自判 游戏结束 → 显示"
+        FlowerLoopDiag.event("Guard", "App退游戏", p.ifEmpty { "未知包名" }, dedupeMs = 1000L)
+        PullDiag.event(
+            "App", "Guard",
+            "exit pkg=$p cls=${cls.orEmpty()} unknown=$byUnknown",
+            dedupeMs = 200L
+        )
         return isSuppressed()
     }
 
     fun setExternal(value: Boolean, video: Boolean = false) {
+        val nextVideo = value && video
+        val changed = external != value || videoExternal != nextVideo
         external = value
-        videoExternal = value && video
+        videoExternal = nextVideo
+        if (changed) {
+            FlowerLoopDiag.event(
+                "Guard", "外部状态",
+                "suppress=$value video=$video",
+                dedupeMs = 500L
+            )
+            PullDiag.event(
+                "App", "Guard",
+                "external=${if (value) "1" else "0"} video=${if (video) "1" else "0"}",
+                dedupeMs = 200L
+            )
+        }
     }
 
     fun setLocal(value: Boolean, why: String, video: Boolean = false) {
+        val changed = local != value
         local = value
         videoLocal = value && video
         report = why
+        if (changed) {
+            PullDiag.event(
+                "Guard", "Local",
+                "local=${if (value) "1" else "0"} video=${if (video) "1" else "0"} why=${why.take(80)}",
+                dedupeMs = 200L
+            )
+        }
     }
 
     /**
@@ -416,6 +498,7 @@ object GameGuard {
             if (!local) {
                 hideCount++
                 lastHideAt = stamp.format(java.util.Date())
+                FlowerLoopDiag.event("Guard", "宿主进守护", why, dedupeMs = 1000L)
             }
             local = true
             report = why
@@ -430,6 +513,7 @@ object GameGuard {
         if (exitSince == 0L) {
             exitSince = now
             report = "$why｜先保持隐藏 ${EXIT_HOLD_MS}ms"
+            FlowerLoopDiag.event("Guard", "退出保持", why, dedupeMs = 1000L)
             return isSuppressed()
         }
         val left = EXIT_HOLD_MS - (now - exitSince)
@@ -441,6 +525,7 @@ object GameGuard {
         local = false
         videoLocal = false
         report = why
+        FlowerLoopDiag.event("Guard", "宿主退守护", why, dedupeMs = 1000L)
         return isSuppressed()
     }
 

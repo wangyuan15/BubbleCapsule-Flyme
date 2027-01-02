@@ -1463,6 +1463,7 @@ class DynamicIslandHook {
             "｜模糊探测=${BlurSweep.report(BigCapsulePanelHost.peek()?.sweepRoot(), BigCapsulePanelHost.peek()?.sweepWindow()).joinToString("；")}" +
             "｜逐行区域=${RowBlurRegions.lastResult}" +
             "｜小面板区史=${RowBlurRegions.panelTraceSummary()}" +
+            "｜小面板精简史=${RowBlurRegions.compactPanelTraceSummary()}" +
             "｜通知皮肤探针=${ShadeSkinProbe.summary()}" +
             "｜通知玻璃=${ShadeGlassSkin.summary()}" +
             "｜签名=${BlurSweep.signatures().joinToString("；").take(260)}" +

@@ -353,22 +353,8 @@ class GlassPillDrawable(
         if (snapshot == null && wallpaperOn) GlassSnapshot.requestReshareIfNeeded(host.context)
         // dev-886：只有应用窗干净帧 + 非条带时，胶囊身后的背景才完整，可以把折射铺满整段弯折带宽
         val fullBand = stripBmp == null && GlassSnapshot.cleanFrame
-        // dev-1197 §19.351：App/宿主行窗与 ShadeGlass 同源保护——横屏窗口仍拿到竖屏壁纸帧时，
-        // 不做没有旋转矩阵的快照 UV 位移；系统窗模糊、Qyin、程序边和纯色兜底仍在后续绘制。
-        val landFrameMismatch = snapshot != null && runCatching {
-            GameGuard.isLandscape(host.context) && snapshot.height > snapshot.width
-        }.getOrDefault(false)
-        if (landFrameMismatch) {
-            landFrameSkipCount++
-            val nowLand = android.os.SystemClock.elapsedRealtime()
-            if (landFrameLastInfo.isBlank() || nowLand - landSkipInfoAt >= 1000L) {
-                landSkipInfoAt = nowLand
-                val p = screenPos()
-                landFrameLastInfo = "${snapshot?.width}x${snapshot?.height}@${p[0]},${p[1]}" +
-                    " ${r.width().toInt()}x${r.height().toInt()} $debugTag"
-            }
-        }
-        val frameBmp = if (landFrameMismatch) null else snapshot
+        // dev-1347 §19.518：横屏整体退回 1.05.16——撤销 dev-1197 横屏弃帧保护，横竖屏同口径采样快照。
+        val frameBmp = snapshot
         val usableSnapshot = frameBmp != null
         // dev-903：宿主 overlay 行窗拿不到系统模糊（fb=0）。磨砂打开时用快照的模糊副本
         // 铺中间磨砂层，再叠薄底色 + AGSL 边缘折射带：中间是糊的，边缘仍然折。
@@ -383,7 +369,7 @@ class GlassPillDrawable(
         if (debugTag == "win" || debugTag == "small-row") {
             winLastPos = "$posX,$posY"
             winLastMode = "live=$live fake=$fakeLive lens=$lensOn wp=$wallpaperOn stripSrc=$liveStripOn " +
-                "classic=$classic frosted=$frostedOn 横跳=$landFrameMismatch 帧=${when {
+                "classic=$classic frosted=$frostedOn 帧=${when {
                     stripBmp != null -> "条带${stripBmp.width}x${stripBmp.height}"
                     bitmapBmp != null -> "位图${bitmapBmp.width}x${bitmapBmp.height}"
                     else -> "无"
@@ -461,7 +447,7 @@ class GlassPillDrawable(
         // 底下的字会原样透出来，看起来也像残影。磨砂/折射开着时至少抬到 95% 不透明。
         // dev-931：live（系统 setBlurRegions 磨砂打底）即使条带短暂没到，也不能铺不透明兜底把
         // 系统磨砂盖死；中间继续透出系统模糊，四周由 GlassEdgeRim 兜高光。
-        val plateFallback = if ((snapshot == null || landFrameMismatch) && (frostedOn || lensOn) && !live) {
+        val plateFallback = if (snapshot == null && (frostedOn || lensOn) && !live) {
             val a = android.graphics.Color.alpha(fallbackColor)
             (maxOf(a, 0xF2) shl 24) or (fallbackColor and 0x00FFFFFF)
         } else fallbackColor
@@ -673,10 +659,9 @@ class GlassPillDrawable(
             } ?: -1f
             drawDiag = "live=$live fake=$fakeLive lens=$lensOn " +
                 "edge=${if (liveLike) 1 else 0} gpu=$gpuThisDraw path=$lastPath " +
-                "full=$fullBand 横跳=$landFrameMismatch " +
+                "full=$fullBand " +
                 "帧=${when {
                     frameBmp != null -> "可用"
-                    snapshot != null -> "横屏弃帧"
                     else -> "无"
                 }} tint=#${Integer.toHexString(capsuleTint)} a=$tintA keep=$keep " +
                 "band=${"%.1f".format(bandDiag)} r=${"%.1f".format(radius)}"
@@ -1039,6 +1024,24 @@ class GlassPillDrawable(
      * 默认 outline 是矩形，于是四角会露出一块方形模糊板；把 outline 设成和绘制一致的胶囊圆角，
      * 系统就会沿胶囊弧面裁掉四角。
      */
+    /**
+     * dev-1345 §19.516：给逐行系统模糊区返回与当前绘制一致的圆角。
+     * 行尚未完成 layout 时用调用方传入的完整宽高兜底；不按横向裁剪后的可见宽度重算。
+     */
+    fun actualCornerRadius(fallbackWidth: Float = -1f, fallbackHeight: Float = -1f): Float {
+        val boundsW = bounds.width().toFloat()
+        val boundsH = bounds.height().toFloat()
+        var w = if (boundsW > 0f) boundsW else fallbackWidth
+        val h = if (boundsH > 0f) boundsH else fallbackHeight
+        if (contentWidthPx > 0f && contentWidthPx < w - 1f) w = contentWidthPx
+        if (w <= 0f || h <= 0f) return 0f
+        return if (fixedRadiusPx > 0f) {
+            fixedRadiusPx.coerceAtMost(minOf(w, h) / 2f)
+        } else {
+            minOf(w, h) / 2f
+        }
+    }
+
     override fun getOutline(outline: android.graphics.Outline) {
         val r = RectF(bounds)
         if (r.width() <= 0f || r.height() <= 0f) {
@@ -1137,16 +1140,6 @@ class GlassPillDrawable(
         /** 窗口入口最后一次真正喂给 shader 的常量 */
         @Volatile
         var winUniforms = ""
-
-        /** dev-1197 §19.351：横屏宿主仍拿到竖屏帧时跳过快照/AGSL 采样的次数与末帧尺寸 */
-        @Volatile
-        var landFrameSkipCount = 0
-
-        @Volatile
-        var landFrameLastInfo = ""
-
-        @Volatile
-        var landSkipInfoAt = 0L
 
         /** dev-1020：窗口玻璃最近一次 draw 的屏幕坐标/材质分支/帧源，收起后仍保留 */
         @Volatile

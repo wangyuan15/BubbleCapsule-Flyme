@@ -71,7 +71,7 @@ internal object HostInboxPanel {
         // 背后的磨砂先消失」的闪断。窗摘掉时 SurfaceControl 一起销毁；只有没开
         // 逐行区域的旧路径才需要在这里清一次。
         p.onExitStart = {
-            if (!p.rowRegionsFollowing()) runCatching { RowBlurRegions.clearOn(p.contentRoot()) }
+            if (!p.rowRegionsFollowing()) runCatching { RowBlurRegions.clearOn(p.contentRoot(), "宿主未接管退场") }
         }
         appCtx = context.applicationContext ?: context
         if (yPx > 0) fallbackY = yPx
@@ -159,7 +159,9 @@ internal object HostInboxPanel {
         val r = RowBlurRegions.applyOn(
             p.contentRoot(), rows,
             RowBlurRegions.PANEL_RADIUS_SCALE, RowBlurRegions.PANEL_RADIUS_MAX_DP,
-            traceTag = "push"
+            traceTag = "push",
+            reason = "宿主推数据",
+            bigCapsule = false
         )
         p.setSystemRegionBlur(r.startsWith("已下发"))
         // 宿主进程的日志/prefs App 读不到：把结果广播回去落盘，诊断页直接看
@@ -171,13 +173,22 @@ internal object HostInboxPanel {
         var lastResult = r
         for (tick in 0 until 25) {
             p.postDelayed({
-                if (!p.isShowing() || p.rowsMoving()) return@postDelayed
+                if (!p.isShowing()) return@postDelayed
+                if (p.rowsMoving()) {
+                    RowBlurRegions.recordEvent("skip", "retry t=$tick ms=${120 + tick * 120} rowsMoving")
+                    return@postDelayed
+                }
                 val now = p.rowViews()
-                if (now.isEmpty()) return@postDelayed
+                if (now.isEmpty()) {
+                    RowBlurRegions.recordEvent("skip", "retry t=$tick ms=${120 + tick * 120} empty")
+                    return@postDelayed
+                }
                 val again = RowBlurRegions.applyOn(
                     p.contentRoot(), now,
                     RowBlurRegions.PANEL_RADIUS_SCALE, RowBlurRegions.PANEL_RADIUS_MAX_DP,
-                    traceTag = "retry"
+                    traceTag = "retry",
+                    reason = "宿主补刷",
+                    bigCapsule = false
                 )
                 p.setSystemRegionBlur(again.startsWith("已下发"))
                 if (again != lastResult) {
@@ -186,17 +197,32 @@ internal object HostInboxPanel {
                 }
             }, 120L + tick * 120L)
         }
+        // dev-1353：每次新数据推送后安排稳定期只读心跳；不改下发时序。
+        p.scheduleBlurHeartbeat("push${rows.size}")
         // 布局再变（行增删/补位）也跟着重下发
+        var lastLayoutRes = ""
         p.watchRowLayout {
-            if (!p.isShowing() || p.rowsMoving()) return@watchRowLayout
+            if (!p.isShowing()) return@watchRowLayout
+            if (p.rowsMoving()) {
+                RowBlurRegions.recordEvent("skip", "layout rowsMoving")
+                return@watchRowLayout
+            }
             val now = p.rowViews()
             if (now.isNotEmpty()) {
                 val res = RowBlurRegions.applyOn(
                     p.contentRoot(), now,
                     RowBlurRegions.PANEL_RADIUS_SCALE, RowBlurRegions.PANEL_RADIUS_MAX_DP,
-                    traceTag = "layout"
+                    traceTag = "layout",
+                    reason = "宿主布局变",
+                    bigCapsule = false
                 )
                 p.setSystemRegionBlur(res.startsWith("已下发"))
+                if (res != lastLayoutRes) {
+                    lastLayoutRes = res
+                    runCatching {
+                        IslandBridge.hostBlurProbe(context, "逐行区域(layout落定)：$res ｜ 面板${p.realBlurState()}")
+                    }
+                }
             }
         }
     }
@@ -357,7 +383,13 @@ internal object HostInboxPanel {
         }
         if (target <= 0 || target == cur) return
         p.setHostGeometry(target, -1)
-        p.applyHostGeometry()
+        // dev-1348 §19.519：窗口移完落定后再强制重贴一次逐行区域，并回传宿主诊断。
+        p.applyHostGeometry(onEnd = {
+            val res = runCatching { p.forceRowRegionsNow("宿主移窗后重贴", "rebase") }.getOrDefault("")
+            runCatching {
+                IslandBridge.hostBlurProbe(ctx, "逐行区域(rebase落定)：$res ｜ 面板${p.realBlurState()}")
+            }
+        })
         runCatching {
             IslandBridge.hostBigEvent(
                 ctx, 0, "panel",

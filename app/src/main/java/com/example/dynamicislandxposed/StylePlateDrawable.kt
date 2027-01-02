@@ -58,14 +58,22 @@ class StylePlateDrawable(
     private var shadowKeyColor = 0
     private var shadowKeyBottom = -1f
 
+    /** dev-1345 §19.516：逐行模糊区跟随纯色底板的真实圆角。 */
+    fun actualCornerRadius(fallbackWidth: Float = -1f, fallbackHeight: Float = -1f): Float {
+        val w = if (bounds.width() > 0) bounds.width().toFloat() else fallbackWidth
+        val h = if (bounds.height() > 0) bounds.height().toFloat() else fallbackHeight
+        if (w <= 0f || h <= 0f) return 0f
+        return if (fixedRadius) {
+            radiusPx.coerceAtMost(minOf(w, h) / 2f)
+        } else {
+            minOf(w, h) / 2f
+        }
+    }
+
     override fun draw(canvas: Canvas) {
         val r = rect.also { it.set(bounds) }
         if (r.width() <= 0f || r.height() <= 0f) return
-        val rad = if (fixedRadius) {
-            radiusPx.coerceAtMost(minOf(r.width(), r.height()) / 2f)
-        } else {
-            minOf(r.width(), r.height()) / 2f
-        }
+        val rad = actualCornerRadius(r.width(), r.height())
         val style = if (styleOverride >= 0) styleOverride else GlassStyle.style(ctx)
         val unit = ctx.resources.displayMetrics.density.coerceAtLeast(1f)
 

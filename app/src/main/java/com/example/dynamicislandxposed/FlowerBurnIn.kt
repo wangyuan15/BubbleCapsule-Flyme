@@ -2,7 +2,11 @@ package com.example.dynamicislandxposed
 
 import android.animation.ValueAnimator
 import android.app.KeyguardManager
+import android.content.BroadcastReceiver
 import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
+import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.os.PowerManager
@@ -62,6 +66,12 @@ internal object FlowerBurnIn {
     private var lastAlpha = -1f
     private var brightUntil = 0L
     private var screenPaused = false
+    // dev-1393 §19.564：亮灭屏即时监听（广播），亮屏立即归位、息屏立即进入防烧屏轮换节拍。
+    private var screenReceiverRegistered = false
+    private var screenReceiverCtx: Context? = null
+    @Volatile private var lastInteractive: Boolean? = null
+    @Volatile private var screenOnCnt = 0L
+    @Volatile private var screenOffCnt = 0L
 
     // 宿主进程配置副本（SystemUI 读不到 App prefs，由 CONFIG 广播下发）
     @Volatile private var hostAlphaPct = 100
@@ -107,6 +117,70 @@ internal object FlowerBurnIn {
     private fun screenInteractive(context: Context): Boolean = runCatching {
         (context.getSystemService(Context.POWER_SERVICE) as? PowerManager)?.isInteractive == true
     }.getOrDefault(true)
+
+    private val screenReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            when (intent?.action) {
+                Intent.ACTION_SCREEN_ON -> onScreenInteractiveChanged(true)
+                Intent.ACTION_SCREEN_OFF -> onScreenInteractiveChanged(false)
+            }
+        }
+    }
+
+    private fun ensureScreenReceiver(ctx: Context) {
+        if (screenReceiverRegistered) return
+        val appCtx = ctx.applicationContext ?: ctx
+        val f = IntentFilter().apply {
+            addAction(Intent.ACTION_SCREEN_ON)
+            addAction(Intent.ACTION_SCREEN_OFF)
+        }
+        val ok = runCatching {
+            if (Build.VERSION.SDK_INT >= 33) {
+                appCtx.registerReceiver(screenReceiver, f, Context.RECEIVER_NOT_EXPORTED)
+            } else {
+                @Suppress("UnspecifiedRegisterReceiverFlag")
+                appCtx.registerReceiver(screenReceiver, f)
+            }
+        }.isSuccess
+        if (ok) {
+            screenReceiverRegistered = true
+            screenReceiverCtx = appCtx
+            lastInteractive = screenInteractive(appCtx)
+        }
+    }
+
+    private fun releaseScreenReceiver() {
+        if (!screenReceiverRegistered) return
+        runCatching { screenReceiverCtx?.unregisterReceiver(screenReceiver) }
+        screenReceiverRegistered = false
+        screenReceiverCtx = null
+        lastInteractive = null
+    }
+
+    private fun scheduleTick(delay: Long) {
+        handler.removeCallbacks(tick)
+        if (started && targets.isNotEmpty()) handler.postDelayed(tick, delay)
+    }
+
+    /** dev-1393 §19.564：亮屏立即归位并停移，息屏立即恢复 60 秒/8 格点防烧屏轮换。 */
+    private fun onScreenInteractiveChanged(on: Boolean) {
+        if (lastInteractive == on) return
+        lastInteractive = on
+        if (on) {
+            screenOnCnt++
+            moveAnim?.cancel(); moveAnim = null
+            screenPaused = true
+            pausedReason = "亮屏"
+            resetPoint()
+            scheduleTick(STEP_MS)
+        } else {
+            screenOffCnt++
+            screenPaused = false
+            pausedReason = ""
+            lastStepAt = SystemClock.elapsedRealtime()
+            scheduleTick(STEP_MS)
+        }
+    }
 
     private fun isNight(): Boolean {
         val h = Calendar.getInstance().get(Calendar.HOUR_OF_DAY)
@@ -172,6 +246,15 @@ internal object FlowerBurnIn {
             pausedReason = ""
         }
         val t = targets[key]!!
+        ensureScreenReceiver(t.ctx)
+        val interactive = screenInteractive(t.ctx)
+        lastInteractive = interactive
+        if (interactive && curDx != 0f || interactive && curDy != 0f) {
+            moveAnim?.cancel(); moveAnim = null
+            point = 0; curDx = 0f; curDy = 0f
+        }
+        screenPaused = interactive
+        if (interactive) pausedReason = "亮屏"
         runCatching { alpha(currentAlpha(t.ctx)) }
         runCatching { move(curDx, curDy) }
         ensureTicker()
@@ -185,6 +268,7 @@ internal object FlowerBurnIn {
             moveAnim?.cancel(); moveAnim = null
             handler.removeCallbacks(tick)
             handler.removeCallbacks(alphaPoll)
+            releaseScreenReceiver()
             started = false
         }
     }
@@ -203,7 +287,12 @@ internal object FlowerBurnIn {
         if (started) return
         started = true
         lastStepAt = SystemClock.elapsedRealtime()
-        handler.postDelayed(tick, STEP_MS)
+        val ctx = targets.values.firstOrNull()?.ctx
+        val interactive = ctx?.let { screenInteractive(it) } ?: false
+        lastInteractive = interactive
+        screenPaused = interactive
+        if (interactive) pausedReason = "亮屏"
+        scheduleTick(STEP_MS)
         handler.postDelayed(alphaPoll, ALPHA_POLL_MS)
     }
 
@@ -243,10 +332,10 @@ internal object FlowerBurnIn {
                         resetPoint()
                         pausedReason = why
                     }
-                    handler.postDelayed(this, STEP_MS)
+                    scheduleTick(STEP_MS)
                 } else {
                     screenPaused = false
-                    handler.postDelayed(this, RESUME_MS)
+                    scheduleTick(RESUME_MS)
                 }
                 return
             }
@@ -280,7 +369,7 @@ internal object FlowerBurnIn {
             }
             moveAnim = anim
             anim.start()
-            handler.postDelayed(this, STEP_MS)
+            scheduleTick(STEP_MS)
         }
     }
 
@@ -299,7 +388,8 @@ internal object FlowerBurnIn {
         val why = pausedReason.ifEmpty { pauseReason() ?: "-" }
         val a = currentAlpha(context)
         val dim = if (enabled(context) && (lockedNow(context) || isNight())) " 降亮=锁/夜" else ""
+        val swap = " 换屏[亮$screenOnCnt/灭$screenOffCnt]"
         return "防烧屏:${if (enabled(context)) "开" else "关"} dx=$dx dy=$dy 点=${point + 1}/${POINTS.size} " +
-            "上次=${age}s 暂停=$why 底=${alphaPercent(context)}% 实α=${"%.2f".format(a)}$dim"
+            "上次=${age}s 暂停=$why 底=${alphaPercent(context)}% 实α=${"%.2f".format(a)}$dim$swap"
     }
 }

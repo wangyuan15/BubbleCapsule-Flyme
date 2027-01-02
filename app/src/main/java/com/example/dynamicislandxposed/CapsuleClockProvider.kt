@@ -187,13 +187,29 @@ class CapsuleClockProvider : ContentProvider() {
                     val hpx = extras?.getInt("hostPx", -1) ?: -1
                     if (hpx >= 0) main.post { LiveReserve.onHostSidePx(hpx) }
                     if (rb > 0 || bh > 0 || sv >= 0) main.post { LiveReserve.onCardRow(rb, bh, sv, off) }
-                    // dev-964：root 侧状态栏窗（ty2000）可见性 → App 侧 topPulled() 的 OR 来源之一
+                    // dev-964：root 侧状态栏窗（ty2000）可见性 → App 侧 topPulled() 的 OR 来源之一。
+                    // dev-1334：sbVis 必须带来源；只有 SystemUI 状态栏专用 row 通道可写该判定。
                     if (extras?.containsKey("sbVis") == true) {
                         val sbv = extras.getBoolean("sbVis")
-                        main.post { LiveReserve.onSbProbeVisible(sbv) }
+                        val source = "row/${pkgs.firstOrNull() ?: "uid=$uid"}"
+                        logSbSource("accept", "row", uid, pkgs, sbv)
+                        main.post { LiveReserve.onSbProbeVisible(sbv, source) }
                     }
                     val gone = extras?.getLong("rowGoneMs", 0L) ?: 0L
                     if (gone > 0L) main.post { LiveReserve.onRowGone(gone) }
+                    val geo2000 = extras?.getString("geo2000")
+                    val geo2040 = extras?.getString("geo2040")
+                    if (!geo2000.isNullOrBlank() || !geo2040.isNullOrBlank()) {
+                        main.post { LiveReserve.onHostGeo(geo2000, geo2040) }
+                    }
+                    extras?.getString("sbC")?.takeIf { it.isNotBlank() }?.let { sc ->
+                        main.post { LiveReserve.onSbContent(sc) }
+                    }
+                    // dev-1339：主 SystemUI showTransient(statusBars) 序号递增 → 一次性下拉沿
+                    // dev-1341：带宿主进程代次 trGen，App 侧据此区分重启后的新序号
+                    val trSeq = extras?.getLong("trSeq", 0L) ?: 0L
+                    val trGen = extras?.getLong("trGen", 0L) ?: 0L
+                    if (trSeq > 0L) main.post { LiveReserve.onTransientStatusBar(trGen, trSeq) }
                     return Bundle().apply { putBoolean("ok", true) }
                 }
                 if (role == "card_hello") {
@@ -221,6 +237,16 @@ class CapsuleClockProvider : ContentProvider() {
                             "shade_glass_enabled",
                             runCatching { GlassStyle.shadeGlassActive(ctx) }.getOrDefault(false)
                         )
+                        // dev-1389 §19.560：编辑/独编面板活跃 → system_server 行探针停抓条带。
+                        putBoolean("strip_capture_pause", GlassSnapshot.editPanelCapturePause)
+                    }
+                }
+                if (role == "strip_panel") {
+                    val active = extras?.getBoolean("active", false) ?: false
+                    GlassSnapshot.setEditPanelCapturePause(active)
+                    return Bundle().apply {
+                        putBoolean("ok", true)
+                        putBoolean("active", active)
                     }
                 }
                 if (role == "glass_strip") {
@@ -249,10 +275,18 @@ class CapsuleClockProvider : ContentProvider() {
                     extras?.getString("note")?.let { n -> main.post { LiveReserve.onWmNote(n) } }
                 }
                 extras?.getBoolean("shade", false)?.let { sv -> main.post { LiveReserve.onWmShade(sv) } }
-                // dev-964：publish(role=bar) 心跳里若带状态栏窗可见性也转过去（row 分支已单独处理）
+                // dev-964：publish(role=bar) 心跳里若带状态栏窗可见性也转过去（row 分支已单独处理）。
+                // dev-1334：card/wm/cardwin 等进程不拥有 ty2000，其默认 sbVis=false 不能覆盖
+                // SystemUI row/bar 通道；只保留主 SystemUI 的 bar publish 作为旧心跳兜底。
                 if (role != "row" && extras?.containsKey("sbVis") == true) {
                     val sbv = extras.getBoolean("sbVis")
-                    main.post { LiveReserve.onSbProbeVisible(sbv) }
+                    val source = "$role/${pkgs.firstOrNull() ?: "uid=$uid"}"
+                    if (role == "bar") {
+                        logSbSource("accept", "bar", uid, pkgs, sbv)
+                        main.post { LiveReserve.onSbProbeVisible(sbv, source) }
+                    } else {
+                        logSbSource("ignore", role.ifEmpty { "unknown" }, uid, pkgs, sbv)
+                    }
                 }
                 // 2005 卡窗底边：测试台上探针每 500ms 心跳带一次，App 用它判断「卡还在屏」
                 extras?.getInt("card2005", -1)?.takeIf { it >= 0 }?.let { b5 ->
@@ -418,5 +452,81 @@ class CapsuleClockProvider : ContentProvider() {
         const val EXTRA_ACTION = "__bridge_action"
 
         val URI: Uri = Uri.parse("content://$AUTHORITY")
+
+        // dev-1335：SbSrc 心跳约每 200ms 一次，逐拍入环会冲掉进守护瞬间。
+        // 这里只保留“首次/值变化”事件，并按 5s 输出分来源计数；不参与 sbVis 判定。
+        private val sbLastValue =
+            java.util.concurrent.ConcurrentHashMap<String, Boolean>()
+        private val sbIntervalCount =
+            java.util.concurrent.ConcurrentHashMap<String, java.util.concurrent.atomic.AtomicLong>()
+        private val sbPidCmdline =
+            java.util.concurrent.ConcurrentHashMap<Int, String>()
+        private val sbAggLock = Any()
+        private var sbAggAt = 0L
+
+        private fun sbPkg(uid: Int, pkgs: Array<out String>?): String =
+            pkgs?.firstOrNull() ?: "uid=$uid"
+
+        private fun sbCmdline(pid: Int): String {
+            if (pid <= 0) return ""
+            sbPidCmdline[pid]?.let { return it }
+            val cmd = runCatching {
+                java.io.File("/proc/$pid/cmdline").readBytes()
+                    .toString(Charsets.UTF_8)
+                    .trimEnd('\u0000')
+                    .replace('\u0000', ':')
+                    .take(80)
+            }.getOrDefault("")
+            if (cmd.isNotBlank()) sbPidCmdline[pid] = cmd
+            return cmd
+        }
+
+        fun logSbSource(
+            decision: String,
+            role: String,
+            uid: Int,
+            pkgs: Array<out String>?,
+            visible: Boolean
+        ) {
+            val pkg = sbPkg(uid, pkgs)
+            val pid = android.os.Binder.getCallingPid()
+            val cmd = sbCmdline(pid)
+            val detail = if (cmd.isNotBlank() && cmd != pkg) {
+                "$role/$pkg|pid=$pid|$cmd"
+            } else {
+                "$role/$pkg|pid=$pid"
+            }
+            val stateKey = "$decision/$detail"
+            val countKey = "$decision $role/$pkg"
+            val prev = sbLastValue.put(stateKey, visible)
+            sbIntervalCount.computeIfAbsent(countKey) {
+                java.util.concurrent.atomic.AtomicLong(0)
+            }.incrementAndGet()
+
+            if (prev == null || prev != visible) {
+                PullDiag.event(
+                    "App", "SbSrc",
+                    "$decision src=$detail sb=${if (visible) "1" else "0"}" +
+                        if (prev == null) " first=1" else " change=1",
+                    dedupeMs = 0L,
+                    key = "sb-src-state:$stateKey:$visible"
+                )
+            }
+
+            val now = android.os.SystemClock.elapsedRealtime()
+            val agg = synchronized(sbAggLock) {
+                if (now - sbAggAt >= 5000L) {
+                    sbAggAt = now
+                    sbIntervalCount.entries
+                        .sortedBy { it.key }
+                        .joinToString(" ") { "${it.key}=${it.value.getAndSet(0)}" }
+                } else {
+                    null
+                }
+            }
+            if (!agg.isNullOrBlank()) {
+                PullDiag.event("App", "SbCnt", "5s $agg", dedupeMs = 0L)
+            }
+        }
     }
 }

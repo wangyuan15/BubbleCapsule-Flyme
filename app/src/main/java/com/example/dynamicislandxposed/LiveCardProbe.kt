@@ -770,12 +770,93 @@ internal object LiveCardProbe {
             hookCount += Hooks.hookAll(vri, "setFrame") { p -> onFrame(p) }
         }
         Hooks.log("卡片探针[$role]：hooks=$hookCount（ViewRootImpl=${vri != null}）")
+        runCatching { installTransientProbe(cl) }
+            .onFailure { Hooks.log("Transient探针安装失败：${it.javaClass.simpleName} ${it.message}") }
         mainHandler.postDelayed(steadyScan, 400L)
         mainHandler.postDelayed(idleTicker, 3000L)
         mainHandler.postDelayed(recorder, 500L)
         if (role == "card") {
             startCardHeartbeat()
             sendHello()
+        }
+    }
+
+    /**
+     * dev-1338：只读取证 SystemUI transient bar（沉浸游戏第一下从顶边唤出状态栏）。
+     * 本版只写 Host/Transient，不参与 shade/sb/top/rootPeek 判定；Flyme 若改类名/签名也不能影响主探针。
+     */
+    private fun installTransientProbe(cl: ClassLoader) {
+        val q = Hooks.findClass("com.android.systemui.statusbar.CommandQueue", cl)
+        if (q == null) {
+            Hooks.log("Transient探针：未找到 CommandQueue")
+            return
+        }
+        val showCount = Hooks.hookAll(q, "showTransient") { p ->
+            logTransient("show", p.args)
+        }
+        val abortCount = Hooks.hookAll(q, "abortTransient") { p ->
+            logTransient("abort", p.args)
+        }
+        Hooks.log("Transient探针：show=$showCount abort=$abortCount")
+    }
+
+    // dev-1339：showTransient(statusBars) 序号；主 SystemUI 递增后随 role=row 立即推给 App。
+    @Volatile
+    private var transientSbSeq = 0L
+
+    // dev-1341：宿主进程代次。SystemUI 进程重启后 transientSbSeq 会从 0 重数，
+    // App 侧必须靠代次变化重置上一轮序号，否则新序号会被当成旧序号丢弃。
+    private val transientSbGen: Long = runCatching {
+        (android.os.Process.myPid().toLong() shl 32) or
+            (android.os.SystemClock.elapsedRealtime() and 0xFFFFFFFFL)
+    }.getOrDefault(0L)
+
+    @Volatile
+    private var transientLastPushAt = 0L
+
+    private fun logTransient(action: String, args: Array<Any?>?) {
+        val displayId = args?.getOrNull(0)?.toString() ?: "-"
+        val typeArg = args?.getOrNull(1)
+        val typeText = when (typeArg) {
+            is Int -> "0x${Integer.toHexString(typeArg)}"
+            is IntArray -> typeArg.joinToString("|") { "0x${Integer.toHexString(it)}" }
+            else -> typeArg?.toString() ?: "-"
+        }
+        val sbMask = runCatching { android.view.WindowInsets.Type.statusBars() }.getOrDefault(0)
+        val hasStatusBar = when (typeArg) {
+            is Int -> sbMask != 0 && (typeArg and sbMask) != 0
+            is IntArray -> sbMask != 0 && typeArg.any { (it and sbMask) != 0 }
+            else -> false
+        }
+        PullDiag.event(
+            "Host", "Transient",
+            "$action d=$displayId types=$typeText sb=${if (hasStatusBar) 1 else 0}",
+            dedupeMs = 120L,
+            key = "transient:$action:$typeText:$hasStatusBar"
+        )
+        // dev-1339：只把主屏的 showTransient(statusBars) 计为一次新的“轻拉状态栏”沿。
+        if (action == "show" && hasStatusBar && displayId == "0" && role == "bar") {
+            val now = android.os.SystemClock.uptimeMillis()
+            var seq = 0L
+            synchronized(this) {
+                if (transientLastPushAt == 0L || now - transientLastPushAt >= 300L) {
+                    transientLastPushAt = now
+                    transientSbSeq++
+                    seq = transientSbSeq
+                }
+            }
+            if (seq > 0L) {
+                val pushSeq = seq
+                mainHandler.post {
+                    runCatching { pushRow() }
+                    PullDiag.event(
+                        "Host", "TransientEdge",
+                        "push gen=$transientSbGen seq=$pushSeq",
+                        dedupeMs = 100L,
+                        key = "trPush:$transientSbGen:$pushSeq"
+                    )
+                }
+            }
         }
     }
 
@@ -1270,6 +1351,16 @@ internal object LiveCardProbe {
         if (role != "bar") return
         val ctx = appCtx ?: Hooks.currentApplication()?.also { appCtx = it } ?: return
         runCatching {
+            val pushSig = "sb=$sbVisible shade=$shadeVisible barH=$barRootH row=$rowBottomNow"
+            if (pushSig != lastPushSig) {
+                lastPushSig = pushSig
+                PullDiag.event(
+                    "Host", "Push",
+                    pushSig,
+                    dedupeMs = 60L,
+                    key = "push:$pushSig"
+                )
+            }
             val b = android.os.Bundle().apply {
                 putString("role", "row")
                 putInt("rowBottom", rowBottomNow)
@@ -1279,6 +1370,15 @@ internal object LiveCardProbe {
                 putBoolean("shadeVis", shadeVisible)
                 // dev-964：状态栏窗可见（root 侧）——App 侧与 Insets 探针取 OR
                 putBoolean("sbVis", sbVisible)
+                // dev-1336：只读几何摘要，不参与 shade/sb/top 判定
+                putString("geo2000", geo2000)
+                putString("geo2040", geo2040)
+                // dev-1337：状态栏内容链只读摘要，不参与判定
+                putString("sbC", sbContent)
+                // dev-1339：showTransient(statusBars) 递增序号，App 侧守护 rootPeek 一次性沿
+                // dev-1341：带宿主进程代次，重启后允许序号从头计数
+                putLong("trSeq", transientSbSeq)
+                putLong("trGen", transientSbGen)
                 putLong("shadeOffAt", shadeOffAt)
                 // 缓存行已经连续读不到多久：>0 就是「卡正在缩成小胶囊」，App 据此秒回位
                 putLong("rowGoneMs", if (rowGoneAt > 0L)
@@ -1296,6 +1396,16 @@ internal object LiveCardProbe {
 
     private val shadeRowHist = ArrayList<String>(4)
     private var lastShadeSig = ""
+    // dev-1333：下拉只读取证环的原始窗签名（只用于日志去重，不参与任何判定）
+    private var lastRaw2000 = ""
+    private var lastRaw2040 = ""
+    private var lastPushSig = ""
+
+    // dev-1336：最近一次 ty2000/ty2040 几何摘要，随 row 通道给 App GuardBase 取证。
+    @Volatile private var geo2000 = "-"
+    @Volatile private var geo2040 = "-"
+    // dev-1337：ty2000 状态栏内容链摘要，随 row 通道给 App GuardBase 取证；不参与判定。
+    @Volatile private var sbContent = "-"
 
     fun shadeRowHistText(): String = synchronized(shadeRowHist) {
         if (shadeRowHist.isEmpty()) "无" else shadeRowHist.joinToString(" › ")
@@ -1396,6 +1506,9 @@ internal object LiveCardProbe {
             val vis = r.first
             val bh = r.second
             val sb = r.third
+            val prevVis = shadeVisible
+            val prevSb = sbVisible
+            val prevBh = barRootH
             var dirty = false
             if (vis != shadeVisible) {
                 shadeVisible = vis
@@ -1427,6 +1540,16 @@ internal object LiveCardProbe {
             if (bh != barRootH) {
                 barRootH = bh
                 dirty = true
+            }
+            if (prevVis != vis || prevSb != sb || prevBh != bh) {
+                PullDiag.event(
+                    "Host", "Tick",
+                    "2040=${if (prevVis) "1" else "0"}→${if (vis) "1" else "0"} " +
+                        "2000shown=${if (prevSb) "1" else "0"}→${if (sb) "1" else "0"} " +
+                        "barH=$prevBh→$bh",
+                    dedupeMs = 40L,
+                    key = "tick:$prevVis:$vis:$prevSb:$sb:$prevBh:$bh"
+                )
             }
             // 卡在屏时顺手读一眼缓存行的真实底：收起动画里它会从 393 一路降到 284/240，
             // 让位就能贴着卡一起收，而不是等卡彻底没了再跳回原位（用户 05:38 指出的）。
@@ -1485,12 +1608,101 @@ internal object LiveCardProbe {
         mainHandler.postDelayed(shadeTick, 60L)
     }
 
+    // dev-1337：状态栏内容链只读摘要（有效 alpha 乘积、链上 translationY 之和、isShown、高度）。
+    // 只写日志和随 row 通道透传，不参与 shade/sb/top 判定。
+    private fun statusBarContentSummary(root: View): String {
+        val out = StringBuilder()
+        fun chainAlpha(v: View): Float {
+            var a = 1f
+            var cur: View? = v
+            var d = 0
+            while (d < 16) {
+                val c = cur ?: break
+                a *= c.alpha
+                if (c === root) break
+                cur = c.parent as? View
+                d++
+            }
+            return a
+        }
+        fun chainTy(v: View): Int {
+            var ty = 0f
+            var cur: View? = v
+            var d = 0
+            while (d < 16) {
+                val c = cur ?: break
+                ty += c.translationY
+                if (c === root) break
+                cur = c.parent as? View
+                d++
+            }
+            return ty.toInt()
+        }
+        var gotC = false
+        var gotB = false
+        fun walk(v: View, d: Int) {
+            if (d > 12 || (gotC && gotB) || out.length > 150) return
+            val cn = v.javaClass.simpleName
+            val idn = if (cn.contains("PhoneStatusBarView")) "status_bar" else idNameOf(v)
+            if (!gotC && idn == "status_bar_contents") {
+                gotC = true
+                out.append("C[sh=").append(if (v.isShown) 1 else 0)
+                    .append(" a=").append("%.2f".format(chainAlpha(v)))
+                    .append(" ty=").append(chainTy(v))
+                    .append(" h=").append(v.height).append("] ")
+            }
+            if (!gotB && (idn == "status_bar" || cn.contains("PhoneStatusBarView"))) {
+                gotB = true
+                out.append("B[sh=").append(if (v.isShown) 1 else 0)
+                    .append(" a=").append("%.2f".format(chainAlpha(v)))
+                    .append(" ty=").append(chainTy(v))
+                    .append(" h=").append(v.height).append("]")
+            }
+            if (v is ViewGroup) {
+                for (i in 0 until v.childCount) {
+                    val c = v.getChildAt(i) ?: continue
+                    walk(c, d + 1)
+                }
+            }
+        }
+        runCatching { walk(root, 0) }
+        return out.toString().trim().ifEmpty { "-" }
+    }
+
+    // dev-1337：通知/控制中心容器进度只读摘要（仅 ty2040，用于区分状态栏临显与完整面板展开）。
+    private fun qsProgressSummary(root: View): String {
+        var found: View? = null
+        fun walk(v: View, d: Int) {
+            if (d > 14 || found != null) return
+            if (v.javaClass.simpleName.contains("MzQSContainerImpl")) {
+                found = v
+                return
+            }
+            if (v is ViewGroup) {
+                for (i in 0 until v.childCount) {
+                    val c = v.getChildAt(i) ?: continue
+                    walk(c, d + 1)
+                }
+            }
+        }
+        runCatching { walk(root, 0) }
+        val q = found ?: return "-"
+        val p = IntArray(2)
+        runCatching { q.getLocationOnScreen(p) }
+        return "${q.height}h y=${p[1]} ty=${q.translationY.toInt()} a=${"%.2f".format(q.alpha)} v=${q.visibility}"
+    }
+
     private fun scanShadeRow() {
         val sb = StringBuilder()
+        val raw2000 = StringBuilder()
+        val raw2040 = StringBuilder()
+        val geo2000Buf = StringBuilder()
+        val geo2040Buf = StringBuilder()
         var rowBottom = 0
         var rowTopSeen = Int.MAX_VALUE
         var shadeVis = false
         var sbShown = false
+        var qsProg = "-"
         runCatching {
             val cls = Class.forName("android.view.WindowManagerGlobal")
             val inst = cls.getMethod("getInstance").invoke(null)
@@ -1506,6 +1718,27 @@ internal object LiveCardProbe {
                 val ty = ps.getOrNull(i)?.type ?: 0
                 // dev-1071：只读记录通知中心/控制中心皮肤 hook 候选，不参与让位与绘制。
                 runCatching { ShadeSkinProbe.scan(root, ty) }
+                if (ty == 2040 || ty == 2000) {
+                    val rp = IntArray(2)
+                    runCatching { root.getLocationOnScreen(rp) }
+                    val trY = runCatching { root.translationY.toInt() }.getOrDefault(0)
+                    val alphaText = "%.2f".format(root.alpha)
+                    val detail = "${root.width}x${root.height}@${rp[0]},${rp[1]} " +
+                        "shown=${if (root.isShown) 1 else 0} vis=${root.visibility} " +
+                        "a=$alphaText ty=$trY"
+                    val dst = if (ty == 2040) raw2040 else raw2000
+                    if (dst.isNotEmpty()) dst.append(';')
+                    dst.append(detail)
+                    val geo = "${root.width}x${root.height}@${rp[0]},${rp[1]} " +
+                        "s=${if (root.isShown) 1 else 0} a=$alphaText ty=$trY"
+                    val geoDst = if (ty == 2040) geo2040Buf else geo2000Buf
+                    if (geoDst.isNotEmpty()) geoDst.append(';')
+                    geoDst.append(geo)
+                    if (ty == 2040) {
+                        val qp = qsProgressSummary(root)
+                        if (qp != "-") qsProg = qp
+                    }
+                }
                 if (ty == 2040 && root.isShown) shadeVis = true
                 // 屏幕上的卡挂在状态栏窗里：卡在屏时它从 84 长到 2400/495，收起才回落。
                 // 2040 那份行是副本，每秒重建但屏幕不动，不能拿它判「卡在不在」。
@@ -1513,6 +1746,8 @@ internal object LiveCardProbe {
                     barRootH = root.height
                     // dev-964：状态栏窗可见（全屏沉浸态下拉出状态栏条）
                     if (root.isShown) sbShown = true
+                    // dev-1337：状态栏内容链只读摘要，供判定识别“仅状态栏临显”的手势。
+                    sbContent = runCatching { statusBarContentSummary(root) }.getOrDefault("-")
                 }
                 val wp = IntArray(2)
                 runCatching { root.getLocationOnScreen(wp) }
@@ -1555,11 +1790,46 @@ internal object LiveCardProbe {
                 if (sb.length > 400) break
             }
         }
+        if (raw2000.isNotEmpty()) {
+            val surfNow = if (role == "bar") {
+                runCatching { ShadeGlassSkin.statusBarSurfaceProbe() }.getOrDefault("-")
+            } else "-"
+            raw2000.append(" sbC=[").append(sbContent.take(120)).append("] surf=[").append(surfNow).append(']')
+        }
+        if (raw2040.isNotEmpty()) raw2040.append(" qs=[").append(qsProg.take(80)).append(']')
+        val raw2000Now = raw2000.toString().ifEmpty { "无" }
+        val raw2040Now = raw2040.toString().ifEmpty { "无" }
+        geo2000 = geo2000Buf.toString().ifEmpty { "-" }.take(90)
+        geo2040 = geo2040Buf.toString().ifEmpty { "-" }.take(90)
+        if (raw2000Now != lastRaw2000) {
+            lastRaw2000 = raw2000Now
+            PullDiag.event(
+                "Host", "W2000",
+                raw2000Now,
+                dedupeMs = 40L,
+                key = "w2000:$raw2000Now"
+            )
+        }
+        if (raw2040Now != lastRaw2040) {
+            lastRaw2040 = raw2040Now
+            PullDiag.event(
+                "Host", "W2040",
+                raw2040Now,
+                dedupeMs = 40L,
+                key = "w2040:$raw2040Now"
+            )
+        }
         // dev-963：稳态扫描先看到翻转也要推给 App。以前这里只改 shadeVisible 不推，
         // shadeTick 再比就认为「没变」→ App 的 cardRowShade 卡在旧值（守护放行门一直开着 → 全屏不隐藏胶囊盒）。
         val wasShadeVis = shadeVisible
         shadeVisible = shadeVis
         if (shadeVis != wasShadeVis) {
+            PullDiag.event(
+                "Host", "Scan",
+                "shade=${if (wasShadeVis) "1" else "0"}→${if (shadeVis) "1" else "0"} raw=$raw2040Now",
+                dedupeMs = 40L,
+                key = "scanShade:$wasShadeVis:$shadeVis"
+            )
             if (shadeVis) lastShadeOnAt = android.os.SystemClock.uptimeMillis()
             else shadeOffAt = android.os.SystemClock.uptimeMillis()
             shadeBeatAt = android.os.SystemClock.uptimeMillis()
@@ -1567,6 +1837,12 @@ internal object LiveCardProbe {
         }
         // dev-964：状态栏窗可见性翻转同样立刻推 + 起快判
         if (sbShown != sbVisible) {
+            PullDiag.event(
+                "Host", "Scan",
+                "sb=${if (sbVisible) "1" else "0"}→${if (sbShown) "1" else "0"} raw=$raw2000Now",
+                dedupeMs = 40L,
+                key = "scanSb:$sbVisible:$sbShown"
+            )
             sbVisible = sbShown
             if (sbShown) lastShadeOnAt = android.os.SystemClock.uptimeMillis()
             shadeBeatAt = android.os.SystemClock.uptimeMillis()

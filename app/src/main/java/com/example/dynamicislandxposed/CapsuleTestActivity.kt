@@ -244,6 +244,7 @@ class CapsuleTestActivity : AppCompatActivity() {
             HostBigMirror.resetFailure()
             // 拆窗/单窗形态是建窗那一刻定的：换承载就丢掉旧实例，下一次按新形态重建
             BigCapsulePanelHost.reset()
+            BigCapsulePanelHost.clearFailReason()
             BigCapsulePanelHost.peek()?.refreshHostMirror()
             HostBigMirror.poke(this)
             toast(
@@ -276,11 +277,15 @@ class CapsuleTestActivity : AppCompatActivity() {
             IslandPrefs.CARRIER_APP -> "强制 App 自绘（不回落）"
             else -> "自动（UI → API → App）"
         }
+        val hostBlur = getSharedPreferences(IslandPrefs.PREFS_NAME, MODE_PRIVATE)
+            .getString(IslandPrefs.KEY_HOST_BLUR_PROBE, null)
         info.text = "承载：$carrier\n队列：${IslandInbox.size} 条（含测试）" +
             "\n承载模式：$modeLabel" +
             "｜宿主接管=${if (IslandPrefs.hostInjected(this)) "是" else "否"}" +
             "｜回执=${if (HostBigMirror.isFailed()) "失败(已退回自绘)" else "正常"}" +
-            "\n当前画法：${HostBigMirror.drawPathText(BigCapsulePanelHost.peek()?.isMirroring() == true)}"
+            "\n当前画法：${HostBigMirror.drawPathText(BigCapsulePanelHost.peek()?.isMirroring() == true)}" +
+            // dev-1351 §19.522：测试台直接显示宿主回传的逐行模糊坐标/区数组/结果，模糊是否下发一眼可见
+            "\n逐行模糊：${hostBlur?.take(220) ?: "宿主还没回传"}"
     }
 
     private fun rounded(color: Int, radiusDp: Float): GradientDrawable =

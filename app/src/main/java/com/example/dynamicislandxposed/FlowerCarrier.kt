@@ -121,6 +121,12 @@ internal object FlowerCarrier {
         // 只有下载行 / 只有 VPN 行时也算「该有花」：图标环里放它自己的应用图标
         val extra = ExtraRowApps.any()
         val want = count > 0 || DockBus.mediaDocked || DockBus.musicLive || extra
+        FlowerLoopDiag.event(
+            "Carrier", "刷新",
+            "r=$reason n=$count d=${DockBus.mediaDocked} l=${DockBus.musicLive} x=$extra want=$want",
+            dedupeMs = 800L,
+            dedupeKey = "refresh:$reason:$want:$count:${DockBus.mediaDocked}:${DockBus.musicLive}:$extra"
+        )
         IslandTapDiag.record(
             ctx,
             "画花刷新 reason=$reason 角标=$count 收花=${DockBus.mediaDocked} 在播=${DockBus.musicLive}"
@@ -188,6 +194,7 @@ internal object FlowerCarrier {
 
     fun hide(context: Context, island: IslandView?, reason: String) {
         val ctx = context.applicationContext ?: context
+        FlowerLoopDiag.event("Carrier", "统一收", reason, dedupeMs = 500L)
         if (IslandPrefs.systemUiHost(ctx)) {
             IslandBridge.hostFlower(ctx, -1, false, false)
         }

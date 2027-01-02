@@ -219,23 +219,27 @@ class FlowerView(context: Context) : View(context) {
         }
 
         // ③ 中心角标固定不转
-        if (badge > 0) {
-            val hubR = radius * 0.24f
-            if (!showRecord) {
-                // 浅色盘上角标压一个白圆 + 一圈淡边，深色数字才清楚
-                petalPaint.color = GlassPlate.hubColor
-                canvas.drawCircle(cx, cy, hubR, petalPaint)
-                val rim = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-                    style = Paint.Style.STROKE
-                    strokeWidth = radius * 0.02f
-                    color = GlassPlate.hubRimColor
-                }
-                canvas.drawCircle(cx, cy, hubR - rim.strokeWidth / 2f, rim)
-            }
-            badgePaint.textSize = hubR * 1.25f
-            val baseline = cy - (badgePaint.descent() + badgePaint.ascent()) / 2f
-            canvas.drawText(badge.toString(), cx, baseline, badgePaint)
+        if (badge > 0) drawCenterBadge(canvas, cx, cy, radius)
+    }
+
+    /**
+     * dev-1359 §19.530：盘心未读角标（白圆底 + 淡边 + 深色数字）。
+     * 有唱片时原来只在浅色应用盘上垫白圆，深色唱片上直接画深色字等于看不见；
+     * 现在无论有没有唱片都垫白圆，唱片盒/音乐盒里的数字才真的看得清。
+     */
+    private fun drawCenterBadge(canvas: Canvas, cx: Float, cy: Float, radius: Float) {
+        val hubR = radius * 0.24f
+        petalPaint.color = GlassPlate.hubColor
+        canvas.drawCircle(cx, cy, hubR, petalPaint)
+        val rim = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.STROKE
+            strokeWidth = radius * 0.02f
+            color = GlassPlate.hubRimColor
         }
+        canvas.drawCircle(cx, cy, hubR - rim.strokeWidth / 2f, rim)
+        badgePaint.textSize = hubR * 1.25f
+        val baseline = cy - (badgePaint.descent() + badgePaint.ascent()) / 2f
+        canvas.drawText(badge.toString(), cx, baseline, badgePaint)
     }
 
     /**
@@ -280,17 +284,21 @@ class FlowerView(context: Context) : View(context) {
         // ③ 中：唱片盘，改用胶囊同款材质（同一块近黑 + 同一道淡白细边），
         //    唱片纹路只留很淡的一层当质感，不再是「贴上去的一块独立圆片」
         // ③ 中：唱片盘，沿用圆形花那套画法（纹槽 + 反光 + 中心孔），只是半径缩到 0.42×高
-        // 胶囊里不显示未读数字：临时把角标按 0 画，盘心干净
+        // 画唱片期间临时把角标按 0 传：避免 drawVinylRecord 走兜底黑胶时自己再画一遍数字；
+        // 未读数字统一在本函数末尾按 badge>0 画在盘心（dev-1359 §19.530）
         val savedBadge = badge
         badge = 0
         drawRecord(canvas, cx, cy, discR)
         badge = savedBadge
 
-        // ④ 应用图标绕着唱盘转。
-        // 尺寸不再跟着唱盘半径走（那样会比圆形应用盘小一圈），而是直接取圆形应用盘上的绝对值：
-        // 盘半径 = 花直径/2×0.98，图标 = 0.34R（只有一个时 0.56R）。这样两边图标像素完全一致。
-        if (icons.isNotEmpty()) {
-            drawIconRing(canvas, cx, cy, discR, iconAngle, forcedIconSize = iconSizeOfCircleFlower())
+        // ④ dev-1359 §19.530（用户口径）：有未读消息（badge>0）时，音乐盒唱片盘上也要叠加
+        // 顺时针应用图标环——逆时针唱片 + 顺时针图标环，图标自身保持直立；几何/尺寸沿用
+        // 圆形应用盘同一公式（R=discR 与圆形花半径同值，iconSize=0.40R）。badge=0 仍不画，
+        // 沿用 dev-1343 修「消息清空后唱片上残留旧图标」的初衷（图标列表由宿主在 badge=0 时清空）。
+        if (badge > 0) {
+            if (icons.isNotEmpty()) drawIconRing(canvas, cx, cy, discR, iconAngle)
+            // ⑤ 盘心未读数字：同样按 badge>0 才画（drawRecord 期间临时把 badge 按 0 传，避免重画）
+            drawCenterBadge(canvas, cx, cy, discR)
         }
         canvas.restore()
     }

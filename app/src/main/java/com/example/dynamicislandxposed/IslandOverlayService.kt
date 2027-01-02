@@ -76,6 +76,9 @@ class IslandOverlayService : Service() {
     /** dev-1032：root/Shizuku 下拉临时唤出 5 秒到点恢复守隐的定时器 */
     private var guardPeekExpire: Runnable? = null
 
+    /** dev-1338：守护期只接受“收起后重新展开”的 shade 原始沿；进守护时已展开则等一次收起。 */
+    private var guardShadeCanArm = true
+
     /** SystemUI 宿主的回执时间，用于判断要不要退回本地渲染 */
     @Volatile
     private var hostAckAt = 0L
@@ -435,20 +438,101 @@ class IslandOverlayService : Service() {
                 }
             }
         }
-        LiveReserve.onTopPulledChanged = { pulled ->
+        LiveReserve.onTopPulledChanged = { pulled, staleHeartbeatRise ->
             handler.post {
                 runCatching {
                     if (!GameGuard.isSuppressed()) {
                         DockBus.reflowForStatusBar()
                     } else if (pulled) {
+                        if (staleHeartbeatRise) {
+                            PullDiag.event(
+                                "App", "GuardPull",
+                                "ignore=stale-sb-heartbeat guard=1",
+                                dedupeMs = 200L
+                            )
+                            return@runCatching
+                        }
+                        PullDiag.event(
+                            "App", "GuardPull",
+                            "src=top-edge pulled=1 guard=1 priv=${GameGuard.privilegedPullAvailable()} → armRootPeek",
+                            dedupeMs = 80L
+                        )
                         if (GameGuard.privilegedPullAvailable()) {
-                            armGuardRootPeek()
+                            armGuardRootPeek("top-edge")
                         } else {
                             IslandTapDiag.recordEvent(
                                 this, "GUARD", "守护临时唤出", "LiveReserve",
                                 "守护中状态栏下拉：root/Shizuku 不可用，花保持隐藏"
                             )
                         }
+                    } else {
+                        PullDiag.event(
+                            "App", "GuardPull",
+                            "pulled=0 guard=1 keep hidden",
+                            dedupeMs = 80L
+                        )
+                    }
+                }
+            }
+        }
+        // dev-1338：游戏内 sb/top 常驻不翻沿时，用 ty2040/shade 原始 false→true 作为真实下拉沿。
+        LiveReserve.onShadeRawChanged = { open ->
+            handler.post {
+                runCatching {
+                    if (!open) {
+                        guardShadeCanArm = true
+                        return@runCatching
+                    }
+                    if (!GameGuard.isSuppressed() || !guardShadeCanArm) return@runCatching
+                    guardShadeCanArm = false
+                    PullDiag.event(
+                        "App", "GuardPull",
+                        "src=shade-edge shade=1 guard=1 priv=${GameGuard.privilegedPullAvailable()} → armRootPeek",
+                        dedupeMs = 80L
+                    )
+                    if (GameGuard.privilegedPullAvailable()) {
+                        armGuardRootPeek("shade-edge")
+                    } else {
+                        IslandTapDiag.recordEvent(
+                            this, "GUARD", "守护临时唤出", "LiveReserve",
+                            "守护中顶部下拉窗展开：root/Shizuku 不可用，花保持隐藏"
+                        )
+                    }
+                }
+            }
+        }
+        // dev-1341：轻拉状态栏（主 SystemUI showTransient statusBars）→ 守护 rootPeek。
+        // 不限横竖屏，也不额外要求 App 自判游戏；host/external/视频等守护态统一以
+        // GameGuard.isSuppressed() 为准。appGame/land 仅保留在诊断日志中。
+        LiveReserve.onTransientStatusBarEdge = { seq ->
+            handler.post {
+                runCatching {
+                    val inGuard = GameGuard.isSuppressed()
+                    val appGame = GameGuard.appGameActive()
+                    val land = GameGuard.isLandscape(this)
+                    val priv = GameGuard.privilegedPullAvailable()
+                    PullDiag.event(
+                        "App", "TransientGate",
+                        "seq=$seq guard=${if (inGuard) "1" else "0"} appGame=${if (appGame) "1" else "0"} " +
+                            "land=${if (land) "1" else "0"} priv=${if (priv) "1" else "0"} " +
+                            "allow=${if (inGuard && priv) "1" else "0"}",
+                        dedupeMs = 80L,
+                        key = "trGate:$seq"
+                    )
+                    if (!inGuard) return@runCatching
+                    if (priv) {
+                        PullDiag.event(
+                            "App", "GuardPull",
+                            "src=transient-edge seq=$seq guard=1 appGame=${if (appGame) "1" else "0"} " +
+                                "land=${if (land) "1" else "0"} → armRootPeek",
+                            dedupeMs = 80L
+                        )
+                        armGuardRootPeek("transient-edge")
+                    } else {
+                        IslandTapDiag.recordEvent(
+                            this, "GUARD", "守护临时唤出", "LiveReserve",
+                            "守护中轻拉状态栏：root/Shizuku 不可用，花保持隐藏"
+                        )
                     }
                 }
             }
@@ -644,14 +728,40 @@ class IslandOverlayService : Service() {
      * dev-1032：root/Shizuku 可用且守护命中时，下拉状态栏临时唤出胶囊盒 5 秒。
      * 只在本地 GameGuard 与宿主 GameGuard 各开一个 5 秒展示窗口，不改 isSuppressed()。
      */
-    private fun armGuardRootPeek() {
+    private fun armGuardRootPeek(src: String = "top-edge") {
+        // dev-1334：sbVis 跨进程抖动会在几百毫秒内反复产生假边沿。已有有效 peek 窗口时，
+        // 不重复续期、不重复刷 Carrier/宿主；真正收起后再次下拉形成的新 false→true 仍会重新 arm。
+        if (GameGuard.rootPeekActive()) {
+            val leftMs = (GameGuard.rootPeekRemainingMs()).coerceAtLeast(0L)
+            PullDiag.event(
+                "App", "RootPeek",
+                "coalesce src=$src left=${leftMs}ms top=${if (LiveReserve.topPulled()) "1" else "0"} " +
+                    "guard=${if (GameGuard.isSuppressed()) "1" else "0"}",
+                dedupeMs = 500L,
+                key = "root-peek-coalesce:$src"
+            )
+            return
+        }
         val ms = 5000L
         GameGuard.armRootPeek(ms)
+        PullDiag.event(
+            "App", "RootPeek",
+            "arm src=$src ${ms}ms top=${if (LiveReserve.topPulled()) "1" else "0"} " +
+                "guard=${if (GameGuard.isSuppressed()) "1" else "0"}",
+            dedupeMs = 80L
+        )
         runCatching { IslandBridge.guardPeek(this, ms) }
         guardPeekExpire?.let { handler.removeCallbacks(it) }
         val r = Runnable {
             guardPeekExpire = null
-            if (!GameGuard.rootPeekActive()) {
+            val active = GameGuard.rootPeekActive()
+            PullDiag.event(
+                "App", "RootPeek",
+                "expire active=$active top=${if (LiveReserve.topPulled()) "1" else "0"} " +
+                    "guard=${if (GameGuard.isSuppressed()) "1" else "0"}",
+                dedupeMs = 80L
+            )
+            if (!active) {
                 runCatching { FlowerCarrier.refresh(this, "root守护临时唤出到期") }
                 IslandTapDiag.recordEvent(
                     this, "GUARD", "守护临时唤出", "LiveReserve",
@@ -665,6 +775,17 @@ class IslandOverlayService : Service() {
         IslandTapDiag.recordEvent(
             this, "GUARD", "守护临时唤出", "LiveReserve",
             "root/Shizuku 可用：下拉状态栏临时唤出胶囊盒 5 秒（自动消息规则不变）"
+        )
+    }
+
+    /** dev-1338：守护进入/重入时，不把已经展开的 shade 当成新下拉；等一次收起后再接受展开沿。 */
+    private fun resetGuardPullBaseline(src: String) {
+        val rawOpen = LiveReserve.isShadeRawOpen()
+        guardShadeCanArm = !rawOpen
+        PullDiag.event(
+            "App", "GuardArmBase",
+            "src=$src canArm=${if (guardShadeCanArm) "1" else "0"} raw=${if (rawOpen) "1" else "0"}",
+            dedupeMs = 200L
         )
     }
 
@@ -755,6 +876,7 @@ class IslandOverlayService : Service() {
             IslandNotificationListener.playingVideoSessionPackage(this)
         } else null
         val wasSuppressed = GameGuard.isSuppressed()
+        val wasAppGame = GameGuard.appGameActive()
         GameGuard.evaluateAppVideo(now, pkg)
         // dev-1006：App 侧也自判游戏（宿主旧 dev-962 抓不到 QQ 飞车前台）
         runCatching { GameGuard.setWhitelist(IslandPrefs.gameWhitelistAll(this)) }
@@ -765,10 +887,36 @@ class IslandOverlayService : Service() {
         // 横屏 + 拿不到包名/标题的满屏应用窗（游戏 SurfaceView 常见）→ 当游戏兜底
         val unknownLandscape = A11yWindows.appWindowId > 0 && winPkg.isEmpty() &&
             A11yWindows.appWindowTitle.isEmpty() && GameGuard.isLandscape(this)
-        GameGuard.evaluateAppGame(this, now, fgPkg, fgCls, unknownLandscape)
+        val panelGestureActive = GameGuard.rootPeekActive() ||
+            LiveReserve.guardPanelGestureActive(now)
+        val deferPanelExit = panelGestureActive && GameGuard.isPanelOverlayPackage(fgPkg)
+        GameGuard.evaluateAppGame(
+            this, now, fgPkg, fgCls, unknownLandscape,
+            deferPanelOverlayExit = deferPanelExit
+        )
         val nowSuppressed = GameGuard.isSuppressed()
+        if (!wasAppGame && GameGuard.appGameActive() && wasSuppressed && nowSuppressed) {
+            // dev-1336：external/host 已让整体守护保持时，App 自判游戏 false→true 不会走下方进入边沿；
+            // 只补一条基线，确认重入时 sb/top/几何是否陈旧，不触发收起、rootPeek 或刷新。
+            resetGuardPullBaseline("app-reeval")
+            PullDiag.event(
+                "App", "GuardBase",
+                "src=app-reeval r=${GameGuard.report.take(48)} " +
+                    "peek=${if (GameGuard.rootPeekActive()) "1" else "0"} " +
+                    "rem=${GameGuard.rootPeekRemainingMs()} ${LiveReserve.pullBaselineText()}",
+                dedupeMs = 500L
+            )
+        }
         if (wasSuppressed == nowSuppressed) return
         if (nowSuppressed) {
+            resetGuardPullBaseline("app-enter")
+            PullDiag.event(
+                "App", "GuardBase",
+                "src=app r=${GameGuard.report.take(48)} " +
+                    "peek=${if (GameGuard.rootPeekActive()) "1" else "0"} " +
+                    "rem=${GameGuard.rootPeekRemainingMs()} ${LiveReserve.pullBaselineText()}",
+                dedupeMs = 100L
+            )
             // 和宿主 ACTION_GAME_SUPPRESS enter 分支同一套动作
             runCatching { island.hide() }
             panel?.let { runCatching { it.hide("横屏游戏") } }
@@ -2462,9 +2610,11 @@ class IslandOverlayService : Service() {
             )
             // 强制模式下不回落：这一级起不来就留花，等下一局再试
             if (mode != IslandPrefs.CARRIER_AUTO) {
+                // dev-1365 §19.536：强制不回落时把建窗失败原因直接带进测试台记录。
+                val why = BigCapsulePanelHost.lastFailReason?.take(160) ?: "未知"
                 IslandTapDiag.recordEvent(
                     this, "ROUTE", "大胶囊", "CapsuleRouter",
-                    "承载模式=$mode 强制不回落，本次不换承载 pkg=${message.pkg}"
+                    "承载模式=$mode 强制不回落，本次不换承载 pkg=${message.pkg} 因=$why"
                 )
                 return
             }
@@ -2537,7 +2687,8 @@ class IslandOverlayService : Service() {
         // 不能直接落到旧岛窗（那扇窗在 Flyme 上已经禁用）。
         IslandTapDiag.recordEvent(
             this, "RECOVER", "大胶囊", "App",
-            "API 首次建窗失败，重建实例重试 pkg=${message.pkg}"
+            "API 首次建窗失败，重建实例重试 pkg=${message.pkg} " +
+                "因=${BigCapsulePanelHost.lastFailReason?.take(140) ?: "未知"}"
         )
         BigCapsulePanelHost.reset()
         return showBigMessageAttempt(message, onEntered)
@@ -2570,16 +2721,20 @@ class IslandOverlayService : Service() {
                 )
             }
         }.onFailure {
+            val err = "建窗抛异常 ${it.javaClass.simpleName}: ${it.message?.take(100)}"
+            // dev-1365 §19.536：异常原因同步给测试台失败结论。
+            BigCapsulePanelHost.lastFailReason = err
             IslandTapDiag.recordEvent(
                 this, "CRASH", "大胶囊", "App",
-                "建窗抛异常 ${it.javaClass.simpleName}: ${it.message?.take(80)}"
+                err
             )
         }.getOrDefault(false)
         IslandTapDiag.recordEvent(this, "STAGE", "大胶囊", "App", "建窗返回 ok=$ok")
         if (!ok) {
+            val why = BigCapsulePanelHost.lastFailReason?.take(160) ?: "未知（无分支记录）"
             IslandTapDiag.recordEvent(
                 this, "FALLBACK", "大胶囊", "App",
-                "大面板失败 pkg=${message.pkg}"
+                "大面板失败 pkg=${message.pkg} 因=$why"
             )
             return false
         }
@@ -3035,6 +3190,49 @@ class IslandOverlayService : Service() {
     private var hostBigRevision = 0L
     /** 上一次回传的逐行模糊状态：只在变化时单独记一行，免得 ACK 太长被截断 */
     private var lastHostBigBlur = ""
+    private var lastHostBlurProbeEvent = ""
+
+    /**
+     * dev-1352 §19.523：测试台时间线只显示 detail 前 46 字，原始回传前缀
+     * （“逐行区域(layout落定)：已下发 3 区（成功(SurfaceControl,float[][])）”）会把
+     * 根屏/区数组全部截掉。这里压成坐标优先短行：[tag] N区✓ 根x,y [首区] 因。
+     */
+    private fun compactBlurProbeForTimeline(raw: String): String {
+        if (raw.contains("逐行心跳")) {
+            val tick = Regex("""心跳[（(](\d+)ms""").find(raw)?.groupValues?.get(1)
+            val rows = Regex("""(\d+)行""").find(raw)?.groupValues?.get(1)
+            val move = Regex("""移=(\d)""").find(raw)?.groupValues?.get(1)
+            val age = Regex("""下发龄=(-?\d+)ms""").find(raw)?.groupValues?.get(1)
+            val sig = Regex("(同签|变签|空签|空行)").find(raw)?.value
+            val bg = Regex("""bg=([^| ]+)""").find(raw)?.groupValues?.get(1)
+                ?.replace("GlassPill", "GP")?.take(12)
+            val parts = ArrayList<String>()
+            if (tick != null) parts += "心${tick}ms"
+            if (rows != null) parts += "${rows}行"
+            if (move != null) parts += "移$move"
+            if (age != null) parts += "龄${age}"
+            if (sig != null) parts += sig
+            if (bg != null) parts += bg
+            return parts.joinToString(" ").take(46)
+        }
+        val tag = Regex("逐行(?:区域|心跳)[（(]([^）)]*)[）)]").find(raw)?.groupValues?.get(1)?.trim()
+            ?.replace("宿主", "")?.replace("落定", "")?.take(10)
+        val n = Regex("""已下发\s*(\d+)\s*区""").find(raw)?.groupValues?.get(1)
+        val ok = if (raw.contains("成功")) "✓" else if (raw.contains("失败")) "✗" else "?"
+        val root = Regex("""根屏=(-?\d+),(-?\d+)""").find(raw)?.let { "${it.groupValues[1]},${it.groupValues[2]}" }
+        val firstRect = Regex("""区=\[([^\]]+)\]""").find(raw)?.groupValues?.get(1)
+            ?.replace(" ", "")?.take(23)
+        val reason = Regex("""因=(.*?)(?:\s+(?:半径|高|区)=|$)""").find(raw)?.groupValues?.get(1)
+            ?.trim()?.take(8)
+        val parts = ArrayList<String>()
+        if (!tag.isNullOrBlank()) parts += "[$tag]"
+        if (n != null) parts += "${n}区$ok" else parts += ok
+        if (root != null) parts += "根$root"
+        if (firstRect != null) parts += "[$firstRect]"
+        if (!reason.isNullOrBlank()) parts += "因$reason"
+        if (parts.size <= 1) return raw.take(46)
+        return parts.joinToString(" ").take(46)
+    }
 
     private fun scheduleTestCallHangup(ms: Long = 12_000L) {
         testCallHangup?.let { handler.removeCallbacks(it) }
@@ -3077,6 +3275,7 @@ class IslandOverlayService : Service() {
                 runCatching { bigForReset?.hideCall("测试复位") }
                 val downloadCleared = runCatching { bigForReset?.clearTestDownload() }.getOrDefault(false)
                 CapsuleTest.stopMusic()
+                BigCapsulePanelHost.clearFailReason()
                 val remaining = CapsuleTest.clearSeed(this)
                 CapsuleCountdown.cancelAll()
                 closeBigCarriers("测试复位")
@@ -3547,6 +3746,25 @@ class IslandOverlayService : Service() {
             if (!text.isNullOrBlank()) {
                 getSharedPreferences(IslandPrefs.PREFS_NAME, MODE_PRIVATE).edit()
                     .putString(IslandPrefs.KEY_HOST_BLUR_PROBE, text).apply()
+                // dev-1351 §19.522：宿主逐行模糊回传同步进链路时间线（同值不重复记，避免补刷刷屏），
+                // 测试台实时窗口里就能看到 根屏/区数组/因/补拍结果，不必再等完整诊断导出。
+                if (text != lastHostBlurProbeEvent) {
+                    lastHostBlurProbeEvent = text
+                    runCatching {
+                        IslandTapDiag.recordEvent(
+                            this, "BLUR", "宿主逐行模糊", "RowBlurRegions",
+                            compactBlurProbeForTimeline(text)
+                        )
+                    }
+                }
+                // dev-1358 §19.529：宿主心跳到达时，去 SF 侧核对一次「系统实际持有的模糊区域」
+                // dev-1360 §19.531：改为任意逐行心跳都触发（内部 5s 冷却），面板刚展开也能抓一帧
+                // dev-1361 §19.532：把宿主心跳原文带过去（App 进程 RowBlurRegions 计数恒为 0）
+                if (text.contains("逐行心跳(")) {
+                    // dev-1362 §19.533：区分定时心跳与删行/移窗运动帧触发（App 内仍 5s 冷却）
+                    val probeReason = if (text.contains("运动帧")) "运动帧" else "逐行心跳"
+                    runCatching { SfBlurProbe.request(this, probeReason, text) }
+                }
             }
             return
         }
@@ -3727,9 +3945,15 @@ class IslandOverlayService : Service() {
                 // 宿主沉默 >5s 后重新回话（重启/心跳）、队列或播放态变化、或距上次自愈 ≥30s。
                 if (type == 9999) {
                     val nowMono = android.os.SystemClock.elapsedRealtime()
-                    val healKey = "${IslandInbox.size}|${DockBus.mediaDocked}|${DockBus.musicLive}"
+                    val healExtra = ExtraRowApps.any()
+                    val healKey = "${IslandInbox.size}|${DockBus.mediaDocked}|${DockBus.musicLive}|$healExtra"
                     val hostQuiet = prevAckAt == 0L || nowWall - prevAckAt > 5000L
                     if (hostQuiet || healKey != lastHealRefreshKey || nowMono - lastHealRefreshAt >= 30_000L) {
+                        FlowerLoopDiag.event(
+                            "Ack", "心跳自愈",
+                            "quiet=$hostQuiet keyChange=${healKey != lastHealRefreshKey} age=${nowMono - lastHealRefreshAt} key=$healKey",
+                            dedupeMs = 1000L
+                        )
                         lastHealRefreshKey = healKey
                         lastHealRefreshAt = nowMono
                         FlowerCarrier.refresh(this@IslandOverlayService, "宿主心跳自愈")
@@ -3786,6 +4010,14 @@ class IslandOverlayService : Service() {
                 }
             )
             if (enter) {
+                resetGuardPullBaseline("host-enter")
+                PullDiag.event(
+                    "App", "GuardBase",
+                    "src=host video=${if (video) "1" else "0"} " +
+                        "peek=${if (GameGuard.rootPeekActive()) "1" else "0"} " +
+                        "rem=${GameGuard.rootPeekRemainingMs()} ${LiveReserve.pullBaselineText()}",
+                    dedupeMs = 100L
+                )
                 runCatching { island.hide() }
                 panel?.let { runCatching { it.hide("横屏游戏") } }
                 runCatching { BigCapsulePanelHost.peek()?.hide() }
@@ -4139,6 +4371,8 @@ class IslandOverlayService : Service() {
         runCatching { ConfigWatch.unobserve(rowPanelConfigHook) }
         runCatching { LiveReserve.unobserve(liveReserveHook) }
         runCatching { LiveReserve.onTopPulledChanged = null }
+        runCatching { LiveReserve.onShadeRawChanged = null }
+        runCatching { LiveReserve.onTransientStatusBarEdge = null }
         runCatching { LiveReserve.onShadeExpandedChanged = null }
         runCatching { LiveReserve.onLiveExpandedChanged = null }
         runCatching { LiveReserve.onPullWindowArmed = null }

@@ -312,6 +312,26 @@ object LiveReserve {
         cardRowShade == 1 &&
             android.os.SystemClock.elapsedRealtime() - cardRowShadeAt < 2500L
 
+    /** dev-1338：宿主最近一次推送的 shade 原始电平；-1=未知，0=窗不在屏，1=窗在屏。 */
+    fun isShadeRawOpen(): Boolean = cardRowShade == 1
+
+    /**
+     * dev-1338：面板系统进程前台保持用的宽限判断。
+     * 展开中持续为真；收起动画/最后一拍后的 1.8s 内也允许 systemuitools 不扣退出计时。
+     */
+    fun guardPanelGestureActive(
+        now: Long = android.os.SystemClock.elapsedRealtime(),
+        closeGraceMs: Long = 1800L
+    ): Boolean {
+        val at = cardRowShadeAt
+        if (at <= 0L) return false
+        return when (cardRowShade) {
+            1 -> true
+            0 -> now >= at && now - at <= closeGraceMs
+            else -> false
+        }
+    }
+
     // ---------------------------------------------------------------- dev-964：非 root 的「状态栏出来」信号
     //
     // 两个来源取 OR（都带 2.5s 新鲜期）：
@@ -331,6 +351,31 @@ object LiveReserve {
     @Volatile
     private var sbProbeAt = 0L
 
+    // dev-1336：宿主 ty2000/ty2040 几何摘要只用于 GuardBase 取证，不参与 topPulled 判定。
+    @Volatile
+    private var hostGeo2000 = "-"
+
+    @Volatile
+    private var hostGeo2040 = "-"
+
+    @Volatile
+    private var hostGeoAt = 0L
+
+    // dev-1337：宿主 ty2000 状态栏内容链只读摘要，仅进 GuardBase/SbP 日志，不参与判定。
+    @Volatile
+    private var hostSbContent = "-"
+
+    // dev-1339：SystemUI showTransient(statusBars) 递增序号；只产生一次性沿，不参与 topPulled 电平。
+    @Volatile
+    private var transientSbLastSeq = 0L
+
+    // dev-1341：记录上一份 transient 序号所属的宿主进程代次；代次变了就允许序号从头计数。
+    @Volatile
+    private var transientSbLastGen = 0L
+
+    @Volatile
+    private var transientSbAt = 0L
+
     // dev-968：把「横屏那段到底有没有见过状态栏可见 / top 翻转」留下来，退出横屏后诊断也看得到
     @Volatile private var statusOnCount = 0
     @Volatile private var statusOffCount = 0
@@ -347,6 +392,8 @@ object LiveReserve {
             .format(java.util.Date(wall))
     }
 
+    private fun ynPull(b: Boolean): String = if (b) "1" else "0"
+
     fun onStatusBarVisible(visible: Boolean) {
         val before = topPulled()
         val was = statusBarShown
@@ -361,6 +408,15 @@ object LiveReserve {
             lastStatusOffElapsed = now
         }
         val after = topPulled()
+        if (was != visible || before != after) {
+            PullDiag.event(
+                "App", "Ins",
+                "vis=${ynPull(was)}→${ynPull(visible)} shade=${ynPull(shadeOn())} " +
+                    "sb=${ynPull(sbProbeVisible())} top=${ynPull(before)}→${ynPull(after)}",
+                dedupeMs = 60L,
+                key = "ins:$was:$visible:$before:$after"
+            )
+        }
         if (before != after) {
             topFlipCount++
             lastTopFlipElapsed = now
@@ -369,17 +425,81 @@ object LiveReserve {
         }
     }
 
-    fun onSbProbeVisible(visible: Boolean) {
+    fun onSbProbeVisible(visible: Boolean, source: String = "unknown") {
         val before = topPulled()
+        val shadeBefore = shadeExpanded()
+        val insBefore = statusBarVisible()
+        val was = sbProbeShown
+        val nowAt = android.os.SystemClock.elapsedRealtime()
+        val prevAt = sbProbeAt
+        val gapMs = if (prevAt > 0L) nowAt - prevAt else -1L
         sbProbeShown = visible
-        sbProbeAt = android.os.SystemClock.elapsedRealtime()
+        sbProbeAt = nowAt
         val after = topPulled()
+        val shadeAfter = shadeExpanded()
+        val insAfter = statusBarVisible()
+        // dev-1338：sb 电平没有 false→true，只是超过 2.5s 新鲜期后同值心跳续命，
+        // 会让 topPulled() 先因过期变 false、再因续命变 true。守护侧不得把它当真实下拉沿。
+        val staleHeartbeatRise = before == false && after == true &&
+            was && visible && prevAt > 0L && nowAt - prevAt >= 2500L &&
+            shadeBefore == shadeAfter && insBefore == insAfter &&
+            !shadeAfter && !insAfter
+        if (was != visible || before != after) {
+            PullDiag.event(
+                "App", "SbP",
+                "src=$source vis=${ynPull(was)}→${ynPull(visible)} shade=${ynPull(shadeAfter)} " +
+                    "ins=${ynPull(insAfter)} top=${ynPull(before)}→${ynPull(after)} " +
+                    "gap=${gapMs}ms stale=${if (staleHeartbeatRise) "1" else "0"} " +
+                    "sbC=[${hostSbContent}]",
+                dedupeMs = 60L,
+                key = "sbp:$source:$was:$visible:$before:$after:$staleHeartbeatRise"
+            )
+        }
         if (before != after) {
             topFlipCount++
             lastTopFlipElapsed = sbProbeAt
             lastTopFlipOn = after
-            onTopPulledFlip(after)
+            onTopPulledFlip(after, staleHeartbeatRise)
         }
+    }
+
+    fun onHostGeo(geo2000: String?, geo2040: String?) {
+        val g0 = geo2000?.trim().orEmpty().take(70)
+        val g4 = geo2040?.trim().orEmpty().take(70)
+        if (g0.isEmpty() && g4.isEmpty()) return
+        if (g0.isNotEmpty()) hostGeo2000 = g0
+        if (g4.isNotEmpty()) hostGeo2040 = g4
+        hostGeoAt = android.os.SystemClock.elapsedRealtime()
+    }
+
+    /** dev-1337：记录宿主状态栏内容链只读摘要（C/B 的 sh/a/ty/h），不参与判定。 */
+    fun onSbContent(text: String?) {
+        val t = text?.trim().orEmpty()
+        if (t.isNotEmpty()) hostSbContent = t.take(54)
+    }
+
+    /**
+     * dev-1339：主 SystemUI showTransient(statusBars) 递增序号到达。
+     * 每次新序号视为一次新的轻拉状态栏手势；与 shade/top 电平无关，不要求先有收起沿。
+     * dev-1341：gen 为宿主进程代次；重启后序号重新从小计数，代次变化即重置上一轮序号。
+     */
+    fun onTransientStatusBar(gen: Long, seq: Long) {
+        if (gen != 0L && gen != transientSbLastGen) {
+            transientSbLastGen = gen
+            transientSbLastSeq = 0L
+        }
+        if (seq <= transientSbLastSeq) return
+        transientSbLastSeq = seq
+        transientSbAt = android.os.SystemClock.elapsedRealtime()
+        PullDiag.event(
+            "App", "TransientEdge",
+            "gen=$gen seq=$seq top=${ynPull(topPulled())} shadeRaw=$cardRowShade " +
+                "guard=${if (GameGuard.isSuppressed()) "1" else "0"}",
+            dedupeMs = 60L,
+            key = "trEdge:$gen:$seq"
+        )
+        val cb = onTransientStatusBarEdge
+        if (cb != null) rowHandler.post { runCatching { cb(seq) } }
     }
 
     // ---------------- dev-969/971/973：下拉状态栏触发「可展示后显示胶囊盒 5 秒再自动隐藏」窗口 ----------------
@@ -457,6 +577,12 @@ object LiveReserve {
         pullWindowLastTick = now
         pullWindowTriggers++
         lastPullWindowStart = now
+        PullDiag.event(
+            "App", "PullWin",
+            "arm n=$pullWindowTriggers shade=${ynPull(shadeExpanded())} " +
+                "ins=${ynPull(statusBarVisible())} sb=${ynPull(sbProbeVisible())}",
+            dedupeMs = 100L
+        )
         pullWindowHandler.removeCallbacks(pullWindowTick)
         pullWindowHandler.postDelayed(pullWindowTick, 100L)
         runCatching { onPullWindowArmed?.invoke() }
@@ -469,18 +595,27 @@ object LiveReserve {
         pullWindowPaused = false
         pullWindowRemainMs = 0L
         pullWindowLastTick = 0L
+        PullDiag.event("App", "PullWin", "expire", dedupeMs = 100L)
         pullWindowHandler.removeCallbacks(pullWindowTick)
     }
 
-    private fun onTopPulledFlip(nowOn: Boolean) {
+    private fun onTopPulledFlip(nowOn: Boolean, staleSbHeartbeatRise: Boolean = false) {
+        val staleRise = staleSbHeartbeatRise && nowOn
         val now = android.os.SystemClock.elapsedRealtime()
+        PullDiag.event(
+            "App", "Top",
+            "→${ynPull(nowOn)} shade=${ynPull(shadeExpanded())} ins=${ynPull(statusBarVisible())} " +
+                "sb=${ynPull(sbProbeVisible())} shadeRaw=$cardRowShade barH=$cardRowBarH",
+            dedupeMs = 60L,
+            key = "top:$nowOn:$cardRowShade:$cardRowBarH"
+        )
         if (nowOn && !pullWindowPending) {
             // 新一次下拉触发：进入待展态；dev-978 状态栏条本身可展示，除非面板完全展开/大胶囊在屏
             armPullWindow(now)
         }
         // 已有窗再次下拉：不重置、不叠加；ticker 视作不可展示自动暂停扣时
         // 实际 topPulled 翻转（下拉/收起）都要就地重排花窗避让
-        runCatching { onTopPulledChanged?.invoke(nowOn) }
+        runCatching { onTopPulledChanged?.invoke(nowOn, staleRise) }
     }
 
     /** dev-970：最近一次下拉触发时刻（wall 毫秒，给诊断筛该时段链路用；没触发过返回 0） */
@@ -535,6 +670,17 @@ object LiveReserve {
     /** 守护中「顶部被下拉」的统一放行信号：通知面板 2040 在屏 ‖ 状态栏可见（Insets / 探针） */
     fun topPulled(): Boolean = shadeExpanded() || statusBarVisible() || sbProbeVisible()
 
+    /** dev-1335：进入守护瞬间的只读基线，用来区分“守护中新下拉”和“进游戏前状态栏已常驻”。 */
+    fun pullBaselineText(): String {
+        val geoAge = if (hostGeoAt <= 0L) -1L else
+            android.os.SystemClock.elapsedRealtime() - hostGeoAt
+        return "shade=${ynPull(shadeExpanded())} raw=$cardRowShade " +
+            "ins=${ynPull(statusBarVisible())} sb=${ynPull(sbProbeVisible())} " +
+            "top=${ynPull(topPulled())} barH=$cardRowBarH " +
+            "g2000=[$hostGeo2000] g2040=[$hostGeo2040] geoAge=${geoAge}ms " +
+            "sbC=[$hostSbContent]"
+    }
+
     /**
      * dev-965：放行只来自「状态栏条（Insets 探针）可见」，没有 2040 面板、没有 root 状态栏窗探针。
      * 此时非 root 的 App 花窗（2038）会被系统状态栏窗压住 → DockBus 用它决定把花窗下移到条下方避让。
@@ -545,13 +691,25 @@ object LiveReserve {
     @Volatile
     var onPullWindowArmed: (() -> Unit)? = null
 
-    /** dev-969：topPulled 实际翻转（下拉/收起）时回调，用于花窗避让就地重排 */
+    /** dev-969：topPulled 实际翻转（下拉/收起）时回调，用于花窗避让就地重排。
+     *  dev-1338：第二个参数表示该上升沿是否仅由 sb 新鲜度过期后的同值心跳续命产生。 */
     @Volatile
-    var onTopPulledChanged: ((Boolean) -> Unit)? = null
+    var onTopPulledChanged: ((pulled: Boolean, staleSbHeartbeatRise: Boolean) -> Unit)? = null
 
     /** dev-1299：通知面板/控制中心开始下拉（ty2040 在屏）与收起时翻转 */
     @Volatile
     var onShadeExpandedChanged: ((Boolean) -> Unit)? = null
+
+    /**
+     * dev-1338：ty2040/shade 原始电平翻转（不经过 2.5s 新鲜期）。
+     * 守护 rootPeek 用它识别真实的“收起后重新下拉”，普通面板联动仍走 [onShadeExpandedChanged]。
+     */
+    @Volatile
+    var onShadeRawChanged: ((Boolean) -> Unit)? = null
+
+    /** dev-1339：轻拉状态栏（showTransient statusBars）一次性沿，仅守护 rootPeek 订阅使用。 */
+    @Volatile
+    var onTransientStatusBarEdge: ((Long) -> Unit)? = null
 
     /** dev-1299：实况卡片展开（让位 >0）与收起时翻转 */
     @Volatile
@@ -709,6 +867,7 @@ object LiveReserve {
         if (shade >= 0) {
             val before = topPulled()
             val shadeBefore = shadeExpanded()
+            val shadePrevRaw = cardRowShade
             cardRowShade = shade
             cardRowShadeAt = android.os.SystemClock.elapsedRealtime()
             // 窗没了 = 这一局彻底结束，下一张卡要从头认展开态
@@ -722,11 +881,27 @@ object LiveReserve {
             // dev-960：面板窗在屏态翻转（下拉 / 收起）→ 通知 App 侧（守护中按它落花 / 收花）
             // dev-964：统一成 topPulled() 的前后对比（状态栏可见 / 探针任一来源翻转都算）
             val after = topPulled()
+            if (shadePrevRaw != shade || before != after) {
+                PullDiag.event(
+                    "App", "Card",
+                    "shade=$shadePrevRaw→$shade barH=$barH ins=${ynPull(statusBarVisible())} " +
+                        "sb=${ynPull(sbProbeVisible())} top=${ynPull(before)}→${ynPull(after)}",
+                    dedupeMs = 60L,
+                    key = "card:$shadePrevRaw:$shade:$barH:$before:$after"
+                )
+            }
             if (before != after) {
                 topFlipCount++
                 lastTopFlipElapsed = android.os.SystemClock.elapsedRealtime()
                 lastTopFlipOn = after
                 onTopPulledFlip(after)
+            }
+            if (shadePrevRaw != shade) {
+                val rawOpen = shade == 1
+                val rawCb = onShadeRawChanged
+                if (rawCb != null) {
+                    rowHandler.post { runCatching { rawCb(rawOpen) } }
+                }
             }
         }
         if (barH > 0) {

@@ -112,6 +112,10 @@ internal object ShadeGlassSkin {
     @Volatile private var qsGpuDrawUsSum = 0L
     @Volatile private var qsGpuDrawUsMax = 0L
     private var lastQsSweepAt = 0L
+    // dev-1373 §19.544：托管目标名单清理（移除 detached 的旧磁贴引用，防强引用累积）。
+    private var lastQsPruneAt = 0L
+    private val pruneDetachedCnt = AtomicLong(0L)
+    @Volatile private var pruneDetachedInfo = ""
     // dev-1173：翻页方向/滚动路径与包裹时机只读统计
     // gestureMode：0=无，1=横向翻页，2=垂直滚动；gestureDir：-1=手指左滑/下一页，+1=右滑/上一页
     @Volatile private var qsGestureMode = 0
@@ -207,6 +211,9 @@ internal object ShadeGlassSkin {
     @Volatile private var qsHiddenSizeSkipCnt = 0
     private val tileBgSelf =
         java.util.Collections.newSetFromMap(WeakHashMap<View, Boolean>())
+    // dev-1388 §19.559：所有曾成功包裹 QS 玻璃的宿主（含还原后仍注册在 GlassSnapshot 的旧 ImageView）
+    private val qsWrappedKnown =
+        java.util.Collections.newSetFromMap(WeakHashMap<View, Boolean>())
     // dev-1112 §19.265：QS 磨砂样式——模糊中心层 + 染色 + AGSL 边缘折射带
     private val frostedPaint = Paint(Paint.FILTER_BITMAP_FLAG)
     private val frostedTintPaint = Paint(Paint.ANTI_ALIAS_FLAG)
@@ -284,6 +291,25 @@ internal object ShadeGlassSkin {
     @Volatile private var mediaKidsInfo = ""
     @Volatile private var mediaWrapInfo = ""
     @Volatile private var mediaCandInfo = ""
+    // dev-1363 §19.534：模块自家注入窗（title=bubblecapsule_*，如宿主小面板 bubblecapsule_panel）
+    // 的行底色不得被媒体卡玻璃包装（MediaGlassDrawable）接管，否则会走 B 模糊中心/边带路径把
+    // 整颗 GlassPillDrawable 顶掉，横屏只剩顶部一条平色带。以下全是只读诊断计数/末条。
+    @Volatile private var ownWrapBlockCnt = 0L
+    @Volatile private var ownWrapBlockInfo = ""
+    @Volatile private var ownMediaPathCnt = 0L
+    @Volatile private var ownMediaPathInfo = ""
+    @Volatile private var ownMediaPathAt = 0L
+    @Volatile private var ownStillWrapped = 0L
+    @Volatile private var ownStillWrappedInfo = ""
+    @Volatile private var mediaScanRootInfo = ""
+    // dev-1364 §19.535：QS 磁贴换底钩子（onTileBackgroundChanged/wrapQsTile/QS 扫描）对自家注入窗的拦截与摘除。
+    // 根因：View.setBackground after 钩子把 bubblecapsule_panel 行当 QS 浅底白卡包成 MediaGlassDrawable(orig=GP)，
+    // 登记进 qsTileTargets（不进 mediaWraps）后走主 QS 玻璃路径顶掉整颗 GlassPillDrawable。
+    @Volatile private var ownQsSkipCnt = 0L
+    @Volatile private var ownQsSkipAt = 0L
+    @Volatile private var ownQsSkipInfo = ""
+    @Volatile private var ownQsUnwrapCnt = 0L
+    @Volatile private var ownQsUnwrapInfo = ""
     /** dev-1093：QS/控制中心只读层级探针（不改背景、不挂钩） */
     @Volatile private var qsProbeInfo = ""
     // dev-1308 §19.464：单次 probeQs 分段耗时（遍历/详窗/收集/执行），定位 30ms+ 峰值来源。
@@ -345,6 +371,15 @@ internal object ShadeGlassSkin {
     @Volatile private var bCollapseParkInfo = ""
     @Volatile private var moduleBlurSeen = false
     @Volatile private var lastPanelSurfAlpha = 1f
+    // dev-1337：只读取证——名称含 status 的 Surface 最近一次 Transaction.setAlpha，不参与判定。
+    @Volatile private var statusBarSurfName = "-"
+    @Volatile private var statusBarSurfAlpha = -1f
+    @Volatile private var statusBarSurfAt = 0L
+    fun statusBarSurfaceProbe(): String {
+        if (statusBarSurfAt <= 0L) return "-"
+        val age = SystemClock.uptimeMillis() - statusBarSurfAt
+        return "${statusBarSurfName}=${"%.2f".format(statusBarSurfAlpha)}@${age}ms"
+    }
     // dev-1227 §19.381：可见 QS 白底现场冻结（只读）。记录最后一次可见主 QS 磁贴/滑块画玻璃失败或未包玻璃的现场，
     // 收起后仍可在 summary 查到（展开时无法点诊断入口）。
     @Volatile private var qsWhiteFreezeInfo = ""
@@ -379,6 +414,1058 @@ internal object ShadeGlassSkin {
     @Volatile private var glassBoundBAt = 0L
     @Volatile private var editCoverSnap: List<EditCoverLayer> = emptyList()
     @Volatile private var editCoverSnapAt = 0L
+    // dev-1326 §19.488：QS 编辑页收纳面板界线只读探针。只记录候选容器与越界绘制现场，不改变裁切/显隐。
+    @Volatile private var editBoundarySnap: List<EditBoundary> = emptyList()
+    @Volatile private var editBoundarySnapAt = 0L
+    @Volatile private var editBoundaryInfo = ""
+    @Volatile private var editBoundaryAt = 0L
+    private val editBoundaryEvalCnt = AtomicLong(0L)
+    private val editCrossCnt = AtomicLong(0L)
+    private val editCrossTopCnt = AtomicLong(0L)
+    private val editCrossBottomCnt = AtomicLong(0L)
+    @Volatile private var editCrossAt = 0L
+    @Volatile private var editCrossLast = ""
+    @Volatile private var editCrossFrozen = ""
+    private val editCrossHistory = ArrayDeque<String>()
+    private var editCrossHistAt = 0L
+    private var editBoundaryDrawThrottleAt = 0L
+    // dev-1327 §19.489：按真实资源 ID 冻结收纳滚动容器/上选区，避免 dev-1326 把磁贴内分隔线误判成界线。
+    @Volatile private var editPanelSnap: List<EditPanelNode> = emptyList()
+    @Volatile private var editPanelInfo = ""
+    @Volatile private var editPanelFrozenInfo = ""
+    @Volatile private var editPanelAt = 0L
+    @Volatile private var editPanelLowerRef: java.lang.ref.WeakReference<View>? = null
+    @Volatile private var editPanelLowerY = -1
+    @Volatile private var editPanelScrollY = Integer.MIN_VALUE
+    private val editPanelScrollHistory = ArrayDeque<String>()
+    private var editPanelScrollHistAt = 0L
+    // dev-1328 §19.490：即使 qsEditMode 门控漏检，也直接按 tile_edit_scroll_view 做只读采样。
+    @Volatile private var standalonePanelRef: java.lang.ref.WeakReference<View>? = null
+    @Volatile private var standalonePanelInfo = ""
+    @Volatile private var standaloneFrozenInfo = ""
+    @Volatile private var standaloneAt = 0L
+    @Volatile private var standaloneShownAt = 0L
+    @Volatile private var standaloneWasShown = false
+    @Volatile private var standaloneLowerY = -1
+    @Volatile private var standaloneScrollY = Integer.MIN_VALUE
+    @Volatile private var standaloneSampleAt = 0L
+    @Volatile private var standaloneLocateAt = 0L
+    @Volatile private var standaloneEvalCnt = 0L
+    @Volatile private var standaloneCrossCnt = 0L
+    @Volatile private var standaloneEscapedCnt = 0L
+    @Volatile private var standaloneLast = ""
+    @Volatile private var standaloneFrozen = ""
+    private val standaloneScrollHistory = ArrayDeque<String>()
+    private var standaloneScrollHistAt = 0L
+    private val standaloneCrossHistory = ArrayDeque<String>()
+    private var standaloneCrossHistAt = 0L
+    private var standaloneCrossLastAt = 0L
+    // dev-1329 §19.491：收纳 tile_edit_scroll_view 视口硬裁 B 模糊区与离屏 park 计数。
+    private val storageClipCnt = AtomicLong(0L)
+    private val storageEmptyCnt = AtomicLong(0L)
+    private val storageOverflowParkCnt = AtomicLong(0L)
+    private val storageInsideFastCnt = AtomicLong(0L)
+    private val storageOutsideFastCnt = AtomicLong(0L)
+    private val storageExactCnt = AtomicLong(0L)
+    private val storageDrawSkipCnt = AtomicLong(0L)
+    @Volatile private var storageLastInfo = ""
+    @Volatile private var storageLastInfoAt = 0L
+    @Volatile private var storageFallbackInfo = ""
+    @Volatile private var storageFallbackInfoAt = 0L
+    private val storageScrollListeners =
+        java.util.Collections.newSetFromMap(WeakHashMap<View, Boolean>())
+    // dev-1330 §19.493：fling 时避免每块磁贴重复资源名父链、root/global 矩形与完整 miss 统计。
+    private val storageOwnerCache = WeakHashMap<View, Any>()
+    private val storageOwnerNone = Any()
+    private var storageOwnerCacheClearAt = 0L
+    private var storageVpSv: View? = null
+    private var storageVpRect: android.graphics.Rect? = null
+    private var storageVpAt = 0L
+    // dev-1366 §19.537：QS 添加/收纳面板（tile_edit_scroll_view 内）停用 AGSL，保留系统模糊，
+    // 背景改用 GlassStyle.solidTint 纯色圆角底；只影响该面板内磁贴，退出面板恢复原玻璃路径。
+    private val addPanelFlatPaint = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG)
+    private val addPanelFlatDrawCnt = AtomicLong(0L)
+    private val addPanelFlatEditCnt = AtomicLong(0L)
+    private val addPanelFlatBlurCnt = AtomicLong(0L)
+    @Volatile private var addPanelFlatInfo = ""
+    @Volatile private var addPanelFlatInfoAt = 0L
+    // dev-1390 §19.561：编辑页材质统一实验（仅编辑/独编面板）：所有 QS 磁贴+滑块统一为
+    // 「中间系统 B 模糊 + 四周 AGSL 边缘带（停用折射位移，保留 tint/高光/菲涅尔）+ Qyin 光感」。
+    // 页外主 QS/通知/胶囊保持原 AGSL 折射不变。
+    private const val EDIT_PAGE_UNIFIED_MAT_TEST = false
+    // dev-1391 §19.562：编辑页全部 QS 磁贴+滑块统一「宿主alpha×solidTint alpha 纯色圆角底 + Qyin 主光/背光」，
+    // 底色与 Qyin 合成一次绘制；滚动/fling 同样保持，不切原底直通、不暂停 Qyin。
+    private const val EDIT_PAGE_FLAT_UNIFIED = true
+    private val editFlatTileCnt = AtomicLong(0L)
+    private val editFlatSliderCnt = AtomicLong(0L)
+    private val editFlatCandCnt = AtomicLong(0L)
+    private val editFlatCombinedCnt = AtomicLong(0L)
+    private val editFlatFallbackCnt = AtomicLong(0L)
+    private val editFlatFailCnt = AtomicLong(0L)
+    // dev-1392 §19.563：滚动期也统一平涂——收纳离屏短路对编辑平涂宿主放行 + 离屏候选预包裹。
+    private val editFlatRollBypassCnt = AtomicLong(0L)
+    private val editFlatFarWrapCnt = AtomicLong(0L)
+    @Volatile private var editFlatLastInfo = ""
+    @Volatile private var editFlatLastAt = 0L
+    private val editMatNoRefrCnt = AtomicLong(0L)
+    private val editMatNoRefrTileCnt = AtomicLong(0L)
+    private val editMatNoRefrSliderCnt = AtomicLong(0L)
+    private val editMatNoRefrCandCnt = AtomicLong(0L)
+    private val editMatCandBlurCnt = AtomicLong(0L)
+    private val editMatFailCnt = AtomicLong(0L)
+    @Volatile private var editMatLastInfo = ""
+    @Volatile private var editMatLastAt = 0L
+    // dev-1371 §19.542：添平面板磁贴改「模块 solidTint 纯色圆角底 + Qyin 光感」，停用整面 AGSL。
+    // dev-1372 §19.543：加决定性对照——滚动/fling 中添平面板磁贴原底直通（不叠任何模块层），
+    // 停稳 ≥120ms 恢复「纯色底 + 光感」；storageLastScrollAt 由收纳 ScrollView 滚动回调写入。
+    @Volatile private var storageLastScrollAt = 0L
+    private val addPanelRollBareCnt = AtomicLong(0L)
+    // dev-1379 §19.550：滚动窗口在 drawMedia 最外层短路的次数（早于计时/几何/B/AGSL/Qyin/park）。
+    private val addPanelRollEarlyCnt = AtomicLong(0L)
+    // dev-1380 §19.551：收纳滚动窗口内暂停 preDraw 主扫/紧补的次数；停稳后立即补扫的次数。
+    private val storageRollSweepSkipCnt = AtomicLong(0L)
+    private val storageRollTightSkipCnt = AtomicLong(0L)
+    private val storageRollRescanKickCnt = AtomicLong(0L)
+    @Volatile private var storageRollPreSkipped = false
+    // dev-1381 §19.552：滚动降载窗口内编辑态延后编扫 BFS/cover 重建与第二轮编辑态标记的次数。
+    private val editRollSweepSkipCnt = AtomicLong(0L)
+    private val editRollMarkSkipCnt = AtomicLong(0L)
+    // dev-1374 §19.545：添加/收纳面板 fling 滚动链降载对照——只在最近一次滚动 120ms 内跳过
+    // 子树/全量 invalidate 与 overflow B 模糊 park，停稳 140ms 补一次；滚链计数用于定位高频入口。
+    private val addRollScrollToCnt = AtomicLong(0L)
+    private val addRollOffsetSkipCnt = AtomicLong(0L)
+    private val addRollInvSkipCnt = AtomicLong(0L)
+    private val addRollInvViewSum = AtomicLong(0L)
+    private val addRollParkSkipCnt = AtomicLong(0L)
+    private val addRollSettleCnt = AtomicLong(0L)
+    private val addRollKickViewSum = AtomicLong(0L)
+    @Volatile private var lastStorageScrollSv: View? = null
+    @Volatile private var addRollSettleSv: View? = null
+
+    // dev-1376 §19.547：收纳/添加面板滚动窗口内，上半区 QS 磁贴/滑块只保留 B 模糊中心，
+    // 临时跳过 AGSL 边缘/整面折射与 Qyin 光感；dev-1382 §19.553 起仅在 fling 窗口暂停。
+    private val storageAgslPauseCnt = AtomicLong(0L)
+    private val storageAgslPauseTileCnt = AtomicLong(0L)
+    private val storageAgslPauseSliderCnt = AtomicLong(0L)
+    private val storageAgslPauseEditCnt = AtomicLong(0L)
+    private val storageAgslResumeCnt = AtomicLong(0L)
+    // dev-1383 §19.554：实时条带广播在收纳滚动窗口内按 QS 宿主跳过 invalidate 的停稳补刷轮次。
+    private val storageStripResumeCnt = AtomicLong(0L)
+    @Volatile private var lastStripSkipSettleViews = 0L
+    // dev-1384 §19.555：编辑面板静止期合并重复条带帧；进入/停稳/真实运动窗口放行。
+    private val stripStaticCoalesceFrameCnt = AtomicLong(0L)
+    private val stripDynamicPassFrameCnt = AtomicLong(0L)
+    // dev-1386 §19.557：编辑面板活跃期条带广播中未纳入延迟过滤、仍被 invalidate 的注册宿主计数（诊断用）
+    private val stripResidualPassViews = AtomicLong(0L)
+    private val stripResidualPassByClass = HashMap<String, Int>()
+    @Volatile private var stripResidualPassInfo = ""
+    @Volatile private var stripResidualLastInfo = ""
+    private var lastStripResidualInfoAt = 0L
+    @Volatile private var stripCoalesceForceUntil = 0L
+    @Volatile private var lastStripPolicyFrameId = -1L
+    @Volatile private var storageAgslRollPaused = false
+    @Volatile private var storageAgslPauseLast = ""
+    @Volatile private var storageAgslPauseLastAt = 0L
+    @Volatile private var storagePanelOpenCacheAt = 0L
+    @Volatile private var storagePanelOpenCache = false
+    // dev-1377 §19.548：底部候选 Qyin 光感在收纳面板可见期也暂停；离屏且已 park 的后代按滚动代次短路。
+    private val addPanelCoatPauseCnt = AtomicLong(0L)
+    private val storageQuietSkipCnt = AtomicLong(0L)
+    private val storageOutsideQuietGen = java.util.WeakHashMap<View, Long>()
+    @Volatile private var storageScrollGeneration = 0L
+
+    // dev-1377 §19.548：编辑会话级计数基线与 root gfxinfo 摘要，避免被进程累计值污染归因。
+    @Volatile private var editPerfBase: Map<String, Long>? = null
+    private val editGfxInfo = java.util.concurrent.atomic.AtomicReference("")
+    @Volatile private var editGfxResetAt = 0L
+    @Volatile private var editGfxCaptureAt = 0L
+    @Volatile private var editGfxResetNote = ""
+    @Volatile private var editGfxLastSource = ""
+    // dev-1385 §19.556：严格编辑与 Flyme 独编各自冻结会话快照，避免退出后全局增量污染。
+    @Volatile private var strictSessionFrozen = false
+    @Volatile private var strictFrozenKickText = ""
+    @Volatile private var strictFrozenFrameText = ""
+    @Volatile private var strictFrozenPerfText = ""
+    @Volatile private var strictFrozenHistText = ""
+    @Volatile private var strictFrozenGfx = ""
+    @Volatile private var soloFrozenKickText = ""
+    @Volatile private var soloFrozenFrameText = ""
+    @Volatile private var soloFrozenPerfText = ""
+    @Volatile private var soloFrozenHistText = ""
+    @Volatile private var soloFrozenGfx = ""
+
+    // dev-1375 §19.546：编辑转场可能短暂 detach/重挂磁贴，detached 清理给 1s 宽限，避免误还原玻璃。
+    private val qsDetachedSince = java.util.WeakHashMap<View, Long>()
+    private val qsDetachGraceMs = 1000L
+    // dev-1375 §19.546：第一次进入编辑/独编面板时，0/120/300ms 定向补包上半区已添加磁贴并重绘滑块，
+    // 并冻结进入时间线/独编滚动帧分布，解决“第一次玻璃磨砂晚叠”且收起后无法回看现场。
+    private val editEnterKickCnt = AtomicLong(0L)
+    private val editEnterWrapCnt = AtomicLong(0L)
+    private val editEnterGlassCnt = AtomicLong(0L)
+    private val editEnterHist = ArrayDeque<String>()
+    @Volatile private var editEnterSessionAt = 0L
+    @Volatile private var editFirstGlassLogged = false
+    @Volatile private var lastAnyEditEnterAt = 0L
+    private var editSessFrameN = 0L
+    private var editSessFrameSum = 0L
+    private var editSessFrameMax = 0L
+    private var editSessJank = 0L
+    private val editSessHist = IntArray(7)
+    private val stripHoldRecheck = Runnable { runCatching { updateStripPublishHold() } }
+    // dev-1389 §19.560：编辑/独编面板活跃 → 经 App ContentProvider 写停抓旗标，同时全程挂起条带发布。
+    @Volatile private var stripCapturePauseWanted = false
+    @Volatile private var stripCapturePausePushed = false
+    @Volatile private var stripCapturePausePushCnt = 0L
+    @Volatile private var stripCapturePauseFailCnt = 0L
+    private var stripCapturePauseRetryAt = 0L
+    private val addRollSettleRunnable = Runnable {
+        addRollSettleCnt.incrementAndGet()
+        if (storageAgslRollPaused) {
+            storageAgslRollPaused = false
+            storageAgslResumeCnt.incrementAndGet()
+        }
+        val sv = addRollSettleSv
+        if (sv != null && sv.isAttachedToWindow) {
+            runCatching { parkStorageOverflowBBlur(sv, "停补") }
+        }
+        var n = 0
+        // 与滚动中被跳过的全量/子树失效对应：停稳后对四类 QS 玻璃目标补一次重绘，
+        // 避免编辑容器整体位移后顶部已添加磁贴的 AGSL/模糊采样坐标停在旧位置。
+        for (list in listOf(qsTileTargets, qsSliderTargets, qsDetailTargets, addPanelTiles)) {
+            for (t in list) {
+                if (t.isAttachedToWindow) {
+                    runCatching { t.invalidate() }
+                    n++
+                }
+            }
+        }
+        addRollKickViewSum.addAndGet(n.toLong())
+        val stripSkippedViews = GlassSnapshot.stripNotifySkippedViewCount()
+        if (stripSkippedViews != lastStripSkipSettleViews) {
+            lastStripSkipSettleViews = stripSkippedViews
+            storageStripResumeCnt.incrementAndGet()
+        }
+        // dev-1384：settle 后短时间强制接收条带帧，保证停稳材质恢复不只依赖一次显式 invalidate。
+        stripCoalesceForceUntil = SystemClock.uptimeMillis() + 300L
+        runCatching { updateStripPublishHold() }
+        scheduleStripHoldRecheck(360L)
+    }
+    // dev-1367 §19.538：只读分段耗时（不改绘制/扫描规则）——定位 48ms 均帧到底花在
+    // qsPreDraw 各段、drawMedia/drawBNativeBlurCenter 绘制，还是滚动回调 park 扫描；
+    // 若 UI 各段合计远小于帧间隔，则剩余时间在 View 自身 draw / RenderThread / SF。
+    private val pdSegSumUs = LongArray(8)
+    private val pdSegMaxUs = LongArray(8)
+    private val pdSegCnt = LongArray(8)
+    private var pdPreN = 0L
+    private var pdPreSumUs = 0L
+    private var pdPreMaxUs = 0L
+    private var pdBusyPreN = 0L
+    private var pdBusyPreSumUs = 0L
+    private var pdBusyPreMaxUs = 0L
+    @Volatile private var pdFrameBusy = false
+    private var pdMediaN = 0L
+    private var pdMediaSumUs = 0L
+    private var pdMediaMaxUs = 0L
+    private var pdBBlurN = 0L
+    private var pdBBlurSumUs = 0L
+    private var pdBBlurMaxUs = 0L
+    private var pdScrollParkN = 0L
+    private var pdScrollParkSumUs = 0L
+    private var pdScrollParkMaxUs = 0L
+    // dev-1369 §19.540：滚动帧间隔直方图（ms 分桶）+ 最慢帧上下文——区分「普遍慢」还是「少数大卡顿」，
+    // 并对照该帧 preDraw 自身耗时（预Xms）看是否为我们代码造成。只读统计，不改任何绘制/扫描。
+    private val scrollHist = IntArray(7)
+    @Volatile private var lastPreDrawUs = 0L
+    @Volatile private var slowFrameInfo = ""
+    private fun scrollHistText(): String {
+        if (scrollHist.sum() <= 0) return ""
+        return " 帧布[<12:${scrollHist[0]}/12-17:${scrollHist[1]}/17-24:${scrollHist[2]}" +
+            "/24-34:${scrollHist[3]}/34-50:${scrollHist[4]}/50-100:${scrollHist[5]}/≥100:${scrollHist[6]}]" +
+            (if (slowFrameInfo.isNotBlank()) " 慢帧末[$slowFrameInfo]" else "")
+    }
+
+    private inline fun <T> pdTime(idx: Int, block: () -> T): T {
+        val tn = SystemClock.uptimeMillis()
+        // 只统计触摸/滚动窗口（与 qsScrollBusy 的 500ms 同量级），避免常驻 preDraw 稀释均值。
+        if (lastShadeTouchAt <= 0L || tn - lastShadeTouchAt > 600L) return block()
+        val t0 = System.nanoTime()
+        val r = block()
+        val us = (System.nanoTime() - t0) / 1000L
+        pdSegSumUs[idx] += us
+        pdSegCnt[idx]++
+        if (us > pdSegMaxUs[idx]) pdSegMaxUs[idx] = us
+        return r
+    }
+
+    private fun pdSummaryText(): String {
+        fun avg(n: Long, sum: Long): String = if (n > 0) "${sum / n}" else "-"
+        val segNames = arrayOf("显包", "滞回", "编态", "编标", "过态", "编扫", "主扫", "紧补")
+        val segs = (0 until segNames.size).mapNotNull { i ->
+            if (pdSegCnt[i] <= 0L) null
+            else "${segNames[i]}${pdSegSumUs[i] / pdSegCnt[i]}/${pdSegMaxUs[i]}µs×${pdSegCnt[i]}"
+        }
+        return " 耗段[预${pdPreN}次均${avg(pdPreN, pdPreSumUs)}us峰${pdPreMaxUs}us" +
+            " 滚预${pdBusyPreN}次均${avg(pdBusyPreN, pdBusyPreSumUs)}us峰${pdBusyPreMaxUs}us" +
+            " 玻绘${pdMediaN}次均${avg(pdMediaN, pdMediaSumUs)}us峰${pdMediaMaxUs}us" +
+            " B糊${pdBBlurN}次均${avg(pdBBlurN, pdBBlurSumUs)}us峰${pdBBlurMaxUs}us" +
+            " 滚停${pdScrollParkN}次均${avg(pdScrollParkN, pdScrollParkSumUs)}us峰${pdScrollParkMaxUs}us" +
+            (if (segs.isNotEmpty()) " 段[${segs.joinToString(" ")}]" else "") + "]"
+    }
+
+    private fun isAddPanelFlatHost(host: View?): Boolean {
+        if (host == null) return false
+        return runCatching { storageScrollViewOf(host) != null }.getOrDefault(false)
+    }
+
+    /** dev-1390 §19.561：编辑页统一材质实验开关（供内部 Drawable 读取）。 */
+    internal fun unifiedEditMatTestOn(): Boolean = EDIT_PAGE_UNIFIED_MAT_TEST
+
+    /** dev-1391 §19.562：编辑页平涂统一材质范围（上部已添加磁贴/滑块/媒体卡 + 底部候选磁贴），页外不命中。 */
+    internal fun isEditPageFlatHost(host: View?): Boolean {
+        if (host == null) return false
+        if (isBigCapsuleRowHost(host) || isDetailGlassHost(host) || isTransitGlassHost(host)) return false
+        if (!qsEditMode && !standaloneWasShown) return false
+        return isAddPanelFlatHost(host) || addPanelSaved.containsKey(host) ||
+            addPanelTiles.any { it === host } ||
+            qsTileTargets.any { it === host } || qsSliderTargets.any { it === host } ||
+            isSliderBarView(host) ||
+            (mediaWraps.containsKey(host) && runCatching { isInQs(host) }.getOrDefault(false))
+    }
+
+    /** dev-1391 §19.562：编辑页平涂材质命中计数（磁/滑/候 + 单次合成/回退/失败）。 */
+    private fun noteEditPageFlat(host: View, combined: Boolean, coatOk: Boolean) {
+        if (combined) editFlatCombinedCnt.incrementAndGet() else editFlatFallbackCnt.incrementAndGet()
+        val kind = when {
+            isSliderBarView(host) || qsSliderTargets.any { it === host } -> {
+                editFlatSliderCnt.incrementAndGet(); "滑"
+            }
+            isAddPanelFlatHost(host) -> {
+                editFlatCandCnt.incrementAndGet(); "候"
+            }
+            else -> {
+                editFlatTileCnt.incrementAndGet(); "磁"
+            }
+        }
+        if (!combined && !coatOk) editFlatFailCnt.incrementAndGet()
+        val now = SystemClock.uptimeMillis()
+        if (now - editFlatLastAt >= 250L) {
+            editFlatLastAt = now
+            editFlatLastInfo = "${if (combined) "合一" else "回退"}${if (coatOk) "+光" else "无色"} " +
+                "$kind ${host.javaClass.simpleName.take(24)} ${host.width}x${host.height}"
+        }
+    }
+
+    /** dev-1390 §19.561：当前 host 是否属于编辑/独编页内统一无折射材质的范围（不含页外主 QS/通知/胶囊）。 */
+    private fun isEditPageMaterialHost(host: View?): Boolean {
+        if (host == null) return false
+        if (qsEditMode) {
+            return addPanelSaved.containsKey(host) || addPanelTiles.any { it === host } ||
+                qsTileTargets.any { it === host } || qsSliderTargets.any { it === host } ||
+                isSliderBarView(host) || isAddPanelFlatHost(host)
+        }
+        if (!standaloneWasShown) return false
+        return isAddPanelFlatHost(host) || addPanelTiles.any { it === host } ||
+            qsTileTargets.any { it === host } || qsSliderTargets.any { it === host } ||
+            isSliderBarView(host)
+    }
+
+    /** dev-1390 §19.561：编辑页统一材质实际完成一次无折射 AGSL 边缘/整面绘制后的计数。 */
+    private fun noteEditNoRefr(host: View, edgeOnly: Boolean) {
+        editMatNoRefrCnt.incrementAndGet()
+        when {
+            isSliderBarView(host) || qsSliderTargets.any { it === host } -> editMatNoRefrSliderCnt.incrementAndGet()
+            isAddPanelFlatHost(host) -> editMatNoRefrCandCnt.incrementAndGet()
+            else -> editMatNoRefrTileCnt.incrementAndGet()
+        }
+        val now = SystemClock.uptimeMillis()
+        if (now - editMatLastAt >= 250L) {
+            editMatLastAt = now
+            editMatLastInfo = "无折${if (edgeOnly) "边" else "整"} " +
+                "${host.javaClass.simpleName.take(24)} ${host.width}x${host.height}" +
+                if (isAddPanelFlatHost(host)) " 候" else if (isSliderBarView(host)) " 滑" else " 磁"
+        }
+    }
+
+    /** dev-1372 §19.543：添加/收纳面板是否处于滚动/fling 中（最近一次滚动回调 120ms 内）。 */
+    private fun isAddPanelScrolling(host: View?): Boolean {
+        if (EDIT_PAGE_UNIFIED_MAT_TEST || EDIT_PAGE_FLAT_UNIFIED) return false
+        val sv = runCatching { storageScrollViewOf(host) }.getOrNull() ?: return false
+        attachStorageScrollClipListener(sv)
+        val t = storageLastScrollAt
+        return t > 0L && SystemClock.uptimeMillis() - t < 120L
+    }
+
+    /** dev-1372 §19.543：滚动中原底直通计数 + 200ms 节流的末样本。 */
+    private fun noteAddPanelRollBare(host: View) {
+        addPanelRollBareCnt.incrementAndGet()
+        val now = SystemClock.uptimeMillis()
+        if (now - addPanelFlatInfoAt >= 200L) {
+            addPanelFlatInfoAt = now
+            addPanelFlatInfo = "滚直 ${host.javaClass.simpleName.take(24)} ${host.width}x${host.height}"
+        }
+    }
+
+    /**
+     * dev-1379 §19.550：收纳列表滚动窗口的最前置原生旁路。
+     * 只使用缓存父链归属和最后滚动时间戳；不做视口几何、B 模糊状态、AGSL/Qyin、白冻诊断或 park。
+     * 返回 true 后由 MediaGlassDrawable / 系统 View 原绘制链画原生背景，停稳超过 120ms 自动恢复。
+     */
+    private fun storageRollNativeFastReject(host: View): Boolean {
+        if (EDIT_PAGE_UNIFIED_MAT_TEST || EDIT_PAGE_FLAT_UNIFIED) return false
+        val sv = runCatching { storageScrollViewOf(host) }.getOrNull() ?: return false
+        val now = SystemClock.uptimeMillis()
+        attachStorageScrollClipListener(sv)
+        val t = storageLastScrollAt
+        if (t <= 0L || now - t >= 120L) return false
+        addPanelRollEarlyCnt.incrementAndGet()
+        if (now - addPanelFlatInfoAt >= 200L) {
+            addPanelFlatInfoAt = now
+            addPanelFlatInfo = "前滚 ${host.javaClass.simpleName.take(24)} ${host.width}x${host.height}"
+        }
+        return true
+    }
+
+    /** dev-1374 §19.545：收纳面板是否处于滚动降载窗口（已知滚动容器直接判时间戳）。 */
+    private fun isStorageRollRecent(sv: View? = lastStorageScrollSv): Boolean {
+        val s = sv ?: return false
+        if (!s.isAttachedToWindow) return false
+        val t = storageLastScrollAt
+        return t > 0L && SystemClock.uptimeMillis() - t < 120L
+    }
+
+    /**
+     * dev-1383 §19.554：仅推迟既有 QS/编辑玻璃目标的实时条带广播失效。
+     * dev-1387 §19.558：编辑面板内的通知背景宿主也纳入延迟，媒体卡/详情外窗/宿主大胶囊行仍在外面。
+     */
+    private fun isStripNotificationHost(v: View): Boolean {
+        val cn = v.javaClass.name
+        return cn.contains("NotificationBackgroundView") || cn.contains("ExpandableNotificationRow") ||
+            cn.contains("NotificationCardView")
+    }
+
+    private fun isStripDeferredQsHost(v: View): Boolean {
+        if (qsTileTargets.contains(v) || qsSliderTargets.contains(v) ||
+            qsDetailTargets.contains(v) || addPanelTiles.contains(v) ||
+            addPanelSaved.containsKey(v) || qsWrappedKnown.contains(v)
+        ) return true
+        if (isStripNotificationHost(v)) return true
+        // dev-1386 §19.557：身份集合漏掉的已注册 QS 磁贴/滑块/包裹层/旧宿主也纳入过滤，
+        // 防止隐藏或重建后的磁贴每帧被条带唤醒重绘玻璃/B/Qyin。
+        val cn = v.javaClass.name
+        if (isQsTileClassName(cn) || isSliderBarView(v) || storageScrollViewOf(v) != null) return true
+        return isQsTileNode(v)
+    }
+
+    /** dev-1387 §19.558：编辑/收纳面板退出时清可见缓存，并补一次通知背景宿主重绘，避免旧条带残影。 */
+    private fun onStoragePanelExitRefresh() {
+        storagePanelOpenCacheAt = 0L
+        storagePanelOpenCache = false
+        mainHandler.removeCallbacks(stripHoldRecheck)
+        GlassSnapshot.setStripPublishHold(false)
+        runCatching { syncStripCapturePause(false, SystemClock.uptimeMillis()) }
+        runCatching { GlassSnapshot.invalidateRegisteredViews { isStripNotificationHost(it) } }
+    }
+
+    /**
+     * dev-1389 §19.560：编辑/独编面板活跃期整段挂起条带发布并通知 system_server 停抓；
+     * 退出/非面板立即恢复。抓帧停后没有新帧，故不再按 mode2/3 窗口放行，避免 stripFresh 过期。
+     */
+    private fun updateStripPublishHold(now: Long = SystemClock.uptimeMillis()) {
+        val active = isStoragePanelAgslPauseActive()
+        val hold = active
+        if (hold != GlassSnapshot.stripPublishHold) GlassSnapshot.setStripPublishHold(hold)
+        syncStripCapturePause(active, now)
+    }
+
+    private fun syncStripCapturePause(active: Boolean, now: Long) {
+        if (stripCapturePauseWanted != active) {
+            stripCapturePauseWanted = active
+            stripCapturePauseRetryAt = 0L
+        }
+        if (stripCapturePausePushed == active) return
+        if (now < stripCapturePauseRetryAt) return
+        val ok = pushStripCapturePause(active)
+        if (ok) {
+            stripCapturePausePushed = active
+            stripCapturePausePushCnt++
+        } else {
+            stripCapturePauseRetryAt = now + 500L
+            stripCapturePauseFailCnt++
+        }
+    }
+
+    private fun pushStripCapturePause(active: Boolean): Boolean {
+        val ctx = lastUiCtx ?: Hooks.currentApplication() ?: return false
+        val res = runCatching {
+            ctx.contentResolver.call(
+                CapsuleClockProvider.URI,
+                CapsuleClockProvider.METHOD_PROBE_STATE,
+                null,
+                android.os.Bundle().apply {
+                    putString(CapsuleClockProvider.EXTRA_PROBE_ROLE, "strip_panel")
+                    putBoolean("active", active)
+                }
+            )
+        }.getOrNull()
+        return res?.getBoolean("ok", false) == true
+    }
+
+    private fun scheduleStripHoldRecheck(delayMs: Long) {
+        mainHandler.removeCallbacks(stripHoldRecheck)
+        mainHandler.postDelayed(stripHoldRecheck, delayMs)
+    }
+
+    /**
+     * dev-1384 §19.555：编辑面板内条带帧策略。
+     * 0=面板外放行；1=滚动窗口合并；2=背景真实运动放行；3=进出场/settle 强制放行；4=静止重复帧合并。
+     */
+    private fun stripCoalesceMode(now: Long): Int {
+        if (!isStoragePanelAgslPauseActive()) return 0
+        if (now < stripCoalesceForceUntil) return 3
+        if (isStorageRollRecent()) return 1
+        if (!GlassSnapshot.sceneStill()) return 2
+        return 4
+    }
+
+    init {
+        GlassSnapshot.stripViewInvalidateFilter = filter@{ v ->
+            if (!isStoragePanelAgslPauseActive()) return@filter true
+            if (!isStripDeferredQsHost(v)) {
+                // dev-1386 §19.557：仍被放行的非目标宿主只记账不拦截（媒体卡/大胶囊行等保持原刷新）。
+                stripResidualPassViews.incrementAndGet()
+                val cn = v.javaClass.simpleName.take(24)
+                stripResidualPassByClass[cn] = (stripResidualPassByClass[cn] ?: 0) + 1
+                val now = SystemClock.uptimeMillis()
+                if (now - lastStripResidualInfoAt >= 200L) {
+                    lastStripResidualInfoAt = now
+                    stripResidualPassInfo = stripResidualPassByClass.entries
+                        .sortedByDescending { it.value }.take(3)
+                        .joinToString(";") { "${it.key}×${it.value}" }.take(120)
+                    val par = v.parent as? View
+                    val pr = par?.let { runCatching { resName(it) }.getOrDefault("") }
+                        ?.ifBlank { "-" } ?: "-"
+                    stripResidualLastInfo = ("${v.javaClass.simpleName.take(20)}:" +
+                        runCatching { resName(v) }.getOrDefault("-") +
+                        " 父=${par?.javaClass?.simpleName?.take(20) ?: "-"}/$pr").take(140)
+                }
+                return@filter true
+            }
+            val now = SystemClock.uptimeMillis()
+            val mode = stripCoalesceMode(now)
+            val frameId = GlassSnapshot.stripNotifyFrameCount()
+            if (frameId != lastStripPolicyFrameId) {
+                lastStripPolicyFrameId = frameId
+                when (mode) {
+                    2, 3 -> stripDynamicPassFrameCnt.incrementAndGet()
+                    4 -> stripStaticCoalesceFrameCnt.incrementAndGet()
+                }
+            }
+            // 滚动窗口与静止重复帧都不逐 View invalidate；运动/强制窗口和面板外保持原广播。
+            mode != 1 && mode != 4
+        }
+    }
+
+    /** dev-1376 §19.547：收纳/添加面板是否可见；dev-1382 起仅作为滚动降载的面板前提。 */
+    private fun isStoragePanelAgslPauseActive(): Boolean {
+        val now = SystemClock.uptimeMillis()
+        // 严格编辑态（MzQSCustomizer/edit_container）本身就是“上半区已添加 + 下半区候选”的编辑收纳页。
+        if (qsEditMode) return true
+        if (now - storagePanelOpenCacheAt < 100L) return storagePanelOpenCache
+        val sv = standalonePanelRef?.get()
+        val open = sv != null && sv.isAttachedToWindow && sv.visibility == View.VISIBLE &&
+            sv.isShown && sv.alpha >= 0.05f && sv.width > 0 && sv.height > 0 &&
+            runCatching { visibleFraction(sv) > 0.02f }.getOrDefault(false)
+        storagePanelOpenCacheAt = now
+        storagePanelOpenCache = open
+        return open
+    }
+
+    /**
+     * dev-1382 §19.553：AGSL/Qyin 只在收纳列表最近滚动 120ms 窗口内暂停。
+     * 静止编辑页与停稳后的 settle 帧恢复完整折射/光感；恢复边沿由 addRollSettleRunnable 统一计数。
+     */
+    private fun isStorageAgslRollPauseActive(): Boolean {
+        if (EDIT_PAGE_UNIFIED_MAT_TEST || EDIT_PAGE_FLAT_UNIFIED) return false
+        if (!isStoragePanelAgslPauseActive() || !isStorageRollRecent()) return false
+        storageAgslRollPaused = true
+        return true
+    }
+
+    /**
+     * dev-1376 §19.547 / dev-1382 §19.553：仅判定滚动窗口内的上半区 QS 磁贴/滑块/严格编辑托管磁贴。
+     * 收纳候选列表（tile_edit_scroll_view 后代）已有独立纯色/滚动直通口径，不在此重复计数；
+     * 媒体卡、详情、过渡层、宿主大胶囊行也不参与本次对照。
+     */
+    private fun pauseTopQsAgsl(host: View?, where: String): Boolean {
+        if (host == null || !isStorageAgslRollPauseActive()) return false
+        if (isAddPanelFlatHost(host)) return false
+        if (isBigCapsuleRowHost(host) || mediaWraps[host] != null ||
+            isDetailGlassHost(host) || isTransitGlassHost(host)
+        ) {
+            return false
+        }
+        val trackedTile = qsTileTargets.any { it === host } || addPanelSaved.containsKey(host)
+        val trackedSlider = qsSliderTargets.any { it === host } ||
+            (!trackedTile && runCatching { isSliderBarView(host) }.getOrDefault(false))
+        if (!trackedTile && !trackedSlider) return false
+
+        storageAgslPauseCnt.incrementAndGet()
+        when (where) {
+            "滑" -> storageAgslPauseSliderCnt.incrementAndGet()
+            "编" -> storageAgslPauseEditCnt.incrementAndGet()
+            else -> storageAgslPauseTileCnt.incrementAndGet()
+        }
+        val now = SystemClock.uptimeMillis()
+        if (now - storageAgslPauseLastAt >= 250L) {
+            storageAgslPauseLastAt = now
+            storageAgslPauseLast = "$where ${host.javaClass.simpleName.take(24)} ${host.width}x${host.height}"
+        }
+        return true
+    }
+
+    /** dev-1374 §19.545：滚动中延后补 park/重绘，连续滚动时合并为停稳后一次。 */
+    private fun scheduleAddRollSettle(sv: View?) {
+        if (sv != null) addRollSettleSv = sv
+        mainHandler.removeCallbacks(addRollSettleRunnable)
+        mainHandler.postDelayed(addRollSettleRunnable, 140L)
+    }
+
+    private fun editEnterLog(msg: String) {
+        val now = SystemClock.uptimeMillis()
+        val base = if (editEnterSessionAt <= 0L) now else editEnterSessionAt
+        synchronized(editEnterHist) {
+            editEnterHist.addLast("+${(now - base).coerceAtLeast(0L)}ms $msg")
+            while (editEnterHist.size > 28) editEnterHist.removeFirst()
+        }
+    }
+
+    private fun recordEditSessionFrame(dt: Long) {
+        if (dt !in 1L..500L) return
+        editSessFrameN++
+        editSessFrameSum += dt
+        if (dt > editSessFrameMax) editSessFrameMax = dt
+        if (dt > 24L) editSessJank++
+        val bi = when {
+            dt < 12L -> 0
+            dt < 17L -> 1
+            dt < 24L -> 2
+            dt < 34L -> 3
+            dt < 50L -> 4
+            dt < 100L -> 5
+            else -> 6
+        }
+        editSessHist[bi]++
+    }
+
+    private fun noteEditSessionGlass(host: View, mode: String) {
+        if (editEnterSessionAt <= 0L || editFirstGlassLogged) return
+        val tracked = qsTileTargets.any { it === host } || qsSliderTargets.any { it === host }
+        if (!tracked) return
+        editFirstGlassLogged = true
+        editEnterLog("首玻 $mode ${host.javaClass.simpleName.take(22)}")
+    }
+
+    private fun editEnterKick(source: String, delayMs: Long) {
+        val now = SystemClock.uptimeMillis()
+        var visible = 0
+        var wrapped = 0
+        var glass = 0
+        for (v in qsTileTargets.toList()) {
+            if (!v.isAttachedToWindow || !v.isShown || v.visibility != View.VISIBLE ||
+                visibleFraction(v) <= 0.02f
+            ) continue
+            visible++
+            val d = v.background
+            if (d is MediaGlassDrawable) {
+                glass++
+            } else if (runCatching { wrapQsTile(v, d) }.getOrDefault(false)) {
+                wrapped++
+                glass++
+            }
+            runCatching { v.invalidate() }
+        }
+        for (sv in qsSliderTargets) {
+            if (sv.isAttachedToWindow && sv.isShown) runCatching { sv.invalidate() }
+        }
+        editEnterKickCnt.incrementAndGet()
+        editEnterWrapCnt.addAndGet(wrapped.toLong())
+        editEnterGlassCnt.addAndGet(glass.toLong())
+        editEnterLog("补$delayMs $source 显$visible 包$wrapped 玻$glass")
+    }
+
+    private fun scheduleEditEnterKicks(source: String) {
+        val now = SystemClock.uptimeMillis()
+        // dev-1384：进编辑转场前 500ms 不合并条带帧，保证首玻/换底动画能读到最新帧。
+        stripCoalesceForceUntil = now + 500L
+        runCatching { updateStripPublishHold(now) }
+        scheduleStripHoldRecheck(560L)
+        if (now - lastAnyEditEnterAt < 500L) return
+        lastAnyEditEnterAt = now
+        editEnterSessionAt = now
+        editFirstGlassLogged = false
+        editSessFrameN = 0L
+        editSessFrameSum = 0L
+        editSessFrameMax = 0L
+        editSessJank = 0L
+        for (i in editSessHist.indices) editSessHist[i] = 0
+        storageAgslPauseCnt.set(0L)
+        storageAgslPauseTileCnt.set(0L)
+        storageAgslPauseSliderCnt.set(0L)
+        storageAgslPauseEditCnt.set(0L)
+        storageAgslResumeCnt.set(0L)
+        storageStripResumeCnt.set(0L)
+        lastStripSkipSettleViews = GlassSnapshot.stripNotifySkippedViewCount()
+        storageAgslRollPaused = false
+        storageAgslPauseLast = ""
+        storagePanelOpenCacheAt = 0L
+        storagePanelOpenCache = false
+        addPanelCoatPauseCnt.set(0L)
+        storageQuietSkipCnt.set(0L)
+        storageOutsideQuietGen.clear()
+        storageScrollGeneration = 0L
+        storageRollPreSkipped = false
+        synchronized(editEnterHist) { editEnterHist.clear() }
+        captureEditPerfBase()
+        requestEditGfxReset(if (source.contains("独编")) "进独编" else "进编")
+        editEnterLog("进 $source 块${qsTileTargets.size} 滑${qsSliderTargets.size}")
+        for (dly in longArrayOf(0L, 120L, 300L)) {
+            mainHandler.postDelayed({ runCatching { editEnterKick(source, dly) } }, dly)
+        }
+    }
+
+    private fun editPerfValues(): Map<String, Long> = linkedMapOf(
+        "钩" to qsDrawHookEntryCnt.toLong(),
+        "玻" to pdMediaN,
+        "B" to pdBBlurN,
+        "光" to qyinCoatCnt.toLong(),
+        "空" to storageEmptyCnt.get(),
+        "外" to storageOutsideFastCnt.get(),
+        "跳" to storageDrawSkipCnt.get(),
+        "静跳" to storageQuietSkipCnt.get(),
+        "平光" to addPanelFlatBlurCnt.get(),
+        "底停" to addPanelCoatPauseCnt.get(),
+        "滚直" to addPanelRollBareCnt.get(),
+        "前滚" to addPanelRollEarlyCnt.get(),
+        "滚扫跳" to storageRollSweepSkipCnt.get(),
+        "滚紧跳" to storageRollTightSkipCnt.get(),
+        "滚补扫" to storageRollRescanKickCnt.get(),
+        "编扫跳" to editRollSweepSkipCnt.get(),
+        "编标跳" to editRollMarkSkipCnt.get(),
+        "park跳" to addRollParkSkipCnt.get(),
+        "补" to addRollSettleCnt.get(),
+        "补块" to addRollKickViewSum.get(),
+        "停折" to storageAgslPauseCnt.get(),
+        "AGSL恢" to storageAgslResumeCnt.get(),
+        "条收" to GlassSnapshot.stripReceivedFrameCount(),
+        "条跳" to GlassSnapshot.stripNotifySkippedViewCount(),
+        "条静" to stripStaticCoalesceFrameCnt.get(),
+        "条放" to stripDynamicPassFrameCnt.get(),
+        "条余" to stripResidualPassViews.get(),
+        "条持" to GlassSnapshot.stripHeldFrameCount(),
+        "条复" to GlassSnapshot.stripHoldReleaseCount(),
+        "停推" to stripCapturePausePushCnt,
+        "停败" to stripCapturePauseFailCnt,
+        "条补" to storageStripResumeCnt.get(),
+        "无折" to editMatNoRefrCnt.get(),
+        "候糊" to editMatCandBlurCnt.get(),
+        "材败" to editMatFailCnt.get(),
+        "平合" to editFlatCombinedCnt.get(),
+        "平回" to editFlatFallbackCnt.get(),
+        "平磁" to editFlatTileCnt.get(),
+        "平滑" to editFlatSliderCnt.get(),
+        "平候" to editFlatCandCnt.get(),
+        "平败" to editFlatFailCnt.get(),
+        "平滚" to editFlatRollBypassCnt.get(),
+        "平远" to editFlatFarWrapCnt.get()
+    )
+
+    private fun captureEditPerfBase() {
+        editPerfBase = editPerfValues()
+    }
+
+    private fun editPerfDeltaText(): String {
+        val base = editPerfBase ?: return ""
+        val cur = editPerfValues()
+        val parts = cur.entries.mapNotNull { (k, v) ->
+            val old = base[k] ?: return@mapNotNull null
+            val d = v - old
+            if (d > 0L) "$k$d" else null
+        }
+        return if (parts.isEmpty()) "" else " 进耗[${parts.joinToString("/")}]"
+    }
+
+    private fun parseGfxInfo(raw: String): String {
+        if (raw.isBlank()) return "无输出"
+        fun num(pattern: String): String? =
+            Regex(pattern, RegexOption.MULTILINE).find(raw)?.groupValues?.getOrNull(1)
+        val total = num("Total frames rendered:\\s*(\\d+)")
+        val jank = Regex("Janky frames:\\s*(\\d+)\\s*\\(([\\d.]+)%\\)").find(raw)
+        val p50 = num("50th percentile:\\s*(\\d+)ms")
+        val p90 = num("90th percentile:\\s*(\\d+)ms")
+        val p95 = num("95th percentile:\\s*(\\d+)ms")
+        val p99 = num("99th percentile:\\s*(\\d+)ms")
+        val missed = num("Number Missed Vsync:\\s*(\\d+)")
+        if (total == null && jank == null) {
+            return raw.lineSequence().take(3).joinToString(" ").take(120)
+        }
+        return "总${total ?: "?"}/卡${jank?.groupValues?.get(1) ?: "?"}" +
+            "(${jank?.groupValues?.get(2) ?: "?"}%)" +
+            "/p50=${p50 ?: "?"}/p90=${p90 ?: "?"}/p95=${p95 ?: "?"}/p99=${p99 ?: "?"}" +
+            "/漏V${missed ?: "?"}"
+    }
+
+    /** dev-1378 §19.549：SystemUI 进程无 su 权限；gfxinfo 优先直接调用系统 dumpsys，失败再兜底 su。 */
+    private fun runDirectGfxDumpsys(extra: List<String>, timeoutMs: Long): RootShell.Result {
+        return runCatching {
+            val cmd = ArrayList<String>(4)
+            cmd.add("/system/bin/dumpsys")
+            cmd.add("gfxinfo")
+            cmd.add("com.android.systemui")
+            cmd.addAll(extra)
+            val p = ProcessBuilder(cmd).redirectErrorStream(true).start()
+            val sb = StringBuilder()
+            val reader = Thread {
+                runCatching {
+                    p.inputStream.bufferedReader().use { r ->
+                        r.forEachLine { line -> sb.appendLine(line) }
+                    }
+                }
+            }
+            reader.isDaemon = true
+            reader.start()
+            val finished = p.waitFor(timeoutMs, java.util.concurrent.TimeUnit.MILLISECONDS)
+            if (!finished) runCatching { p.destroy() }
+            reader.join(400L)
+            val exit = runCatching { if (finished) p.exitValue() else -1 }.getOrDefault(-1)
+            RootShell.Result(exit, sb.toString().trim())
+        }.getOrElse { RootShell.Result(-1, "direct:${it.message ?: it.javaClass.simpleName}") }
+    }
+
+    private fun gfxDenied(r: RootShell.Result): Boolean {
+        val s = r.output
+        return r.exitCode != 0 || s.contains("Permission Denial", true) ||
+            s.contains("requires ", true) || s.contains("Unknown", true) ||
+            s.contains("Exception", true)
+    }
+
+    private fun requestEditGfxReset(reason: String) {
+        val now = SystemClock.uptimeMillis()
+        editGfxResetAt = now
+        editGfxResetNote = "重置中"
+        editGfxInfo.set("gfx重置中:$reason")
+        Thread({
+            val d = runDirectGfxDumpsys(listOf("reset"), 3000L)
+            if (!gfxDenied(d)) {
+                editGfxResetNote = "直"
+                editGfxInfo.compareAndSet("gfx重置中:$reason", "gfx已重置(直):$reason")
+                return@Thread
+            }
+            val s = runCatching {
+                RootShell.run("dumpsys gfxinfo com.android.systemui reset", 3000L)
+            }.getOrElse { RootShell.Result(-1, it.message ?: "su失败") }
+            if (s.ok && !gfxDenied(s)) {
+                editGfxResetNote = "su"
+                editGfxInfo.compareAndSet("gfx重置中:$reason", "gfx已重置(su):$reason")
+            } else {
+                editGfxResetNote = "失"
+                editGfxInfo.compareAndSet(
+                    "gfx重置中:$reason",
+                    "gfx重置失败:$reason 直[${d.exitCode} ${d.output.take(70)}] " +
+                        "su[${s.exitCode} ${s.output.take(70)}]"
+                )
+            }
+        }, "bubble-edit-gfx-reset").apply { isDaemon = true }.start()
+    }
+
+    private fun requestEditGfxCapture(reason: String, slot: String = "live") {
+        val now = SystemClock.uptimeMillis()
+        if (now - editGfxCaptureAt < 1000L) return
+        editGfxCaptureAt = now
+        editGfxInfo.set("gfx采集中:$reason")
+        mainHandler.postDelayed({
+            Thread({
+                fun publish(text: String) {
+                    when (slot) {
+                        "strict" -> strictFrozenGfx = text
+                        "solo" -> soloFrozenGfx = text
+                        else -> editGfxInfo.set(text)
+                    }
+                }
+                val d = runDirectGfxDumpsys(emptyList(), 5000L)
+                val resetNote = editGfxResetNote.ifBlank { "?" }
+                if (!gfxDenied(d) && (d.output.contains("Total frames") || d.output.contains("Janky frames"))) {
+                    editGfxLastSource = "直"
+                    publish("重置$resetNote ${reason} 直 ${parseGfxInfo(d.output)}")
+                    return@Thread
+                }
+                val s = runCatching {
+                    RootShell.run("dumpsys gfxinfo com.android.systemui", 5000L)
+                }.getOrElse { RootShell.Result(-1, it.message ?: "su失败") }
+                if (s.ok && !gfxDenied(s) && (s.output.contains("Total frames") || s.output.contains("Janky frames"))) {
+                    editGfxLastSource = "su"
+                    publish("重置$resetNote ${reason} su ${parseGfxInfo(s.output)}")
+                } else {
+                    publish(
+                        "gfx采集失败:$reason 直[${d.exitCode} ${d.output.take(80)}] " +
+                            "su[${s.exitCode} ${s.output.take(80)}]"
+                    )
+                }
+            }, "bubble-edit-gfx-dump").apply { isDaemon = true }.start()
+        }, 700L)
+    }
+
+    private fun editFrameSummaryText(): String = if (editSessFrameN > 0L) {
+        " 独帧${editSessFrameN}/均${editSessFrameSum / editSessFrameN}ms" +
+            "/卡${editSessJank}/峰${editSessFrameMax}ms" +
+            " 布[${editSessHist.joinToString("/")}]"
+    } else ""
+
+    private fun editHistText(): String =
+        synchronized(editEnterHist) { editEnterHist.joinToString("；").take(760) }
+
+    private fun freezeStrictSessionSnapshot() {
+        strictFrozenKickText = "补${editEnterKickCnt.get()}/包${editEnterWrapCnt.get()}" +
+            "/玻${editEnterGlassCnt.get()}"
+        strictFrozenFrameText = editFrameSummaryText()
+        strictFrozenPerfText = editPerfDeltaText()
+        strictFrozenHistText = editHistText()
+        strictFrozenGfx = ""
+        strictSessionFrozen = true
+    }
+
+    private fun freezeSoloSessionSnapshot() {
+        soloFrozenKickText = "补${editEnterKickCnt.get()}/包${editEnterWrapCnt.get()}" +
+            "/玻${editEnterGlassCnt.get()}"
+        soloFrozenFrameText = editFrameSummaryText()
+        soloFrozenPerfText = editPerfDeltaText()
+        soloFrozenHistText = editHistText()
+        soloFrozenGfx = ""
+    }
+
+    private fun clearSoloFrozenSnapshot() {
+        soloFrozenKickText = ""
+        soloFrozenFrameText = ""
+        soloFrozenPerfText = ""
+        soloFrozenHistText = ""
+        soloFrozenGfx = ""
+    }
+
+    private fun clearStrictFrozenSnapshot() {
+        strictSessionFrozen = false
+        strictFrozenKickText = ""
+        strictFrozenFrameText = ""
+        strictFrozenPerfText = ""
+        strictFrozenHistText = ""
+        strictFrozenGfx = ""
+    }
+
+    private fun buildLiveEditDiag(): String {
+        val hist = editHistText()
+        val frame = editFrameSummaryText()
+        val gfx = editGfxInfo.get().takeIf { it.isNotBlank() }?.let { " gfx[$it]" } ?: ""
+        return " 进史[补${editEnterKickCnt.get()}/包${editEnterWrapCnt.get()}" +
+            "/玻${editEnterGlassCnt.get()}$frame$gfx$hist]" +
+            editPerfDeltaText()
+    }
+
+    private fun editEnterDiagText(): String {
+        if (qsEditMode) {
+            if (editEnterKickCnt.get() <= 0L && editEnterHist.isEmpty()) return ""
+            return buildLiveEditDiag()
+        }
+        if (strictSessionFrozen) {
+            val gfx = strictFrozenGfx.takeIf { it.isNotBlank() }?.let { " gfx[$it]" } ?: ""
+            return " 进史[${strictFrozenKickText}${strictFrozenFrameText}$gfx${strictFrozenHistText}]" +
+                strictFrozenPerfText
+        }
+        return ""
+    }
+
+    /**
+     * dev-1371 §19.542：添平面板磁贴 Qyin 光感——在模块灰/紫纯色圆角底上叠同款 QyinGlassFx.drawCoat，
+     * 强度与主 QS AGSL 光感同公式（clarity/100×0.6×aSolid，aSolid=宿主 alpha×solidTint alpha/255）。
+     * 返回 true 表示光感已叠；光感关闭/透明度为 0/失败时返回 false（纯色底仍保留）。
+     */
+    private fun drawAddPanelCoat(host: View, canvas: Canvas, radius: Float, alpha: Float): Boolean {
+        // dev-1377 §19.548 / dev-1382 §19.553：仅收纳列表滚动窗口暂停底部候选 Qyin；停稳恢复。
+        if (isStorageAgslRollPauseActive()) {
+            addPanelCoatPauseCnt.incrementAndGet()
+            return false
+        }
+        val ctx = host.context ?: return false
+        val solid = runCatching { GlassStyle.solidTint(ctx) }.getOrDefault(0)
+        val solidA = android.graphics.Color.alpha(solid)
+        if (solidA <= 0) return false
+        val aSolid = (alpha.coerceIn(0f, 1f) * solidA / 255f).coerceIn(0f, 1f)
+        if (aSolid <= 0.004f) return false
+        return drawQyinCoatRaw(host, canvas, host.width, host.height, radius, aSolid)
+    }
+
+    /** dev-1371 §19.542：添平面板磁贴绘制分派——模块纯色圆角底 + Qyin 光感（滚动/停稳一致，不做整面 AGSL）。 */
+    private fun drawAddPanelFlatAuto(host: View, canvas: Canvas, radius: Float, alpha: Float): Boolean {
+        // dev-1391 §19.562：底色（宿主 alpha × solidTint alpha）与 Qyin 主光/背光合成一次 drawRoundRect；
+        // RuntimeShader 不可用/失败时才回退旧两段画法。
+        if (drawEditFlatCombined(host, canvas, radius, alpha)) {
+            noteEditPageFlat(host, true, true)
+            return true
+        }
+        drawAddPanelFlatFill(host, canvas, radius, alpha)
+        val coatOk = drawAddPanelCoat(host, canvas, radius, alpha)
+        noteEditPageFlat(host, false, coatOk)
+        return coatOk
+    }
+
+    /** dev-1391 §19.562：把 solidTint 底色与 Qyin 主光/背光合成到一次 AGSL drawRoundRect。 */
+    private fun drawEditFlatCombined(host: View, canvas: Canvas, radius: Float, alpha: Float): Boolean {
+        val w = host.width
+        val h = host.height
+        val a = alpha.coerceIn(0f, 1f)
+        if (w <= 0 || h <= 0 || a <= 0.004f) return false
+        if (!canvas.isHardwareAccelerated) return false
+        val ctx = host.context ?: return false
+        val solid = runCatching { GlassStyle.solidTint(ctx) }.getOrDefault(0)
+        val sa = (android.graphics.Color.alpha(solid) * a).toInt().coerceIn(0, 255)
+        if (sa <= 0) return false
+        val qOn = runCatching { GlassStyle.qyinOn(ctx) }.getOrDefault(false)
+        val clarity = if (qOn) runCatching { GlassStyle.qyinClarity(ctx) }.getOrDefault(0) else 0
+        val aSolid = sa / 255f
+        val coat = (clarity / 100f * 0.6f * aSolid).coerceIn(0f, 0.8f)
+        val color = (sa shl 24) or (solid and 0x00FFFFFF)
+        val r = radius.coerceIn(0f, minOf(w, h) * 0.5f)
+        return EditFlatQyinGpu.draw(canvas, w, h, r, color, coat)
+    }
+
+    private fun noteAddPanelFlat(host: View, edit: Boolean, agsl: Boolean) {
+        if (edit) addPanelFlatEditCnt.incrementAndGet() else addPanelFlatDrawCnt.incrementAndGet()
+        if (agsl) addPanelFlatBlurCnt.incrementAndGet()
+        val now = SystemClock.uptimeMillis()
+        if (now - addPanelFlatInfoAt < 200L) return
+        addPanelFlatInfoAt = now
+        addPanelFlatInfo = "${if (edit) "组" else "直"}${if (agsl) "+光" else "纯色"} " +
+            "${host.javaClass.simpleName.take(24)} ${host.width}x${host.height}"
+    }
+
+    // dev-1371 §19.542：dev-1368 的「整面 AGSL + solidTint 纯色小图」与 dev-1369 的 noCoat 配置已停用，
+    // 添平面板磁贴改为 drawAddPanelFlatFill 纯色圆角底 + drawAddPanelCoat Qyin 光感（不再录 RuntimeShader）。
+    /** dev-1366：模块纯色兜底作背景（无 AGSL）；半径沿用磁贴当前 mediaRadius，alpha 跟随宿主淡出。 */
+    private fun addPanelFlatRadius(host: View): Float =
+        runCatching { mediaRadius(host, host.width, host.height) }
+            .getOrElse { minOf(host.width, host.height) * 0.22f }
+
+    private fun drawAddPanelFlatFill(host: View, canvas: Canvas, radius: Float, alpha: Float) {
+        val w = host.width
+        val h = host.height
+        if (w <= 0 || h <= 0 || alpha <= 0.004f) return
+        val ctx = host.context ?: return
+        val solid = runCatching { GlassStyle.solidTint(ctx) }.getOrDefault(0)
+        val a = (android.graphics.Color.alpha(solid) * alpha.coerceIn(0f, 1f)).toInt().coerceIn(0, 255)
+        if (a <= 0) return
+        val p = addPanelFlatPaint
+        p.style = android.graphics.Paint.Style.FILL
+        p.color = (a shl 24) or (solid and 0x00FFFFFF)
+        val r = radius.coerceIn(0f, minOf(w, h) * 0.5f)
+        canvas.drawRoundRect(0f, 0f, w.toFloat(), h.toFloat(), r, r, p)
+    }
     // dev-1201 §19.355：编辑边缘只裁模糊不裁折射；收起磨砂与 AGSL 同撤并回迁残留层；横屏竖帧映射恢复折射。
     private val editWithdrawSyncCnt = AtomicLong(0L)
     // dev-1205 §19.359：编辑页只读补盲探针（不改绘制行为）——定位「编采样用0/编绘0次」到底卡在哪一步。
@@ -616,6 +1703,19 @@ internal object ShadeGlassSkin {
     @Volatile private var editSessionStartAt = 0L
     @Volatile private var editLastCloseHistAt = 0L
     private class EditCoverLayer(val rect: android.graphics.Rect, val desc: String, val view: View)
+    private class EditBoundary(
+        val ref: java.lang.ref.WeakReference<View>,
+        val y: Int,
+        val kind: String,
+        val score: Int,
+        val desc: String
+    )
+    private class EditPanelNode(
+        val ref: java.lang.ref.WeakReference<View>,
+        val role: String,
+        val desc: String,
+        val lowerScroll: Boolean
+    )
     private var editExitRecoveryStep = 0
     private val editExitRecoveryDelays = longArrayOf(0L, 120L, 300L, 600L, 900L, 1400L, 1500L, 1800L)
     @Volatile private var editExitUntilAt = 0L
@@ -1131,7 +2231,20 @@ internal object ShadeGlassSkin {
     private var sliderCurrentFieldTried = false
     private var qsPreDrawView: View? = null
     private val qsPreDraw = ViewTreeObserver.OnPreDrawListener {
+        pdFrameBusy = false
+        val t0 = System.nanoTime()
         runCatching { enforceQsState() }
+        val us = (System.nanoTime() - t0) / 1000L
+        lastPreDrawUs = us
+        runCatching { updateStripPublishHold() }
+        pdPreN++
+        pdPreSumUs += us
+        if (us > pdPreMaxUs) pdPreMaxUs = us
+        if (pdFrameBusy) {
+            pdBusyPreN++
+            pdBusyPreSumUs += us
+            if (us > pdBusyPreMaxUs) pdBusyPreMaxUs = us
+        }
         true
     }
     private val qsRescanRunnable = Runnable {
@@ -1244,7 +2357,9 @@ internal object ShadeGlassSkin {
         val moved: Boolean,
         val alpha: Float,
         val ripple: Float,
-        val editSampled: Boolean = false
+        val editSampled: Boolean = false,
+        /** dev-1369 §19.540：true 时 draw() 不叠 Qyin 光感 coat（添加/收纳面板 AGSL 纯色底用）。 */
+        val noCoat: Boolean = false
     )
 
     /** hookSystemUi 里调用：只记 ClassLoader，不装 hook（开关默认关，关闭时零安装） */
@@ -1391,6 +2506,8 @@ internal object ShadeGlassSkin {
             } else "") +
             (if (qsBareInfo.isNotBlank()) " 主裸[$qsBareInfo]" else "") +
             " 滚帧${qsScrollFrames}/均${if (qsScrollFrames > 0) qsFrameMsSum / qsScrollFrames else 0}ms/卡${qsJankFrames}/峰${qsFrameMsMax}ms 玻绘${qsGpuDrawCnt}次/${qsGpuDrawUsSum / 1000}ms/峰${qsGpuDrawUsMax}us" +
+            scrollHistText() +
+            pdSummaryText() +
             " 向=翻左${qsFlingLeftCnt}/右${qsFlingRightCnt} 包势左${qsWrapHLeft}/右${qsWrapHRight}/竖${qsWrapVert}/闲${qsWrapIdle} 滚X${qsScrollXLeft}/${qsScrollXRight}/Y${qsScrollYCnt}@${qsScrollXCls?.simpleName ?: "-"} 偏滑${qsOffsetOverlayCnt} 偏全${qsMoveFullCnt}" +
             " 光感=$qyinCoatCnt" +
             " 磨砂QS=${qsFrostedCnt.get()}退${qsFrostedFallbackCnt.get()}" +
@@ -1412,9 +2529,11 @@ internal object ShadeGlassSkin {
             " 添面板=${addPanelTiles.size}(编${if (qsEditMode) 1 else 0}/开${if (addPanelActive) 1 else 0}/AGSL) 编进${editEnterCnt} 编玻包${editGlassWrapCnt}/释${editGlassReleaseCnt}" +
             (if (editCandInfo.isNotBlank()) " 编项[${editCandInfo.take(240)}]" else "") +
             " 添下${addPanelApplyCnt}/清${addPanelClearCnt}/原生${addPanelNativeCnt} 添能[${addPanelCapInfo.take(180)}] 添果=${addPanelBlurInfo.take(180)}" +
+            standaloneEditSummaryText() +
+            editEnterDiagText() +
             (if (editEnterCnt > 0 || editScrollFrames > 0 || editSampleDrawCnt > 0 ||
                     editExitActiveCnt > 0 || editExitParkedCnt > 0 || editExitMigratedCnt > 0 ||
-                    editExitReplaceCnt > 0 || editMaskApplyCnt > 0) {
+                    editExitReplaceCnt > 0 || editMaskApplyCnt > 0 || editCrossCnt.get() > 0) {
                 " 编采样=${(EDIT_SAMPLE_RATIO * 100).toInt()}%${if (editSampleSrcInfo.isNotBlank()) " $editSampleSrcInfo" else ""}" +
                     " 用${editSampleDrawCnt}/缩${editSampleScaleMissCnt}" +
                     " 编帧${editScrollFrames}/均${if (editScrollFrames > 0) editFrameMsSum / editScrollFrames else 0}ms" +
@@ -1425,10 +2544,12 @@ internal object ShadeGlassSkin {
                     "/补${editExitRewrapCnt}/树${editExitTreeWrapCnt}/布${editExitLayoutKickCnt}" +
                     "/末${editExitFinalWrapCnt}/验${editExitVerifyWrapCnt}" +
                     " 编耗=扫${editSweepCnt}次${editSweepMsSum}ms/峰${editSweepMsMax}" +
+                    " 跳${editRollSweepSkipCnt.get()} 标跳${editRollMarkSkipCnt.get()}" +
                     " 编遮=藏${editMaskApplyCnt}/显${editMaskClearCnt}" +
                     "/裁${editMaskClipTotal}/祖${editMaskAlphaTotal}/收${editMaskCloseTotal}" +
                     "/板${editMaskCoverTotal}/隐${editMaskHiddenTotal}" +
                     " 编材[${editMatSummaryInfo.ifBlank { "-" }}]" +
+                    editBoundarySummaryText() +
                     (if (editMaskFrozenInfo.isNotBlank()) " 编影末[${editMaskFrozenInfo.take(620)}]" else "") +
                     (if (editMaskShadowInfo.isNotBlank()) " 编影[${editMaskShadowInfo.take(360)}]" else "") +
                     (if (editMaskHistory.isNotEmpty()) " 遮史[${editMaskHistory.joinToString("；").take(520)}]" else "") +
@@ -1496,7 +2617,16 @@ internal object ShadeGlassSkin {
             (if (hasAnimTrace()) " 动画史=${animTraceText()}" else "")
         val noLensAge = if (noLensAt <= 0L) "" else
             "[${noLensWhy.ifBlank { "-" }} ${(SystemClock.uptimeMillis() - noLensAt).coerceAtLeast(0L)}ms]"
-        return "门控=${if (on) "开" else "关"}(磨${if (frosted) 1 else 0}/透${if (lensNow) 1 else 0}) " +
+        // dev-1363 §19.534：自家注入窗的媒体卡拦截计数/末条与扫描根放最前，精简诊断 300→480 字内必见
+        // dev-1364 §19.535：追加 QS 换底钩子拦截/摘除计数与末条（根因修复验证字段）
+        val ownTxt = "自窗[裹扫${ownWrapBlockCnt} 裹中${ownStillWrapped} 媒绘${ownMediaPathCnt} " +
+            "钩拦${ownQsSkipCnt} 摘${ownQsUnwrapCnt} 扫根=${mediaScanRootInfo.take(48)} " +
+            (if (ownWrapBlockInfo.isNotBlank()) "裹扫末=${ownWrapBlockInfo.take(84)} " else "") +
+            (if (ownStillWrappedInfo.isNotBlank()) "裹中末=${ownStillWrappedInfo.take(72)} " else "") +
+            (if (ownQsSkipInfo.isNotBlank()) "钩末=${ownQsSkipInfo.take(64)} " else "") +
+            (if (ownQsUnwrapInfo.isNotBlank()) "摘末=${ownQsUnwrapInfo.take(64)} " else "") +
+            (if (ownMediaPathInfo.isNotBlank()) "媒末=${ownMediaPathInfo.take(64)} " else "") + "] "
+        return ownTxt + "门控=${if (on) "开" else "关"}(磨${if (frosted) 1 else 0}/透${if (lensNow) 1 else 0}) " +
             "配=${GlassStyle.hostConfigBrief()} 挂=$hookWhat 磨砂=${if (frosted) "开" else "关"} " +
             "卡=${lastCardInfo.ifBlank { "-" }} " +
             "画=${painted.get()}$mode 动帧=${movingFrames.get()} 回退=$fallback" +
@@ -3535,6 +4665,9 @@ internal object ShadeGlassSkin {
         // dev-1194 §19.348：AGSL RuntimeShader 不支持软件 Canvas；直接跳过让上层走非 AGSL 兜底，
         // 不抛异常、不计 failed/lastErr，避免软件采样/缓存轮次污染诊断并打断磨砂中心。
         if (!canvas.isHardwareAccelerated) return false
+        // dev-1390 §19.561：编辑页统一材质只停用折射位移（ior→1.001、色散 disp→0），
+        // AGSL 边缘带 tint/高光/菲涅尔与 Qyin 仍保留；页外口径不变。
+        val editNoRefr = EDIT_PAGE_UNIFIED_MAT_TEST && isEditPageMaterialHost(view)
         rect.set(0f, 0f, plan.w.toFloat(), plan.h.toFloat())
         clipPath.reset()
         clipPath.addRoundRect(rect, plan.radius, plan.radius, Path.Direction.CW)
@@ -3555,11 +4688,11 @@ internal object ShadeGlassSkin {
                     plan.offsetX, plan.offsetY, plan.density, paint, clipPath,
                     edgeOnly = edgeOnly,
                     thickDp = plan.gp.thickDp,
-                    ior = plan.gp.ior,
+                    ior = if (editNoRefr) 1.001f else plan.gp.ior,
                     bandDp = plan.gp.band,
                     fres = plan.gp.fres,
                     fullBand = plan.fullBand,
-                    disp = plan.gp.disp,
+                    disp = if (editNoRefr) 0f else plan.gp.disp,
                     hard = plan.gp.hard,
                     alpha = plan.alpha,
                     tintColor = plan.tint,
@@ -3583,13 +4716,15 @@ internal object ShadeGlassSkin {
             lastErr = t.javaClass.simpleName + ":" + (t.message ?: "")
             false
         }
+        if (!ok && editNoRefr) editMatFailCnt.incrementAndGet()
         if (ok) {
+            if (editNoRefr) noteEditNoRefr(view, edgeOnly)
             painted.incrementAndGet()
             if (plan.moved) movingFrames.incrementAndGet()
             lastMode = if (edgeOnly) "边缘带" else "整面"
             runCatching { GlassSnapshot.register(view) }
             // dev-1170：整面玻璃成功后叠 Qyin 液态光感（主光+背光涂层；边缘带/α<0.8 的 after 层不叠）
-            if (!edgeOnly) drawQyinCoat(view, canvas, plan)
+            if (!edgeOnly && !plan.noCoat) drawQyinCoat(view, canvas, plan)
         } else {
             failed.incrementAndGet()
             if (lastErr.isBlank()) lastErr = GlassGpu.lastError.ifBlank { "draw=false" }
@@ -3602,19 +4737,25 @@ internal object ShadeGlassSkin {
      * （主光斜向柔光带 + 右下背光冷光，不铺底色、不加柱面罩/48px 白带）。
      * 强度按 qyinClarity/100 × 0.6 缩放，通知卡尺寸大不至于被洗白；每个宿主一个 QyinGlassFx 实例缓存梯度。
      */
-    private fun drawQyinCoat(view: View, canvas: Canvas, plan: Plan) {
-        if (plan.alpha < 0.8f) return
-        val ctx = view.context ?: return
+    private fun drawQyinCoat(view: View, canvas: Canvas, plan: Plan, force: Boolean = false): Boolean {
+        if (!force && plan.alpha < 0.8f) return false
+        return drawQyinCoatRaw(view, canvas, plan.w, plan.h, plan.radius, plan.alpha)
+    }
+
+    /** dev-1371 §19.542：拆出的光感绘制体（返回是否已叠光感），供 drawQyinCoat 与添平面板纯色底共用。 */
+    private fun drawQyinCoatRaw(view: View, canvas: Canvas, w: Int, h: Int, radius: Float, alpha: Float): Boolean {
+        val ctx = view.context ?: return false
         val on = runCatching { GlassStyle.qyinOn(ctx) }.getOrDefault(false)
-        if (!on) return
+        if (!on) return false
         val clarity = runCatching { GlassStyle.qyinClarity(ctx) }.getOrDefault(0)
-        val a = (clarity / 100f * 0.6f).coerceIn(0f, 0.8f) * plan.alpha.coerceIn(0f, 1f)
-        if (a <= 0.01f) return
-        if (plan.w <= 2 || plan.h <= 2) return
+        val a = (clarity / 100f * 0.6f).coerceIn(0f, 0.8f) * alpha.coerceIn(0f, 1f)
+        if (a <= 0.01f) return false
+        if (w <= 2 || h <= 2) return false
+        var drawn = false
         runCatching {
-            coatRect.set(0f, 0f, plan.w.toFloat(), plan.h.toFloat())
+            coatRect.set(0f, 0f, w.toFloat(), h.toFloat())
             coatPath.reset()
-            coatPath.addRoundRect(coatRect, plan.radius, plan.radius, Path.Direction.CW)
+            coatPath.addRoundRect(coatRect, radius, radius, Path.Direction.CW)
             val fx = synchronized(qyinFxByHost) {
                 qyinFxByHost.getOrPut(view) { QyinGlassFx() }
             }
@@ -3626,7 +4767,9 @@ internal object ShadeGlassSkin {
                 if (coatUs > editCoatUsMax) editCoatUsMax = coatUs
             }
             qyinCoatCnt++
+            drawn = true
         }
+        return drawn
     }
 
     /**
@@ -3754,14 +4897,13 @@ internal object ShadeGlassSkin {
      */
     private fun parkBlurDrawable(d: Drawable?, edit: Boolean): Boolean {
         if (d == null) return false
-        val alreadyOff = !d.isVisible
+        // dev-1331 §19.497：BackgroundBlurDrawable 已不可见时，首停已写入 alpha=0/setVisible(false)；
+        // fling 中大量重复收空帧不再每帧触发 Drawable 属性写入。
+        if (!d.isVisible) return false
         runCatching { d.alpha = 0 }
         runCatching { d.setVisible(false, false) }
-        if (!alreadyOff) {
-            if (edit) bEditParkCnt.incrementAndGet() else bParkCnt.incrementAndGet()
-            return true
-        }
-        return false
+        if (edit) bEditParkCnt.incrementAndGet() else bParkCnt.incrementAndGet()
+        return true
     }
 
     private fun parkBBlur(host: View): Boolean {
@@ -4031,7 +5173,7 @@ internal object ShadeGlassSkin {
         fun zone(z: String): String =
             "$z${bSum("$z.ok")}/${bSum("$z.miss")}/${bSum("$z.snap")}/${bSum("$z.full")}/${bSum("$z.fail")}"
         fun missTop(z: String): String {
-            val codes = listOf("界裁", "a", "anc", "att", "show", "cool", "size", "hw", "create", "param", "draw")
+            val codes = listOf("界裁", "收空", "a", "anc", "att", "show", "cool", "size", "hw", "create", "param", "draw")
             return codes.map { it to bSum("m:$z:$it") }.filter { it.second > 0 }
                 .sortedByDescending { it.second }.take(3)
                 .joinToString(" ") { "${it.first}${it.second}" }.ifBlank { "-" }
@@ -4042,6 +5184,42 @@ internal object ShadeGlassSkin {
             (if (flymeBlurInfo.isNotBlank()) " 同源糊[$flymeBlurInfo]" else "") +
             " B停消区${bParkCnt.get()}/编停消区${bEditParkCnt.get()}/原糊关放行${bOrigBlurOffPass.get()}/收停${bCollapseParkCnt.get()}" +
             (if (bCollapseParkInfo.isNotBlank()) " 收停末[$bCollapseParkInfo]" else "") +
+            " 收滚裁${storageClipCnt.get()}/空停${storageEmptyCnt.get()}/滚停${storageOverflowParkCnt.get()}" +
+            "/快内${storageInsideFastCnt.get()}/快外${storageOutsideFastCnt.get()}/精${storageExactCnt.get()}" +
+            "/跳${storageDrawSkipCnt.get()}/静跳${storageQuietSkipCnt.get()}" +
+            (if (storageLastInfo.isNotBlank()) " 收滚末[${storageLastInfo.take(180)}]" else "") +
+            (if (storageFallbackInfo.isNotBlank()) " 收原末[${storageFallbackInfo.take(180)}]" else "") +
+            " 添平[直${addPanelFlatDrawCnt.get()}/组${addPanelFlatEditCnt.get()}/光${addPanelFlatBlurCnt.get()}" +
+            "/底停${addPanelCoatPauseCnt.get()}/滚直${addPanelRollBareCnt.get()}/前滚${addPanelRollEarlyCnt.get()}" +
+            "/滚扫跳${storageRollSweepSkipCnt.get()}/滚紧跳${storageRollTightSkipCnt.get()}/滚补扫${storageRollRescanKickCnt.get()}]" +
+            (if (addPanelFlatInfo.isNotBlank()) " 平末[${addPanelFlatInfo.take(120)}]" else "") +
+            " 编材测[无折${editMatNoRefrCnt.get()}/磁${editMatNoRefrTileCnt.get()}" +
+            "/滑${editMatNoRefrSliderCnt.get()}/候${editMatNoRefrCandCnt.get()}" +
+            "/候糊${editMatCandBlurCnt.get()}/败${editMatFailCnt.get()}]" +
+            (if (editMatLastInfo.isNotBlank()) " 测末[${editMatLastInfo.take(100)}]" else "") +
+            " 编平[合${editFlatCombinedCnt.get()}/回${editFlatFallbackCnt.get()}" +
+            "/磁${editFlatTileCnt.get()}/滑${editFlatSliderCnt.get()}/候${editFlatCandCnt.get()}" +
+            "/败${editFlatFailCnt.get()}/滚放${editFlatRollBypassCnt.get()}/远包${editFlatFarWrapCnt.get()}]" +
+            (if (editFlatLastInfo.isNotBlank()) " 平末[${editFlatLastInfo.take(100)}]" else "") +
+            " 停折[总${storageAgslPauseCnt.get()}/磁${storageAgslPauseTileCnt.get()}" +
+            "/滑${storageAgslPauseSliderCnt.get()}/编${storageAgslPauseEditCnt.get()}" +
+            "/恢${storageAgslResumeCnt.get()}]" +
+            " 条刷[收${GlassSnapshot.stripReceivedFrameCount()}" +
+            "/跳块${GlassSnapshot.stripNotifySkippedViewCount()}" +
+            "/跳帧${GlassSnapshot.stripNotifySkippedFrameCount()}" +
+            "/静帧${stripStaticCoalesceFrameCnt.get()}" +
+            "/放帧${stripDynamicPassFrameCnt.get()}" +
+            "/余${stripResidualPassViews.get()}" +
+            "/持${GlassSnapshot.stripHeldFrameCount()}" +
+            "/复${GlassSnapshot.stripHoldReleaseCount()}" +
+            "/停推${stripCapturePausePushCnt}/停败${stripCapturePauseFailCnt}" +
+            "/补${storageStripResumeCnt.get()}]" +
+            (if (stripResidualPassInfo.isNotBlank()) " 余类[${stripResidualPassInfo}]" else "") +
+            (if (stripResidualLastInfo.isNotBlank()) " 余链[${stripResidualLastInfo}]" else "") +
+            (if (storageAgslPauseLast.isNotBlank()) " 停折末[${storageAgslPauseLast.take(120)}]" else "") +
+            " 滚链[移${addRollScrollToCnt.get()}/偏跳${addRollOffsetSkipCnt.get()}" +
+            "/刷跳${addRollInvSkipCnt.get()}×${addRollInvViewSum.get()}块" +
+            "/park跳${addRollParkSkipCnt.get()}/补${addRollSettleCnt.get()}×${addRollKickViewSum.get()}块]" +
             " 同停${bSyncParkCnt.get()}/祖放${bAncPassCnt.get()}" +
             " B拒因[磁:${missTop("磁")} 滑:${missTop("滑")}]"
     }
@@ -4594,6 +5772,295 @@ internal object ShadeGlassSkin {
         return out
     }
 
+    /** dev-1329 §19.491：仅识别 QS 编辑页底部收纳/可添加组件的真实滚动容器。 */
+    private fun isStorageScrollView(v: View?): Boolean {
+        if (v == null) return false
+        val rn = runCatching { resName(v).lowercase() }.getOrDefault("")
+        val cn = v.javaClass.name.lowercase()
+        return rn.contains("tile_edit_scroll_view") ||
+            (cn.contains("scrollview") && rn.contains("tile_edit"))
+    }
+
+    private fun findStorageScrollView(v: View?): View? {
+        var cur: View? = v
+        var g = 0
+        while (cur != null && g < 16) {
+            if (isStorageScrollView(cur)) return cur
+            cur = cur.parent as? View
+            g++
+        }
+        return null
+    }
+
+    /**
+     * dev-1330：稳定编辑/收纳滚动期间缓存 host→ScrollView 归属；缓存最多 1s，
+     * 面板重新显示时 resetStandaloneSession 会主动清空，避免磁贴重父化后长期误命中。
+     */
+    private fun storageScrollViewOf(v: View?): View? {
+        if (v == null) return null
+        val now = SystemClock.uptimeMillis()
+        if (now - storageOwnerCacheClearAt > 1000L) {
+            storageOwnerCache.clear()
+            storageOwnerCacheClearAt = now
+        }
+        val cached = storageOwnerCache[v]
+        if (cached is View) {
+            if (cached.isAttachedToWindow && isStorageDescendant(cached, v)) return cached
+            storageOwnerCache.remove(v)
+        } else if (cached === storageOwnerNone) {
+            return null
+        }
+        val found = findStorageScrollView(v)
+        storageOwnerCache[v] = found ?: storageOwnerNone
+        return found
+    }
+
+    private fun isStorageDescendant(sv: View, host: View): Boolean {
+        if (sv === host) return false
+        var p: ViewParent? = host.parent
+        var g = 0
+        while (p != null && g < 18) {
+            if (p === sv) return true
+            p = p.parent
+            g++
+        }
+        return false
+    }
+
+    /** 收纳容器当前在屏幕上的内容视口（计入 padding 与祖先/窗口裁剪）；不可见时返回 null。 */
+    private fun storageContentScreenRect(sv: View): android.graphics.Rect? {
+        if (!sv.isAttachedToWindow || sv.visibility != View.VISIBLE || !sv.isShown ||
+            sv.alpha < 0.05f || sv.width <= 0 || sv.height <= 0
+        ) {
+            return null
+        }
+        val r = android.graphics.Rect()
+        if (!runCatching { sv.getGlobalVisibleRect(r) }.getOrDefault(false) || r.isEmpty) return null
+        if ((sv as? ViewGroup)?.clipToPadding == true) {
+            val maxX = sv.width / 2
+            val maxY = sv.height / 2
+            r.left += sv.paddingLeft.coerceIn(0, maxX)
+            r.top += sv.paddingTop.coerceIn(0, maxY)
+            r.right -= sv.paddingRight.coerceIn(0, maxX)
+            r.bottom -= sv.paddingBottom.coerceIn(0, maxY)
+        }
+        return r.takeIf { !it.isEmpty }
+    }
+
+    private fun storageViewportRectCached(sv: View, now: Long, force: Boolean = false): android.graphics.Rect? {
+        if (!force && storageVpSv === sv && storageVpRect != null && now - storageVpAt < 16L) {
+            return storageVpRect
+        }
+        val r = storageContentScreenRect(sv)
+        storageVpSv = sv
+        storageVpRect = r
+        storageVpAt = now
+        return r
+    }
+
+    private fun storageViewportLocalRect(
+        host: View,
+        sv: View,
+        now: Long = SystemClock.uptimeMillis()
+    ): android.graphics.RectF? {
+        val sr = storageViewportRectCached(sv, now) ?: return null
+        val loc = IntArray(2)
+        if (runCatching { host.getLocationOnScreen(loc) }.isFailure) return null
+        return android.graphics.RectF(
+            (sr.left - loc[0]).toFloat(),
+            (sr.top - loc[1]).toFloat(),
+            (sr.right - loc[0]).toFloat(),
+            (sr.bottom - loc[1]).toFloat()
+        )
+    }
+
+    /**
+     * dev-1330：只用 host 原始屏幕边与 ScrollView 视口做竖向上的廉价分类。
+     * 返回 2=完全在外，0=完全在内，1=跨界/需精确 global+Canvas 求交。
+     */
+    private fun storageQuickRelation(host: View, sr: android.graphics.Rect?): Int {
+        if (sr == null || !host.isAttachedToWindow || host.visibility != View.VISIBLE ||
+            host.width <= 0 || host.height <= 0
+        ) {
+            return 2
+        }
+        val loc = IntArray(2)
+        if (runCatching { host.getLocationOnScreen(loc) }.isFailure) return 2
+        val top = loc[1]
+        val bottom = top + host.height
+        val eps = 2
+        if (bottom <= sr.top + eps || top >= sr.bottom - eps) return 2
+        if (top >= sr.top - eps && bottom <= sr.bottom + eps) return 0
+        return 1
+    }
+
+    /** 完全离屏的重复绘制帧只做一次可见性切换/park，不进入完整 miss 字符串与记录链。 */
+    private fun rejectStorageOutside(
+        host: View,
+        zone: String,
+        now: Long,
+        reason: String
+    ): Boolean {
+        storageEmptyCnt.incrementAndGet()
+        storageOutsideFastCnt.incrementAndGet()
+        bLastMissCode = "收空"
+        bAdd("$zone.miss")
+        bAdd("m:$zone:收空")
+        val d = runCatching { bBlurCache[host] }.getOrNull()
+        if (d != null && d.isVisible) {
+            parkBlurDrawable(d, edit = false)
+            storageOverflowParkCnt.incrementAndGet()
+            if (now - storageLastInfoAt >= 200L) {
+                storageLastInfoAt = now
+                storageLastInfo = "$reason ${host.javaClass.simpleName.take(24)}"
+            }
+        }
+        return false
+    }
+
+    /** dev-1377 §19.548：滚动未发生且 B 已 park 的离屏块，连父链几何和 miss 统计都跳过。 */
+    private fun storageQuietFastReject(host: View): Boolean {
+        val markedGen = storageOutsideQuietGen[host] ?: return false
+        // dev-1392 §19.563：编辑页平涂统一期，曾标记离屏的候选磁贴重新进入绘制/录制时不得再短路回原底。
+        if (EDIT_PAGE_FLAT_UNIFIED && (qsEditMode || standaloneWasShown)) {
+            storageOutsideQuietGen.remove(host)
+            editFlatRollBypassCnt.incrementAndGet()
+            return false
+        }
+        if (markedGen != storageScrollGeneration) return false
+        val blurVisible = runCatching { bBlurCache[host]?.isVisible == true }.getOrDefault(false)
+        if (blurVisible) return false
+        storageQuietSkipCnt.incrementAndGet()
+        return true
+    }
+
+    /**
+     * dev-1331 §19.497：drawMedia 最外层的收纳离屏短路。
+     * 只处理廉价几何已确认完全在视口外的背景绘制；跨界/在内/动画变换仍走完整链路。
+     * 返回 true 表示已按“交还原生 Drawable”处理，调用方直接结束模块玻璃流程。
+     */
+    private fun storageEarlyOutsideReject(host: View): Boolean {
+        val sv = storageScrollViewOf(host) ?: return false
+        val now = SystemClock.uptimeMillis()
+        attachStorageScrollClipListener(sv)
+        // dev-1392 §19.563：编辑页平涂统一期不对收纳后代判离屏回原底——离屏 RenderNode 录制也必须录到平涂，
+        // 否则滚动进入视口时复放旧系统原底（滚动中候选磁贴退回系统）。仅编辑/独编面板活跃时放行。
+        if (EDIT_PAGE_FLAT_UNIFIED && (qsEditMode || standaloneWasShown)) {
+            storageOutsideQuietGen.remove(host)
+            editFlatRollBypassCnt.incrementAndGet()
+            return false
+        }
+        val sr = storageViewportRectCached(sv, now)
+        if (storageQuickRelation(host, sr) != 2) {
+            storageOutsideQuietGen.remove(host)
+            return false
+        }
+        val blurVisible = runCatching { bBlurCache[host]?.isVisible == true }.getOrDefault(false)
+        if (!blurVisible && storageOutsideQuietGen[host] == storageScrollGeneration) {
+            storageQuietSkipCnt.incrementAndGet()
+            return true
+        }
+        storageDrawSkipCnt.incrementAndGet()
+        noteStorageOrigFallback(host, sv, sr, now, "快外")
+        rejectStorageOutside(host, "磁", now, "收跳")
+        if (runCatching { bBlurCache[host]?.isVisible }.getOrDefault(false) != true) {
+            storageOutsideQuietGen[host] = storageScrollGeneration
+        }
+        return true
+    }
+
+    /** dev-1331 §19.497：收纳收空回退系统原底的最后几何样本，200ms 全局节流。 */
+    private fun noteStorageOrigFallback(
+        host: View,
+        sv: View,
+        sr: android.graphics.Rect?,
+        now: Long,
+        way: String
+    ) {
+        if (now - storageFallbackInfoAt < 200L) return
+        storageFallbackInfoAt = now
+        val loc = landLocation(host)
+        val l = loc?.getOrNull(0) ?: 0
+        val t = loc?.getOrNull(1) ?: 0
+        val sy = runCatching { sv.scrollY }.getOrDefault(0)
+        storageFallbackInfo = "$way ${host.javaClass.simpleName.take(24)} sy=$sy " +
+            "host=[$l,$t ${host.width}x${host.height}] vp=${sr?.toShortString() ?: "隐"}"
+    }
+
+    /**
+     * dev-1329 §19.491：收纳列表后代的有效绘制矩形。
+     * 在普通 global/Canvas/屏幕裁剪与横屏界线之后，再与 tile_edit_scroll_view 视口求交。
+     */
+    private fun storageVisibleLocalRect(
+        host: View,
+        canvas: Canvas?,
+        minW: Float = 4f,
+        minH: Float = 4f,
+        now: Long = SystemClock.uptimeMillis()
+    ): android.graphics.RectF? {
+        val sv = storageScrollViewOf(host) ?: return null
+        attachStorageScrollClipListener(sv)
+        val base = moduleVisibleLocalRect(
+            host, canvas,
+            enforceLandBoundary = isMainQsBoundaryHost(host),
+            minW = 1f, minH = 1f
+        ) ?: return null
+        val vp = storageViewportLocalRect(host, sv, now) ?: return null
+        if (!base.intersect(vp)) return null
+        if (base.width() < minW || base.height() < minH) return null
+        return base
+    }
+
+    private fun attachStorageScrollClipListener(sv: View) {
+        lastStorageScrollSv = sv
+        if (!storageScrollListeners.add(sv)) return
+        runCatching {
+            sv.viewTreeObserver.addOnScrollChangedListener {
+                storageLastScrollAt = SystemClock.uptimeMillis()
+                storageScrollGeneration++
+                // dev-1374 §19.545：fling 中不逐帧扫描子树 park 模糊区，停稳 140ms 补一次。
+                addRollParkSkipCnt.incrementAndGet()
+                scheduleAddRollSettle(sv)
+            }
+        }
+    }
+
+    /** 快速滚动后已整体滑出收纳视口、且不再触发 draw 的 host，主动撤掉跨窗模糊区，避免 SF 残留方块。 */
+    private fun parkStorageOverflowBBlur(sv: View, reason: String): Int {
+        val t0 = System.nanoTime()
+        val r = parkStorageOverflowBBlurImpl(sv, reason)
+        val us = (System.nanoTime() - t0) / 1000L
+        pdScrollParkN++
+        pdScrollParkSumUs += us
+        if (us > pdScrollParkMaxUs) pdScrollParkMaxUs = us
+        return r
+    }
+
+    private fun parkStorageOverflowBBlurImpl(sv: View, reason: String): Int {
+        if (!sv.isAttachedToWindow) return 0
+        val now = SystemClock.uptimeMillis()
+        storageVpAt = 0L
+        val sr = storageViewportRectCached(sv, now, force = true)
+        val hosts = runCatching { bBlurCache.keys.toList() }.getOrNull() ?: return 0
+        var n = 0
+        for (h in hosts) {
+            if (!isStorageDescendant(sv, h)) continue
+            if (storageQuickRelation(h, sr) != 2) continue
+            val d = runCatching { bBlurCache[h] }.getOrNull() ?: continue
+            if (d.isVisible && parkBlurDrawable(d, edit = false)) {
+                n++
+                storageOverflowParkCnt.incrementAndGet()
+                if (now - storageLastInfoAt >= 200L) {
+                    storageLastInfoAt = now
+                    val sy = runCatching { sv.scrollY }.getOrDefault(0)
+                    storageLastInfo = "$reason ${h.javaClass.simpleName} sy=$sy " +
+                        "sr=${sr?.toShortString() ?: "隐"}"
+                }
+            }
+        }
+        return n
+    }
+
     /**
      * dev-1205 §19.359：主 QS 磁贴/滑块「收起即停」判定。
      * dev-1206 §19.360 修正判据：只认整窗根（NotificationShadeWindowView）`qsShadeRootCached`。
@@ -4693,6 +6160,557 @@ internal object ShadeGlassSkin {
             if (base.width() < 8f || base.height() < 8f) return null
         }
         return base
+    }
+
+    /** dev-1326 §19.488：在既有编辑扫描遍历中低成本收集收纳面板/上选区/分隔线候选，不另起全树扫描。 */
+    private fun collectEditBoundaryCandidate(v: View, out: MutableList<EditBoundary>) {
+        if (!qsEditMode || out.size >= 6) return
+        if (!v.isAttachedToWindow || v.visibility != View.VISIBLE || !v.isShown || v.alpha < 0.5f) return
+        val w = v.width
+        val h = v.height
+        if (w <= 0 || h <= 0 || w < v.resources.displayMetrics.widthPixels * 0.55f) return
+        val loc = IntArray(2)
+        if (runCatching { v.getLocationOnScreen(loc) }.isFailure) return
+        val sh = v.resources.displayMetrics.heightPixels.coerceAtLeast(1)
+        val top = loc[1]
+        val bottom = top + h
+        val cn = v.javaClass.simpleName.lowercase()
+        val rn = runCatching { resName(v).lowercase() }.getOrDefault("")
+        val s = "$cn $rn"
+        val kids = (v as? ViewGroup)?.childCount ?: 0
+        val listLike = cn.contains("recyclerview") || cn.contains("listview") ||
+            cn.contains("gridview") || cn.contains("viewpager") ||
+            s.contains("available") || s.contains("add_tile") || s.contains("all_tile") ||
+            s.contains("tile_list") || s.contains("tile_grid") || s.contains("tile_container")
+        val upperLike = s.contains("tile_layout") || s.contains("qs_panel") ||
+            s.contains("edit_container") || s.contains("qscustomizer") ||
+            s.contains("qs_customize") || s.contains("selected") || s.contains("current_tile")
+        var kind = ""
+        var y = top
+        var score = 0
+        when {
+            h in 160..(sh * 0.78f).toInt() &&
+                top in (sh * 0.26f).toInt()..(sh * 0.84f).toInt() &&
+                (listLike || kids >= 6) -> {
+                kind = "下列"
+                y = top
+                score = 6 + minOf(kids, 12) / 2 + if ((v as? ViewGroup)?.clipChildren == true) 1 else 0
+                if (listLike) score += 3
+            }
+            h >= 180 && top <= (sh * 0.22f).toInt() &&
+                bottom in (sh * 0.34f).toInt()..(sh * 0.72f).toInt() &&
+                (upperLike || kids >= 4) -> {
+                kind = "上底"
+                y = bottom
+                score = 5 + minOf(kids, 12) / 2 + if ((v as? ViewGroup)?.clipChildren == true) 1 else 0
+                if (upperLike) score += 2
+            }
+            h in 1..18 && top in (sh * 0.34f).toInt()..(sh * 0.68f).toInt() &&
+                w >= v.resources.displayMetrics.widthPixels * 0.55f &&
+                (s.contains("divider") || s.contains("line") || s.contains("separator") ||
+                    v.background != null) -> {
+                kind = "线"
+                y = top + h / 2
+                score = 8
+            }
+        }
+        if (kind.isBlank() || score <= 0) return
+        val vg = v as? ViewGroup
+        val desc = "${v.javaClass.simpleName}:${rn.ifBlank { "-" }} ${w}x${h}@${loc[0]},$top" +
+            " c=$kids clip=${vg?.clipChildren}/${vg?.clipToPadding} bg=${bgDesc(v.background).take(24)}"
+        if (out.none { it.ref.get() === v }) {
+            out.add(EditBoundary(java.lang.ref.WeakReference(v), y, kind, score, desc.take(150)))
+        }
+    }
+
+    private fun finishEditBoundaryCandidates(candidates: List<EditBoundary>) {
+        val now = SystemClock.uptimeMillis()
+        editBoundarySnap = candidates
+            .filter { it.ref.get() != null }
+            .sortedWith(compareByDescending<EditBoundary> { it.score }.thenBy { kotlin.math.abs(it.y - 1200) })
+            .take(3)
+        editBoundarySnapAt = now
+        editBoundaryAt = now
+        editBoundaryInfo = editBoundarySnap.joinToString("；") { b ->
+            val liveY = liveEditBoundaryY(b) ?: b.y
+            "${b.kind}@$liveY sc${b.score}[${b.desc.take(96)}]"
+        }.take(420)
+    }
+
+    private fun liveEditBoundaryY(b: EditBoundary): Int? {
+        val v = b.ref.get() ?: return null
+        if (!v.isAttachedToWindow || v.visibility != View.VISIBLE || !v.isShown || v.alpha < 0.2f) return null
+        val loc = IntArray(2)
+        if (runCatching { v.getLocationOnScreen(loc) }.isFailure) return null
+        return when (b.kind) {
+            "上底" -> loc[1] + v.height
+            "收顶" -> loc[1] + if ((v as? ViewGroup)?.clipToPadding == true) v.paddingTop else 0
+            else -> loc[1]
+        }
+    }
+
+    /** dev-1327：只认 Flyme 编辑页真实滚动/收纳容器；找不到时才回退 dev-1326 启发式候选。 */
+    private fun exactEditBoundary(): EditBoundary? {
+        val sv = editPanelLowerRef?.get() ?: return null
+        if (!qsEditMode || !sv.isAttachedToWindow || sv.visibility != View.VISIBLE ||
+            !sv.isShown || sv.alpha < 0.2f || sv.width <= 0 || sv.height <= 0
+        ) {
+            return null
+        }
+        val loc = IntArray(2)
+        if (runCatching { sv.getLocationOnScreen(loc) }.isFailure) return null
+        val pad = if ((sv as? ViewGroup)?.clipToPadding == true) sv.paddingTop else 0
+        val y = loc[1] + pad
+        if (y <= 0) return null
+        editPanelLowerY = y
+        return EditBoundary(java.lang.ref.WeakReference(sv), y, "收顶", 100, editPanelInfo.take(150))
+    }
+
+    private fun primaryEditBoundary(): EditBoundary? {
+        if (!qsEditMode) return null
+        exactEditBoundary()?.let { return it }
+        if (SystemClock.uptimeMillis() - editBoundarySnapAt > 2500L) return null
+        return editBoundarySnap.maxByOrNull { it.score }
+    }
+
+    private fun collectEditPanelNode(v: View, out: MutableList<EditPanelNode>) {
+        if (!qsEditMode || out.size >= 10) return
+        if (!v.isAttachedToWindow || v.visibility != View.VISIBLE || !v.isShown || v.alpha < 0.35f) return
+        if (v.width <= 0 || v.height <= 0 || v.width < v.resources.displayMetrics.widthPixels * 0.45f) return
+        val rn = runCatching { resName(v).lowercase() }.getOrDefault("")
+        val cn = v.javaClass.simpleName.lowercase()
+        val role = when {
+            rn == "tile_edit_scroll_view" ||
+                (cn.contains("scrollview") && (rn.contains("tile_edit") || rn.contains("edit_scroll"))) -> "收滚"
+            rn == "tile_edit_container" || rn.contains("tile_edit_container") -> "收容"
+            rn == "edit_container" -> "编底"
+            rn == "mz_qs_customize" || rn == "qs_customize" -> "定制"
+            else -> return
+        }
+        val loc = IntArray(2)
+        if (runCatching { v.getLocationOnScreen(loc) }.isFailure) return
+        val vg = v as? ViewGroup
+        val desc = "$role ${v.javaClass.simpleName}:${rn.ifBlank { "-" }} " +
+            "${v.width}x${v.height}@${loc[0]},${loc[1]}" +
+            " c=${vg?.clipChildren}/${vg?.clipToPadding}" +
+            " pad=${v.paddingTop}/${v.paddingBottom} sy=${v.scrollY}" +
+            " ty=${v.translationY.toInt()} a=${"%.2f".format(v.alpha)} kids=${vg?.childCount ?: 0}"
+        if (out.none { it.ref.get() === v }) {
+            out.add(EditPanelNode(java.lang.ref.WeakReference(v), role, desc.take(220), role == "收滚"))
+        }
+    }
+
+    private fun noteEditPanelScroll(sv: View, now: Long = SystemClock.uptimeMillis()) {
+        val sy = sv.scrollY
+        if (editPanelScrollY == Integer.MIN_VALUE) {
+            editPanelScrollY = sy
+            return
+        }
+        if (sy == editPanelScrollY) return
+        if (now - editPanelScrollHistAt >= 90L) {
+            val dt = if (editSessionStartAt <= 0L) 0L else now - editSessionStartAt
+            val loc = IntArray(2)
+            val y = if (runCatching { sv.getLocationOnScreen(loc) }.isSuccess) loc[1] else -1
+            editPanelScrollHistory.addLast("+${dt}ms sy${editPanelScrollY}->$sy y=$y")
+            while (editPanelScrollHistory.size > 10) editPanelScrollHistory.removeFirst()
+            editPanelScrollHistAt = now
+        }
+        editPanelScrollY = sy
+    }
+
+    private fun finishEditPanelNodes(nodes: List<EditPanelNode>) {
+        val alive = nodes.filter { it.ref.get() != null }
+        if (alive.isEmpty()) return
+        val now = SystemClock.uptimeMillis()
+        editPanelSnap = alive
+        editPanelAt = now
+        val lower = alive.firstOrNull { it.lowerScroll }
+            ?: editPanelSnap.firstOrNull { it.lowerScroll }
+        val sv = lower?.ref?.get()
+        var upperText = ""
+        if (sv != null) {
+            editPanelLowerRef = java.lang.ref.WeakReference(sv)
+            val loc = IntArray(2)
+            if (runCatching { sv.getLocationOnScreen(loc) }.isSuccess) {
+                val pad = if ((sv as? ViewGroup)?.clipToPadding == true) sv.paddingTop else 0
+                val top = loc[1] + pad
+                editPanelLowerY = top
+                noteEditPanelScroll(sv, now)
+                val parent = sv.parent as? ViewGroup
+                if (parent != null) {
+                    var bestBottom = -1
+                    var bestDesc = ""
+                    for (i in 0 until parent.childCount) {
+                        val c = parent.getChildAt(i) ?: continue
+                        if (c === sv || c.visibility != View.VISIBLE || c.alpha < 0.35f || c.width < sv.width * 0.4f) continue
+                        val cl = IntArray(2)
+                        if (runCatching { c.getLocationOnScreen(cl) }.isFailure) continue
+                        val cb = cl[1] + c.height
+                        if (cb <= top + 24 && cb > bestBottom) {
+                            bestBottom = cb
+                            bestDesc = "${c.javaClass.simpleName}:${resName(c).ifBlank { "-" }}" +
+                                " ${c.width}x${c.height}@${cl[0]},${cl[1]}"
+                        }
+                    }
+                    if (bestBottom > 0) upperText = " 上推=$bestBottom[$bestDesc]"
+                }
+            }
+        }
+        val roleOrder = compareBy<EditPanelNode> {
+            when (it.role) {
+                "收滚" -> 0
+                "收容" -> 1
+                "编底" -> 2
+                else -> 3
+            }
+        }
+        editPanelInfo = alive.sortedWith(roleOrder).joinToString("；") { it.desc }.take(620) + upperText
+        if (sv != null && editPanelLowerY > 0) editPanelFrozenInfo = editPanelInfo
+    }
+
+    private fun editParentChain(v: View, depth: Int = 6): String {
+        var cur: View? = v
+        val sb = StringBuilder()
+        var g = 0
+        while (cur != null && g < depth) {
+            val c = cur
+            if (g > 0) sb.append('<')
+            val loc = IntArray(2)
+            val pos = if (runCatching { c.getLocationOnScreen(loc) }.isSuccess) {
+                "${loc[0]},${loc[1]}"
+            } else {
+                "?"
+            }
+            sb.append(c.javaClass.simpleName).append(':').append(resName(c).ifBlank { "-" })
+                .append('@').append(pos).append(' ').append(c.width).append('x').append(c.height)
+            if (c is ViewGroup) {
+                sb.append(" c").append(c.clipChildren).append('/').append(c.clipToPadding)
+            }
+            if (c.scrollY != 0) sb.append(" sy").append(c.scrollY)
+            if (c.translationY != 0f) sb.append(" ty").append(c.translationY.toInt())
+            if (c.alpha < 0.999f) sb.append(" a").append("%.2f".format(c.alpha))
+            cur = c.parent as? View
+            g++
+        }
+        return sb.toString().take(460)
+    }
+
+    private fun editBoundarySummaryText(): String {
+        if (editBoundaryAt == 0L && editCrossCnt.get() == 0L) return ""
+        val now = SystemClock.uptimeMillis()
+        val age = if (editBoundaryAt <= 0L) -1L else (now - editBoundaryAt).coerceAtLeast(0L)
+        val crossAge = if (editCrossAt <= 0L) -1L else (now - editCrossAt).coerceAtLeast(0L)
+        return " 编界[龄${age}ms ${editBoundaryInfo.ifBlank { "无" }}" +
+            " 采样${editBoundaryEvalCnt.get()} 越样${editCrossCnt.get()}" +
+            "(顶${editCrossTopCnt.get()}/底${editCrossBottomCnt.get()})" +
+            (if (crossAge >= 0) " 越龄${crossAge}ms" else "") + "]" +
+            (if (editPanelFrozenInfo.isNotBlank()) " 编树[${editPanelFrozenInfo.take(620)}]" else "") +
+            (if (editPanelScrollHistory.isNotEmpty()) {
+                " 滚史[${editPanelScrollHistory.joinToString("；").take(360)}]"
+            } else "") +
+            (if (editCrossLast.isNotBlank()) " 越末[${editCrossLast.take(760)}]" else "") +
+            (if (editCrossFrozen.isNotBlank()) " 越冻[${editCrossFrozen.take(900)}]" else "") +
+            (if (editCrossHistory.isNotEmpty()) " 越史[${editCrossHistory.joinToString("；").take(420)}]" else "")
+    }
+
+    private fun standalonePanelDesc(sv: View, top: Int): String {
+        val locX = IntArray(2).also { runCatching { sv.getLocationOnScreen(it) } }
+        val vg = sv as? ViewGroup
+        return "收滚 ${sv.javaClass.simpleName}:${resName(sv).ifBlank { "-" }} " +
+            "${sv.width}x${sv.height}@${locX[0]},$top" +
+            " c=${vg?.clipChildren}/${vg?.clipToPadding} pad=${sv.paddingTop}/${sv.paddingBottom}" +
+            " sy=${sv.scrollY} ty=${sv.translationY.toInt()} a=${"%.2f".format(sv.alpha)}" +
+            " kids=${vg?.childCount ?: 0} f=${(visibleFraction(sv) * 100).toInt()}%"
+    }
+
+    private fun resetStandaloneSession(now: Long) {
+        standaloneShownAt = now
+        standaloneLowerY = -1
+        standaloneScrollY = Integer.MIN_VALUE
+        standaloneSampleAt = 0L
+        standaloneEvalCnt = 0L
+        standaloneCrossCnt = 0L
+        standaloneEscapedCnt = 0L
+        standaloneLast = ""
+        standaloneFrozen = ""
+        standaloneScrollHistory.clear()
+        standaloneScrollHistAt = 0L
+        standaloneCrossHistory.clear()
+        standaloneCrossHistAt = 0L
+        standaloneCrossLastAt = 0L
+        storageOwnerCache.clear()
+        storageOwnerCacheClearAt = now
+        storageVpSv = null
+        storageVpRect = null
+        storageVpAt = 0L
+    }
+
+    private fun rememberStandalonePanel(sv: View, source: String, now: Long) {
+        if (!sv.isAttachedToWindow || sv.visibility != View.VISIBLE || !sv.isShown ||
+            sv.alpha < 0.05f || sv.width < sv.resources.displayMetrics.widthPixels * 0.45f ||
+            sv.height < 240
+        ) {
+            return
+        }
+        val loc = IntArray(2)
+        if (runCatching { sv.getLocationOnScreen(loc) }.isFailure) return
+        val top = loc[1] + if ((sv as? ViewGroup)?.clipToPadding == true) sv.paddingTop else 0
+        if (top <= 0 || top >= sv.resources.displayMetrics.heightPixels - 120) return
+        if (standalonePanelRef?.get() !== sv) {
+            standalonePanelRef = java.lang.ref.WeakReference(sv)
+            resetStandaloneSession(now)
+        }
+        standaloneAt = now
+        standaloneLowerY = top
+        standalonePanelInfo = "$source ${standalonePanelDesc(sv, top)}".take(300)
+        standaloneFrozenInfo = standalonePanelInfo
+        attachStorageScrollClipListener(sv)
+        noteStandaloneScroll(sv, top, now)
+    }
+
+    private fun noteStandaloneScroll(sv: View, top: Int, now: Long) {
+        val sy = sv.scrollY
+        if (standaloneScrollY == Integer.MIN_VALUE) {
+            standaloneScrollY = sy
+            return
+        }
+        if (sy == standaloneScrollY) return
+        if (now - standaloneScrollHistAt >= 70L) {
+            val dt = if (standaloneShownAt <= 0L) 0L else now - standaloneShownAt
+            standaloneScrollHistory.addLast("+${dt}ms sy${standaloneScrollY}->$sy y=$top")
+            while (standaloneScrollHistory.size > 12) standaloneScrollHistory.removeFirst()
+            standaloneScrollHistAt = now
+        }
+        standaloneScrollY = sy
+    }
+
+    private fun locateStandalonePanel(root: View?, now: Long): View? {
+        val cached = standalonePanelRef?.get()
+        if (cached != null && cached.isAttachedToWindow && cached.visibility == View.VISIBLE &&
+            cached.isShown && cached.alpha >= 0.05f && cached.width > 0 && cached.height > 0
+        ) {
+            return cached
+        }
+        if (root == null || now - standaloneLocateAt < 500L) return null
+        standaloneLocateAt = now
+        val res = root.resources
+        val id = runCatching {
+            res.getIdentifier("tile_edit_scroll_view", "id", "com.android.systemui")
+        }.getOrDefault(0).takeIf { it != 0 }
+            ?: runCatching { res.getIdentifier("tile_edit_scroll_view", "id", "android") }.getOrDefault(0)
+        val found = id?.let { runCatching { root.findViewById<View>(it) }.getOrNull() }
+        if (found != null) rememberStandalonePanel(found, "id", now)
+        return found
+    }
+
+    private fun sampleStandalonePanel(now: Long, root: View?) {
+        if (qsEditMode) return
+        if (now - standaloneSampleAt < 32L) return
+        val sv = locateStandalonePanel(root, now) ?: return
+        if (!sv.isAttachedToWindow || sv.visibility != View.VISIBLE || !sv.isShown ||
+            sv.alpha < 0.05f || visibleFraction(sv) <= 0.02f
+        ) {
+            if (standaloneWasShown) {
+                editEnterLog("独编隐")
+                freezeSoloSessionSnapshot()
+                requestEditGfxCapture("独编隐", "solo")
+                onStoragePanelExitRefresh()
+            }
+            standaloneWasShown = false
+            return
+        }
+        if (!standaloneWasShown) {
+            // 严格编辑退出动画未完全结束前不把残留的 tile_edit_scroll_view 当成新的独编会话。
+            if (now - editModeLastTrueAt < 500L) return
+            standaloneWasShown = true
+            resetStandaloneSession(now)
+            clearSoloFrozenSnapshot()
+            scheduleEditEnterKicks("独编面板")
+        }
+        standaloneSampleAt = now
+        val loc = IntArray(2)
+        if (runCatching { sv.getLocationOnScreen(loc) }.isFailure) return
+        val top = loc[1] + if ((sv as? ViewGroup)?.clipToPadding == true) sv.paddingTop else 0
+        if (top <= 0) return
+        standaloneAt = now
+        standaloneLowerY = top
+        standalonePanelInfo = "sample ${standalonePanelDesc(sv, top)}".take(300)
+        standaloneFrozenInfo = standalonePanelInfo
+        noteStandaloneScroll(sv, top, now)
+        // dev-1374 §19.545：独编面板采样在滚动窗口内同样不做 overflow park，停稳补。
+        if (isStorageRollRecent(sv)) {
+            addRollParkSkipCnt.incrementAndGet()
+            scheduleAddRollSettle(sv)
+        } else {
+            runCatching { parkStorageOverflowBBlur(sv, "采") }
+        }
+        standaloneEvalCnt++
+
+        val content = (sv as? ViewGroup)?.takeIf { it.childCount > 0 }?.getChildAt(0) ?: sv
+        val queue = ArrayDeque<View>()
+        queue.addLast(content)
+        var nodes = 0
+        var recorded = 0
+        while (queue.isNotEmpty() && nodes < 520 && recorded < 2) {
+            val v = queue.removeFirst()
+            nodes++
+            val cn = v.javaClass.simpleName.lowercase()
+            val rn = runCatching { resName(v).lowercase() }.getOrDefault("")
+            val tileLike = isQsTileNodeLower(cn, rn) || rn.contains("qs_square_tile")
+            if (tileLike && v.width >= 80 && v.height >= 60 && editAncestorAlpha(v) > 0.05f) {
+                val vl = IntArray(2)
+                if (runCatching { v.getLocationOnScreen(vl) }.isSuccess) {
+                    val vt = vl[1]
+                    val vb = vt + v.height
+                    val straddle = vt < top - 2 && vb > top + 2
+                    val escapedAbove = vb <= top + 2 && vb > top - 420
+                    val near = vb > top - 420 && vt < top + 24
+                    val gr = android.graphics.Rect()
+                    val hasGr = runCatching { v.getGlobalVisibleRect(gr) }.getOrDefault(false)
+                    val globalOverflow = hasGr && gr.height() > 0 &&
+                        (gr.bottom > top + 2 || (escapedAbove && gr.top < top - 2))
+                    if (near && (straddle || (escapedAbove && globalOverflow))) {
+                        val dir = if (straddle) "下列跨顶" else "越顶仍显"
+                        standaloneCrossCnt++
+                        if (escapedAbove && !straddle) standaloneEscapedCnt++
+                        val dt = now - standaloneShownAt
+                        if (now - standaloneCrossHistAt > 250L) {
+                            standaloneCrossHistAt = now
+                            standaloneCrossHistory.addLast(
+                                "+${dt}ms $dir ${v.javaClass.simpleName} y=$vt..$vb 界=$top gr=${gr.top}..${gr.bottom}"
+                            )
+                            while (standaloneCrossHistory.size > 10) standaloneCrossHistory.removeFirst()
+                        }
+                        if (now - standaloneCrossLastAt >= 120L) {
+                            standaloneCrossLastAt = now
+                            val vg = v as? ViewGroup
+                            standaloneLast = "$dir ${v.javaClass.simpleName}:${rn.ifBlank { "-" }} " +
+                                "${v.width}x${v.height}@${vl[0]},$vt 界=收顶@$top" +
+                                " gr=${if (hasGr) "${gr.width()}x${gr.height()}@${gr.left},${gr.top}" else "无"}" +
+                                " clip=${vg?.clipChildren}/${vg?.clipToPadding}" +
+                                " sy=${sv.scrollY} a=${"%.2f".format(editAncestorAlpha(v))}" +
+                                " 窗糊=${if (addPanelBlurOn) 1 else 0}" +
+                                " Bd=${bBlurCache[v]?.let { "${it.javaClass.simpleName}:a${it.alpha}/v${it.isVisible}" } ?: "-"}" +
+                                " 链=${editParentChain(v)}"
+                            if (standaloneFrozen.isBlank() && hasGr && gr.height() > 0) {
+                                standaloneFrozen = standaloneLast.take(900)
+                            }
+                        }
+                        recorded++
+                    }
+                }
+            }
+            if (v is ViewGroup) {
+                for (i in 0 until minOf(v.childCount, 48)) {
+                    v.getChildAt(i)?.let { queue.addLast(it) }
+                }
+            }
+        }
+    }
+
+    private fun standaloneEditSummaryText(): String {
+        if (qsEditMode) return ""
+        if (standaloneAt == 0L && standaloneCrossCnt == 0L &&
+            soloFrozenPerfText.isBlank() && soloFrozenFrameText.isBlank()
+        ) return ""
+        val now = SystemClock.uptimeMillis()
+        val age = if (standaloneAt <= 0L) -1L else (now - standaloneAt).coerceAtLeast(0L)
+        val frame = if (standaloneWasShown) editFrameSummaryText() else soloFrozenFrameText
+        val perf = if (standaloneWasShown) editPerfDeltaText() else soloFrozenPerfText
+        val perfSolo = perf.replaceFirst("进耗[", "独耗[")
+        val gfxRaw = if (standaloneWasShown) editGfxInfo.get() else soloFrozenGfx
+        val gfx = gfxRaw.takeIf { it.isNotBlank() }?.let { " gfx[$it]" } ?: ""
+        val hist = if (standaloneWasShown) editHistText() else soloFrozenHistText
+        val kick = if (standaloneWasShown) {
+            "补${editEnterKickCnt.get()}/包${editEnterWrapCnt.get()}/玻${editEnterGlassCnt.get()}"
+        } else {
+            soloFrozenKickText
+        }
+        return " 独编[龄${age}ms 显$standaloneWasShown 界=$standaloneLowerY" +
+            " 采样$standaloneEvalCnt 越$standaloneCrossCnt/逃$standaloneEscapedCnt]" +
+            (if (frame.isNotBlank() || gfx.isNotBlank() || perfSolo.isNotBlank()) {
+                " 独史[$kick$frame$gfx$hist]$perfSolo"
+            } else "") +
+            (if (standaloneFrozenInfo.isNotBlank()) " 编树[$standaloneFrozenInfo]" else "") +
+            (if (standaloneScrollHistory.isNotEmpty()) {
+                " 滚史[${standaloneScrollHistory.joinToString("；").take(360)}]"
+            } else "") +
+            (if (standaloneLast.isNotBlank()) " 越末[${standaloneLast.take(760)}]" else "") +
+            (if (standaloneFrozen.isNotBlank()) " 越冻[${standaloneFrozen.take(900)}]" else "") +
+            (if (standaloneCrossHistory.isNotEmpty()) {
+                " 越史[${standaloneCrossHistory.joinToString("；").take(420)}]"
+            } else "")
+    }
+
+    /** dev-1326：编辑磁贴背景每帧绘制时只读判断是否跨过收纳面板界线；不做裁切、park 或换底。 */
+    private fun probeEditBoundaryCross(v: View, canvas: android.graphics.Canvas?) {
+        if (!qsEditMode) return
+        val now = SystemClock.uptimeMillis()
+        if (now - editBoundaryDrawThrottleAt < 32L) return
+        editBoundaryDrawThrottleAt = now
+        val b = primaryEditBoundary() ?: return
+        val by = liveEditBoundaryY(b) ?: b.y
+        if (by <= 0) return
+        val boundaryView = b.ref.get()
+        if (b.kind == "收顶" && boundaryView != null) noteEditPanelScroll(boundaryView, now)
+        editBoundaryEvalCnt.incrementAndGet()
+        val loc = IntArray(2)
+        if (runCatching { v.getLocationOnScreen(loc) }.isFailure) return
+        val top = loc[1]
+        val bottom = top + v.height
+        if (top >= by - 2 || bottom <= by + 2) return
+
+        val insideLower = boundaryView != null && isAncestorOf(boundaryView, v)
+        val dir = when {
+            b.kind == "收顶" && insideLower && top < by -> "下列出顶"
+            b.kind == "收顶" && !insideLower && bottom > by -> "上区出底"
+            insideLower && top < by -> "下列出顶"
+            top < by && bottom > by -> "上区出底"
+            else -> "跨线"
+        }
+        editCrossCnt.incrementAndGet()
+        if (dir.contains("顶")) editCrossTopCnt.incrementAndGet() else editCrossBottomCnt.incrementAndGet()
+
+        val sessionDt = if (editSessionStartAt <= 0L) 0L else now - editSessionStartAt
+        if (now - editCrossHistAt > 350L) {
+            editCrossHistAt = now
+            editCrossHistory.addLast("+${sessionDt}ms $dir ${v.javaClass.simpleName} y=$top..$bottom 界$by")
+            while (editCrossHistory.size > 10) editCrossHistory.removeFirst()
+        }
+        if (now - editCrossAt < 220L) return
+        editCrossAt = now
+
+        val gr = android.graphics.Rect()
+        val hasGr = runCatching { v.getGlobalVisibleRect(gr) }.getOrDefault(false)
+        val cb = runCatching { canvas?.clipBounds }.getOrNull()
+        val cm = runCatching { canvas?.matrix?.toString() }.getOrNull()
+        val p = v.parent as? View
+        val pg = p as? ViewGroup
+        val mask = editMaskReasonByView[v]
+            ?: if ((v.background as? EditAgslOverBlurDrawable)?.forceHidden == true) "强隐" else "-"
+        val bd = bBlurCache[v]
+        editCrossLast = "$dir ${v.javaClass.simpleName}:${resName(v).ifBlank { "-" }} " +
+            "${v.width}x${v.height}@${loc[0]},$top 界=${b.kind}@$by" +
+            " gr=${if (hasGr) "${gr.width()}x${gr.height()}@${gr.left},${gr.top}" else "无"}" +
+            " cb=${cb?.let { "${it.width()}x${it.height()}@${it.left},${it.top}" } ?: "-"}" +
+            " cm=${cm ?: "-"}" +
+            " 父=${p?.javaClass?.simpleName ?: "-"}:${p?.let { resName(it).ifBlank { "-" } } ?: "-"}" +
+            " clip=${(v as? ViewGroup)?.clipChildren}/${(v as? ViewGroup)?.clipToPadding}" +
+            "/${pg?.clipChildren}/${pg?.clipToPadding}" +
+            " sy=${boundaryView?.scrollY ?: editScrollY(v)} ty=${v.translationY.toInt()}" +
+            " a=${"%.2f".format(editAncestorAlpha(v))}" +
+            " 窗糊=${if (addPanelBlurOn) 1 else 0}" +
+            " Bd=${bd?.let { "${it.javaClass.simpleName}:a${it.alpha}/v${it.isVisible}" } ?: "-"}" +
+            " 遮=$mask bg=${bgDesc(v.background).take(28)}" +
+            " 链=${editParentChain(v)}"
+        val frozenOk = if (b.kind == "收顶") {
+            hasGr && gr.height() > 0
+        } else {
+            hasGr && gr.width() >= v.width * 0.35f && gr.height() >= v.height * 0.35f
+        }
+        if (editCrossFrozen.isBlank() && frozenOk) {
+            editCrossFrozen = editCrossLast.take(900)
+        }
     }
 
     /**
@@ -4829,6 +6847,26 @@ internal object ShadeGlassSkin {
         checkShown: Boolean = true,
         zone: String = "磁"
     ): Boolean {
+        val t0 = System.nanoTime()
+        val r = drawBNativeBlurCenterImpl(host, canvas, cornerPx, tint, alpha, minW, minH, checkShown, zone)
+        val us = (System.nanoTime() - t0) / 1000L
+        pdBBlurN++
+        pdBBlurSumUs += us
+        if (us > pdBBlurMaxUs) pdBBlurMaxUs = us
+        return r
+    }
+
+    private fun drawBNativeBlurCenterImpl(
+        host: View,
+        canvas: Canvas,
+        cornerPx: Float,
+        tint: Int,
+        alpha: Float,
+        minW: Int = 4,
+        minH: Int = 4,
+        checkShown: Boolean = true,
+        zone: String = "磁"
+    ): Boolean {
         val a = alpha.coerceIn(0f, 1f)
         if (a < 0.004f) return bMiss(zone, "a", host)
         if (!canvas.isHardwareAccelerated) return bMiss(zone, "hw", host)
@@ -4856,23 +6894,47 @@ internal object ShadeGlassSkin {
                 return bMiss(zone, "anc", host)
             }
         }
+        val now = SystemClock.uptimeMillis()
         // dev-1200：非详情目标先按有效可见子矩形与横屏左界 B 限制模糊 bounds，界外直接不建/不交模糊。
-        val clipRect = if (zone == "详") {
-            android.graphics.RectF(0f, 0f, w.toFloat(), h.toFloat())
-        } else if (mainQsZone && !isLandscapeGeometry(host)) {
-            qsClipFullCnt++
-            android.graphics.RectF(0f, 0f, w.toFloat(), h.toFloat())
-        } else {
-            moduleVisibleLocalRect(
-                host, canvas, enforceLandBoundary = isMainQsBoundaryHost(host),
-                minW = minW.toFloat(), minH = minH.toFloat()
-            ) ?: run {
-                landBoundBReject.incrementAndGet()
-                return bMiss(zone, "界裁", host)
+        // dev-1329 §19.491：收纳 ScrollView 内的主 QS 磁贴/滑块不能走竖屏整块快路径，必须与滚动视口求交。
+        // dev-1330 §19.493：完全在内/外先用廉价屏幕几何分流，仅跨界帧做完整 global+Canvas 求交。
+        val storageSv = if (mainQsZone) storageScrollViewOf(host) else null
+        if (storageSv != null) attachStorageScrollClipListener(storageSv)
+        val storageSr = if (storageSv != null) storageViewportRectCached(storageSv, now) else null
+        val storageRel = if (storageSv != null) storageQuickRelation(host, storageSr) else 1
+        val clipRect = when {
+            zone == "详" -> {
+                android.graphics.RectF(0f, 0f, w.toFloat(), h.toFloat())
+            }
+            storageSv != null && storageRel == 2 -> {
+                return rejectStorageOutside(host, zone, now, "收空")
+            }
+            storageSv != null && storageRel == 0 && !isLandscapeGeometry(host) -> {
+                storageInsideFastCnt.incrementAndGet()
+                android.graphics.RectF(0f, 0f, w.toFloat(), h.toFloat())
+            }
+            storageSv != null -> {
+                storageExactCnt.incrementAndGet()
+                storageVisibleLocalRect(
+                    host, canvas,
+                    minW = minW.toFloat(), minH = minH.toFloat(), now = now
+                ) ?: return rejectStorageOutside(host, zone, now, "收空精裁")
+            }
+            mainQsZone && !isLandscapeGeometry(host) -> {
+                qsClipFullCnt++
+                android.graphics.RectF(0f, 0f, w.toFloat(), h.toFloat())
+            }
+            else -> {
+                moduleVisibleLocalRect(
+                    host, canvas, enforceLandBoundary = isMainQsBoundaryHost(host),
+                    minW = minW.toFloat(), minH = minH.toFloat()
+                ) ?: run {
+                    landBoundBReject.incrementAndGet()
+                    return bMiss(zone, "界裁", host)
+                }
             }
         }
 
-        val now = SystemClock.uptimeMillis()
         var b = bBlurCache[host]
         if (b == null) {
             val failUntil = bBlurFailUntil[host] ?: 0L
@@ -4977,9 +7039,23 @@ internal object ShadeGlassSkin {
             }
         }
         bBlurRect.set(clipRect)
+        val storagePartial = storageSv != null && (clipRect.left > 0.5f || clipRect.top > 0.5f ||
+            clipRect.right < w - 0.5f || clipRect.bottom < h - 0.5f)
         if (zone != "详" && (clipRect.left > 0.5f || clipRect.top > 0.5f ||
                 clipRect.right < w - 0.5f || clipRect.bottom < h - 0.5f)) {
             landBClipCnt.incrementAndGet()
+        }
+        if (storagePartial) {
+            storageClipCnt.incrementAndGet()
+            if (now - storageLastInfoAt >= 200L) {
+                storageLastInfoAt = now
+                val locS = landLocation(host)
+                val gL = (locS?.get(0) ?: 0) + bl
+                val gT = (locS?.get(1) ?: 0) + bt
+                val syS = storageSv?.scrollY ?: 0
+                storageLastInfo = "交[$gL,$gT ${br - bl}x${bb - bt}] sy=$syS " +
+                    host.javaClass.simpleName.take(24)
+            }
         }
         // dev-1202：诊断提交串 200ms 节流拼接，不再每块磁贴每帧构造字符串。
         if (zone != "详" && now - landBLastInfoAt >= 200L) {
@@ -5011,6 +7087,7 @@ internal object ShadeGlassSkin {
                 bTintOverlayCnt++
             }
             bBlurDrawCnt++
+            if (storageSv != null) editMatCandBlurCnt.incrementAndGet()
             bAdd("$zone.ok")
             landRecordBBlur(zone, "ok", host, ok = true)
             return true
@@ -5070,6 +7147,13 @@ internal object ShadeGlassSkin {
         // 全部 QS/通知目标并向上查父链（一帧十几次 × 近百目标）。offset 位移的玻璃只可能在被移动
         // 子树内，改为只在该子树（节点/深度双上限）找 MediaGlassDrawable 背景并 invalidate。
         if (offset && qsAlive) {
+            // dev-1374 §19.545：添加/收纳面板 fling 时系统只平移 RenderNode，且滚动中磁贴原底直通，
+            // 不需要逐子项做 160 节点玻璃子树 invalidate；停稳后统一补 invalidate。
+            if (isAddPanelScrolling(mover)) {
+                addRollOffsetSkipCnt.incrementAndGet()
+                scheduleAddRollSettle(storageScrollViewOf(mover))
+                return
+            }
             // dev-1180：页面级容器（整页/大分页块）位移时，旧的 64 节点/每层 16 子 View
             // 子树扫描会漏掉网格后段磁贴；改为当帧（12ms 节流）全量失效存活 QS 玻璃目标。
             if (isPageLevelMover(mover)) {
@@ -5212,6 +7296,10 @@ internal object ShadeGlassSkin {
     private fun scanMedia(root: View, force: Boolean = false) {
         val ctx = root.context ?: return
         if (!enabled(ctx)) return
+        // dev-1363 §19.534：只读记录扫描根（类名/尺寸/窗口 title），核对是否会扫进自家注入窗
+        runCatching {
+            mediaScanRootInfo = "${root.javaClass.simpleName} ${root.width}x${root.height}@${ownWindowTitle(root)}"
+        }
         val now = SystemClock.uptimeMillis()
         if (!force && now - lastMediaScanAt < 500L) return
         lastMediaScanAt = now
@@ -5310,6 +7398,11 @@ internal object ShadeGlassSkin {
         val entries = synchronized(mediaWraps) { mediaWraps.entries.map { it.key to it.value } }
         var changed = false
         for ((v, d) in entries) {
+            // dev-1363 §19.534（只读诊断版）：自家注入窗被包成 MediaGlassDrawable 只记一笔，不拆包、不改坏包判定
+            if (isOwnCapsuleWindowView(v) || (d.candidateRef?.let { isOwnCapsuleWindowView(it) } == true)) {
+                ownStillWrapped++
+                ownStillWrappedInfo = "裹中@${ownWindowTitle(v)} ${v.width}x${v.height} 原=${d.orig.javaClass.simpleName}"
+            }
             val bad = isInNotificationRow(v) || (d.candidateRef?.let { isInNotificationRow(it) } == true)
             if (!bad) continue
             changed = true
@@ -5590,6 +7683,12 @@ internal object ShadeGlassSkin {
             ) {
                 editScan = true
                 if (editScanAnchors.size < 8 && editScanAnchors.none { it === v }) editScanAnchors.add(v)
+            }
+            // dev-1328：即使编辑态锚点过滤失败，也缓存真实收纳滚动容器。
+            if (lrn == "tile_edit_scroll_view" ||
+                (lcn.contains("scrollview") && lrn.contains("tile_edit"))
+            ) {
+                rememberStandalonePanel(v, "bfs", now)
             }
             if (ci.shade) scanShadeRoot = v
             val ownQs = cn != "NotificationsQuickSettingsContainer" && (ci.qsCn || idI.qsRn)
@@ -6139,7 +8238,24 @@ internal object ShadeGlassSkin {
         // dev-1180：横向 scrollTo 不再只记录方向；当帧失效全部 QS 玻璃目标（不改滚动、不拦参数）
         // dev-1183：编辑页 ScrollView 的纵向 scrollTo 只平移 RenderNode、不重调 AGSL 绘制，
         // 导致背景采样坐标冻结、多块磁贴映像相同；编辑态纵向滚动同样失效可见组合玻璃。
-        if (dx != 0 || (qsEditMode && dy != 0)) invalidateQsMoveTargetsThrottled()
+        val storageRollSv = if (dy != 0) {
+            if (isStorageScrollView(v)) v else storageScrollViewOf(v)
+        } else null
+        if (storageRollSv != null) {
+            storageLastScrollAt = SystemClock.uptimeMillis()
+            addRollScrollToCnt.incrementAndGet()
+            scheduleAddRollSettle(storageRollSv)
+        }
+        val skipVerticalStorageInvalidate = storageRollSv != null && qsEditMode && dy != 0
+        if (skipVerticalStorageInvalidate) {
+            addRollInvSkipCnt.incrementAndGet()
+            addRollInvViewSum.addAndGet(
+                (qsTileTargets.size + qsSliderTargets.size + qsDetailTargets.size + addPanelTiles.size).toLong()
+            )
+        }
+        if (dx != 0 || (qsEditMode && dy != 0 && !skipVerticalStorageInvalidate)) {
+            invalidateQsMoveTargetsThrottled()
+        }
     }
 
     private fun resourcesDisplayWidth(): Int =
@@ -6246,8 +8362,10 @@ internal object ShadeGlassSkin {
         qsExpandedCached = expanded
         // dev-1103：通知中心顶部紧凑 QS 实际用的是 MzQQSPanel（可能是 MzQSContainerImpl 的兄弟节点），
         // 只判断 qsRoot 是否可见会把紧凑态漏掉；改为「QS 卡片候选里有任一在屏」也算 QS 可见。
-        val anyTargetVisible = qsTileTargets.any {
-            it.isAttachedToWindow && it.isShown && it.visibility == View.VISIBLE && visibleFraction(it) > 0.02f
+        val anyTargetVisible = pdTime(0) {
+            qsTileTargets.any {
+                it.isAttachedToWindow && it.isShown && it.visibility == View.VISIBLE && visibleFraction(it) > 0.02f
+            }
         } || detailAttached
         val rootVisible = q.isShown && q.visibility == View.VISIBLE && q.height >= sh * 0.12f &&
             visibleFraction(q) > 0.05f
@@ -6328,8 +8446,10 @@ internal object ShadeGlassSkin {
                 qsConnProbeAt = 0L
                 runCatching { connectivityDiagProbe(now) }
             }
-            val staleTiles = qsTileTargets.none {
-                it.isAttachedToWindow && it.isShown && visibleFraction(it) > 0.02f
+            val staleTiles = pdTime(1) {
+                qsTileTargets.none {
+                    it.isAttachedToWindow && it.isShown && visibleFraction(it) > 0.02f
+                }
             }
             if (staleTiles && qsScrollBusy(now, detailAttached) && now - lastProbeSkipAt >= 120L) {
                 lastProbeSkipAt = now
@@ -6337,7 +8457,21 @@ internal object ShadeGlassSkin {
             }
             qsVisibleCached = true
             qsHiddenParked = false
-            val editActive = updateQsEditMode()
+            val editActive = pdTime(2) { updateQsEditMode() }
+            // dev-1380 §19.551：收纳列表 fling 窗口内暂停 preDraw 的主扫/紧补（保留过态 applyQsTrans），
+            // 停稳首帧放开节流并立即补扫一次；底扫/包裹恢复由既有钩子与停稳 settle 保证。
+            // dev-1381 §19.552：窗口取值提前到 mark 循环之前，停稳首帧同时放开编辑扫描节流。
+            val storageRollPre = isStorageRollRecent() && isStoragePanelAgslPauseActive()
+            if (!storageRollPre && storageRollPreSkipped) {
+                storageRollPreSkipped = false
+                lastQsSweepAt = 0L
+                qsTightLastAt = 0L
+                qsTightWinCnt = 0
+                lastEditSweepAt = 0L
+                storageRollRescanKickCnt.incrementAndGet()
+            }
+            if (storageRollPre) storageRollPreSkipped = true
+            runCatching { sampleStandalonePanel(now, root) }
             if (addPanelActive && !editActive) {
                 // dev-1179：退出编辑立刻装回编辑前的玻璃 Drawable；裸底磁贴由 qsNeedProbe 下一帧重包
                 restoreAddPanelTiles()
@@ -6346,17 +8480,23 @@ internal object ShadeGlassSkin {
             // 不恢复 9000 节点全树 BFS，且仍受隐藏不重包/态保/收起保玻璃约束。
             if (becameVisible) runCatching { scanCompactQsHeader(root, now) }
             if (editActive && qsTileTargets.isNotEmpty()) {
-                for (tv in qsTileTargets.toList()) markEditGlassTile(tv)
+                pdTime(3) { for (tv in qsTileTargets.toList()) markEditGlassTile(tv) }
             }
-            applyQsTrans()
+            pdTime(4) { applyQsTrans() }
             if (editActive && qsTileTargets.isNotEmpty()) {
                 // 防 applyQsTrans 或钩子在边界帧重新包回非可见玻璃，并补齐背景被系统替换的可见块。
-                for (tv in qsTileTargets.toList()) markEditGlassTile(tv)
+                // dev-1381 §19.552：滚动降载窗口内延后到停稳首帧补做。
+                if (storageRollPre) editRollMarkSkipCnt.incrementAndGet()
+                else pdTime(3) { for (tv in qsTileTargets.toList()) markEditGlassTile(tv) }
             }
-            if (editActive) sweepEditVisibleTiles(now)
+            if (editActive) pdTime(5) { sweepEditVisibleTiles(now, storageRollPre) }
             // dev-1209 §19.363：系统重建紧凑 QS 磁贴宿主后旧目标失配，可见但无玻璃时自动节流补扫，不等用户点一下
-            if (!editActive) runCatching { tightRescanVisibleQs(now, becameVisible) }
+            if (!editActive) {
+                if (storageRollPre) storageRollTightSkipCnt.incrementAndGet()
+                else runCatching { pdTime(7) { tightRescanVisibleQs(now, becameVisible) } }
+            }
             val sBusyNow = qsScrollBusy(now, detailAttached)
+            pdFrameBusy = sBusyNow
             // dev-1280 §19.437：用户要求随拉随显示——主 QS 磁贴/滑块在竖屏始终整块绘制（见 drawMedia/滑块），
             // 不再等停稳后补刷新；这里保留忙状态给滚动统计。
             qsScrollBusyPrev = sBusyNow
@@ -6370,17 +8510,38 @@ internal object ShadeGlassSkin {
                         if (dt > qsFrameMsMax) qsFrameMsMax = dt
                         // 超过 24ms（约 60Hz 下丢 1 帧以上）记为卡帧
                         if (dt > 24L) qsJankFrames++
+                        val bi = when {
+                            dt < 12L -> 0
+                            dt < 17L -> 1
+                            dt < 24L -> 2
+                            dt < 34L -> 3
+                            dt < 50L -> 4
+                            dt < 100L -> 5
+                            else -> 6
+                        }
+                        scrollHist[bi]++
+                        if (dt >= 50L) {
+                            slowFrameInfo = "${dt}ms 预${lastPreDrawUs / 1000}ms" +
+                                " 编${if (editActive) 1 else 0} 玻绘${pdMediaN} B糊${pdBBlurN}"
+                        }
                         if (editActive) {
                             editScrollFrames++
                             editFrameMsSum += dt
                             if (dt > editFrameMsMax) editFrameMsMax = dt
                             if (dt > 24L) editJankFrames++
                         }
+                        if (qsEditMode || standaloneWasShown) recordEditSessionFrame(dt)
                     }
                 }
             }
             lastQsFrameAt = now
-            runCatching { sweepQsVisibleTiles(now) }
+            if (storageRollPre) storageRollSweepSkipCnt.incrementAndGet()
+            else runCatching { pdTime(6) { sweepQsVisibleTiles(now) } }
+            // dev-1373 §19.544：120ms 节流清理 detached 托管目标（O(n) 轻量，只读 attached 标志）。
+            if (now - lastQsPruneAt >= 120L) {
+                lastQsPruneAt = now
+                runCatching { pruneDetachedQsTargets("扫") }
+            }
             if (editExitUntilAt > 0L && !qsEditMode) {
                 runCatching { maybeKickEditExitLayoutRecovery(now) }
             }
@@ -6437,6 +8598,7 @@ internal object ShadeGlassSkin {
                 // 不再 restoreQsTrans() 还原系统白底；下次下拉出现时背景已是 MediaGlassDrawable，第一帧就是玻璃，
                 // 不会出现「出现瞬间还是白底再等补探才变」。仍保留 noteQsLost 快照用于诊断（因=不可见留玻）。
                 // 还原只留给门控关（功能关）、清根（QS 根被销毁）、关闭开关等路径。
+                runCatching { pruneDetachedQsTargets("收隐") }
                 noteQsLost("不可见留玻", q, root)
             }
         }
@@ -10525,6 +12687,19 @@ internal object ShadeGlassSkin {
                             if (a < 0.5f && a <= prev + 0.0005f && exitFadeNow() <= 0.06f) {
                                 runCatching { parkAllQsBBlur("收停@窗a${"%.2f".format(a)}") }
                             }
+                        } else if (scn.contains("status", ignoreCase = true) &&
+                            !scn.contains("notification", ignoreCase = true)
+                        ) {
+                            // dev-1337：只读记录状态栏相关 Surface alpha，供 LiveCardProbe 的 W2000 取证引用。
+                            val rawSb = args[1] as Float
+                            val sn = scn.substringBefore("/@").take(48)
+                            if (sn != statusBarSurfName ||
+                                kotlin.math.abs(rawSb - statusBarSurfAlpha) > 0.005f
+                            ) {
+                                statusBarSurfName = sn
+                                statusBarSurfAlpha = rawSb
+                                statusBarSurfAt = SystemClock.uptimeMillis()
+                            }
                         }
                     }
                     if (!isTraceInteractionWindow()) return@hookMethod
@@ -11646,6 +13821,29 @@ internal object ShadeGlassSkin {
         editMaskHiddenTotal = 0
         editMaskShadowInfo = ""
         editMaskFrozenInfo = ""
+        editBoundarySnap = emptyList()
+        editBoundarySnapAt = 0L
+        editBoundaryInfo = ""
+        editBoundaryAt = 0L
+        editBoundaryEvalCnt.set(0L)
+        editCrossCnt.set(0L)
+        editCrossTopCnt.set(0L)
+        editCrossBottomCnt.set(0L)
+        editCrossAt = 0L
+        editCrossLast = ""
+        editCrossFrozen = ""
+        editCrossHistory.clear()
+        editCrossHistAt = 0L
+        editBoundaryDrawThrottleAt = 0L
+        editPanelSnap = emptyList()
+        editPanelInfo = ""
+        editPanelFrozenInfo = ""
+        editPanelAt = 0L
+        editPanelLowerRef = null
+        editPanelLowerY = -1
+        editPanelScrollY = Integer.MIN_VALUE
+        editPanelScrollHistory.clear()
+        editPanelScrollHistAt = 0L
         editSessionStartAt = SystemClock.uptimeMillis()
         editLastCloseHistAt = 0L
         editSessionNativeNew = 0
@@ -11672,8 +13870,16 @@ internal object ShadeGlassSkin {
             qsEditMode = editAnchors.isNotEmpty()
             if (qsEditMode) editModeLastTrueAt = SystemClock.uptimeMillis()
             if (!wasEdit && qsEditMode) {
+                clearStrictFrozenSnapshot()
+                standaloneWasShown = false
                 resetEditPerfCounters()
                 editEnterCnt++
+                scheduleEditEnterKicks("编锚扫描")
+            } else if (wasEdit && !qsEditMode) {
+                editEnterLog("编退")
+                freezeStrictSessionSnapshot()
+                requestEditGfxCapture("编退", "strict")
+                onStoragePanelExitRefresh()
             }
             qsEditInfo = editAnchors.take(3).joinToString("；") {
                 val v = it.get()
@@ -11697,8 +13903,16 @@ internal object ShadeGlassSkin {
         qsEditMode = alive.isNotEmpty()
         if (qsEditMode) editModeLastTrueAt = SystemClock.uptimeMillis()
         if (!wasEdit && qsEditMode) {
+            clearStrictFrozenSnapshot()
+            standaloneWasShown = false
             resetEditPerfCounters()
             editEnterCnt++
+            scheduleEditEnterKicks("编锚轮询")
+        } else if (wasEdit && !qsEditMode) {
+            editEnterLog("编退")
+            freezeStrictSessionSnapshot()
+            requestEditGfxCapture("编退轮询", "strict")
+            onStoragePanelExitRefresh()
         }
         if (qsEditMode) {
             qsEditInfo = alive.take(3).joinToString("；") {
@@ -12198,8 +14412,11 @@ internal object ShadeGlassSkin {
         addPanelBlurSig = ""
         // dev-1192：按编辑前原底回迁——原底是主 QS 玻璃的恢复玻璃并回迁名单；原底为白的恢复原底且不进主 QS 名单。
         if (st.bg is MediaGlassDrawable) {
-            qsTileSaved[v] = st.raw
-            if (qsTileTargets.none { it === v }) qsTileTargets.add(v)
+            // dev-1373 §19.544：仅仍 attached 且名单未满（128）时回插，detached 旧实例不进名单/凭据表。
+            if (v.isAttachedToWindow) {
+                qsTileSaved[v] = st.raw
+                if (qsTileTargets.size < 128 && qsTileTargets.none { it === v }) qsTileTargets.add(v)
+            }
         } else {
             qsTileSaved.remove(v)
             if (!isQsTileNode(v)) qsTileTargets.remove(v)
@@ -12340,8 +14557,11 @@ internal object ShadeGlassSkin {
         try {
             runCatching { v.background = st.bg }
             if (st.bg is MediaGlassDrawable) {
-                qsTileSaved[v] = st.raw
-                if (qsTileTargets.none { it === v }) qsTileTargets.add(v)
+                // dev-1373 §19.544：仅仍 attached 且名单未满（128）时回插。
+                if (v.isAttachedToWindow) {
+                    qsTileSaved[v] = st.raw
+                    if (qsTileTargets.size < 128 && qsTileTargets.none { it === v }) qsTileTargets.add(v)
+                }
                 qsApplied = true
             }
             runCatching { v.invalidate() }
@@ -12546,7 +14766,7 @@ internal object ShadeGlassSkin {
         return roots.take(8)
     }
 
-    private fun sweepEditVisibleTiles(now: Long) {
+    private fun sweepEditVisibleTiles(now: Long, rollDefer: Boolean = false) {
         if (now - lastEditSweepAt < 120L) return
         lastEditSweepAt = now
         val sweepT0 = System.nanoTime()
@@ -12567,9 +14787,20 @@ internal object ShadeGlassSkin {
         val hasHighAreaTile = addPanelSaved.keys.any {
             isEditGlassHardVisible(it) && visibleFraction(it) > 0.2f
         }
-        val covers = if (hasHighAreaTile) buildEditCoverLayers() else emptyList()
-        editCoverSnap = covers
-        editCoverSnapAt = SystemClock.uptimeMillis()
+        // dev-1381 §19.552：滚动降载窗口内复用缓存的覆盖板，不重建；停稳后完整重建。
+        val covers = when {
+            rollDefer -> editCoverSnap
+            hasHighAreaTile -> buildEditCoverLayers()
+            else -> emptyList()
+        }
+        if (rollDefer) {
+            if (covers.isNotEmpty()) editCoverSnapAt = SystemClock.uptimeMillis()
+        } else {
+            editCoverSnap = covers
+            editCoverSnapAt = SystemClock.uptimeMillis()
+        }
+        val boundaryCandidates = ArrayList<EditBoundary>(6)
+        val panelNodes = ArrayList<EditPanelNode>(8)
         val shadowLines = ArrayList<String>()
         for ((v, st) in addPanelSaved.entries.toList()) {
             if (!isEditGlassHardVisible(v)) {
@@ -12603,6 +14834,14 @@ internal object ShadeGlassSkin {
             }
         }
         editMaskShadowInfo = shadowLines.joinToString("；").take(360)
+        if (rollDefer) {
+            // dev-1381 §19.552：已包磁贴的边界/遮罩判定保留，BFS 补包与覆盖板/边界/面板节点采集延后到停稳补扫。
+            editRollSweepSkipCnt.incrementAndGet()
+            val lower = editPanelSnap.firstOrNull { it.lowerScroll }?.ref?.get()
+            if (lower != null && lower.isAttachedToWindow) runCatching { noteEditPanelScroll(lower, now) }
+            recordEditSweep(sweepT0)
+            return
+        }
         val sweepRoots = buildEditSweepRoots()
         val q = ArrayDeque<Pair<View, Int>>()
         val seenId = HashSet<Int>()
@@ -12610,6 +14849,8 @@ internal object ShadeGlassSkin {
             if (seenId.add(System.identityHashCode(a))) q.add(a to 0)
         }
         if (q.isEmpty()) {
+            finishEditBoundaryCandidates(boundaryCandidates)
+            finishEditPanelNodes(panelNodes)
             recordEditSweep(sweepT0)
             return
         }
@@ -12618,6 +14859,8 @@ internal object ShadeGlassSkin {
         while (q.isNotEmpty() && n < 1100) {
             val (v, dep) = q.removeFirst()
             n++
+            collectEditBoundaryCandidate(v, boundaryCandidates)
+            collectEditPanelNode(v, panelNodes)
             // dev-1192：祖先已淡出（如主 QS 在编辑底下 alpha=0）的分支整棵跳过，不占候选名额也不包模糊
             if (!rootSet.contains(v) && editAncestorAlpha(v) <= 0.05f) continue
             if (isEditTileCandidate(v) && editGlassShouldBeActive(v) && !hasTrackedEditAncestor(v)) {
@@ -12633,6 +14876,8 @@ internal object ShadeGlassSkin {
                 }
             }
         }
+        finishEditBoundaryCandidates(boundaryCandidates)
+        finishEditPanelNodes(panelNodes)
         recordEditSweep(sweepT0)
     }
 
@@ -12667,8 +14912,11 @@ internal object ShadeGlassSkin {
                     resetEditSavedAlpha(st)
                     runCatching { v.background = st.bg ?: st.raw }
                     if (st.bg is MediaGlassDrawable) {
-                        qsTileSaved[v] = st.raw
-                        if (qsTileTargets.none { it === v }) qsTileTargets.add(v)
+                        // dev-1373 §19.544：只回插仍 attached 且名单未超上限（128）的目标，避免被系统重建的旧实例累积。
+                        if (v.isAttachedToWindow) {
+                            qsTileSaved[v] = st.raw
+                            if (qsTileTargets.size < 128 && qsTileTargets.none { it === v }) qsTileTargets.add(v)
+                        }
                         glassRestored++
                     } else if (!isQsTileNode(v)) {
                         qsTileTargets.remove(v)
@@ -12696,6 +14944,8 @@ internal object ShadeGlassSkin {
             for ((v, st) in editReleasedSaved) {
                 if (st.bg !is MediaGlassDrawable) continue
                 if (!v.isAttachedToWindow || !isMainQsRecoveryNode(v)) continue
+                // dev-1373 §19.544：名单上限 128，超限不再追加（attached 项仍保留原底由后续探针接管）。
+                if (qsTileTargets.size >= 128 && qsTileTargets.none { it === v }) continue
                 qsTileSaved.putIfAbsent(v, st.raw)
                 if (qsTileTargets.none { it === v }) qsTileTargets.add(v)
                 parkedMigrated++
@@ -12720,6 +14970,8 @@ internal object ShadeGlassSkin {
         // dev-1187：编辑页可能复用 Square/Unified 同名节点，退出时不能继续把编辑树当主 QS 恢复根。
         qsGridAnchor = null
         qsNeedProbe = true
+        // dev-1373 §19.544：退编回插完成后清理 detached 残留，避免旧实例跨会话累积。
+        runCatching { pruneDetachedQsTargets("退编") }
         if (clearBlur) scheduleEditExitRecovery()
     }
 
@@ -13270,6 +15522,12 @@ internal object ShadeGlassSkin {
 
     private fun wrapQsTile(v: View, cur: Drawable?, forceEditTile: Boolean = false): Boolean {
         if (cur is MediaGlassDrawable) return false
+        // dev-1364 §19.535：自家注入窗（bubblecapsule_*）的行底不归 QS 磁贴玻璃管，任何扫描/钩子一律不包。
+        if (isOwnCapsuleWindowView(v)) {
+            noteOwnQsSkip(v, "包")
+            releaseOwnQsWrap(v, "包")
+            return false
+        }
         if (!forceEditTile && !isQsTileClassName(v.javaClass.name) && isSliderBackdrop(v)) {
             if (cur != null && bgVisible(cur)) clearAncestorCardBg(v, cur)
             return false
@@ -13323,6 +15581,7 @@ internal object ShadeGlassSkin {
         val ok = runCatching { v.background = d }.isSuccess
         tileBgSelf.remove(v)
         if (!ok) return false
+        qsWrappedKnown.add(v)
         // dev-1192：编辑态包裹不写主 QS 的 qsTileSaved / qsTileTargets，避免名单互污。
         if (!forceEditTile) {
             qsTileSaved[v] = cur
@@ -13595,6 +15854,14 @@ internal object ShadeGlassSkin {
     }
 
     private fun onTileBackgroundChanged(v: View) {
+        // dev-1364 §19.535：自家注入窗（title=bubblecapsule_*，如宿主小面板 bubblecapsule_panel）的行底
+        // 只归 GlassPillDrawable + RowBlurRegions，不进 QS 磁贴换底包裹链；若已误包 MediaGlassDrawable，
+        // 当场还原原底并从 qsTileSaved/qsTileTargets 摘出（根因：通用浅底白卡分支把 GP 当白卡包了）。
+        if (isOwnCapsuleWindowView(v)) {
+            noteOwnQsSkip(v, "钩")
+            releaseOwnQsWrap(v, "钩")
+            return
+        }
         // dev-1252 §19.409：QS 隐藏态不重包；dev-1253 §19.410：展开首帧已 isShown 的磁贴放行重包。
         if (!qsVisibleCached && !v.isShown) {
             qsHiddenNoWrapCnt++
@@ -13885,6 +16152,11 @@ internal object ShadeGlassSkin {
         var detailChanged = false
         for (v in qsTileTargets) {
             visited++
+            // dev-1364 §19.535：主 QS 名单里的自家注入窗行（被换底钩子误收）当场摘除并还原原底。
+            if (isOwnCapsuleWindowView(v)) {
+                releaseOwnQsWrap(v, "扫")
+                continue
+            }
             // dev-1182：编辑态由可见性迟滞 + 编辑组合层统一接管，主 QS 目标在编辑期不逐个重包。
             if (qsEditMode) continue
             if (!v.isAttachedToWindow || !v.isShown || v.visibility != View.VISIBLE) continue
@@ -13903,6 +16175,17 @@ internal object ShadeGlassSkin {
             // dev-1118 §19.271：长按形变开始时磁贴面积占比会瞬间低于 0.35，之前会被跳过并露出一帧白底；
             // 只要还在屏就立刻重包，缩放/位移由 View 渲染层跟着动画走
             if (visibleFraction(v) < 0.02f) {
+                // dev-1392 §19.563：编辑页平涂统一期，收纳列表离屏候选也要在滚动前先包成玻璃，
+                // 避免 ScrollView 复放离屏时录下的系统原底；只对 tile_edit_scroll_view 后代放行，页外主 QS 规则不变。
+                if (EDIT_PAGE_FLAT_UNIFIED && (qsEditMode || standaloneWasShown) && isAddPanelFlatHost(v)) {
+                    if (wrapQsTile(v, cur)) {
+                        changed = true
+                        editFlatFarWrapCnt.incrementAndGet()
+                    } else {
+                        noteQsApplyRej(v, qsWrapRejectReason(v, cur))
+                    }
+                    continue
+                }
                 noteQsApplyRej(v, "低可见${(visibleFraction(v) * 100).toInt()}")
                 continue
             }
@@ -13962,6 +16245,72 @@ internal object ShadeGlassSkin {
         if (visited > qsTransTilesMax) qsTransTilesMax = visited
     }
 
+    /**
+     * dev-1373 §19.544：清理已 detach（被系统销毁/回收）的托管目标引用，防止 qsTileTargets/qsTileSaved
+     * 强引用旧磁贴 View 累积增长。只移除 detached 项并按其原底还原（与 probeQsNow 的 detached 还原口径一致）；
+     * attached（含不可见/离屏）项一律不动，保留 dev-1216/1217「永不撤玻」口径。
+     */
+    private fun detachGraceHold(v: View, now: Long): Boolean {
+    if (v.isAttachedToWindow) {
+        qsDetachedSince.remove(v)
+        return false
+    }
+    val since = qsDetachedSince[v] ?: run {
+        qsDetachedSince[v] = now
+        now
+    }
+    return now - since < qsDetachGraceMs
+}
+
+private fun pruneDetachedQsTargets(reason: String) {
+    val now = SystemClock.uptimeMillis()
+    var removed = 0
+    for (v in qsTileTargets.toList()) {
+        if (v.isAttachedToWindow) { qsDetachedSince.remove(v); continue }
+        if (detachGraceHold(v, now)) continue
+        qsDetachedSince.remove(v)
+        val orig = qsTileSaved.remove(v)
+        val bg = v.background
+        if (bg is MediaGlassDrawable) {
+            tileBgSelf.add(v)
+            try {
+                runCatching { v.background = orig ?: android.graphics.drawable.ColorDrawable(0) }
+                runCatching { v.invalidate() }
+            } finally { tileBgSelf.remove(v) }
+            qsCleanRestoreCnt++
+        }
+        if (qsTileTargets.remove(v)) removed++
+    }
+    for ((v, orig) in qsTileSaved.entries.toList()) {
+        if (v.isAttachedToWindow) { qsDetachedSince.remove(v); continue }
+        if (detachGraceHold(v, now)) continue
+        qsDetachedSince.remove(v)
+        val bg = v.background
+        if (bg is MediaGlassDrawable) {
+            tileBgSelf.add(v)
+            try {
+                runCatching { v.background = orig ?: android.graphics.drawable.ColorDrawable(0) }
+                runCatching { v.invalidate() }
+            } finally { tileBgSelf.remove(v) }
+            qsCleanRestoreCnt++
+        }
+        if (qsTileSaved.containsKey(v)) { qsTileSaved.remove(v); removed++ }
+    }
+    for (sv in qsSliderTargets.toList()) {
+        if (sv.isAttachedToWindow) qsDetachedSince.remove(sv)
+        else if (!detachGraceHold(sv, now) && qsSliderTargets.remove(sv)) removed++
+    }
+    for (tv in addPanelTiles.toList()) {
+        if (tv.isAttachedToWindow) qsDetachedSince.remove(tv)
+        else if (!detachGraceHold(tv, now) && addPanelTiles.remove(tv)) removed++
+    }
+    if (removed > 0) {
+        pruneDetachedCnt.addAndGet(removed.toLong())
+        pruneDetachedInfo = "$reason 裁$removed"
+    }
+}
+
+
     /** dev-1210 §19.364：QS 被判不可见/清根/门控关而触发 restoreQsTrans 时的只读失联快照（1s 节流）。
      *  记录触发源、q 与整窗根的关键可见属性、96 个目标各可见条件通过数与 2 条样例，用于核对是哪一子条件把 QS 判否。 */
     private fun noteQsLost(why: String, q: View?, root: View?) {
@@ -14010,6 +16359,7 @@ internal object ShadeGlassSkin {
             }
         }
         sb.append(" 块${qsTileTargets.size}[att$att/显$shn/vis$vis/fr$frn/玻$glass]")
+        sb.append(" 裁${pruneDetachedCnt.get()}/缓${qsDetachedSince.size}")
         if (ex.isNotEmpty()) sb.append(" 例[").append(ex.joinToString(";")).append("]")
         qsLostInfo = sb.toString().take(600)
         traceKey("QS失联 $qsLostInfo".take(230))
@@ -14379,6 +16729,9 @@ internal object ShadeGlassSkin {
      */
     private fun isMainQsCoverCandidate(v: View, d: Drawable? = v.background): Boolean {
         if (d == null || d is MediaGlassDrawable || !bgVisible(d) || !isQsLightCardDrawable(d)) return false
+        // dev-1364 §19.535：自家注入窗（bubblecapsule_*）的视图永远不是 QS 浅底白卡候选
+        // （GlassPillDrawable 类名含 Drawable 会被 isQsLightCardDrawable 放行，是本轮误包根因）。
+        if (isOwnCapsuleWindowView(v)) return false
         val w = v.width
         val h = v.height
         if (w < 120 || h < 120) return false
@@ -14957,14 +17310,23 @@ internal object ShadeGlassSkin {
         // 仅窗口 Surface 转场（lastPanelSurfAlpha<0.5）由 drawBNativeBlurCenter「窗收」停系统模糊并交快照/AGSL。
         // dev-1200 §19.354：滑块在横屏左界 B 外时交还原生绘制，跨界时只画有效可见子矩形。
         val sLand = isMainQsBoundaryHost(v)
-        val sClip = if (isLandscapeGeometry(v)) {
-            moduleVisibleLocalRect(v, cv, enforceLandBoundary = true, minW = 4f, minH = 4f)
-        } else {
-            qsClipFullCnt++
-            android.graphics.RectF(0f, 0f, v.width.toFloat(), v.height.toFloat())
+        val sStorageSv = storageScrollViewOf(v)
+        if (sStorageSv != null) attachStorageScrollClipListener(sStorageSv)
+        val sClip = when {
+            isLandscapeGeometry(v) -> {
+                moduleVisibleLocalRect(v, cv, enforceLandBoundary = true, minW = 4f, minH = 4f)
+            }
+            sStorageSv != null -> {
+                storageVisibleLocalRect(v, cv, minW = 4f, minH = 4f)
+            }
+            else -> {
+                qsClipFullCnt++
+                android.graphics.RectF(0f, 0f, v.width.toFloat(), v.height.toFloat())
+            }
         }
         if (sClip == null) {
             landBoundBReject.incrementAndGet()
+            if (sStorageSv != null) storageEmptyCnt.incrementAndGet()
             parkBBlur(v)
             if (sliderActiveDraw.remove(v) == true) runCatching { cv.restore() }
             restoreSliderLayersIfHidden(v)
@@ -14974,6 +17336,8 @@ internal object ShadeGlassSkin {
             sClip.right < v.width - 0.5f || sClip.bottom < v.height - 0.5f
         val frosted = runCatching { GlassStyle.enabled(ctx) }.getOrDefault(false)
         val classic = runCatching { GlassStyle.classicGlass(ctx) }.getOrDefault(false)
+        val pauseSliderAgsl = pauseTopQsAgsl(v, "滑")
+        val editFlat = EDIT_PAGE_FLAT_UNIFIED && isEditPageFlatHost(v)
         var faceClipSaved = false
         try {
             if (sPartial) {
@@ -14981,7 +17345,15 @@ internal object ShadeGlassSkin {
                 faceClipSaved = true
                 cv.clipRect(sClip)
             }
-            if (frosted && !classic) {
+            if (editFlat) {
+                // dev-1391 §19.562：编辑页滑块与磁贴统一——系统蓝条/轨道 onDraw 之前，
+                // 一次合成绘制「宿主 alpha × solidTint alpha 纯色圆角底 + Qyin 主光/背光」；
+                // 不再走系统 B 模糊/AGSL 边缘，滚动/fling 也不暂停。
+                val pillR = sliderCornerRadius(v)
+                parkBBlur(v)
+                val coatOk = drawAddPanelFlatAuto(v, cv, pillR, 1f)
+                bAdd(if (coatOk) "滑.平光" else "滑.平色")
+            } else if (frosted && !classic) {
                 // dev-1194 §19.348 目标 B：滑块磨砂中心在 onDraw 前层画系统实时模糊 + liveTint，
                 // 蓝条与进度层随后由系统 onDraw 画在模糊之上，蓝条本身不被模糊/二次染色。
                 val pillR = sliderCornerRadius(v)
@@ -15011,8 +17383,8 @@ internal object ShadeGlassSkin {
                     restoreSliderLayersIfHidden(v)
                     return
                 }
-            } else {
-                // 非磨砂（透明/纹理）：仍走整面 AGSL，需透镜开启。
+            } else if (!pauseSliderAgsl) {
+                // 非磨砂（透明/纹理）：仍走整面 AGSL，需透镜开启；收纳面板暂停对照期交系统原轨。
                 if (!drawSliderGlass(v, cv, exitFadeNow(), edgeOnly = false)) {
                     if (sliderActiveDraw.remove(v) == true) runCatching { cv.restore() }
                     restoreSliderLayersIfHidden(v)
@@ -15049,7 +17421,9 @@ internal object ShadeGlassSkin {
         try {
             // dev-1235：系统可能在 onDraw 内重写轨道层，画后立即再压一次，避免下一次滑诊仍见白轨 Gradient。
             runCatching { ensureSliderLayers(v) }
-            if (enabled(v.context) && v.isShown) {
+            if (EDIT_PAGE_FLAT_UNIFIED && isEditPageFlatHost(v)) return
+            val pauseSliderAgsl = pauseTopQsAgsl(v, "滑")
+            if (enabled(v.context) && v.isShown && !pauseSliderAgsl) {
                 // dev-1194：磨砂 before 只画了系统模糊中心，这里统一只画一次 edgeOnly 边缘带，
                 // 蓝条不被二次染色；磨砂边缘用完整强度，透明档维持原 0.30 补边。
                 val frosted = runCatching { GlassStyle.enabled(v.context) }.getOrDefault(false)
@@ -15543,7 +17917,101 @@ internal object ShadeGlassSkin {
         }
     }
 
+    /**
+     * dev-1363 §19.534：v 是否位于模块自家注入的悬浮窗里（窗口根 LayoutParams.title 以 bubblecapsule_ 开头，
+     * 如宿主小面板 bubblecapsule_panel / 承载行 bubblecapsule_carrier / 花窗 bubblecapsule_flower）。
+     * 这类窗里的行底色由模块自己的 GlassPillDrawable + RowBlurRegions 负责，ShadeGlassSkin 的媒体卡包装
+     * 与 B 模糊路径不得接管，否则横屏只剩顶部一条平色紫带（异常截图 11:57:50/55）。
+     */
+    private fun isOwnCapsuleWindowView(v: View?): Boolean {
+        var cur: View = v ?: return false
+        var guard = 0
+        while (guard < 32) {
+            val p = cur.parent
+            if (p is View) {
+                cur = p
+                guard++
+                continue
+            }
+            break
+        }
+        val lp = runCatching { cur.layoutParams as? android.view.WindowManager.LayoutParams }.getOrNull()
+        val title = lp?.title?.toString().orEmpty()
+        return title.startsWith("bubblecapsule_")
+    }
+
+    private fun ownWindowTitle(v: View?): String {
+        var cur: View = v ?: return "-"
+        var guard = 0
+        while (guard < 32) {
+            val p = cur.parent
+            if (p is View) {
+                cur = p
+                guard++
+                continue
+            }
+            break
+        }
+        val lp = runCatching { cur.layoutParams as? android.view.WindowManager.LayoutParams }.getOrNull()
+        return lp?.title?.toString().orEmpty().ifBlank { "-" }
+    }
+
+    /** dev-1363 §19.534：自家注入窗的行误入媒体卡/B 路径时记一笔只读诊断（200ms 节流）。 */
+    internal fun noteOwnMediaPath(host: View, orig: Drawable?) {
+        ownMediaPathCnt++
+        val now = SystemClock.uptimeMillis()
+        if (now - ownMediaPathAt < 200L) return
+        ownMediaPathAt = now
+        ownMediaPathInfo = "@${ownWindowTitle(host)} ${host.width}x${host.height} " +
+            "原=${orig?.javaClass?.simpleName ?: "-"} 裹=${mediaWraps[host] != null}"
+    }
+
+    /** dev-1364 §19.535：记录一次「QS 磁贴换底链在自家注入窗上被拦」（200ms 节流末条）。 */
+    private fun noteOwnQsSkip(v: View, why: String) {
+        ownQsSkipCnt++
+        val now = SystemClock.uptimeMillis()
+        if (now - ownQsSkipAt < 200L) return
+        ownQsSkipAt = now
+        ownQsSkipInfo = "$why@${ownWindowTitle(v)} ${v.width}x${v.height} " +
+            "底=${v.background?.javaClass?.simpleName ?: "-"}"
+    }
+
+    /**
+     * dev-1364 §19.535：把被 QS 磁贴换底链误包成 MediaGlassDrawable 的自家注入窗行还原为原底（GlassPillDrawable），
+     * 并摘出 qsTileSaved/qsTileTargets（含 qs 编辑名单），不再走主 QS 玻璃/B 模糊路径。
+     */
+    private fun releaseOwnQsWrap(v: View, why: String): Boolean {
+        val cur = v.background
+        val fromQs = qsTileSaved.containsKey(v) || qsTileTargets.any { it === v }
+        if (cur !is MediaGlassDrawable && !fromQs) return false
+        val orig = if (cur is MediaGlassDrawable) cur.orig else null
+        qsTileSaved.remove(v)
+        qsTileTargets.removeAll { it === v }
+        if (cur is MediaGlassDrawable && orig != null) {
+            tileBgSelf.add(v)
+            try {
+                runCatching { v.background = orig }
+                runCatching { v.invalidate() }
+            } finally {
+                tileBgSelf.remove(v)
+            }
+            val n = ownQsUnwrapCnt + 1
+            ownQsUnwrapCnt = n
+            ownQsUnwrapInfo = "$why@${ownWindowTitle(v)} ${v.width}x${v.height} " +
+                "解=${orig.javaClass.simpleName}"
+        }
+        return true
+    }
+
     private fun wrapMediaView(bg: View, candidate: View) {
+        // dev-1363 §19.534（只读诊断版）：只记录「自家注入窗（bubblecapsule_*）的行被媒体卡包装扫到」这一事实，
+        // 不拦截、不改变任何包装/材质行为；是否禁止包装留待用户确认后另版处理。
+        if (isOwnCapsuleWindowView(bg) || isOwnCapsuleWindowView(candidate)) {
+            ownWrapBlockCnt++
+            ownWrapBlockInfo = "${bg.javaClass.simpleName}@${ownWindowTitle(bg)} ${bg.width}x${bg.height} " +
+                "bg=${bg.background?.javaClass?.simpleName ?: "-"} 候=${candidate.javaClass.simpleName}"
+            if (ownWrapBlockCnt <= 3) traceKey("自窗裹到 $ownWrapBlockInfo")
+        }
         synchronized(mediaWraps) {
             val old = mediaWraps[bg]
             // dev-1089：系统把背景改回 BackgroundBlurDrawable 时要能重包；仍是我们的才跳过
@@ -15771,8 +18239,13 @@ internal object ShadeGlassSkin {
 
     private fun mediaRadius(view: View, w: Int, h: Int): Float {
         // dev-1315 §19.472：横屏通知中心的系统媒体卡（宽条 880x159，原生 outline 只给 22px≈8dp）
-        // 与宿主行同一口径强制胶囊圆角；之前只改了 HostBigMusicRow，系统媒体卡仍走这里的 outline。
-        if (isLandscapeMediaCapsuleHost(view)) return minOf(w, h) * 0.5f
+        // 与宿主行同一口径；dev-1346 §19.517 横竖屏同按「大胶囊形状」：圆形=短边一半，方形=8dp。
+        if (isLandscapeMediaCapsuleHost(view)) {
+            val short = minOf(w, h)
+            return if (GlassStyle.capsuleSquare(view.context)) {
+                minOf(8f * view.resources.displayMetrics.density, short * 0.5f)
+            } else short * 0.5f
+        }
         val target = detailHostOf(view)
         val o = Outline()
         runCatching { target.outlineProvider?.getOutline(target, o) }
@@ -16031,6 +18504,25 @@ internal object ShadeGlassSkin {
         orig: Drawable,
         drawAlpha: Float = 1f
     ): Boolean {
+        // dev-1379 §19.550：收纳 fling 最前置原生旁路，必须早于静块、计时、几何、B/AGSL/Qyin 与 park。
+        if (storageRollNativeFastReject(host)) return false
+        // dev-1377 §19.548：已 park 且滚动代次未变的收纳离屏块，在计时/GlassStyle/B 统计前直接交原 Drawable。
+        if (storageQuietFastReject(host)) return false
+        val t0 = System.nanoTime()
+        val r = drawMediaImpl(host, canvas, orig, drawAlpha)
+        val us = (System.nanoTime() - t0) / 1000L
+        pdMediaN++
+        pdMediaSumUs += us
+        if (us > pdMediaMaxUs) pdMediaMaxUs = us
+        return r
+    }
+
+    private fun drawMediaImpl(
+        host: View,
+        canvas: Canvas,
+        orig: Drawable,
+        drawAlpha: Float = 1f
+    ): Boolean {
         // dev-1200 §19.354：主 QS 玻璃按有效可见子矩形绘制；横屏左界 B 之外直接交还原生背景兜底。
         // dev-1208 §19.362：过渡玻璃宿主（形变层/弹窗/QS 过渡/ghost）同详情口径整面绘制，不按主 QS 子矩形裁。
         val isDetail = isDetailGlassHost(host) || isTransitGlassHost(host)
@@ -16040,6 +18532,9 @@ internal object ShadeGlassSkin {
             parkMainQsForDetail(host)
             return true
         }
+        // dev-1331 §19.497：收纳 fling 中完全离屏的背景绘制不再进入 QS 扫描、GlassStyle、
+        // plan/AGSL、白冻记录与重复 park；仍返回 false，由 MediaGlassDrawable 画系统原底并受原生裁剪。
+        if (!isDetail && storageEarlyOutsideReject(host)) return false
         // dev-1276 §19.433：通知卡上划遮挡顶部 QS 时，主 QS 磁贴/滑块 getGlobalVisibleRect 会变空，
         // 原逻辑判「界裁」拒画并交原底，缓存下来后下划露出就变白/非玻璃。主 QS 控件不再因暂时被遮挡而拒画：
         // 改画整块本地区域，真实可见裁剪交给上游 Canvas/RenderNode；仅非主 QS 详情/媒体等仍按原门槛。
@@ -16090,7 +18585,21 @@ internal object ShadeGlassSkin {
         }
         // dev-1202：drawMedia 最终未画玻璃（走原底/快照兜底外）时确保本 host 的旧 B 模糊区已注销。
         if (!drawn) {
-            noteQsWhiteFreeze(host, orig, drawAlpha, "未画")
+            // dev-1331 §19.497：收纳空裁剪是高频几何拒绝，getGlobalVisibleRect 已为空，
+            // 不再进入白冻父链诊断；只做去重 park，原底仍由外层 Drawable 正常绘制。
+            val emptySv = if (bLastMissCode == "收空") storageScrollViewOf(host) else null
+            if (emptySv != null) {
+                storageDrawSkipCnt.incrementAndGet()
+                val nowEmpty = SystemClock.uptimeMillis()
+                noteStorageOrigFallback(
+                    host,
+                    emptySv,
+                    storageViewportRectCached(emptySv, nowEmpty),
+                    nowEmpty,
+                    "精空"
+                )
+            }
+            if (emptySv == null) noteQsWhiteFreeze(host, orig, drawAlpha, "未画")
             parkBBlur(host)
         }
         return drawn
@@ -16118,7 +18627,8 @@ internal object ShadeGlassSkin {
         if (alpha < 0.004f) return false
         // dev-1194 §19.348：目标 B 覆盖主 QS 磁贴、系统媒体卡、详情；磨砂模糊中心不再要求 lensOn，
         // lensOn 只控上层 AGSL 折射与 edgeOnly 边缘。非磨砂（透明/纹理）仍走整面 AGSL（需 lensOn）。
-        val targetB = isQsFrostedHost(host) || mediaWraps[host] != null || transitGlass
+        val targetB = isQsFrostedHost(host) || mediaWraps[host] != null || transitGlass ||
+            (EDIT_PAGE_UNIFIED_MAT_TEST && isAddPanelFlatHost(host))
         val frostedB = targetB && glassEnabled
         if (brightnessDragging && host !== brightnessDragSlider) {
             parkBBlur(host)
@@ -16167,10 +18677,51 @@ internal object ShadeGlassSkin {
             val a1 = (a0 * 1.35f).toInt().coerceIn(0, 210)
             (a1 shl 24) or (tintRaw and 0x00FFFFFF)
         } else tintRaw
+        val pauseQsAgsl = pauseTopQsAgsl(
+            host,
+            if (qsSliderTargets.any { it === host }) "滑" else "磁"
+        )
+        if (pauseQsAgsl && !frostedB) {
+            // 非磨砂档没有 B 中心可保留；本次对照不画整面 AGSL/Qyin，交系统原底，避免透明空洞。
+            bAdd("$bZone.停折原底")
+            return false
+        }
         // dev-1224 §19.378 路线A：撤销 dev-1205/1206 主 QS「窗a/收a/窗移/收移」撤画口径。
         // 收起/展开动画期继续画玻璃，alpha 由系统 RenderNode/Surface 乘算淡出；系统模糊仅在窗口 Surface 转场
         // （lastPanelSurfAlpha<0.5，见 drawBNativeBlurCenter 的「窗收」分支）时停，不再提前交原底白。
 
+        // dev-1391 §19.562：编辑页全部 QS 磁贴（上部已添加/媒体卡 + 底部候选）统一平涂：
+        // 宿主 alpha × solidTint alpha 圆角底 + Qyin 主光/背光合成一次绘制；无系统 B 模糊/无 AGSL 折射，
+        // 滚动/fling 同样走这里（不切原底直通、不暂停 Qyin）。
+        if (EDIT_PAGE_FLAT_UNIFIED && isEditPageFlatHost(host)) {
+            bLastMissCode = ""
+            parkBBlur(host)
+            val coatOk = drawAddPanelFlatAuto(host, canvas, r, alpha)
+            noteAddPanelFlat(host, edit = false, agsl = coatOk)
+            bAdd(if (coatOk) "$bZone.平光" else "$bZone.平色")
+            mediaPainted.incrementAndGet()
+            return true
+        }
+        // dev-1366 §19.537：QS 添加/收纳面板（tile_edit_scroll_view）内磁贴停用原 AGSL 全链。
+        // dev-1368 §19.539：按用户确认改为「停系统 B 模糊，改整面 AGSL + 模块纯色底（Qyin 光感保留）」；
+        // AGSL 的 content 输入是 solidTint 纯色小图，不读壁纸/条带快照；失败退回纯色圆角填充。
+        if (!EDIT_PAGE_FLAT_UNIFIED && !EDIT_PAGE_UNIFIED_MAT_TEST && isAddPanelFlatHost(host)) {
+            // dev-1372 §19.543 对照：滚动/fling 中原底直通——不 park B 模糊、不画纯色/光感，
+            // 直接交系统原绘制（此前已 park 的模糊区保持停用态，不会在此帧复活）。
+            if (isAddPanelScrolling(host)) {
+                noteAddPanelRollBare(host)
+                bAdd("$bZone.平滚直")
+                return false
+            }
+            bLastMissCode = ""
+            parkBBlur(host)
+            // dev-1371 §19.542：停稳后模块纯色圆角底 + Qyin 光感（整面 AGSL 停用）。
+            val coatOk = drawAddPanelFlatAuto(host, canvas, r, alpha)
+            noteAddPanelFlat(host, edit = false, agsl = coatOk)
+            bAdd(if (coatOk) "$bZone.平光" else "$bZone.平色")
+            mediaPainted.incrementAndGet()
+            return true
+        }
         if (frostedB) {
             // B 主路：系统实时模糊中心（不依赖快照 plan 是否存在，壁纸模式 plan=null 也能画磨砂中心）。
             var centerMode = "B糊"
@@ -16186,6 +18737,7 @@ internal object ShadeGlassSkin {
                     mainQsBRejectNoAgslCnt.incrementAndGet()
                     bBlurFallbackCnt++
                     bAdd("$bZone.noAgsl")
+                    if (EDIT_PAGE_UNIFIED_MAT_TEST && isAddPanelFlatHost(host)) editMatFailCnt.incrementAndGet()
                     noteQsGlassReject(host, "bstop $bLastMissCode")
                     bSyncPark(host, "bstop:$bLastMissCode")
                     return false
@@ -16193,13 +18745,13 @@ internal object ShadeGlassSkin {
                 bBlurFallbackCnt++
                 // 回退 1：旧快照模糊中心 + 染色（可选边缘），drawFrostedFace 返回 true 即中心已成立，不再叠整面。
                 val plan = buildPlan(host, w, h, r, 0, 0, false, alpha)
-                if (plan != null && drawFrostedFace(host, canvas, plan, drawRim = lensOn)) {
+                if (plan != null && drawFrostedFace(host, canvas, plan, drawRim = lensOn && !pauseQsAgsl)) {
                     centerOk = true
                     centerMode = "快心"
                     qsFrostedFallbackCnt.incrementAndGet()
                     bAdd("$bZone.snap")
                 }
-            } else if (lensOn && !classic) {
+            } else if (lensOn && !classic && !pauseQsAgsl) {
                 // dev-1235 §19.391：系统模糊与 AGSL 玻璃折射是一套组件，同进同退。
                 // 中心已画后必须确认边缘带（或整面 AGSL）真的画成；画不成则撤掉 B 模糊并交原底，
                 // 绝不允许只留系统模糊、玻璃折射单独消失。
@@ -16243,7 +18795,7 @@ internal object ShadeGlassSkin {
                 }
             }
             // 回退 2：原生与快照中心都失败，但透镜可用时回退整面 AGSL；再不行返回 false 交 orig/详情兜底色。
-            if (!centerOk && lensOn && GlassGpu.available() && canvas.isHardwareAccelerated) {
+            if (!centerOk && !pauseQsAgsl && lensOn && GlassGpu.available() && canvas.isHardwareAccelerated) {
                 val plan = buildPlan(host, w, h, r, 0, 0, false, alpha)
                 if (plan != null && draw(host, canvas, plan, edgeOnly = false)) {
                     centerOk = true
@@ -16254,6 +18806,7 @@ internal object ShadeGlassSkin {
             }
             if (centerOk) {
                 lastMode = centerMode
+                noteEditSessionGlass(host, centerMode)
                 mediaPainted.incrementAndGet()
                 if (qsDetailTargets.any { it === dHost }) qsDetailDrawnCnt++
                 if (detailGlass) recordDetailGlass("ok", "$centerMode ${w}x${h} a=$alpha")
@@ -16262,6 +18815,7 @@ internal object ShadeGlassSkin {
             }
             mediaFallback.incrementAndGet()
             bAdd("$bZone.fail")
+            if (EDIT_PAGE_UNIFIED_MAT_TEST && isAddPanelFlatHost(host)) editMatFailCnt.incrementAndGet()
             if (qsDetailTargets.any { it === dHost }) qsDetailDrawFailCnt++
             if (detailGlass) recordDetailGlass("draw")
             if (transitGlass) noteTransitDraw(host, false, "B末${bLastMissCode.ifBlank { "-" }}")
@@ -16308,6 +18862,8 @@ internal object ShadeGlassSkin {
         val ctx = host.context ?: return false
         val a = alpha.coerceIn(0f, 1f)
         if (a < 0.004f) { editRimMark("a"); return false }
+        // dev-1376 §19.547：收纳/编辑面板期间保留外层 B 模糊，仅跳过编辑组合层 AGSL 边带与 Qyin。
+        if (pauseTopQsAgsl(host, "编")) return true
         if (!host.isShown || !parentVisible(host)) { editRimMark("show"); return false }
         val lensOn = runCatching { GlassStyle.lensOn(ctx) }.getOrDefault(false)
         val classic = runCatching { GlassStyle.classicGlass(ctx) }.getOrDefault(false)
@@ -16413,6 +18969,15 @@ internal object ShadeGlassSkin {
         }
 
         override fun draw(canvas: Canvas) {
+            // dev-1364 §19.535：自家注入窗的行本不该被任何链路包成 MediaGlassDrawable（dev-1363 只读诊断
+            // 证实有 1439 次误包绘制）。万一有漏网实例：记一笔并当场还原原底（GlassPillDrawable），
+            // 本帧直接按原底画，绝不走 QS/媒体玻璃 B 路径顶掉整颗 GP。
+            if (ShadeGlassSkin.isOwnCapsuleWindowView(host)) {
+                ShadeGlassSkin.noteOwnMediaPath(host, orig)
+                ShadeGlassSkin.releaseOwnQsWrap(host, "绘")
+                drawOrigOnly(canvas)
+                return
+            }
             // dev-1102：轮播页滚动时由本 Drawable 按自身屏幕坐标自绘玻璃，跟着页面一起滑动；
             // 根钩子只在该页没有在屏玻璃包装背景时才兜底画整面（hasLiveMediaWrap=false），不会叠两层。
             val c = candidateRef
@@ -16451,7 +19016,13 @@ internal object ShadeGlassSkin {
             // dev-1315 §19.472：横屏媒体卡（被包装的媒体背景 View）直接给胶囊轮廓，
             // 避免系统原 outline 的 8dp 小圆角把背景/子内容裁成方形观感。
             if (b.width() > 0 && b.height() > 0 && ShadeGlassSkin.isLandscapeMediaCapsuleHost(host)) {
-                runCatching { outline.setRoundRect(b, minOf(b.width(), b.height()) * 0.5f) }
+                runCatching {
+                    val short = minOf(b.width(), b.height())
+                    val r = if (GlassStyle.capsuleSquare(host.context)) {
+                        minOf(8f * host.resources.displayMetrics.density, short * 0.5f)
+                    } else short * 0.5f
+                    outline.setRoundRect(b, r)
+                }
                 return
             }
             runCatching { orig.getOutline(outline) }
@@ -16507,6 +19078,8 @@ internal object ShadeGlassSkin {
         }
 
         override fun draw(canvas: Canvas) {
+            val addPanelFlat = ShadeGlassSkin.isEditPageFlatHost(glass.host)
+            if (!addPanelFlat) ShadeGlassSkin.probeEditBoundaryCross(glass.host, canvas)
             // dev-1201 §19.355：收起/退出态磨砂与 AGSL 一起停，立即画原底并异步回迁残留组合层。
             val withdraw = ShadeGlassSkin.editCompositeWithdrawReason(glass.host)
             if (withdraw != null) {
@@ -16521,6 +19094,13 @@ internal object ShadeGlassSkin {
                 ShadeGlassSkin.editForceHiddenCnt.incrementAndGet()
                 ShadeGlassSkin.parkBlurDrawable(blur, edit = true)
                 // dev-1206 §19.360：蒙遮磁贴改画系统原底（随画布裁剪/覆盖板/祖先 alpha 自然消隐），不再留透明洞。
+                glass.drawOrigOnly(canvas)
+                return
+            }
+            // dev-1372 §19.543 对照：添加面板滚动/fling 中组合层也原底直通（停稳后再走纯色+光感）。
+            if (addPanelFlat && ShadeGlassSkin.isAddPanelScrolling(glass.host)) {
+                ShadeGlassSkin.noteAddPanelRollBare(glass.host)
+                ShadeGlassSkin.parkBlurDrawable(blur, edit = true)
                 glass.drawOrigOnly(canvas)
                 return
             }
@@ -16541,7 +19121,11 @@ internal object ShadeGlassSkin {
             // 1) 跨窗口系统模糊仍严格按含覆盖板的模糊矩形 setBounds + clipRect，绝不越过模糊界线。
             var blurDrawn = false
             var blurSubRect = false
-            if (frosted && blur != null) {
+            if (addPanelFlat) {
+                // dev-1368 §19.539：添加/收纳面板磁贴停系统 B 模糊（由整面 AGSL 纯色底接管），
+                // 把编辑组合层里原有的 BackgroundBlurDrawable 停掉，不再每帧 setBounds/draw。
+                ShadeGlassSkin.parkBlurDrawable(blur, edit = true)
+            } else if (frosted && blur != null) {
                 val bClip = ShadeGlassSkin.editVisibleLocalRect(glass.host, canvas)
                 val blurA = glass.alpha.coerceIn(0, 255)
                 if (bClip != null && blurA > 0) {
@@ -16584,7 +19168,15 @@ internal object ShadeGlassSkin {
             canvas.save()
             try {
                 canvas.clipRect(clip)
-                if (frosted) {
+                if (addPanelFlat) {
+                    // dev-1368 §19.539：添加/收纳面板磁贴不再画系统模糊，改整面 AGSL + 模块纯色底
+                    // （Qyin 光感保留，参数/着色器沿用主 QS 同一 GlassGpu）；无 GPU/绘制失败退回纯色圆角填充。
+                    val rAp = ShadeGlassSkin.addPanelFlatRadius(glass.host)
+                    val aAp = glass.alpha / 255f
+                    // dev-1371 §19.542：模块纯色圆角底 + Qyin 光感（滚动/停稳一致，整面 AGSL 停用）。
+                    val coatOk = ShadeGlassSkin.drawAddPanelFlatAuto(glass.host, canvas, rAp, aAp)
+                    ShadeGlassSkin.noteAddPanelFlat(glass.host, edit = true, agsl = coatOk)
+                } else if (frosted) {
                     if (blurDrawn || blur != null) {
                         if (blurSubRect) ShadeGlassSkin.editAgslContinueCnt.incrementAndGet()
                         ShadeGlassSkin.drawEditFrostedRim(glass.host, canvas, glass.alpha / 255f)
@@ -16651,12 +19243,10 @@ internal object ShadeGlassSkin {
         val isBigRow = cls == "HostBigMusicRow" || cls == "HostBigMessageRow" ||
             cls == "HostBigCapsule" || cls == "CallCapsuleRow" || cls == "DownloadCapsuleRow"
         if (isBigRow) {
-            // dev-1315 §19.472：横屏下所有大胶囊行统一胶囊形，不再只处理音乐行。
-            val land = view.resources.configuration.orientation ==
-                android.content.res.Configuration.ORIENTATION_LANDSCAPE
-            if (land) return half
-            val square = GlassStyle.capsuleSquare(view.context)
-            if (!square) return half
+            // dev-1346 §19.517：横竖屏统一按「大胶囊形状」设置：圆形=短边一半，方形=8dp。
+            if (!GlassStyle.capsuleSquare(view.context)) return half
+            val d = view.resources.displayMetrics.density
+            return minOf(8f * d, half)
         }
         val clip = intOf(view, fClipRadius, -1)
         if (clip > 0) return clip.toFloat()

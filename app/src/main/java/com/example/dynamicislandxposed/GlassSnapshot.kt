@@ -294,8 +294,13 @@ object GlassSnapshot {
      * dev-928：从 3 秒收紧到 1.5 秒。条带按 200ms 更新，超过 1.5 秒还没新帧说明抓帧
      * 已停/被挡，旧帧再拿去当折射源就会把旧页面文字位移进胶囊边缘，变成「残影」。
      */
-    fun stripFresh(maxAgeMs: Long = 1_500L): Boolean =
-        strip != null && stripAt > 0L && SystemClock.elapsedRealtime() - stripAt < maxAgeMs
+    fun stripFresh(maxAgeMs: Long = 1_500L): Boolean {
+        if (strip == null || stripAt <= 0L) return false
+        // dev-1388 §19.559：编辑面板期条带发布挂起时保持当前静态帧可用；刚释放留 1.5s 等下一帧发布。
+        if (stripPublishHold) return true
+        val now = SystemClock.elapsedRealtime()
+        return now - stripAt < maxAgeMs || (stripHoldReleaseAt > 0L && now - stripHoldReleaseAt < maxAgeMs)
+    }
 
     /** dev-1184：玻璃源帧内容版本；同一 Bitmap 被实时条带原地覆写时也能让降采样缓存失效。 */
     fun contentVersion(): Long = maxOf(bitmapAt, stripAt)
@@ -381,6 +386,53 @@ object GlassSnapshot {
     @Volatile
     private var stripRx = 0L
 
+    // dev-1383 §19.554：收纳列表 fling 窗口内，SystemUI 侧可按 View 推迟条带帧广播失效。
+    // 返回 false 表示该 View 本帧不随条带 invalidate；仅作用于实时条带，不影响壁纸/hostBlur 帧。
+    @Volatile
+    var stripViewInvalidateFilter: ((View) -> Boolean)? = null
+
+    private val stripNotifySkippedViews = java.util.concurrent.atomic.AtomicLong(0L)
+    private val stripNotifySkippedFrames = java.util.concurrent.atomic.AtomicLong(0L)
+    private val stripNotifyFrames = java.util.concurrent.atomic.AtomicLong(0L)
+    // dev-1388 §19.559：编辑面板滚动/静止合并窗口内挂起条带发布：仍读空管道计收到帧，
+    // 但不切换 strip 位图、不更新 contentVersion、不触发 GPU 纹理重上传与 notifyViews。
+    @Volatile
+    var stripPublishHold: Boolean = false
+        private set
+    private val stripHeldFrameCnt = java.util.concurrent.atomic.AtomicLong(0L)
+    private val stripHoldReleaseCnt = java.util.concurrent.atomic.AtomicLong(0L)
+    @Volatile private var stripHoldReleaseAt = 0L
+
+    fun setStripPublishHold(hold: Boolean) {
+        if (stripPublishHold == hold) return
+        stripPublishHold = hold
+        if (!hold) {
+            stripHoldReleaseAt = SystemClock.elapsedRealtime()
+            stripHoldReleaseCnt.incrementAndGet()
+        }
+    }
+
+    // dev-1389 §19.560：编辑/独编面板活跃 → App 侧标记，供 system_server 探针停抓条带。
+    @Volatile
+    var editPanelCapturePause: Boolean = false
+        private set
+    private val editPanelPauseSetCnt = java.util.concurrent.atomic.AtomicLong(0L)
+
+    fun setEditPanelCapturePause(active: Boolean) {
+        if (editPanelCapturePause == active) return
+        editPanelCapturePause = active
+        editPanelPauseSetCnt.incrementAndGet()
+    }
+
+    fun editPanelCapturePauseSetCount(): Long = editPanelPauseSetCnt.get()
+
+    fun stripReceivedFrameCount(): Long = stripRx
+    fun stripNotifySkippedViewCount(): Long = stripNotifySkippedViews.get()
+    fun stripNotifySkippedFrameCount(): Long = stripNotifySkippedFrames.get()
+    fun stripNotifyFrameCount(): Long = stripNotifyFrames.get()
+    fun stripHeldFrameCount(): Long = stripHeldFrameCnt.get()
+    fun stripHoldReleaseCount(): Long = stripHoldReleaseCnt.get()
+
     // dev-855：条带每 200ms 一帧，不能每帧新建 Bitmap/ByteArray（dev-820 那套 native 堆爆的教训）。
     // 双缓冲交替写：主线程正在画的那张不会被下一帧改掉；字节缓冲也复用同一块。
     private val stripLock = Any()
@@ -435,6 +487,12 @@ object GlassSnapshot {
                     // 读图期间来源策略可能变化：再判一次，丢弃这一帧
                     val gate2 = ctx ?: lastCtx
                     if (gate2 != null && !GlassStyle.lowLatencyStripEnabled(gate2)) return@runCatching
+                    // dev-1388 §19.559：挂起期已读空管道，既不覆写当前 Bitmap 也不发布新帧。
+                    if (stripPublishHold) {
+                        stripRx++
+                        stripHeldFrameCnt.incrementAndGet()
+                        return@runCatching
+                    }
                     val cur = strip
                     var dst: Bitmap? = null
                     val a = stripBufA
@@ -480,7 +538,7 @@ object GlassSnapshot {
                     }
                 }
                 if (!published) return@runCatching
-                main.post { notifyViews() }
+                main.post { notifyViews(stripFrame = true) }
                 // 宿主（SystemUI 等）在别的进程，读不到这里的 strip：拷一份经直连管道转给它。
                 // App 侧收到 system_server 条带后转发给宿主；宿主进程自己不会往回发（hostProcess）。
                 val fwd = forward
@@ -1150,6 +1208,19 @@ object GlassSnapshot {
                 out.eraseColor(0)
                 val cv = Canvas(out)
                 cv.drawBitmap(src, null, Rect(0, 0, bw, bh), hostBlurPaint)
+                // dev-1343 §19.514：先抹掉源帧顶部状态栏暗带再糊。临时状态栏是 0..sbH 的全宽暗带，
+                // 直接盒式模糊会把暗带边缘往状态栏下方多糊出约一个模糊半径，正好在胶囊上部
+                // （状态栏底 + 半径 ≈ y156）形成一条深色带/水平界线。用状态栏下第一行画面延伸覆盖暗带。
+                val sbPx = runCatching {
+                    val res = app.resources
+                    val id = res.getIdentifier("status_bar_height", "dimen", "android")
+                    if (id > 0) res.getDimensionPixelSize(id) else 0
+                }.getOrDefault(0)
+                if (sbPx > 0 && sbPx < sh / 3) {
+                    val cutBw = (sbPx * bw / sw).coerceIn(1, bh - 1)
+                    val cutY = sbPx.coerceIn(0, sh - 1)
+                    cv.drawBitmap(src, Rect(0, cutY, sw, cutY + 1), Rect(0, 0, bw, cutBw), hostBlurPaint)
+                }
                 val dm = app.resources.displayMetrics
                 val radiusDp = runCatching { GlassStyle.radiusDp(app) }.getOrDefault(GlassStyle.DEFAULT_RADIUS_DP)
                 val r = (radiusDp * dm.density * bw / dm.widthPixels.coerceAtLeast(1))
@@ -1664,12 +1735,42 @@ object GlassSnapshot {
         return Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
     }
 
-    private fun notifyViews() {
+    /** dev-1387 §19.558：面板退出时按选择器补一次失效（不经过条带过滤，用于通知卡等被延迟宿主）。 */
+    fun invalidateRegisteredViews(selector: ((View) -> Boolean)? = null) {
+        val work = Runnable {
+            val snapshot = synchronized(viewsLock) {
+                views.removeAll { it.get() == null }
+                views.mapNotNull { it.get() }
+            }
+            snapshot.forEach { v ->
+                runCatching {
+                    if (v.isShown && (selector == null || selector(v))) v.invalidate()
+                }
+            }
+        }
+        if (Looper.myLooper() == Looper.getMainLooper()) work.run() else main.post(work)
+    }
+
+    private fun notifyViews(stripFrame: Boolean = false) {
+        if (stripFrame) stripNotifyFrames.incrementAndGet()
         // dev-1041 §19.205：先锁内取快照，再锁外 invalidate，避免重入 register/后台清理导致越界
         val snapshot = synchronized(viewsLock) {
             views.removeAll { it.get() == null }
             views.mapNotNull { it.get() }
         }
-        snapshot.forEach { v -> runCatching { if (v.isShown) v.invalidate() } }
+        val filter = if (stripFrame) stripViewInvalidateFilter else null
+        var skippedInFrame = false
+        snapshot.forEach { v ->
+            runCatching {
+                if (!v.isShown) return@runCatching
+                if (filter != null && !filter(v)) {
+                    stripNotifySkippedViews.incrementAndGet()
+                    skippedInFrame = true
+                    return@runCatching
+                }
+                v.invalidate()
+            }
+        }
+        if (skippedInFrame) stripNotifySkippedFrames.incrementAndGet()
     }
 }

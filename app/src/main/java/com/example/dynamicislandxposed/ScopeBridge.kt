@@ -20,7 +20,8 @@ import java.util.ArrayDeque
  */
 object ScopeBridge {
 
-    const val FRAMEWORK = "android"
+    // dev-1395 §19.566：LSPosed 实际把 system_server 归到 `system` 作用域；勾 android 不会触发 onSystemServerStarting。
+    const val FRAMEWORK = "system"
 
     /** 实况卡是 Aicy 建议自己用 SurfaceControlViewHost 画的：不在它的进程里就永远看不到卡的高度 */
     const val AICY = "com.meizu.suggestion"

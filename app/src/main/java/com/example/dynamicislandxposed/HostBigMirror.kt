@@ -289,6 +289,11 @@ internal object HostBigMirror {
         // 收起也是一帧：发送时刻要跟着刷新，否则 ACK 日志会拿上一帧的时刻算，
         // 出现「收起回执 +9973ms」这种假延迟
         lastSendAt = SystemClock.uptimeMillis()
+        FlowerLoopDiag.event(
+            "Big", "发收起",
+            "rev=${snap.revision} fade=$fade b=${snap.badge} d=${snap.mediaDocked} l=${snap.mediaLive}",
+            dedupeMs = 300L
+        )
         runCatching { IslandBridge.hostBigSnapshot(ctx, snap) }
     }
 
@@ -317,10 +322,12 @@ internal object HostBigMirror {
             val again = runCatching { provider?.invoke() }.getOrNull()
             if (again != null && again.rows.isNotEmpty()) {
                 // 假空：行又回来了，按新模型正常发
+                FlowerLoopDiag.event("Big", "假空恢复", "rows=${again.rows.size}", dedupeMs = 300L)
                 flushModel(ctx, again)
                 return@Runnable
             }
             if (lastSig.isNotEmpty()) {
+                FlowerLoopDiag.event("Big", "空模计时收", "220ms", dedupeMs = 300L)
                 lastSig = ""
                 postHide(ctx)
             }
@@ -476,6 +483,12 @@ internal object HostBigMirror {
         lastSendAt = SystemClock.uptimeMillis()
         lastSentRevision = snap.revision
         lastRowCount = model.rows.size
+        FlowerLoopDiag.event(
+            "Big", "发展开",
+            "rev=${snap.revision} rows=${model.rows.size} y=${model.yPx} w=${model.widthPx} b=${model.badge} d=${snap.mediaDocked} l=${snap.mediaLive}",
+            dedupeMs = 300L,
+            dedupeKey = "show:${model.rows.size}:${model.badge}:${snap.mediaDocked}:${snap.mediaLive}:${model.yPx}:${model.widthPx}"
+        )
         runCatching { IslandBridge.hostBigSnapshot(ctx, snap) }.onFailure {
             IslandTapDiag.recordEvent(
                 ctx, "BIGINJ", "宿主大胶囊", "HostBigMirror",

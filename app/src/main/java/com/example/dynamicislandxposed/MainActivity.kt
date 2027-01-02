@@ -874,25 +874,59 @@ class MainActivity : AppCompatActivity() {
             }
             addView(styleRow)
             addView(styleStrip(styleRow))
-            val shapeRow = settingRow(
-                "▢", "胶囊形状",
-                "当前 " + (if (GlassStyle.capsuleSquare(this@MainActivity)) "方形" else "胶囊") + "（点一下切换）",
-                null, null
-            )
-            shapeRow.setOnClickListener {
-                val next = !GlassStyle.capsuleSquare(this@MainActivity)
-                GlassStyle.setCapsuleSquare(this@MainActivity, next)
-                findStyleStatus(shapeRow)?.text =
-                    "当前 " + (if (next) "方形" else "胶囊") + "（点一下切换）"
-                RowWindowCore.refreshAll()
-                IslandBridge.updateConfig(this@MainActivity, IslandPrefs.load(this@MainActivity))
-                Toast.makeText(
-                    this@MainActivity,
-                    "胶囊形状：" + (if (next) "方形" else "胶囊") + "（重新弹一次胶囊生效）",
-                    Toast.LENGTH_SHORT
-                ).show()
+            // dev-1345 §19.516：开关更名为「大胶囊形状」，只控制大胶囊；小胶囊固定圆形。
+            val shapeBtns = LinearLayout(this@MainActivity).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
             }
-            addView(shapeRow)
+            val shapeBtnList = ArrayList<Pair<Boolean, TextView>>()
+            fun refreshShapeButtons() {
+                val square = GlassStyle.capsuleSquare(this@MainActivity)
+                shapeBtnList.forEach { (value, btn) ->
+                    val on = value == square
+                    btn.setTextColor(if (on) Color.WHITE else 0xFF4A4F5C.toInt())
+                    btn.background = GradientDrawable().apply {
+                        cornerRadius = dp(10).toFloat()
+                        setColor(if (on) 0xFF2F6BFF.toInt() else 0xFFEEF1F7.toInt())
+                        setStroke(dp(1), if (on) 0xFF2F6BFF.toInt() else 0xFFDCE1EB.toInt())
+                    }
+                }
+            }
+            listOf(false to "圆形", true to "方形").forEachIndexed { idx, (value, label) ->
+                val btn = TextView(this@MainActivity).apply {
+                    text = label
+                    textSize = 13f
+                    gravity = Gravity.CENTER
+                    setPadding(dp(12), dp(6), dp(12), dp(6))
+                    layoutParams = LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.WRAP_CONTENT,
+                        ViewGroup.LayoutParams.WRAP_CONTENT
+                    ).apply { if (idx > 0) leftMargin = dp(6) }
+                    setOnClickListener {
+                        if (GlassStyle.capsuleSquare(this@MainActivity) == value) return@setOnClickListener
+                        GlassStyle.setCapsuleSquare(this@MainActivity, value)
+                        refreshShapeButtons()
+                        RowWindowCore.refreshAll()
+                        BigCapsulePanelHost.peek()?.refreshMaterials()
+                        IslandBridge.updateConfig(this@MainActivity, IslandPrefs.load(this@MainActivity))
+                        Toast.makeText(
+                            this@MainActivity,
+                            "大胶囊形状：$label（重新弹一次胶囊生效；小胶囊固定圆形）",
+                            Toast.LENGTH_SHORT
+                        ).show()
+                    }
+                }
+                shapeBtnList.add(value to btn)
+                shapeBtns.addView(btn)
+            }
+            refreshShapeButtons()
+            addView(
+                settingRow(
+                    "▢", "大胶囊形状",
+                    "仅作用于大胶囊；小胶囊固定圆形",
+                    shapeBtns, null
+                )
+            )
             addView(divider())
             val capRow = settingRow(
                 "🖼", "玻璃快照来源",
@@ -2744,6 +2778,15 @@ class MainActivity : AppCompatActivity() {
         showNotificationDiagNow()
     }
 
+    /** dev-1342：抽出一串 "[时间 标签 内容] [时间 ...]" 的最后 limit 条，供精简诊断限长。 */
+    private fun tailDiagEntries(text: String, limit: Int): String {
+        val t = text.trim()
+        if (t.isEmpty() || t == "无") return t.ifEmpty { "无" }
+        val parts = t.removePrefix("[").removeSuffix("]").split("] [")
+        if (parts.size <= limit) return t
+        return "[" + parts.takeLast(limit).joinToString("] [") + "]"
+    }
+
     /** 把 dumpsys 的窗表压成「窗口名 ⇒ 包名」，一行一扇，诊断才放得下 */
     private fun compactWindowList(raw: String): String {
         val out = StringBuilder()
@@ -2775,7 +2818,10 @@ class MainActivity : AppCompatActivity() {
                 // dev-1085：精简诊断会超过复制上限被截在 1 万字，宿主自检里最关键的「通知玻璃=」必须提前露头
                 val hostSelfBrief = getSharedPreferences(IslandPrefs.PREFS_NAME, MODE_PRIVATE)
                     .getString(IslandPrefs.KEY_HOST_DIAG, null).orEmpty()
-                val shadeGlassBrief = Regex("通知玻璃=([^｜\\n]+)").find(hostSelfBrief)?.groupValues?.get(1).orEmpty()
+                val shadeGlassBriefFull = Regex("通知玻璃=([^｜\\n]+)").find(hostSelfBrief)?.groupValues?.get(1).orEmpty()
+                // dev-1342：精简诊断只留前 300 字摘要，完整快照改由完整诊断查看，避免单行 8k~26k 字挤爆导出
+                // dev-1363 §19.534：精简诊断「通知玻璃=」放宽到 480 字，保证自窗拦截计数/扫描根可见
+                val shadeGlassBrief = if (shadeGlassBriefFull.length > 480) shadeGlassBriefFull.take(480) + "…" else shadeGlassBriefFull
                 val hostBuildBrief = Regex("构建=([^｜\\s]+)").find(hostSelfBrief)?.groupValues?.get(1).orEmpty()
                 appendLine(
                     "通知/QS玻璃：${shadeGlassBrief.ifEmpty { "宿主未回传(hostDiag=${hostSelfBrief.length})" }}" +
@@ -2842,6 +2888,16 @@ class MainActivity : AppCompatActivity() {
                     Regex("花=(混合|消息|唱片|无)｜音乐=[^｜]*").find(hostSelf)?.value?.let { " $it" }.orEmpty()
                 appendLine("注入花：${DockBus.hostFlowerDiag.ifEmpty { flowerBits.ifEmpty { "宿主没回传" } }}")
                 appendLine(LiveReserve.briefDiag(this@MainActivity))
+                // dev-1357：精简诊断带最近一局测试台小面板的模糊坐标/心跳/事件尾史，完整史仍只在完整诊断。
+                val panelBlurTail = Regex("小面板精简史=(.*?)(?=｜通知皮肤探针=)", RegexOption.DOT_MATCHES_ALL)
+                    .find(hostSelfBrief)?.groupValues?.get(1)?.trim().orEmpty()
+                if (panelBlurTail.isNotBlank() && panelBlurTail != "无") {
+                    appendLine("小面板测试尾史：${panelBlurTail.take(2700)}")
+                }
+                // dev-1358 §19.529：SF 侧实际持有的模糊区域（root 抓 dumpsys SurfaceFlinger）
+                // dev-1361 §19.532：区块数值 + 宿主心跳对照
+                // dev-1362 §19.533：geom 全量行 + 运动字段，精简诊断放宽到 2800 字
+                appendLine("小面板SF探针：${SfBlurProbe.text.take(2800)}")
                 // dev-965：精简诊断补状态栏探针一行（dev-964 只加在完整诊断里，精简看不到）
                 // dev-967：补守护现场（为什么 App 自判没生效 / 横屏与视频包是什么）
                 appendLine(
@@ -2867,8 +2923,17 @@ class MainActivity : AppCompatActivity() {
                         " ｜ ${DockBus.healthDiag()}" +
                         " ｜ ${FlowerBurnIn.diagText(this@MainActivity)}"
                 )
+                // dev-1342：精简诊断探环各留最近 36 条（约 3~6KB），够覆盖一次下拉/轻拉现场
+                appendLine("下拉探环A（App ${BuildTag.DIAG_BUILD}）：${PullDiag.summary(36)}")
+                appendLine(
+                    "下拉探环H（宿主）：" + tailDiagEntries(
+                        Regex("下拉探环H=([^｜\\n]+)").find(hostSelf)?.groupValues?.get(1) ?: "无",
+                        36
+                    )
+                )
                 appendLine("状态栏原始（本轮）：")
-                appendLine(StatusBarProbe.rawDiagText())
+                val rawBrief = StatusBarProbe.rawDiagText()
+                appendLine(if (rawBrief.length > 500) rawBrief.take(500) + "…" else rawBrief)
                 // dev-968：避让触发统计（退出横屏后也能确认避让到底跑没跑）
                 appendLine("状态栏避让：${DockBus.stripDiag()}")
                 // dev-970：最近一次下拉触发前后时段链路（看刷花/让位/隐藏到底走了哪条）
@@ -2980,6 +3045,7 @@ class MainActivity : AppCompatActivity() {
             appendLine("最近事件：${IslandTapDiag.read(this@MainActivity) ?: "还没有事件记录"}")
             appendLine("胶囊链路：")
             appendLine(IslandTapDiag.formatCompact(this@MainActivity, 24))
+            appendLine("花环（本进程 ${BuildTag.DIAG_BUILD}）：${FlowerLoopDiag.summary(16)}")
             appendLine("── 上个进程最后几条（dev-846 进程重启时快照）──")
             appendLine(IslandTapDiag.formatPrevCompact(this@MainActivity))
             appendLine("高德导航链路（Link）：bound=${AmapLinkNav.isBound} ｜ ${AmapLinkNav.diagText(this@MainActivity)}")
@@ -3079,9 +3145,15 @@ class MainActivity : AppCompatActivity() {
             appendLine("  · 宿主建窗实测：" + (hostBlur ?: "还没跑（点「刷新」或宿主自检一次）"))
             appendLine("  · 小面板承载：${if (IslandPrefs.hostInjected(this@MainActivity)) "宿主 SystemUI（逐行区域）" else "本机 App 悬浮窗"}")
             appendLine("  · 逐行区域：" + RowBlurRegions.lastResult)
+            appendLine("  · SF模糊探针（" + SfBlurProbe.runs + "次）：" + SfBlurProbe.text.take(4000))
             appendLine("游戏/视频守护（App 侧，判定在宿主那行）：${GameGuard.diag()}")
             appendLine("Flyme 版本判定：${RomCompat.flymeVersion ?: "未识别"}（Flyme=${RomCompat.isFlyme}，主版本=${RomCompat.flymeMajor ?: "-"}）")
             appendLine("SystemUI 宿主：${hostDiag ?: "无自检信息（还没收到宿主应答）"}")
+            appendLine(
+                "下拉探环H（宿主 ${BuildTag.DIAG_BUILD}）：" +
+                    (Regex("下拉探环H=([^｜\\n]+)").find(hostDiag.orEmpty())?.groupValues?.get(1) ?: "无")
+            )
+            appendLine("下拉探环A（App ${BuildTag.DIAG_BUILD}）：${PullDiag.summary(120)}")
             // dev-958：宿主大胶囊（写手=宿主→App 隐身）这条链的状态一次摊开，定位「隐身了但宿主没画」
             runCatching {
                 val mirrorView = BigCapsulePanelHost.peek()
@@ -3160,7 +3232,8 @@ class MainActivity : AppCompatActivity() {
                 " ｜ 宿主自检=${hostSelfTime().ifBlank { "未知" }}")
             appendLine("导出时间=$exportAt ｜ 快照方式=${if (freshPong) "已等新PONG回传" else "等待PONG超时/未变化，取最新缓存"}")
             appendLine("Device: ${RomCompat.platformLabel}")
-            if (fullGlass.isNotBlank() && !body.contains("SystemUI 宿主：")) {
+            // dev-1342：精简诊断不再附带 26k 字的宿主玻璃完整快照，保留正文里的 300 字摘要；完整诊断照旧
+            if (!IslandPrefs.diagBrief(this@MainActivity) && fullGlass.isNotBlank() && !body.contains("SystemUI 宿主：")) {
                 appendLine("通知/QS玻璃完整快照=$fullGlass")
             }
             append(body)

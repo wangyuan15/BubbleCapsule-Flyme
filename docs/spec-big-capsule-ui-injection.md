@@ -608,8 +608,8 @@ if (App API 建窗失败) -> APP_LEGACY / 宿主单条
 | 叫法 | 长什么样 | 代码 |
 | --- | --- | --- |
 | **应用盒** | 应用旋转盘：一圈应用图标绕花心逆时针外的顺时针环 + 中心未读角标 | `FlowerView` 圆形分支（`drawIconRing` + `badge`） |
-| **唱片盒** | 单独一个唱片底圆盘，不带封面、不带音柱 | `FlowerView` 圆形分支只走 `drawRecord`（`mediaActive=true`，无图标环/角标） |
-| **音乐盒** | 左封面 + 中唱片盘 + 右音柱的 96dp 唱片胶囊 | `FlowerView` `pillMode` 分支（`drawPill`） |
+| **唱片盒** | 单独一个唱片底圆盘，不带封面、不带音柱；**有未读消息（badge>0）时在唱片盘上叠加顺时针应用图标环（图标直立、与逆时针唱片反向），盘心白圆底显示未读数字**；badge=0 时只有唱片盘 | `FlowerView` 圆形分支（`drawRecord` → `drawIconRing` → `drawCenterBadge`） |
+| **音乐盒** | 左封面 + 中唱片盘 + 右音柱的 96dp 唱片胶囊；**有未读消息（badge>0）时在中间唱片盘上叠加顺时针应用图标环 + 盘心未读数字**；badge=0 时只有封面+唱片盘+音柱 | `FlowerView` `pillMode` 分支（`drawPill` → `drawIconRing`/`drawCenterBadge`） |
 
 两种画法的落点：
 
@@ -6549,3 +6549,1130 @@ dev-1003 实测成功读到壁纸（`帧源=桌面壁纸`、`模=桌壁`、`源=
   - 资产：`1.06.18.apk`（1,928,412 字节，SHA256 同主发布包 `9784ce6ac826c0c436694f17efaac833ffea30607b240fe9bbdd19afc1d83f37`）
   - 地址：<https://github.com/Xposed-Modules-Repo/io.github.wangyuan15.bubblecapsule/releases/tag/618-1.06.18>
 - LSPosed 模块页由仓库机器人/索引同步，可能有缓存延迟：<https://modules.lsposed.org/module/io.github.wangyuan15.bubblecapsule/>。
+
+## §19.488（dev-1326）QS 编辑页收纳面板越界只读界线探针
+
+- 用户反馈（2026-12-31，1.06.18 发布后）：QS 编辑页下方收纳/可添加磁贴面板快速上划时，越过收纳面板界线的内容应被裁切隐藏，但当前仍显示为模糊方块/拖影；截图黄线位于竖屏约 y=1189 的上下区交界。用户在处理选项中明确选择「先出只读探针版」。
+- 本版**不改任何裁切、显隐、模糊注销、AGSL、颜色、圆角、滚动阈值或父容器 clip 属性**；不回退 dev-1201「编辑边缘不只因启发式覆盖板误裁 AGSL」的口径，也不硬编码 y=1189。
+- 新增证据链：
+  1. `collectEditBoundaryCandidate()` 复用 `sweepEditVisibleTiles()` 既有 1100 节点定向 BFS，不另起全树扫描；按几何、类名/资源名、子 View 数、`clipChildren/clipToPadding` 与背景识别 `下列`（可添加/收纳列表顶）、`上底`（已选磁贴区底）和 `线`（分隔线）候选，每轮保留评分最高的 3 个。
+  2. `EditAgslOverBlurDrawable.draw()` 开头调用 `probeEditBoundaryCross()`，以 32ms 全局采样节流读取候选 View 的实时屏幕坐标；只记录跨过界线的已包装编辑磁贴，区分 `下列出顶`、`上区出底`、`跨线`，并记录 global visible rect、Canvas clipBounds、直接父容器、父子 clip 标记、`scrollY/translationY`、祖先 alpha、当前蒙遮原因和背景 Drawable。
+  3. 诊断在编辑段新增 `编界=[龄 ... 采样N 越样N(顶N/底N) 越龄...]`、`越末[...]`、`越冻[...]`、`越史[...]`；进入编辑页时随 `resetEditPerfCounters()` 清空，退出编辑/收起控制中心后保留最后一局，遵守“展开时无法点击宿主诊断入口”的冻结约束。
+- 判定用途：
+  - 若 `越样` 增长且 `越末` 中 `cb/gr` 已被父容器裁到界线，但视觉仍有方块，优先指向 SurfaceFlinger 跨窗模糊区未同步裁切/注销；
+  - 若 `clipChildren=false`、父容器为转场/offset 容器且 `ty/sy` 快速变化，说明需要在修复版对移动父容器做临时裁切或按界线逐帧 clip；
+  - 若越界样本包含图标/红减号所在子树而不仅是背景 Drawable，修复不能只改 `EditAgslOverBlurDrawable`，需处理系统父容器裁剪；
+  - 若 `编界=无` 或候选 y 明显错误，先按 `编界` 候选类名/资源修正界线识别，再谈行为修复。
+- 构建：`BuildTag.DIAG_BUILD="dev-1326"`，`versionName/Code` 仍为 `1.06.18/618`；APK `气泡胶囊 1.06.18 dev-1326.apk`，1,961,375 字节，SHA256 `2f604225fc2a6386c6f38af9c1ec71b0cc58c9ff69cd3f9b4daa6e5469a8d39e`，zipalign 4B、apksigner v2/v3 通过，证书 CN=DynamicIsland / SHA-256 `58f60ad70062a29fb4d406a56d55b4c4ca25766813f0f48773ab499a70e9ac28`；DEX 校验含 `dev-1326`、`编界`、`越末`、`越史`、`下列出顶`、`上区出底`。
+- 改前备份：`回溯点 dev-1326/`（`ShadeGlassSkin.kt`、`BuildTag.kt` 与 sha256）。未 commit/tag/push。
+- 复测：覆盖安装并重启 SystemUI；进入 QS 编辑页，在收纳/添加列表快速上划复现 2～3 次，再收起控制中心导出宿主自检；同时提供复现录屏（最好慢放）和问题帧截图。重点回传 `编界`、`越末`、`越冻`、`越史`、`编遮`、`B活区`、`编停消区`。
+
+## §19.489（dev-1327）QS 收纳面板真实容器/完整父链/滚动史只读探针
+
+- dev-1326 诊断 `08_13_34` 复盘：探针只采样到 1 次越界，且 `界=线@1032` 位于 `QSTileViewImpl 430x193@88,942..1135` 内部或近邻，不是截图中约 y=1189 的收纳面板交界；直接父 `UnifiedQSTileView` 与磁贴自身 `clipChildren/clipToPadding` 均为 false，但缺少 `tile_edit_scroll_view` 等滚动容器的实时几何、`scrollY`、padding、完整父链和窗级模糊状态，不能判定越界来源。导出时已退出编辑，`编界=无/B活区总0` 也说明最后有效面板树被退出后的空扫描覆盖。
+- 用户在后续选项中确认继续「出 dev-1327 探针」。本版仍**不改裁切、clip、显隐、模糊注销、AGSL、颜色、圆角、滚动阈值、动画或父容器属性**；仅修正只读取证。
+- 新增探针：
+  1. `collectEditPanelNode()` 按资源名/类名识别 `tile_edit_scroll_view`（收纳滚动区，角色 `收滚`）、`tile_edit_container`（`收容`）、`edit_container`（`编底`）、`mz_qs_customize/qs_customize`（`定制`），记录屏幕矩形、padding、子 View 数、`scrollY/translationY/alpha` 与 clip 标记。
+  2. `finishEditPanelNodes()` 每轮保留有效容器树 `编树[...]`，并由滚动容器父级的可见兄弟几何推导 `上推=<上选区底>`；只要找到有效收纳滚动区就冻结 `编树`，退出编辑后的空 BFS 不覆盖最后现场。
+  3. `exactEditBoundary()` 优先以 `收滚` 容器上沿（`clipToPadding=true` 时计入 `paddingTop`）作为 `收顶` 界线；找不到真实容器时才回退 dev-1326 启发式候选。
+  4. `noteEditPanelScroll()` 在扫描和越界绘制采样中记录 `滚史[+dt sy旧->新 y=...]`；`probeEditBoundaryCross()` 对 `下列出顶/上区出底` 记录完整 6 级父链 `链=`、Canvas 矩阵 `cm=`、滚动容器 `sy`、窗级添加面板模糊 `窗糊` 与逐 host `Bd=Drawable:a/v`。
+  5. `越冻` 对真实 `收顶` 界线放宽为“存在非空 global visible rect”即冻结，避免快速滚动中磁贴已被部分裁剪时因可见面积不足 35% 而丢失样本；`越末/越冻` 文本上限分别提升到 760/900 字。
+- 诊断字段：编辑段新增 `编树[...]`、`滚史[...]`；`越末/越冻` 内新增 `cm`、`窗糊`、`Bd`、`链`。进入编辑页仍随 `resetEditPerfCounters()` 清空，退出/收起后保留最后一局。
+- 构建：`BuildTag.DIAG_BUILD="dev-1327"`，`versionName/Code` 仍为 `1.06.18/618`；APK `气泡胶囊 1.06.18 dev-1327.apk`，1,965,471 字节，SHA256 `57eb5a89e2bcdae015b03fc84e9f96bc59590acb724ce1a9d92269eb07124b7a`，zipalign 4B、apksigner v2/v3 通过，证书 CN=DynamicIsland / SHA-256 `58f60ad70062a29fb4d406a56d55b4c4ca25766813f0f48773ab499a70e9ac28`；DEX 校验含 `dev-1327`、`编树`、`滚史`、`收顶`、`下列出顶`、`上区出底`、`tile_edit_scroll_view`。
+- 改前备份：`回溯点 dev-1327/`（`ShadeGlassSkin.kt`、`BuildTag.kt` 与 sha256）。未 commit/tag/push。
+- 复测：覆盖安装并重启 SystemUI；进入 QS 编辑页，在收纳/添加列表快速上划复现 2～3 次，尽量在退出编辑前或刚出现异常时收起控制中心并导出宿主自检；回传 `编树`、`滚史`、`编界`、`越末`、`越冻`、`越史`、`编遮`、`B活区`、`编停消区`。若 `链` 中 `tile_edit_scroll_view` 自身 `c=true/true` 且 `gr/cb` 已裁到上沿但仍有方块，优先查 SurfaceFlinger/系统模糊区；若 `链` 中滚动容器或转场父级 `c=false` 且图标/红减号整体越界，再评估只在快速滚动期对真实容器启用裁剪的修复方案。
+
+## §19.490（dev-1328）编辑态门控漏检时的独立收纳容器探针
+
+- dev-1327 诊断 `08_24_42` 中 `代码=618/dev-1327` 已加载，但 `编进0`、`添面板=0(编0)`、无 `编树/滚史/越末`，动画史也无进入编辑回调；`添根[tile_edit_scroll_view...]` 仅证明隐藏缓存树存在。用户确认当时确实进入编辑页并快速滑动，因此判断不是未复现，而是 `updateQsEditMode()` 的可见比例/锚点过滤或编辑扫描挂载点漏检。
+- 用户选择继续做无编辑门控探针。dev-1328 **仍不改裁切、clip、模糊、显隐、动画或父容器属性**，只在 `qsEditMode=false && editEnterCnt=0` 时启用独立采样；一旦常规编辑态成功识别，则让位给 dev-1326/1327 原探针，避免重复输出。
+- 新增独立链路：
+  1. 主 QS BFS 中只要资源名/类名命中 `tile_edit_scroll_view` 就调用 `rememberStandalonePanel()`，不再要求 `editScan/editAnchors/qsEditMode`。
+  2. `enforceQsState()` 的 QS 可见分支每帧调用 `sampleStandalonePanel()`，内部 32ms 节流；缓存失效时按 `com.android.systemui:id/tile_edit_scroll_view` 与 android 包名兜底 `findViewById()`，定位节流 500ms，不新增周期性全树扫描。
+  3. 面板从不可见变为可见时重置 `独编` 会话；记录真实容器屏幕矩形、padding、`scrollY/translationY/alpha`、子 View 数、可见比例、`clipChildren/clipToPadding` 和 `滚史`。
+  4. 采样时只遍历滚动容器第一个内容子树（上限 520 节点、每层 48 子 View），对 QS 磁贴类节点判断两类异常：`下列跨顶`（几何上跨越收纳上沿）与 `越顶仍显`（已整体滚到上沿外，但 `getGlobalVisibleRect()` 仍有非空可见区）；记录 `gr`、clip、`sy`、祖先 alpha、`窗糊`、`Bd` 和 6 级父链。
+  5. 诊断新增 `独编[龄/显/界/采样/越/逃]`，并复用 `编树[...]`、`滚史[...]`、`越末[...]`、`越冻[...]`、`越史[...]`；最后现场在收起后保留，不依赖退出编辑回调。
+- 构建：`BuildTag.DIAG_BUILD="dev-1328"`，版本仍 `1.06.18/618`；APK `气泡胶囊 1.06.18 dev-1328.apk`，1,969,567 字节，SHA256 `5d6717a5b4ba6ecded8a376c59e53ccadf9aeed363c1f11a571377a121487803`，zipalign 4B、apksigner v2/v3 通过，证书 CN=DynamicIsland / SHA-256 `58f60ad70062a29fb4d406a56d55b4c4ca25766813f0f48773ab499a70e9ac28`；DEX 校验含 `dev-1328`、`独编`、`越顶仍显`、`下列跨顶`、`tile_edit_scroll_view`。
+- 改前备份：`回溯点 dev-1328/`（dev-1327 工作树 `ShadeGlassSkin.kt`、`BuildTag.kt` 与 sha256）。未 commit/tag/push。
+- 复测：覆盖安装并重启 SystemUI；直接进入 QS 编辑页快速上划收纳列表，复现后收起控制中心导出。若 `独编 采样>0` 但 `越=0`，说明异常方块可能不是磁贴 View 几何越界，而要查 SurfaceFlinger 模糊区/AGSL 绘制残留；若出现 `越顶仍显` 且父链 `tile_edit_scroll_view c=false/false` 或转场父级未裁，再按真实父链制定滚动期裁剪修复，并先列规格修改项等待确认。
+
+## §19.491（dev-1329，已确认第一档）收纳滚动视口硬裁 B 模糊区
+
+- dev-1328 `09_12_09` 诊断结论：真实收纳滚动容器为 `ScrollView:tile_edit_scroll_view 1080x1210@0,1190`，`clipChildren/clipToPadding=true`；越界磁贴的 `getGlobalVisibleRect()` 已被裁到 y=1190 以下，但同一 host 的 `BackgroundBlurDrawable` 仍为 `a255/vtrue`，且 `B分=磁30542`。当前竖屏主 QS B 路径为保证普通 QS 随拉随显，对磁贴/滑块使用完整本地矩形；该整块快路径没有额外与收纳 ScrollView 视口求交，因此普通 Canvas 内容虽被父容器裁住，SurfaceFlinger 跨窗模糊区仍可能按完整磁贴 bounds 提交，快速 fling 时表现为越界模糊块/拖影。
+- 用户在三档方案中明确选择「第一档硬裁修复」。本版只改 `tile_edit_scroll_view` 后代的系统模糊提交矩形与离屏 park，不改普通 QS、横屏 x=1200 界线、滑块原生形状、AGSL 口径、颜色、圆角、滚动动画、父容器 `clipChildren` 或系统滚动阈值；不使用固定 y=1190，运行时以容器 `getGlobalVisibleRect()` + padding 为准。
+- 拟改条目：
+  1. 新增 `storageScrollViewOf()`/`storageViewportLocalRect()`：仅识别祖先链上的 `tile_edit_scroll_view`；先取 `moduleVisibleLocalRect()`（Canvas clip、global visible、屏幕范围），再与收纳容器实时可视内容矩形求交。
+  2. `drawBNativeBlurCenter()` 中仅对 `zone=磁/滑` 且位于收纳 ScrollView 内的 host 停用竖屏整块快路径；交集为空或尺寸不足时走 `bMiss(...,"收空")`，当帧 park 已缓存模糊 Drawable，不补快照玻璃。
+  3. 滑块前裁剪 `sliderDrawBefore` 同步使用同一收纳视口矩形，保证模块自绘层在收纳列表内也按该视口裁剪；普通竖屏滑块仍保持原整块快路径。
+  4. 给有效收纳容器挂一次 `OnScrollChangedListener`（ViewTreeObserver，不覆盖系统 listener），滚动时只遍历 `bBlurCache` 中属于该容器且已无有效视口交集的 host 并 park；部分可见 host 不做滚动期停糊，仍由下一帧按裁剪 bounds 提交，避免改变正常 fling 磨砂观感。
+  5. 新增 `收裁/收空/收停` 计数与最后矩形/`scrollY` 诊断；`收空` 加入 B miss 统计。park 可逆：磁贴重新进入视口并绘制时，原 Drawable 会重新 `setVisible(true)`、更新 bounds/path。
+- 若本版真机快速 fling 仍残留一帧 SF 合成拖影，再另行确认第二档「快速滚动期临时 park/降 alpha」；该档会改变滚动中磨砂观感，不在 dev-1329 内默认启用。
+- 构建：`BuildTag.DIAG_BUILD="dev-1329"`，版本仍 `1.06.18/618`；APK `气泡胶囊 1.06.18 dev-1329.apk`，1,940,700 字节，SHA256 `a8ede99f31abf9c4b83e3347d8e5b6668495515320d130ad453f2848c19ddc7e`，zipalign 4B、apksigner v2/v3 通过，证书 CN=DynamicIsland / SHA-256 `58f60ad70062a29fb4d406a56d55b4c4ca25766813f0f48773ab499a70e9ac28`；DEX 校验含 `dev-1329`、`tile_edit_scroll_view`、`收滚裁`、`收空`、`滚停`。
+- 改前备份：`回溯点 dev-1329/`（dev-1328 工作树 `ShadeGlassSkin.kt`、`BuildTag.kt` 与 sha256）。未 commit/tag/push。
+- 复测：覆盖安装并重启 SystemUI；进入 QS 编辑页 → 右下角「+ 添加」打开收纳面板，快速上划/fling 2～3 次，观察越过 y≈1190 面板上沿的模糊方块/拖影是否被裁住；收起控制中心后导出宿主自检，重点看 `B停消区` 行新增 `收滚裁/空停/滚停/收滚末`、`B拒因[磁:... 收空N]` 与既有 `独编/滚史/越末`。若仍有固定一帧残影且 `滚停` 增长，再评估第二档滚动期降 alpha/park。
+
+## §19.492（dev-1329 真机日志 09_33_04）裁剪命中但存在性能回退信号，待肉眼结论
+
+- 日志确认运行版本 `618/dev-1329`；收纳容器仍为 `ScrollView:tile_edit_scroll_view 1080x1210@0,1190 c=true/true`，快速滚动史覆盖 `sy=2097→4641→4390`。
+- 新增计数已命中：`收滚裁2000/空停22180/滚停464`，最后裁剪提交样例 `收滚末[交[88,1190 193x127] sy=4390 SquareQSTileViewImpl]`；`B拒因[磁:收空22180]`，导出收起后 `B活区[窗1:总0 模0 原0]`。这证明视口求交、空矩形拒绝、滚动离屏 park 与退出后清理均实际执行。
+- 性能对比 dev-1328 `09_12_09`：滚动帧 `729/均13ms/卡67/峰106ms`、`B糊=30597退0`；dev-1329 为 `644/均36ms/卡348/峰341ms`、`B糊=14779退22180`。两次操作时长、fling 距离和退出动画不完全一致，不能直接把全部帧耗时归因于裁剪，但新增逐 host 祖先查找、`getGlobalVisibleRect`、root/屏幕求交、空矩形 `bMiss()` 统计与滚动监听遍历均在主绘制/滚动路径，dev-1330 若继续该方向必须加快路径和缓存。
+- 导出时已退出编辑：`独编 显false 龄7100ms 界=1190`，最后 `收空` 样本祖先为 `TileWidgetLayoutContainer:tile_edit_container a=0.00 lv2`，动画史显示 `MzQSCustomizer.hide/startAnimationExitEditingMode`。因此 `B活区总0` 只能证明退出后无残留，不能证明 fling 中是否仍有一帧 SF 合成滞后；需结合用户肉眼/录屏选择。
+- 待用户确认后再动代码。若肉眼越界已消失但卡顿，dev-1330 拟在不改变裁剪口径的前提下：
+  1. 缓存 host→`tile_edit_scroll_view` 归属与当前帧容器视口，避免每次绘制重复 16 级父链和多次 `getLocationOnScreen`。
+  2. 用 ScrollView/内容容器相对 `scrollY` 的廉价几何先判完全在视口内/外；完全在内直接走本地矩形，完全在外只做一次 park 并走轻量拒绝，仅跨界 host 调用完整 `moduleVisibleLocalRect()`。
+  3. 已 park 的重复空帧不再重复进入完整 `bMiss()` 聚合/`landRecordBBlur()`，改为节流计数；保留首次状态变化与最后矩形诊断。
+  4. 滚动监听同样优先用相对几何，减少对 `bBlurCache` 每个 host 的全局可见性查询。
+- 若肉眼仍有快速 fling 拖影，再单独评估更强的“滚动/跨界帧模糊抑制”；该方案可能让滚动中的磨砂中心/边缘成套临时变化，必须先列规格差异并经用户确认，不能直接并入性能优化。
+
+## §19.493（dev-1330）收纳裁剪性能快路径，不改几何口径
+
+- 用户选择第 1 档性能修正并回复“开始/1”。本版只优化 dev-1329 收纳视口裁剪的高频路径，不改变 `tile_edit_scroll_view` 真实视口来源、竖屏收纳边界、普通竖屏 QS 整块快路径、横屏 `x=1200` 限制、滑块原生形状、AGSL/tint/圆角/动画与退出清理规则；不硬编码 `y=1190`。
+- `ShadeGlassSkin` 新增 `storageOwnerCache`（WeakHashMap，正向缓存 host→收纳 ScrollView、负向短缓存，最多 1s；`resetStandaloneSession()` 与面板会话重建时清空）和 16ms 容器屏幕视口缓存 `storageVpSv/storageVpRect/storageVpAt`。正向缓存命中时仍用 18 级父链引用校验归属，避免磁贴重父化后长期误裁。
+- 新增 `storageQuickRelation()`：仅用 host 与 ScrollView 视口的屏幕坐标做竖向分类，`2=完全在外`、`0=完全在内`、`1=跨界/需精裁`。绘制 B 模糊时：完全在外走 `rejectStorageOutside()`；竖屏完全在内直接使用 host 本地整块矩形；只有跨界、横屏或缓存不可信时才进入 `storageVisibleLocalRect()/moduleVisibleLocalRect()` 完整 Canvas+global+root 求交。
+- `rejectStorageOutside()` 保留 `bLastMissCode="收空"`、`bAdd(zone.miss)` 与 `m:zone:收空` 聚合，并在 blur drawable 仍可见时只执行一次 `parkBlurDrawable()`；已 park 的重复空帧不再调用 `landRecordBBlur()`、不拼每帧长诊断字符串，仅递增 `空停/快外` 计数，状态变化或 200ms 节流时更新 `收滚末`。
+- 滚动监听 `parkStorageOverflowBBlur()` 同步改为强制刷新一次视口缓存、用 `isStorageDescendant()` + 廉价屏幕分类筛选离屏 host，不再逐 host `getGlobalVisibleRect()`；`sampleStandalonePanel()` 的周期兜底仍保留。
+- 诊断行在原 `收滚裁/空停/滚停/收滚末` 后新增 `快内/快外/精`，用于判断 fling 期间是否大多数帧避开完整求交；`B拒因` 仍应出现 `磁:收空N`。
+- 改前备份：`回溯点 dev-1330/`（dev-1329 源码；`ShadeGlassSkin.kt` SHA256 `13ea7c236d4e056d6722e9230d8c38d98d4b277aa6ce1ba9deddb8c7683a668d`，`BuildTag.kt` SHA256 `823297a6db8c488305f5c65c5b077b1aa9c47131b118c6a8968964a207ceecb2`）。
+- 改后源码 SHA256：`ShadeGlassSkin.kt=626a476390f28d17e7cb9aed36e17b0f88698036b31a694e6b1366eabe68bc24`，`BuildTag.kt=85544f64a3adf2a33d4cb4ce82e5008ea8197fa83550e48a4caeab190fe177cf`。
+- 构建：离线 `:app:assembleRelease` 成功；产物 `气泡胶囊 1.06.18 dev-1330.apk`，1,940,700 字节，SHA256 `d5ab58c9dee0e558a9a611ce6731397caa4def5c2c4da2d087c8cfbfd8450774`。zipalign + island v2/v3 签名通过，证书 CN=`DynamicIsland, OU=Personal, O=Personal, L=Shanghai, ST=Shanghai, C=CN`、SHA-256 `58f60ad70062a29fb4d406a56d55b4c4ca25766813f0f48773ab499a70e9ac28`；DEX 校验含 `dev-1330/tile_edit_scroll_view/快内/快外/收空`。未 commit/tag/push。
+- 真机验收口径：覆盖安装并重启 SystemUI，重复 QS 编辑 →「+ 添加」→ 快速 fling；先确认越界模糊块/拖影仍被裁住且无普通 QS、滑块、退出动画误裁，再对比 `滚帧均耗时/卡顿/峰值` 与 `快内/快外/精` 比例。若肉眼仍有单帧 SF 残影，另列第二档滚动期临时降 alpha/park 规格，不与本性能优化混改。
+
+## §19.494（dev-1330 真机日志 10_35_33）快路径命中但外层重复拒绝链仍在，待确认 dev-1331
+
+- 日志确认运行 `618/dev-1330`，收纳容器仍为 `ScrollView:tile_edit_scroll_view 1080x1210@0,1190`，滚动史 `sy=4390→3333`；导出时已退出编辑 `显false 龄9680ms`，最终 `B活区[窗1:总0 模0 原0]`、`收停69/收停末[收停@窗a0.00 37块(失主0)]`，退出后无活跃 B 模糊区。
+- dev-1330 计数：`收滚裁912/空停14444/滚停320/快内3652/快外14444/精928`，`B糊=10158退14444`，`B拒因[磁:收空14444]`。跨界精确求交次数 `精928` 与实际裁剪 `收滚裁912` 接近，说明大多数完全在内/外帧已被廉价几何分流；`越末/越冻` 中跨界磁贴 `Bd=a255/vtrue` 是部分可见时仍持有并提交裁剪后模糊区，不等于完全离屏未 park。
+- 帧统计为 `滚帧657/均34ms/卡322/峰364ms`；dev-1329 同口径为 `644/均36ms/卡348/峰341ms`。两次 fling 时长、速度、退出动画和导出前等待不同，只能说明均值/卡顿数小幅变化、峰值仍高，不能把全部帧耗时归因于收纳裁剪；但 14444 次 `收空` 仍穿过 `drawMedia → drawMediaInner → drawBNativeBlurCenter → bSyncPark → 外层 noteQsWhiteFreeze/parkBBlur` 链路。
+- 静态核对重复开销：完全离屏且 blur 已不可见时，`parkBlurDrawable()` 仍会重复执行 `setAlpha(0)/setVisible(false,false)`；`noteQsGlassReject()` 重复扫描 QS 目标/类名；外层 `noteQsWhiteFreeze()` 在 `getGlobalVisibleRect()` 前仍做祖先 alpha、`isInQs()` 等父链判断；`noteQsWhiteFreeze()` 之后外层还会再次 `parkBBlur()`。这些是 dev-1331 可继续收窄的主路径。
+- 拟议 dev-1331（仅性能，不改收纳视口、裁剪矩形、AGSL/tint/圆角/动画、普通 QS 整块快路径和横屏界线）：
+  1. 在 `drawMedia()` 详情让位判断之后、普通 QS 目标扫描/`noteQsWhiteFreeze()` 之前增加收纳完全离屏早出口；命中后只做轻量计数、首次/状态变化 park 与必要 `收空` 聚合，直接交还原生 Drawable 绘制（由系统 ScrollView canvas 裁剪），跳过内层 GlassStyle/半径/tint/plan、`noteQsGlassReject()`、`bSyncPark()` 和外层白冻记录。
+  2. `parkBlurDrawable()` 对 `!isVisible` 的 Drawable 直接视为已停，不再每帧重复 `setAlpha/setVisible`；首次 park 仍保留原参数与计数。该改动只减少重复属性写入，不改变可见→隐藏时的参数。
+  3. 诊断新增 `收跳`（早出口帧数）或等价字段，并保留 `空停/快外/B拒因`；为避免日志口径突变，`收空` 聚合仍按帧计数（可用 `bAdd` 轻量 Map 累加），仅跳过字符串拼接、父链诊断和 landRecord。
+  4. 若早出口误判导致动画/缩放场景磁贴消失，立即加 `canvas.quickReject`、祖先 matrix/scale 校验或回退到 dev-1330 精确路径；不硬编码 y。
+- 待用户确认肉眼结果与是否实施 dev-1331。若仍有快速 fling 单帧 SF 残影，则不做单纯性能收尾，另列第二档“滚动期 B/AGSL 成套临时抑制”规格。
+
+## §19.495（拟 dev-1331，待确认）快速 fling 收纳上沿残影的第二档抑制草案
+
+- 用户在 dev-1330 后选择“仍有残影”。日志只能证明静止/退出后 B 区为空，不能否定 fling 中一帧 SF 合成滞后；本档目标是让高速滚动中靠近收纳视口上沿的 host 不再提交跨窗 B 模糊区，而不是修改真实视口 `tile_edit_scroll_view`、硬编码 `y=1190`、普通竖屏 QS 整块快路径、横屏 `x=1200`、滑块形状或退出动画。
+- 拟新增按 ScrollView 分槽的滚动速度状态：记录上次 `scrollY/时间/方向` 与 `storageFastUntil`；`OnScrollChangedListener` 中按 `abs(dy)/dt` 判定高速（初拟阈值约 `1.2px/ms`，即 60Hz 单帧约 19px 以上；阈值仅用于临时保护，不参与几何界线），高速后续保 `80～120ms`，停滚超时自动恢复。阈值和时长需在真机日志中按 `滚史` 实际速度校准。
+- 推荐方案 A「上沿保护带」：高速窗口内，仅对收纳视口上沿附近 host 成套停玻璃：
+  1. 已跨界（`storageQuickRelation=CROSS`）的 host 直接走新拒绝码 `收快`，park B blur；调用方因该码不补快照、不画 AGSL 边缘，保持 B 中心/AGSL/tint 同帧撤回，随后由系统原背景在 ScrollView canvas 裁剪内绘制。
+  2. 完全在视口内、但 host 顶边距视口上沿小于保护距离（初拟 `host.height*1.5`，约 1～2 个磁贴行，不取固定 y）的 host 同样临时走 `收快`；保护带外的深处磁贴保留玻璃，避免整列表闪烁。
+  3. scroll 回调中不等 draw，立即遍历 `bBlurCache` 对命中保护带且 blur 可见的 host park；下一帧绘制继续拒绝，直到高速窗口结束。恢复由后续正常 draw 重建 B，不设 10s 创建冷却。
+  4. 新增计数 `快停`（或 `收快N`）、最后速度/`sy`/host 诊断，并加入 B miss code 聚合；`收空/滚停/快内/快外/精` 保留。
+- 方案 B「滚动期全收纳停 B/AGSL」：高速期间所有 `tile_edit_scroll_view` 后代均按 `收快` 处理。残影覆盖最彻底，但滚动中整列玻璃会短暂退回系统底，闪烁/颜色变化更明显；仅在方案 A 仍有逃逸时使用。
+- 不采用“只把 B 模糊 alpha 调低但保留 AGSL”的半套方案：这违反系统模糊中心与 AGSL 边缘同进同退口径。若停 B，必须同帧跳过模块玻璃中心/边缘并交回系统原绘制；几何空裁剪仍不补快照模糊。
+- 已知限制：若用户看到的“紫块/拖影”来自系统 RenderNode、transition leash 或窗口 Surface，而不是模块 `BackgroundBlurDrawable`/`setBlurRegions`，本档只能消除 B 模糊块，不能修复系统层位移/裁剪残留；需要快速 fling 录屏抽帧或 `dumpsys SurfaceFlinger`/层轨迹进一步区分。dev-1330 日志的 `越末/越冻` 只证明跨界磁贴持有 B drawable，不能单独证明紫色块来源。
+- 性能去重（已不可见 drawable 不重复 `setAlpha/setVisible`、外层白冻/note 扫描短路）属于独立性能项；除非用户同时授权，否则不与本视觉抑制档混改，便于回溯和回退。
+- 待用户选择：A 上沿保护带（推荐）、B 滚动期全停、C 先加帧级速度/层来源只读诊断、D 等录屏抽帧后再改。确认后再备份 dev-1331 并动代码。
+
+## §19.496（dev-1330 日志 10_53_13 + 用户反馈）卡顿优先；白闪来源仍需区分
+
+- 用户反馈：快速操作收纳/编辑面板时“会闪一下背后的白色模糊方块”，但“主要还是卡顿太厉害”。当前截图黄圈位于 QS 编辑已选页顶部空白占位附近，不能仅凭静态图确定白块属于收纳 ScrollView 越界、退出编辑动画层还是系统原底。
+- `10_53_13` 为同一 SystemUI 进程累计计数（与 `10_35_33` 同 pid=14879），不能把 18 分钟累计值当成单次 fling：`滚帧2185/均36ms/卡1213/峰364ms`，`滚X5/Y401@ScrollView`；最近一次收纳滚动史为 `sy=914→4639→4390`。
+- QS 周期探针不是主要耗时证据：`QS耗=探26次/203ms/最大26ms`、`探相[遍历3ms 选5ms ...]`、`最慢[遍历14ms 执6ms]`；相比 dev-1310 后主树 BFS 已不是峰值。
+- 绘制链路累计量很大：`绘进203962/绘拒1260/满画125112/色补41675/玻画成40947/B糊41675退60276`；收纳侧 `收滚裁4100/空停60244/滚停1728/快内14416/快外60244/精4124`，`B拒因[磁:收空60244 hw32]`。这说明 dev-1330 几何快路径减少了精确求交，但大量“完全在外/近空”背景绘制仍穿过 MediaGlassDrawable→drawMedia→drawMediaInner→B 拒绝→外层白冻/note/park 链。
+- `白帧=458` 当前样本是 `ImageView:album_art ... bg=MediaGlass orig=GradientDrawable 因=未画 糊码=-`，属于媒体封面/大胶囊镜像链路的白冻记录，不能直接作为 QS 收纳白块证据；需要白闪瞬间录屏抽帧或新增按“收纳收空/近空回退原底”分类的冻结计数。
+- 拟分两步，且第二步涉及观感口径，必须单独授权：
+  1. **dev-1331a 无观感性能短路（建议先做）**：在 `drawMedia()` 详情让位判断后、普通 QS 目标扫描/`noteQsWhiteFreeze()` 前，对收纳 ScrollView 完全在外 host 做早出口；只保留轻量 `收空/快外/空停` 计数、首次可见→隐藏 park 和 `bAdd` 聚合，跳过 `noteQsGlassReject()`、`bSyncPark()`、外层 `noteQsWhiteFreeze()` 与重复 `parkBBlur()`。`parkBlurDrawable()` 对已经 `!isVisible` 的 drawable 直接返回，不再每帧重复 `setAlpha(0)/setVisible(false)`。该步仍返回 false 交系统原背景在原生 canvas 裁剪内绘制，不改变玻璃样式、边界和恢复曲线。
+  2. **dev-1331b 滚动期降载（可选，需明确同意）**：若 a 后 fling 仍卡，再对高速滚动窗口内的收纳磁贴成套跳过 B 中心+AGSL/tint（不是只停 B），或直接使用轻量系统背景，停滚后恢复。代价是快速滚动期间玻璃/色调会短暂变为系统底，可能出现原生紫/灰底；这属于滚动中观感口径变化，不能与无观感性能修复混在同一未确认改动里。
+- 白闪专项：dev-1331a 同时为“收纳空/近空导致 MediaGlass 回退原 CustomSmoothCornerDrawable”增加独立节流计数与最后几何样本（区别于 album_art `白帧`）。若白块出现在跨界仍有高度的磁贴或退出编辑动画，而不是零可见背景，则不能用“跳过离屏原底”解释，需录屏抽帧 + Surface/leash 轨迹后再改。
+
+## §19.497（dev-1331a）收纳离屏绘制外层短路与 park 去重
+
+- 授权范围：用户在 §19.496 分档方案后回复“开始”，本版只实施推荐的 **dev-1331a 无观感性能短路**；未实施 dev-1331b 高速滚动期 B+AGSL/tint 成套降载，也未改变收纳视口裁剪、圆角、tint、AGSL、滑块形状、普通竖屏主 QS 整块快路径或横屏 `x=1200` 界线。
+- 备份与指纹：改前 dev-1330 源码备份于 `回溯点 dev-1331/`（`ShadeGlassSkin.kt=626a476390f28d17e7cb9aed36e17b0f88698036b31a694e6b1366eabe68bc24`、`BuildTag.kt=85544f64a3adf2a33d4cb4ce82e5008ea8197fa83550e48a4caeab190fe177cf`）。改后 `ShadeGlassSkin.kt=052eb400e3f5d2438b460edfb2f4b1a3cfcafeb4196cc42e8e45212286bc4cf8`、`BuildTag.kt=b5759ccaa5f6eddc4a4a6f19131f8c98e123b40ecf33679241bf1856f2a3e1d6`。
+- 代码口径：
+  1. `BuildTag.DIAG_BUILD="dev-1331"`；新增 `storageDrawSkipCnt`，诊断行在 `快内/快外/精` 后展示 `/跳N`。
+  2. 新增 `storageEarlyOutsideReject(host)`：仅当 host 可归属真实 `tile_edit_scroll_view`、已挂滚动监听、16ms 视口缓存与 `storageQuickRelation()` 廉价判定为完全在外（relation=2）时，在 `drawMedia()` 详情让位之后、普通 QS 目标扫描/GlassStyle/plan/AGSL 之前返回 false；同时累加既有 `空停/快外` 与新增 `跳`，写 `B拒因[磁:收空]` 聚合，并仅在 blur drawable 首次可见时 park。该返回仍由 `MediaGlassDrawable.drawOrigOnly()` 画系统原底并受原生 ScrollView canvas 裁剪，不跳过系统 View 自身绘制，因此不是“隐藏白块”的观感修复。
+  3. `drawMedia()` 最终未画且 `bLastMissCode=="收空"`、host 可归属收纳列表时，跳过 `noteQsWhiteFreeze()` 父链白冻记录，只做去重 `parkBBlur()` 并累加 `跳`；非收纳空裁剪仍保留原白冻诊断。
+  4. `parkBlurDrawable()` 对 `d==null` 或 `!d.isVisible` 直接返回；首次停用时才执行 `alpha=0/setVisible(false,false)` 与 park 计数，避免 fling 离屏帧重复属性写入。
+  5. 新增 200ms 全局节流的 `收原末[...]` 最后几何样本：快路径记录 `快外`，精确求交后外层空返回记录 `精空`，包含 host 类名、`scrollY`、屏幕 host 矩形和视口 Rect；用于区分“零可见离屏回退原底”和跨界仍有高度的白闪。
+- 构建交付：`:app:assembleRelease --offline` 成功；`气泡胶囊 1.06.18 dev-1331.apk` 为 1,940,700 字节，SHA256 `ec5ea5dcac9c152ed48178c5961306f6b513106b24dd7ab3b11301953cec5fa3`。已 zipalign，使用正式 island 密钥 v2/v3 签名，证书 DN/SHA-256 与正式版一致（`58f60ad70062a29fb4d406a56d55b4c4ca25766813f0f48773ab499a70e9ac28`），DEX 内含 `dev-1331`，`versionName=1.06.18/versionCode=618`。
+- 真机验收建议：安装后重启 SystemUI；先只做固定次数“编辑 → + 添加 → 快速 fling 收纳列表 → 退出”，再收起面板导出。重点对比 `滚帧均耗时/卡顿/峰值`、`快外` 与 `跳` 是否接近、`收原末` 是否均为零高度/视口外矩形；若白闪时 `收原末` 显示 host 仍有可见高度，或发生在退出编辑动画而无 `精空/快外`，则本版短路不能消除白闪，需录屏抽帧并另列动画层/Surface 方案。若仍明显卡顿且计数显示精确路径 `精` 或滚动监听 `滚停` 很高，再单独申请 dev-1331b 滚动期成套降载。
+
+## §19.498（dev-1332a）横屏花盘起落与守护状态只读取证
+
+- 背景：用户追问“黑片盘是不是防烧屏”“横屏有花吗”，并纠正截图应看剪辑器时间线内的横屏 QQ飞车录屏，而不是外层竖屏剪辑 App。放大两帧可见游戏画面顶部中央存在音乐花/封面图标/音柱；用户另反馈“横屏时会收盘，然后又展开”“胶囊盘一直会重绘”。
+- 只读结论：`FlowerBurnIn` 仅做格点位移、触摸/新消息恢复和锁屏/夜间 alpha 乘算，不绘制黑胶盘；亮屏位移还会被暂停。黑色圆盘来自 `FlowerView` 唱片/封面层或旧注入花窗残留。现有 `11_10_50`、`11_12_10` 诊断均为 dev-1330，且早于用户给出的约 11:21～11:23 录屏，不能唯一判定“收起又展开”的触发源。
+- 授权范围：用户在“保持现有游戏/视频守护口径，先加横屏守护与花起落诊断”的方案后回复“开始”。本版不改成“横屏一律藏花”，不修改 `badge<0` 分支未显式清 `extraRows`/未统一 `hideAll()` 的疑似残留逻辑，不改动画、透明度、横屏 B 方案、避让/退场和胶囊几何；这些行为修复待日志确认后另列 dev-1332b。
+- 唯一非纯埋点的小修正：App 侧 9999 ACK 心跳自愈 key 从 `消息数|docked|live` 扩为 `消息数|docked|live|extraRows`，避免只有下载/VPN 单行状态变化时被旧 key 合并；该变化只影响自愈刷新判定，不改变花的最终显隐规则。
+- 新增 `FlowerLoopDiag` 进程内环形时间线（最多 30 条，相同 dedupeKey 在短窗口内合并 `×N`，单条 detail 截断 96 字并把 `｜` 替换为 `/`），不参与任何决策：
+  1. `FlowerCarrier`：记录 `刷新 reason/n/d/l/x/want` 与 `统一收 reason`。
+  2. `IslandSystemUiHost`：记录 `花指令 b/d/l/x`、`撤花分支`、`注入展`；宿主自检 `flowerDiag()` 末尾新增 `花环=[...]` 最近 10 条。
+  3. `StatusBarIsland`：记录注入花决策 `守护隐藏/开关禁用/空态撤花/无引用清理/唱片展示/消息展示/单行展示`，以及 `hideAll/加花窗/移花窗/摘花窗`，字段包含 `b/l/d/x/game/guard/peek`。
+  4. `GameGuard`：记录宿主与 App 自判的进入守护、退出保持、真正退出和外部同步状态；不改变 900ms 检查、退出保持和 root peek 口径。
+  5. `HostBigMirror`：记录 `发展开/发收起/空模计时收/假空恢复`；`MediaIslandView.hideMusicOnly()` 记录音乐行自动/手动收起原因；`IslandOverlayService` 记录 ACK 心跳自愈是否由静默、key 变化或 30s 周期触发。
+  6. App 完整诊断“胶囊链路”后新增本进程 `花环（dev-1332）` 最近 16 条；SystemUI 进程以宿主自检行中的 `花环` 为准，两进程事件不混写。
+- 备份与指纹：改前文件备份于 `回溯点 dev-1332/`。初始六文件 SHA256：`StatusBarIsland.kt=12464548ae17111c44221d2e98e3bb2c49c0df47eced27f8d77106b1ff8555e9`、`FlowerCarrier.kt=5e646e715296d2dee4b74133ef7959eaa87e3b9ea6fef5d32dd222c102aa743b`、`IslandSystemUiHost.kt=f9ef7049650e1a879f219949da2f308ab5e37dac6edb52213e755c69c724c5b2`、`HostBigMirror.kt=9642720ceae75f8b3fb15c37c6fc80192d5c481365290d4bafb9ea4f8f54c07f`、`IslandOverlayService.kt=a91b5840946a55619eadd0ce5dcfea63a9868760f18d01958a50f9c4ac976f10`、`BuildTag.kt=b5759ccaa5f6eddc4a4a6f19131f8c98e123b40ecf33679241bf1856f2a3e1d6`。补充 Git HEAD 基线：`MediaIslandView.kt=42638311af058e72b1353abf5a5b9a543806cbc4e4c0484b34a31d87e2d4d648`、`MainActivity.kt=73b1ed7a9dbd525af95ed5f4149a76f25f864197a03b4b3d4e7be911d5c16047`；规格改前副本 `spec-big-capsule-ui-injection.before-19.498.md=c59f18fe68082c4e30fe0d4176fe0c1ed51e68246a1faa2d1c850113a94acd62`。
+- 改后源码 SHA256：`FlowerLoopDiag.kt=600cf15110ee276f6a6984889cc06762e7e06c85b33bfb0ed1cb4a97625e13d7`、`BuildTag.kt=583286327f84ec4ea0856602798b582cf38034ef39dd13733d5c1248c618f5c9`、`FlowerCarrier.kt=4709048a635fbc317ac48eb8e92d840a75ba6074f94744cb3995f301959fd7e2`、`IslandSystemUiHost.kt=fa21baf24e1f3107f1e831b7a50493131256a4846cafdfdeaffe301b2787c5ca`、`StatusBarIsland.kt=4685a4a4ff4e4c176ddb0dac8bcff9d87d978e899f17569a2a9a7fd896eb5a05`、`GameGuard.kt=4b76e5de5d283353cd7a0f111e4b1f43c6059bccacce2b3a9cf3c232a875fbe7`、`HostBigMirror.kt=f352822febcc3320bd3d446e57548b5d61156c7dccf76e091d902a3f1c33a701`、`MediaIslandView.kt=062a602f79fa631677e8e2e828cec2912f2afed8c4e217d18f2fe5ab523d6284`、`IslandOverlayService.kt=c483a22623682160e55855423c90a5bd74f0d7c1d0e432ad6b2a4927d2909dce`、`MainActivity.kt=5c90b792847372bddffc75c82719406bfc26d1510393b79b5c11ae9a7af1ea25`。
+- 构建交付：`:app:assembleRelease --offline` 成功；`气泡胶囊 1.06.18 dev-1332.apk` 为 1,944,796 字节，SHA256 `c4fc45f070dfd7eeeab0be8d447272890a0b26abb1c41966af54a71de45b0ad1`。已 zipalign 并用正式 island 密钥 v2/v3 签名，证书 DN/SHA-256 与正式版一致（`58f60ad70062a29fb4d406a56d55b4c4ca25766813f0f48773ab499a70e9ac28`），DEX 含 `dev-1332/花环/宿主进守护/发收起/空态撤花`，`versionName=1.06.18/versionCode=618`。未 commit/tag/push。
+- 真机验收：覆盖安装并重启 SystemUI；进入横屏 QQ飞车实际运行（不是只看剪辑器回放），等待/触发 2～3 次“收成花盘又展开”，记住大致时间；收起控制中心后导出宿主自检。优先看宿主行 `花环=` 的事件顺序：
+  1. 若先 `Guard 宿主进守护/App进游戏` 后仍 `Injected 唱片展示/消息展示`，查守护状态是否被后续 hostFlower 覆盖或 peek 生效。
+  2. 若没有任何 Guard 进入且 `game=false guard=false`，查 QQ飞车包名/前台抓取、App 无障碍侧同步与 SystemUI 外部状态。
+  3. 若 `Music 收音乐行/Big 发收起` 后很快 `Big 发展开`，对照 `Carrier 刷新` 原因、`Ack 心跳自愈`、`假空恢复/空模计时收` 定位拉起方。
+  4. 若 `摘花窗/加花窗` 高频交替但状态不变，再做窗口层去抖/状态收敛；若导出时已无窗而截图仍有黑盘，需要录屏抽帧确认摘窗动画或独立 Surface 残留。
+
+## §19.499（dev-1333）下拉状态只读取证探针
+
+- 背景：用户指出 dev-1332 日志中的 `root守护下拉临时唤出` 发生时并未下拉过通知栏。只读核对显示 `LiveReserve.topPulled()` 由 `shadeExpanded()`、`statusBarVisible()`（App Insets）、`sbProbeVisible()`（宿主 `ty2000` 探针）三路取或；`11_45_42` 诊断显示 `状态栏探针：可见=否 ｜ Insets探针=停 ｜ 状态栏窗探针=在屏 ｜ top翻转=506次`，存在把宿主机状态栏窗可见误当用户下拉的风险。另 `11:45:27.037 Guard App退游戏 com.flyme.systemuitools` 与 `11:45:34 注入花点击` 分别指向无障碍前景被系统 UI 窗口抢占和上滑后花点击强制重开。上述均先不加行为修复，按用户要求先做探针，由用户横屏真实下拉状态栏 3 次并截图，冻结每一路信号的真实时刻。
+- 授权范围：仅新增只读诊断，不改变 `topPulled()` 判定、`rootPeek`/游戏守护/花显隐、`MediaShowGate`/`restoreMediaIfPlaying(force=true)`、动画、玻璃和窗口生命周期。
+- 新增 `PullDiag` 进程内环形时间线（最多 260 条，`HH:mm:ss.SSS` 墙钟毫秒时间戳，单条 detail 截 180 字并把 `｜` 替换为 `/`，支持短窗 dedupe）；App 与 SystemUI 进程各一份，不参与任何决策：
+  1. 宿主 `LiveCardProbe`：`scanShadeRow()` 记录 `ty2000/ty2040` 原始窗状态（`w x h@x,y shown vis alpha`）的每次变化，tag `Host/W2000`、`Host/W2040`；`shadeVis/sbShown` 翻转记 `Host/Scan`；100ms `shadeTick` 的 `2040/2000shown/barH` 翻转记 `Host/Tick`；`pushRow()` 下发字段变化记 `Host/Push`。
+  2. App `LiveReserve`：`onStatusBarVisible` 记 `App/Ins`，`onSbProbeVisible` 记 `App/SbP`，`onCardRow` 记 `App/Card`，`onTopPulledFlip` 记 `App/Top`，5 秒下拉窗 arm/expire 记 `App/PullWin`；每条都带当时 `shade/ins/sb/top` 组合。
+  3. 守护链：`IslandOverlayService` 在守护中 `onTopPulledChanged` 记 `App/GuardPull`，`armGuardRootPeek` 起止记 `App/RootPeek`；`GameGuard` 记 App 自判进游戏/退出保持/退游戏、`setExternal` 与 `setLocal` 变化，便于对齐 `com.flyme.systemuitools` 抢占时刻。
+  4. 诊断输出：宿主 `IslandSystemUiHost.flowerDiag()` 末尾加 `下拉探环H=[...]`（最近 120 条）；App 精简与完整诊断分别新增 `下拉探环A（App）` 与 `下拉探环H（宿主）` 两行（各最近 120 条），避免超长宿主自检行里不便检索。
+- 备份与指纹：改前备份于 `回溯点 dev-1333/`；改后 SHA256：`PullDiag.kt=a3a7a781cb9985e46fbaca6744941fb03c1332046434d1087e7b867dc99d0965`、`BuildTag.kt=c62e617f9080da7e4e3e5dde8e9aaac76129181b1d23df6688843e59948f7bd3`、`LiveCardProbe.kt=4ac76b25106db47e34319e252c1cfa37eedcbd22846444dca7eec27ec5c63457`、`LiveReserve.kt=0cf0fb7ca6708e0c3a292ebde5e4f6de62d763331663e7c8fb0ef166fedd92c3`、`IslandOverlayService.kt=b4d5e9e8530a19a2f6db6d16409e8c51e1ef580805f3a67c45738ec26b67ecf2`、`GameGuard.kt=1befdec205c885ec9e297799150af2f7222782fe962ff1896e6b868a2dc3c5fd`、`IslandSystemUiHost.kt=3a09dc5c962690aa5cfc0383e1624e74464717410d338cf7ea9af301edcaffa6`、`MainActivity.kt=43dd25cf922f2782dac67b1f3f59188cd9d8f216088bcb94f43b793a05677d8d`。
+- 构建交付：`:app:assembleRelease --offline` 成功；`气泡胶囊 1.06.18 dev-1333.apk` 为 1,948,892 字节，SHA256 `d8a8ad7e400c35f34e6bb4ebf232292d76e204d99cbaf5f985feb4d4325692f4`。zipalign + 正式 island 密钥 v2/v3 签名，证书 DN/SHA-256 与正式版一致（`58f60ad70062a29fb4d406a56d55b4c4ca25766813f0f48773ab499a70e9ac28`），DEX 校验含 `dev-1333/下拉探环H=/W2000/W2040/RootPeek/GuardPull`，`versionName=1.06.18/versionCode=618`。未 commit/tag/push。
+- 真机验收：覆盖安装并重启 SystemUI；在横屏 QQ飞车中**不要改任何设置**，按约定下拉状态栏 3 次并截图，随后收起状态栏导出诊断。对齐方法：用截图状态栏下拉时间段与 `下拉探环H` 的 `Host/W2000`、`Host/W2040`、`Host/Tick`、`Host/Push` 以及 `下拉探环A` 的 `App/SbP`、`App/Card`、`App/Top`、`App/GuardPull`、`App/RootPeek` 时间比对；重点确认未下拉时 `ty2000 shown/2040/barH` 是否已为真或抖动、真实下拉 3 次各自是哪一路先翻转，以及 `sbVis` 翻转与 `rootPeek` 是否一一对应。拿到时间线后再列行为修复规格，不在本版提前改判定。
+
+## §19.500（dev-1334）隔离非状态栏进程 sbVis 污染并收敛 rootPeek 续期
+
+- dev-1333 `12:14:46` 诊断结论：`12:14:01.789～12:14:07.835` 有一次竖屏 `ty2040=1080x2400` 真实通知面板展开/收起，发生在 `12:14:14.872` 进入 QQ飞车守护之前。游戏守护期间 `12:14:38.119～12:14:46.425` 的密集事件均为 `shade=0 ins=0 shadeRaw=0 barH=84`、无 `ty2040` 展开，只有 App 侧 `sb` 布尔在约 100～500ms 内反复翻转；`花环` 聚合同一 `root守护下拉临时唤出` 刷新 53 次。三张 `12:14` 游戏截图只显示加载页和常驻状态栏图标，没有通知面板。
+- 代码根因：`LiveCardProbe` 除 SystemUI 主进程 `role=bar/row` 外，还注入 `com.flyme.systemuitools`、`com.meizu.suggestion`、`com.meizu.flyme.launcher` 和 SystemUI 子进程，这些 `role=card` 进程不拥有 `ty2000`，其 `sbVisible=false` 仍由 `publish()` 心跳携带；`CapsuleClockProvider` 旧通用分支把所有 `role != "row"` 的 `sbVis` 都转给 `LiveReserve.onSbProbeVisible()`，与 SystemUI 主进程的 `true` 心跳跨进程互相覆盖，形成假下拉边沿并反复 arm rootPeek。
+- 用户在拟改条目后回复“开始，我继续3次下拉状态栏，明确状态栏下拉信号”。本版授权范围仅为：
+  1. `sbVis` 来源隔离：`role=row` 专用通道继续作为权威来源；通用通道只保留主 SystemUI `role=bar` 的旧心跳兜底；`card/wm/cardwin` 等其他角色携带的 `sbVis` 只记录忽略来源，不再写入 `LiveReserve`。
+  2. `PullDiag` 增加 `App/SbSrc` 来源事件（`accept/ignore src=role/包名或uid sb=0/1`），`App/SbP` 翻转事件带 `src`，便于下一轮 3 次下拉直接确认信号来自哪个进程/通道。
+  3. `IslandOverlayService.armGuardRootPeek()` 在 `GameGuard.rootPeekActive()` 仍有效时只记录 `App/RootPeek coalesce` 和剩余毫秒，不重复 `armRootPeek()`、不重复 `guardPeek` 宿主广播、不重复 `FlowerCarrier.refresh("root守护下拉临时唤出")`；窗口到期后的新 false→true 边沿仍可重新 arm。
+  4. `GameGuard` 新增只读 `rootPeekRemainingMs()` 供诊断；App 诊断“花环”标题从写死的 dev-1332 改为 `BuildTag.DIAG_BUILD`。
+- 明确未做：不修改 `topPulled()` 的 OR 口径、不新增顶部手势/稳定阈值（P1 待真实下拉来源验证后另确认）、不忽略 `com.flyme.systemuitools` 前台包名、不改 `restoreMediaIfPlaying(force=true)`/手动收起冷却、不改 ACK 心跳自愈、花生命周期、动画、玻璃、横屏 B 方案或避让规则；不 commit/tag/push。
+- 备份与改前哈希：`回溯点 dev-1334/`；`BuildTag.kt=c62e617f9080da7e4e3e5dde8e9aaac76129181b1d23df6688843e59948f7bd3`、`CapsuleClockProvider.kt=a579f250f1e5efd9953e7b86e48a2f1a649904934491c3ea45a4541d4bc7724d`、`LiveReserve.kt=0cf0fb7ca6708e0c3a292ebde5e4f6de62d763331663e7c8fb0ef166fedd92c3`、`IslandOverlayService.kt=b4d5e9e8530a19a2f6db6d16409e8c51e1ef580805f3a67c45738ec26b67ecf2`、`GameGuard.kt=1befdec205c885ec9e297799150af2f7222782fe962ff1896e6b868a2dc3c5fd`、`MainActivity.kt=43dd25cf922f2782dac67b1f3f59188cd9d8f216088bcb94f43b793a05677d8d`、规格 `8a80bdeef6c91f592caca8b385e8ec6215afde10bf6aff2b13e5ecf0ad53268a`。
+- 改后源码 SHA256：`BuildTag.kt=3081b7689b62badcbad1b5a70d257e6f0185cfdc3447abb9e94ff3cf539b891b`、`CapsuleClockProvider.kt=eb1a806e8c445fa821a708fde55122afd1f48920f769a16520307925cb60210b`、`LiveReserve.kt=494ad591179532b74284419029529905e65c46cdd00ca2cd95b0f9b350dcb188`、`IslandOverlayService.kt=69f72171c6c0673aa67082d8a89d4aa406e82b9a4efb345b7c1ea156adec522c`、`GameGuard.kt=0b07baf100eca372ad6774adf950d4dbc6284f34844fe58be8817a58d66cd8e5`、`MainActivity.kt=0b2aa79bb077bfe6ad72dcf3d6ad83fdf1a24b4d8841b495816d28af780ba0d7`。
+- 构建交付：`:app:assembleRelease --offline` 成功（仅历史 deprecation/未使用参数告警）；`气泡胶囊 1.06.18 dev-1334.apk` 为 1,948,892 字节，SHA256 `cc9258df953ffb18eddd7948bfd8895e14afeadbdfecf5c1ba56c182ac49d348`。已 zipalign，使用正式 island 密钥 v2/v3 签名，证书 DN/SHA-256 与正式版一致（`58f60ad70062a29fb4d406a56d55b4c4ca25766813f0f48773ab499a70e9ac28`），`versionName=1.06.18/versionCode=618`，DEX 校验含 `dev-1334/SbSrc/coalesce/rootPeekRemainingMs/ignore src=`。未 commit/tag/push。
+- 真机验收：覆盖安装并重启 SystemUI；先在横屏游戏未下拉状态停留 30 秒以上，确认 `下拉探环A` 不再出现 card 来源导致的连续 `SbP/Top/GuardPull/RootPeek arm`，被忽略心跳以 `SbSrc ignore src=card/...` 标记；再按约定真实下拉状态栏 3 次并截图。每次应优先看到 `SbSrc accept src=row/com.android.systemui` 与宿主 `Host/W2000`/`Host/Tick`/`Host/Push`，若通知面板完整展开还应有 `Host/W2040` 和 `shade=1`；5 秒窗口内的抖动或重复 arm 应显示 `RootPeek coalesce` 而不是反复刷新花。若真实游戏顶部边缘手势只产生瞬时 `ty2000` 而无 `ty2040/insets/barH`，则保留为 P1 手势确认问题，不用本版来源隔离硬判成通知面板展开。
+- 12:44:20 真机回传（App 进程 12:41:52 后启动，dev-1334）：截图为 12:43:58～12:44:05 QQ飞车加载/登录页，未见通知面板；花环记录 `12:43:47.171 外部状态 suppress=true/进入横屏守护`、`12:43:48.316 App进游戏`，游戏期间仅有 `12:43:59.787`、`12:44:05.248` 两次 ACK 心跳 Carrier 刷新，没有 `root守护下拉临时唤出`。保留的 `下拉探环A` 区间为 12:44:04.681～12:44:21.117（120 条环形缓冲被来源心跳占满，未覆盖进守护瞬间），其中 `accept row/com.android.systemui=32`、`accept bar/com.android.systemui=17`、`ignore card/com.android.systemui=33`、`ignore card/com.flyme.linkUnion=33`；该区间 `SbP=0/Top=0/GuardPull=0/RootPeek=0/coalesce=0`，诊断汇总 `top翻转=2 最近=12:42:09`。宿主 H 环显示游戏横屏窗 `12:43:47.002 W2000=2400x84 shown=1 vis=0`，游戏期间无 `W2040`；下一次真实 `W2040` 展开为 `12:44:12.834`，此时已在 `12:44:12.567` 进入 launcher 退出保持，App `Card shade=0→1` 但因常驻 `sb=1` 而 `top=1→1`，不产生新的 Top 边沿。结论：跨 card 进程 `sbVis=false` 覆盖导致的游戏中反复 rootPeek 已被隔离；但本份日志不含游戏内 3 次通知面板下拉，且暴露两个后续候选：①`SbSrc` 心跳日志过密，需改为状态变化+分来源计数，避免冲掉进守护/手势前段；②状态栏常驻为 true 时，后续 `shade` 展开不会形成 false→true Top 边沿，若要支持“游戏中完整拉面板重新唤花”，需另列 shade 展开边沿/守护基线口径并经确认。
+
+## §19.501（dev-1335）下拉探针降噪与守护基线只读取证
+
+- 用户在 dev-1334 结论后选择“出 dev-1335 探针降噪版”。本版仅做诊断可观测性调整，不改变 `topPulled()`、`onSbProbeVisible()` 写入规则、rootPeek arm/coalesce、守护进入/退出、ACK 自愈、音乐行重开或任何玻璃/动画/避让规则。
+- 拟改条目：
+  1. `CapsuleClockProvider` 对 `SbSrc` 不再按固定节流打印每拍心跳；同一 `decision/role/包名或uid/pid/cmdline` 来源只在首次出现或 `sb` 值变化时输出 `App/SbSrc`，并每 5 秒输出一条分来源累计计数 `App/SbCnt`。共享系统 UID 时额外读取调用 PID 的 `/proc/<pid>/cmdline`，仅用于日志区分真实发送进程；读取结果按 PID 进程内缓存，不参与放行/判定。
+  2. `LiveReserve` 新增只读 `pullBaselineText()`，输出 `shade/shadeRaw/ins/sb/top/barH` 当前快照；不新增状态、不触发回调。
+  3. `IslandOverlayService` 在宿主外部守护 `enter` 与 App 自判守护进入翻转时各写一条 `App/GuardBase`，包含进入来源、`GameGuard.report`、rootPeek 是否仍有效/剩余毫秒和 `LiveReserve.pullBaselineText()`，用于确认进游戏瞬间状态栏是否已常驻为 true。
+  4. `BuildTag.DIAG_BUILD=dev-1335`；规格记录备份、哈希、构建签名与验收方法。
+- 明确未做：不实施 P1 守护基线边沿抑制、不把 `shade` 展开单独接成 rootPeek 触发、不忽略 `com.flyme.systemuitools`、不改 `restoreMediaIfPlaying(force=true)`；未获 Git 指令不 commit/tag/push。
+- 12:51:02 dev-1334 回传与桌面黄圈花截图：该现场不是横屏游戏 rootPeek。截图为桌面应用列表；宿主花环在 `12:50:54.659` 记录 `Injected 加花窗 type=2024 132x132@474,-21 b=5 l=false x=false`，随后 `game=false guard=false peek=false`；`下拉探环A` 只有 `12:50:54.555 Card shade=0→1` 与 `12:50:56.018 shade=1→0`，且均为 `sb=1 top=1→1`，没有 `GuardPull/RootPeek/SbP/Top` 翻转。无障碍链路显示 `12:50:54.555 HIDE 整组退出 reason=面板下拉`，即真实 QS/通知面板展开导致大胶囊收起；宿主 `IslandSystemUiHost.hide(keepPanel=true)` 按 `max(lastBadge, IslandInbox.size)` 保留注入花，因此用角标 5 重新 `setBadge()`/加窗。另有 `12:50:26 点花：com.xs.fm 会话在但暂停，按口径不展开音乐岛`，说明该花此前已可点击，但不是在播音乐唱片花（54 秒 `l=false d=false x=false`）。App 花环在 `12:50:06.699` 已为 `n=0/want=false/统一收`，但宿主直到 `12:51:00.681` ACK 心跳自愈、`12:51:00.690` 收到 `花指令 b=-1` 后才在 `12:51:00.691` 空态摘花。当前日志不能区分宿主角标 5 来自 `lastBadge` 还是宿主进程 `IslandInbox.size`，需在宿主 hide 保留分支补只读来源计数后再决定是否修改清空/覆盖口径。用户在三选项中选择“先不改，继续测下拉”：dev-1335 不修改该花保留/清空逻辑，也不新增角标来源日志，先完成 `SbSrc` 降噪与 `GuardBase` 基线包用于游戏内 3 次下拉验收；该桌面/QS 残留花作为独立待查项保留。
+- 13:00:43 dev-1335 回传与 13:00:23/27/31 横屏 QQ飞车截图：截图顶部时钟后的白色小图标不是模块注入花窗。宿主窗口史在 `12:59:58.791 remw ty=2024 132x132` 后，直到 `13:00:37.127` 才有下一次 `Injected 加花窗`；三张游戏截图均处于游戏守护隐藏期，且横屏注入花理论居中（旧样本 `132x132@1134,-21`），与截图左侧时钟后的小图标位置不符。无障碍在 `13:00:24~31` 多次读到原生状态栏文本“系统界面通知：/KB/S/中国移动…/5GBasic”，该像素更像系统状态栏通知/系统状态图标；当前诊断未导出该时段状态栏图标子树和通知 key，不能唯一映射到具体应用（模块 FGS、微信或其他活动通知均有可能）。
+- 同一包的守护链路符合 dev-1335 预期：`12:59:58.815 GuardBase src=host peek=0 rem=0 shade=0 raw=0 ins=0 sb=1 top=1 barH=84`；`13:00:00.855 Guard enter` 后只有周期 `SbCnt` 与 `card` 来源 ignore（含 PID 15510/15958），没有新的 `Top→1`、`SbP` 边沿、`GuardPull` 或 `RootPeek`。`13:00:34.981 Guard miss pkg=bitpit.launcher hold=1600ms`，`13:00:36.983 Guard exit`，`13:00:37.107 external suppress=false`；随后 `FlowerCarrier` 按既有“退出守护恢复”口径以 App 收纳队列 `n=3`（packageinstaller、微信、豆包）下发 `b=3`，宿主 `13:00:37.127` 加花窗。因此退出游戏后的花是队列恢复，不是游戏内 rootPeek 误唤；`GuardBase` 中 `sb=1/top=1` 与 `shade=raw=ins=0` 不一致的陈旧基线仍只记录、未改判定。
+- 13:09:36 dev-1335 回传与 13:07 下拉说明：日志同时出现“进游戏瞬间真面板脉冲 arm 后被 systemuitools 打断”和“稳定后真展开面板但因陈旧 top=1 无边沿”两段。其一，`13:06:37.330 App/Guard enter` 基线为 `shade=0 raw=0 ins=0 sb=0 top=0`；`13:06:38.130 Card shade=0→1/Top→1`，`13:06:38.189 GuardPull → armRootPeek`，但 `13:06:38.337 Guard miss pkg=com.flyme.systemuitools`，`13:06:40.338 Guard exit`，`13:06:43.310 RootPeek expire guard=0`。其二，宿主 `13:06:44.087` 外部守护基线为 `shade=0 raw=0 ins=0 sb=1 top=1`，App `13:06:44.920` 再次进入游戏时未重置该 host 基线；`13:07:18.348` 宿主 `W2000/W2040 shown=1`、`shade=0→1`，App 仅记录 `Card shade=0→1 ... sb=1 top=1→1`，没有 `Top/SbP/GuardPull/RootPeek`，`13:07:18.462 external=0`，`13:07:19.396 Guard exit pkg=bitpit.launcher`。结论：单纯依赖 `topPulled()` 的 false→true 会被常驻/陈旧 `sbVis=1` 卡住，无法响应守护期间新的 `shade` 展开；但 13:07 样本在面板展开前已有 launcher miss、方向切回竖屏和 external=0，不是完全稳定的横屏游戏内下拉样本。候选修改（未获确认前不动代码）：①守护期间把 `shade/ty2040` 新展开作为独立触发沿，不要求 `topPulled()` 同时翻 false→true；②host/App 守护重入时以当前 `shade/raw/ins/sb/几何状态` 重建边沿基线，进守护前已展开的面板不补 arm，只响应收起后的下一次新展开；③评估 `com.flyme.systemuitools` 与面板手势期间的短暂前台误判保持，避免刚 arm 就退出守护；④若要覆盖“第一下只唤出状态栏、ty2040 未展开”的手势，需要补状态栏 alpha/translation/shadeFraction 或手势源，不能只凭周期 `sbVis` 电平。
+
+## §19.502（dev-1336）下拉几何与守护重入基线只读取证
+
+- 用户在 13:09 结论后的下一步选项中选择“先出只读取证版”。本版只增强诊断，不改变 `topPulled()`、`shadeExpanded()`、`onSbProbeVisible()`、`onCardRow()` 触发回调、rootPeek arm/coalesce/expire、GameGuard 前台保持/退出、宿主花角标或音乐重开规则。
+- 拟改条目：
+  1. `LiveCardProbe` 在既有 `W2000/W2040` 原始窗诊断中追加 `translationY`（必要时同时保留屏幕坐标与 alpha），并生成两条截断的紧凑几何摘要 `g2000/g2040`，随 `role=row` 通道只读上报；不把几何量接入 `sb/shade/top` 判定。
+  2. `CapsuleClockProvider` 的 `role=row` 分支读取 `g2000/g2040` 并转给 `LiveReserve`；`LiveReserve.pullBaselineText()` 在末尾追加最近一次几何摘要与几何数据年龄，供 `GuardBase` 区分“窗仍 VISIBLE 但在屏外/透明/位移中”和真实展开。
+  3. `GameGuard` 只新增只读 `appGameActive()`；`IslandOverlayService` 在 App 自判游戏状态由 false→true、但整体守护此前已被 host/external 压住（因此不产生原有守护进入边沿和 `GuardBase`）时，补写一条 `GuardBase src=app-reeval`。该日志不改变 `setExternal()`、`evaluateAppGame()` 或任何收起/恢复动作。
+  4. `BuildTag.DIAG_BUILD=dev-1336`；建立 `回溯点 dev-1336/`，构建后记录 APK SHA256、正式签名证书与 DEX 版本字符串校验。
+- 验收样本要求：安装后在稳定横屏游戏内做一次“第一下只拉出状态栏/停顿、再继续拉出通知面板、再收起”的完整手势，期间不主动切桌面；若 `com.flyme.systemuitools` 仍导致守护退出，本版只记录其与几何事件的时间关系，不做忽略或 hold 修改。
+- 明确未做：不实施 shade 独立触发沿、不重置/抑制陈旧 `sb` 基线、不延长 systemuitools/launcher 退出保持、不改花角标和音乐强制重开；未获 Git 写指令不 commit/tag/push。
+- 构建记录：dev-1336 已离线 `assembleRelease` 成功，zipalign 后使用正式 island 证书 v2/v3 签名；证书 DN/SHA-256 与正式版一致。APK 为 `气泡胶囊 1.06.18 dev-1336.apk`，大小 `1,952,988` 字节，SHA256 `6413e77e0b547aefb6a5b0eda2d5fac4ff28ec3efc2711f040401aa9c61cec37`，`classes.dex` 已确认包含 `dev-1336`。改前文件与 `sha256.txt` 存于 `回溯点 dev-1336/`，改后哈希为 `after-sha256.txt`、APK 哈希为 `apk-sha256.txt`。
+
+## §19.503（只读取证）dev-1336 13:21 横屏 QQ飞车下拉样本结论
+
+- 13:21:57 dev-1336 回传（截图 13:21:28 游戏内仅状态栏临显、随后 13:21 横屏通知中心展开）：本包在 13:20:58.039 `GuardBase src=host` 与 13:20:58.964 `GuardBase src=app-reeval` 均记录 `shade=0 raw=0 ins=0 sb=1 top=1`，`g2000=[1080x84@0,0 a=1.00 ty=0]`、`g2040=[1080x2400@0,0 a=1.00 ty=0]`；游戏转横屏后宿主 `13:20:58.765 W2000 2400x84@0,0 shown=1 vis=0 a=1.00 ty=0`，整个游戏期间 `W2000` 未见 `shown`/`a`/`ty` 变化。几何摘要与旧 `sb` 电平都无法区分“沉浸隐藏状态栏”和“下拉临显状态栏”：13:21:28 截图为仅状态栏可见，13:21:34.258 App 重入基线 `g2000=[2400x84@0,0 a=1.00 ty=0]` 仍完全相同，故 `sb=1` 常驻并非瞬态，要求 `topPulled()` 翻 false→true 的判定在游戏内永不触发。
+- 13:21 游戏内多次真实面板展开均无 Top/SbP/GuardPull/RootPeek：宿主 `13:21:29.886 Tick 2040=0→1`、`13:21:34.500/38.788/42.960 Scan shade=0→1`、`13:21:40.919/50.577 Tick 2040=0→1`，对应 App `13:21:29.890/34.603/38.844/42.977 Card shade=0→1 ... sb=1 top=1→1`，无一条形成边沿。
+- 本次唯一 rootPeek arm 是心跳新鲜度过期造成的假边沿：宿主在 `13:21:46.418` 推 `shade=false` 后直到 `13:21:50.577` 才再次推（间隔 4.16s），App `13:21:51.204 SbP src=row vis=1→1 shade=0 ins=0 top=0→1`，说明 `sbProbeShown` 仍为 true 但 `sbProbeAt` 超过 2.5s 新鲜期使 `topPulled()` 暂时为 0，随后一次心跳续命又假翻 1；`13:21:51.294 GuardPull pulled=1 guard=1 → armRootPeek(5000ms)`，宿主 `13:21:51.315 Carrier 刷新 root守护下拉临时唤出`。该假沿发生在 `13:21:51.074 W2000/W2040 切回 1080 宽`、`13:21:51.226 Guard miss bitpit.launcher`、`13:21:51.265 external=0` 附近，不能作为“游戏内下拉有效”的证据。
+- 下拉/面板手势导致守护前台误判：`13:21:31.244 Guard miss pkg=com.flyme.systemuitools cls=RelativeLayout hold=1600ms`，`13:21:33.255 Guard exit pkg=com.flyme.systemuitools`；`13:21:34.258` App 重新进入游戏并成功留下 `GuardBase src=app-reeval`；`13:21:45.045 Guard miss pkg=com.flyme.systemuiex`（此前伴随多次面板开合，14:09 后回游戏）。下拉面板的系统 UI 进程成为无障碍前台时 1.6s 保持会退出守护，即使 rootPeek 假沿也只剩约 2 秒有效。
+- dev-1336 几何摘要自身缺陷：`geo` 未带 `shown` 字段，`g2040=[2400x1080@0,0 a=1.00 ty=0]` 在 `shade=0`（窗隐藏）时仍保留上一轮横屏几何，单独看易误判“窗在屏”；下一版若保留几何字段须带 `s=0/1`（或明确只在 `shade=1` 时采信）。
+- 宿主花环：`13:21:53.311 HostCmd 注入展 b=16`、`13:21:53.730/53.736 Injected 消息展示 b=16 peek=true`、`13:21:56.886 peek=false`，该花在 `13:21:53.262 Guard exit pkg=io.github.wangyuan15.bubblecapsule` 之后，属退出守护恢复队列（b=16）叠加仍有效的 rootPeek，不是游戏内有效下拉唤出。
+- 待用户确认的候选改动（未实施）：①守护判定改以“守护期间 `shade/ty2040` 新出现的 false→true 边沿”为独立触发，不再依赖 `topPulled()` 翻沿；②消除 sb 心跳过期造成的假 `Top→1`（边沿只认真实 vis 翻转，或新鲜度只影响当前放行不反向产生边沿）；③评估把 `com.flyme.systemuitools`、`com.flyme.systemuiex` 等面板容器前台视为系统面板临时覆盖，不立即扣 1.6s 游戏退出保持；④如需覆盖“仅状态栏临显”的第一段手势，需要另行取证 Surface/状态栏 content 可见性或真实下拉进度，当前 root W2000 电平与几何均无区分度。
+
+## §19.504（dev-1337）状态栏内容/Surface/面板几何只读取证
+
+- 用户在 §19.503 后选择“再出取证版”：本版只增强诊断，不改变 `topPulled()`、`shadeExpanded()`、`onSbProbeVisible()`、`onCardRow()`、rootPeek、守护前台/退出、花角标或音乐重开逻辑。
+- 拟改条目：
+  1. `LiveCardProbe` 的 `g2000/g2040` 几何摘要补 `s=0/1`（`isShown`），修正隐藏窗仍显示旧尺寸导致误读的问题。
+  2. `LiveCardProbe` 扫描 `ty2000` 子树，找 `status_bar_contents` 与 `status_bar`/`PhoneStatusBarView`，记录链式有效 alpha（从节点到窗口根的 alpha 乘积）、链式 translationY 之和、`isShown`、高度，输出 `sbC=[C[...] B[...]]`；仅写入 `W2000` 只读日志并随 `row` 通道透传给 App，追加到 `GuardBase` 的 `pullBaselineText()`；不参与判定。
+  3. `ShadeGlassSkin` 既有 `SurfaceControl.Transaction.setAlpha` 只读 hook 记录名称含 `status` 的 Surface 最近 alpha（按 Surface 短名去重），由 `LiveCardProbe` 在 `W2000` 日志中追加 `surf=[...]`；不改面板 `notification_panel` 既有逻辑。
+  4. `LiveCardProbe` 扫描 `ty2040` 子树时记录 `MzQSContainerImpl` 的 `translationY/alpha/height` 为 `qs[...]`，加入 `W2040` 只读日志，用于区分“仅状态栏临显”的小幅拉动与完整通知中心展开。
+  5. `LiveReserve.onSbProbeVisible` 的 `SbP` 日志追加 `gap=<距上次 sb 探针更新的毫秒>`，确认 `vis=1→1 top=0→1` 是否为 2.5s 新鲜度过期造成；不改变新鲜度阈值或边沿逻辑。
+  6. `BuildTag.DIAG_BUILD=dev-1337`；建立 `回溯点 dev-1337/`，构建后记录 APK SHA256、正式证书校验与 DEX 版本字符串。
+- 明确未做：不实施 shade 独立触发沿、不重置/抑制陈旧 sb 基线、不改 systemuitools/launcher 退出保持、不改花角标或音乐重开、不改 `notification_panel` 尾段 alpha 接管；未获 Git 写指令不 commit/tag/push。
+- 构建记录：dev-1337 已离线 `assembleRelease` 成功（首次编译因 `chainAlpha/chainTy` 的 `var p` 智能转换报错，改为 `cur: View?` + 局部 `val c` 后通过），zipalign 后使用正式 island 证书 v2/v3 签名；证书 DN/SHA-256 与正式版一致。APK 为 `气泡胶囊 1.06.18 dev-1337.apk`，大小 `1,952,988` 字节，SHA256 `12ab32397b9c1feea95b8c535c9bc41320670b7689d8709c46ec0aae0f5a4aa4`，`classes.dex` 已确认包含 `dev-1337`；CDN `https://aka.doubaocdn.com/s/bYis9oQTET`。改前文件与 `sha256.txt` 存于 `回溯点 dev-1337/`，改后哈希为 `after-sha256.txt`、APK 哈希为 `apk-sha256.txt`。
+
+## §19.505（只读取证结论）dev-1337 13:33 横屏 QQ飞车样本
+
+- 13:32:42 首次进游戏与 13:33:12 退出后重入，`GuardBase src=host/app/app-reeval` 均为 `shade=0 raw=0 ins=0 sb=1 top=1`；新增字段稳定为 `g2000=[2400x84@0,0 s=1 a=1.00 ty=0]`、`sbC=[B[sh=1 a=1.00 ty=0 h=84]C[sh=1 a=1.00 ty=0 h=84]]`，`surf=[...StatusBar...=1.00@<age>]` 的 age 只增长、alpha 不变化。结论：该 Flyme 游戏场景下状态栏内容链与 StatusBar Surface 并不能区分“沉浸隐藏/仅状态栏临显”，截图中顶部时间电量更像游戏内常驻状态栏/游戏栏，而不是一次可被 View alpha、translationY 或 Surface alpha 捕获的瞬态。
+- 13:33:14.918、15.855、20.614、27.649 等多次顶部下拉展开，App 均收到 `Card shade=0→1`，但因 `sb=1 top=1` 而全部是 `top=1→1`，没有 `Top→1`、`GuardPull` 或 `RootPeek`；宿主对应 `W2040 shown/vis` 翻转与 `qs=[...]` 位移（如 `y=60/53/42`）时间一致。用户随后明确：这些操作是“展开了几次状态栏，不是通知中心”。因此当前 `shade/ty2040` 信号只能定义为“系统顶部下拉窗/状态栏展开面（可能是首拉状态区、控制中心或 QS 容器）”，不能在规格和判定中直接表述为“通知中心已展开”；但它是比常驻 `sb` 电平更真实的下拉手势沿，是否用于 rootPeek 需按用户确认的产品口径决定。
+- 13:33 样本未复现 dev-1336 的 `SbP vis=1→1 top=0→1` 心跳过期假沿（本时段 row 心跳较连续）；但代码路径仍在：`onSbProbeVisible()` 每次刷新 `sbProbeAt` 后用 `topPulled()` 前后差值触发 `onTopPulledFlip()`，2.5s 新鲜度过期再续命时可产生非真实 vis 翻转的上升沿。
+- 前台误判仍分两类：13:32:50.126 `Guard miss pkg=com.flyme.systemuitools ... hold=1600ms` → 13:32:51.385 `external=0` → 13:32:52.137 `Guard exit`；13:33:25.667 `Guard miss pkg=bitpit.launcher` → 13:33:27.675 `Guard exit`，后者伴随横竖屏几何切回 `1080x2400`、`qs h=583→802` 与 13:33:28 宿主重新加花，更像真实回桌面/转屏，不能与 systemuitools 面板覆盖合并忽略。
+- 待确认的 dev-1338 拟改条目（未获同意前不动代码）：
+  1. 守护期新增独立的“顶部下拉展开沿”：仅在 `GameGuard.isSuppressed()` 且 `shade/ty2040` 相对守护基线 false→true 时 arm rootPeek；这里的 shade 指系统顶部下拉窗/状态栏展开面，不要求出现通知列表，也不等同完整通知中心。与既有 `topPulled()` 上升沿 coalesce，同一轮展开不重复 arm。守护进入/重入时以当前 shade 重建基线，进守护前已展开的下拉面不补 arm，收起后才接受下一次新沿。若用户口径是“只有完整通知中心/QS 才 arm，首拉状态栏不 arm”，则本项需先增加阶段分类后再实施，不能直接用 ty2040 沿。
+  2. 消除“新鲜度过期后续命”的伪 Top 沿：`sbProbeShown` 电平刷新本身不产生 `topPulled()` 上升沿，上升沿必须来自 `sb/ins/shade` 的真实状态翻转或专门的 shade 展开沿；该项会同时影响普通花窗 PullWin，需用户明确是否按全局口径修改，或仅在 GuardPull/rootPeek 订阅侧过滤。
+  3. 面板系统进程保持仅按“面板覆盖”收窄：当 `shade=1`、`W2040` 可见或 rootPeek 有效时，`com.flyme.systemuitools`/`com.flyme.systemuiex`（必要时含主 SystemUI 面板容器）不启动/暂停 1600ms 退出计时，面板收起并恢复非游戏前台后再计时；不把 `bitpit.launcher` 纳入无条件忽略，避免真实回桌面后仍赖在守护态。
+  4. `sbC/surf/qs/g2000.s` 诊断字段保留一版用于验证上述修改；若需要区分“仅状态栏图标临显 / 首拉状态展开面 / 控制中心-QS / 通知中心”，下一取证版再只读补充通知列表容器、QS 容器的可见性、高度、alpha 与下拉进度，不参与本版触发。当前样本中 ty2000 与 sbC/surf 恒定，无法识别“仅图标临显”的第一下；若用户所说“展开状态栏”指没有任何展开面、仅图标短暂出现，则需另找 WindowInsets/系统栏状态或手势来源。
+- 明确未做：未实施上述判定修改，未改 `topPulled()` 阈值、rootPeek 时长、花角标/音乐重开；未获 Git 写指令不 commit/tag/push。
+- 用户口径（2026-12-31 13:33 样本后）：首拉状态栏/控制中心、继续展开的完整通知/QS 面板、以及“仅状态栏图标临显”三个阶段都应能在游戏守护中显示胶囊盒；但不能再出现陈旧 sb 心跳续命导致的误判。由于第三阶段在现有 `ty2000/isShown/sbC/surf/WindowInsets` 字段中无可靠上升沿，不能直接把常驻 `sb=1` 或新鲜度恢复当作手势；拟分两步：
+  1. dev-1338 先接通已被真机验证的“系统顶部下拉窗真实翻转沿”（`ty2040/shade` false→true，含首拉展开面与后续完整面板），守护进入/重入重建基线；同时在守护订阅侧过滤“同一 sb 电平仅因 2.5s 新鲜度过期再续命”的伪 GuardPull，普通花窗 PullWin 口径本版先不动。面板系统进程保持仅在 shade/W2040/rootPeek 有效期间收窄，不忽略 launcher。
+  2. dev-1338 对第三阶段只新增可靠来源只读取证：优先 hook/记录 SystemUI `CommandQueue.showTransient(displayId,types)`/`abortTransient(...)`（若 Flyme 方法签名不同则按运行时方法名匹配并记录命中类），并继续记录面板展开进度；真机确认 `statusBars` transient 上升沿与用户顶边下拉一一对应、且无其他噪声后，dev-1339 再把它作为守护 rootPeek 触发源。未验证前不拿该信号直接 arm，避免为了覆盖第三阶段重新引入误触。
+
+## §19.506（dev-1338）守护下拉真实沿、伪心跳过滤、面板前台保持与 transient 取证
+
+- 用户在 §19.505 口径确认后回复“开始”。本版只改游戏/视频守护期间的 rootPeek 触发与面板系统进程退出保持，不改普通花窗 PullWin、rootPeek 时长、花角标、音乐重开或任何玻璃绘制规则。
+- 拟改与落地条目：
+  1. `LiveReserve` 新增 ty2040/shade **原始电平**翻转回调 `onShadeRawChanged(open)` 与 `isShadeRawOpen()`；不经过 2.5s 新鲜期，避免心跳过期影响真实 false→true。`IslandOverlayService` 在 `GameGuard.isSuppressed()` 期间只响应“收起后重新展开”的沿并调用既有 `armGuardRootPeek("shade-edge")`；同一轮展开由既有 rootPeek coalesce 去重。守护进入、App 重入游戏补基线、host external 进入时均把当前原始 shade 作为基线：进守护前已展开则必须先收到收起，再接受下一次展开。
+  2. `LiveReserve.onSbProbeVisible()` 识别“`sb=true` 电平未变、仅因 2.5s 新鲜度过期后同值心跳续命导致 `topPulled()` 假上升”，并把 `onTopPulledChanged` 回调扩展为 `(pulled, staleSbHeartbeatRise)`；`IslandOverlayService` 在守护 arm 分支忽略该次上升并记录 `GuardPull ignore=stale-sb-heartbeat`。普通 `onTopPulledFlip()`、PullWin 待展与 DockBus 避让仍按原逻辑执行，本版不做全局口径修改。
+  3. `GameGuard.evaluateAppGame()` 新增面板覆盖延迟退出参数；仅当非游戏前台为 `com.flyme.systemuitools`、`com.flyme.systemuiex`、`com.flyme.systemui` 或 `com.android.systemui`，且当前 `rootPeekActive()`、原始 shade 展开或收起后 1.8s 动画宽限内时，清零 1600ms 退出计时并记录 `Guard hold-panel`。`bitpit.launcher` 等桌面/真实应用不纳入忽略；shade/peek 结束后仍按原 EXIT_HOLD_MS 退出。
+  4. `LiveCardProbe` 在 SystemUI 进程只读 hook `com.android.systemui.statusbar.CommandQueue` 的 `showTransient`/`abortTransient`，输出 `Host/Transient`（display、types、是否含 statusBars 掩码）；找不到类/方法或参数形态不同只记录 hook 数与原始参数，不影响原有探针。该信号本版不参与 arm。
+  5. `BuildTag.DIAG_BUILD=dev-1338`；建立 `回溯点 dev-1338/`，构建后记录 APK SHA256、正式证书与 DEX 字符串。
+- 明确未做：不直接用 `showTransient` arm；不把 launcher 加入忽略名单；不修改 `topPulled()` 新鲜期阈值、`shadeExpanded()`、普通 PullWin、rootPeek 5s 时长和花生命周期；未获 Git 写指令不 commit/tag/push。
+- 构建记录：dev-1338 已离线 `assembleRelease` 成功，zipalign 后使用正式 island 证书 v2/v3 签名；证书 DN/SHA-256 与正式版一致。APK 为 `气泡胶囊 1.06.18 dev-1338.apk`，大小 `1,957,084` 字节，SHA256 `37aea763e81b7d2c8a4885c7ed922bd05e1fa5a2ffa8c911f91ace497daa921c`，`classes.dex` 已确认包含 `dev-1338`；CDN `https://aka.doubaocdn.com/s/UYEQKYxfWd`。改前文件与 `sha256.txt` 存于 `回溯点 dev-1338/`，改后哈希为 `after-sha256.txt`、APK 哈希为 `apk-sha256.txt`。
+
+## §19.507（dev-1338 13:58 样本结论）完整面板沿与面板前台保持生效，轻拉状态栏仍只取证
+
+- 用户反馈“还是不能识别轻拉状态栏”，并附 13:58:45 截图（横屏 QQ飞车登录页，顶部状态栏临显：时间 13:58、电量 30）。
+- 全包时间线：
+  - 13:58:07.503 `GuardArmBase src=host-enter canArm=1 raw=0`；13:58:08.620 `Guard enter` + `GuardArmBase src=app-reeval canArm=1 raw=0`。
+  - 13:58:24.826、13:58:30.515 两次 `Card shade=0→1` 后均 `GuardPull src=shade-edge → armRootPeek`，`RootPeek arm src=shade-edge 5000ms`；对应完整通知面板下拉已能触发（dev-1338 主目标生效）。
+  - 13:58:25.452、13:58:26.466 `Guard hold-panel pkg=com.flyme.systemuitools cls=RelativeLayout shade/peek active`，本次未再因 systemuitools 退出守护；13:58:49.645 `Guard miss pkg=bitpit.launcher`、13:58:51.657 `Guard exit` 发生在转回竖屏（13:58:50.852 `W2000/W2040` 变 `1080x2400`）并重新出现竖屏面板/桌面期间，属真实离开游戏，launcher 不应忽略。
+  - 轻拉状态栏：全包仅 2 条 `Host/Transient show d=0 types=0x3 sb=1`（13:58:41.018、13:58:44.601），与 13:58:45 截图对应；期间无任何 `Card shade=0→1`（轻拉没有展开 ty2040），也没有 `GuardPull`/`RootPeek`。即 transients 信号干净（无额外噪声），但按 §19.506 约定 dev-1338 只记录、不 arm，所以轻拉仍不会唤出胶囊盒；13:58:30 的 rootPeek 已于 13:58:35.640 到期，13:58:41 时不在短暂展示窗内。
+- 结论：`CommandQueue.showTransient(displayId, types)` 中 `types=0x3`（statusBars|navigationBars，含 statusBars）可作为“轻拉/唤出状态栏”的可靠沿，与用户顶边下拉一一对应；当前样本无 abort 日志、无其他 transient 噪声。
+- dev-1339 拟改条目（待用户确认后再动代码）：
+  1. `LiveCardProbe.logTransient()` 在 `show` 且含 `statusBars` 时递增 `transientSbSeq` 并记录 `transientSbAt`，随后在 `mainHandler.post` 中立即 `pushRow()`；`pushRow()` 的 `role=row` Bundle 增加 `trSeq`（long）与 `trTypes`（int）；`Host/Transient` 原有日志保留。
+  2. `CapsuleClockProvider` 的 `role=row` 分支读取 `trSeq`，递增时调用 `LiveReserve.onTransientStatusBar(source)`；只在主 SystemUI 的 row 通道接收（沿用 dev-1334 来源约束）。
+  3. `LiveReserve` 记录 `transientSbSeq/At`，`onTransientStatusBar()` 仅对守护 rootPeek 暴露一次性沿（不比 `topPulled()` 电平）：每次 `showTransient(statusBars)` 视为一次新的下拉手势，不要求先有 shade 收起，也不受 `guardShadeCanArm` 限制；但只在 `GameGuard.isSuppressed()` 且 `GameGuard.appGameActive()` 时由 `IslandOverlayService` 调 `armGuardRootPeek("transient")`，与 shade-edge 共用现有 rootPeek coalesce（已有 peek 不续期）。
+  4. 防抖：同一 `trSeq` 只触发一次；相邻 `showTransient(statusBars)` 间隔 <300ms 合并为一次；非横屏/非守护时只记诊断日志不 arm。
+  5. 本版仍不改 `topPulled()` 新鲜期、普通 PullWin、rootPeek 时长、花角标/音乐重开、launcher 退出规则；`BuildTag.DIAG_BUILD=dev-1339`，建 `回溯点 dev-1339/`。
+- 明确未做：未接线 transient、未改任何判定代码；未获 Git 写指令不 commit/tag/push。
+
+## §19.508（dev-1339）轻拉状态栏 transient 接入守护 rootPeek
+
+- 用户在 §19.507 拟改条目后回复“确认”。按 §19.507 第 1～5 条落地：只把主 SystemUI 的 `showTransient(statusBars)` 作为守护 rootPeek 的第三个触发源（与 top-edge、shade-edge 并列），不改普通花窗 PullWin、`topPulled()` 新鲜期、rootPeek 时长、launcher 退出规则、花角标/音乐重开。
+- 落地细节：
+  1. `LiveCardProbe` 新增 `transientSbSeq/transientLastPushAt`；`logTransient` 在 `show`、`hasStatusBar`、`displayId=="0"` 且距上次计数 ≥300ms 时递增 `transientSbSeq`，`mainHandler.post` 立即 `pushRow()`；`pushRow()` Bundle 增加 `trSeq`（long）。
+  2. `CapsuleClockProvider` `role=row` 分支读 `trSeq`，`>0` 时 `main.post { LiveReserve.onTransientStatusBar(trSeq) }`；不写入 `sbVis/shadeVis/topPulled` 任何电平。
+  3. `LiveReserve` 记录 `transientSbLastSeq/At`，仅当 `seq > last` 时记 `App/TransientEdge` 并回调 `onTransientStatusBarEdge(seq)`；不要求前序 shade 收起。
+  4. `IslandOverlayService` 订阅 `onTransientStatusBarEdge`：仅当 `GameGuard.isSuppressed()`、`GameGuard.appGameActive()`、横屏时，记 `GuardPull src=transient-edge seq=...` 并调 `armGuardRootPeek("transient-edge")`（与既有 top-edge/shade-edge 共用 rootPeek coalesce，已有 peek 不续期）；不满足时只保留 TransientEdge 诊断，不 arm；销毁时清空回调。
+  5. `BuildTag.DIAG_BUILD=dev-1339`；建 `回溯点 dev-1339/`，构建后记录 APK SHA256、正式证书校验与 DEX 版本字符串。
+- 明确未做：不修改 `isSuppressed()`/`evaluateAppGame()` 退出保持、`guardShadeCanArm` 基线规则（transient 不依赖它）、rootPeek 5000ms 与 coalesce 语义；未获 Git 写指令不 commit/tag/push。
+- 构建记录：dev-1339 已离线 `assembleRelease` 成功，zipalign 后使用正式 island 证书 v2/v3 签名；证书 DN/SHA-256 与正式版一致。APK 为 `气泡胶囊 1.06.18 dev-1339.apk`，大小 `1,957,084` 字节，SHA256 `fc787b122e013bbbdcb056c30574b0e9321853a7db73f8ed0e9d534cb085b9ab`，`classes.dex` 已确认包含 `dev-1339`；CDN `https://aka.doubaocdn.com/s/lHVQ4Np8Dv`。改前文件与 `sha256.txt` 存于 `回溯点 dev-1339/`，改后哈希为 `after-sha256.txt`、APK 哈希为 `apk-sha256.txt`。
+
+## §19.509（只读取证）dev-1339 14:14 竖屏全屏样本：transient 已到 App，被横屏门拦截
+
+- 用户附 14:14 竖屏全屏游戏截图并明确：“竖屏全屏下拉临时状态栏也需要显示”。
+- 14:06:50～14:14:01 共 7 个新序号 `TransientEdge seq=7..13`，均为 `top=1 shadeRaw=0 guard=1`；`TransientGate` 全部为 `guard=1 appGame=1 land=0 priv=true`，因此 dev-1339 按 §19.508 第 4 条的横屏条件未 arm。宿主 `showTransient(statusBars)` → `trSeq` → Provider → `LiveReserve` 链路在竖屏同样有效，问题只在 App 侧额外门控。
+- 对照：14:13:49.876 竖屏完整面板 `Card shade=0→1` 后 `GuardPull src=shade-edge → armRootPeek` 成功；既有 `top-edge/shade-edge` 路径只要求 `GameGuard.isSuppressed()`，没有 `land/appGameActive` 附加条件。因此竖屏完整面板本就可触发，只有 dev-1339 新增的 transient 路径被 `land=0` 与 `appGameActive` 双条件收窄。
+- 14:14:04.939 `Guard miss bitpit.launcher`、14:14:06.459 `external=0`、14:14:06.940 `Guard exit` 为之后回桌面，与本次下拉门控无关。
+- dev-1340 拟改条目（待确认后实施）：
+  1. `IslandOverlayService` 的 `onTransientStatusBarEdge` 与既有 `shade-edge/top-edge` 对齐：只要 `GameGuard.isSuppressed()` 且 `privilegedPullAvailable()` 即允许 `armGuardRootPeek("transient-edge")`；移除 `land` 与 `appGameActive` 的 arm 硬门，`TransientGate` 日志继续保留 `guard/appGame/land/priv` 字段用于区分来源。
+  2. 保留宿主侧主屏 `d=0`、`statusBars` 掩码、300ms 合并、`trSeq` 去重和“不写 sb/top 电平”的口径；不扩大到非守护场景。
+  3. 不改 `topPulled()`、普通 PullWin、rootPeek 5s/coalesce、面板前台保持、launcher 退出、花角标/音乐重开；`BuildTag.DIAG_BUILD=dev-1340`，建 `回溯点 dev-1340/`。
+- 备选口径：若只希望覆盖“App 自判游戏”的竖屏全屏、不覆盖 host/external/视频守护，则保留 `appGameActive`、仅移除 `land`；需用户明确选择。未确认前不改代码，未获 Git 指令不 commit/tag/push。
+- 用户进一步明确（2026-12-31 14:14 后）：“只要是全屏没有状态栏状态下，下拉临时状态栏都需要显示胶囊盒”。技术约束：当前 `sbC/surf/ty2000` 在游戏内恒为可见，不能可靠给出“状态栏已隐藏”布尔；`WindowInsets` 探针当前未作为常驻源运行。系统 `CommandQueue.showTransient(statusBars)` 的语义本身就是“系统栏被隐藏时临时唤出”，普通桌面/非沉浸下拉走 shade 展开沿而非该回调，因此拟以该一次性回调作为“沉浸全屏首拉”信号，不新增不可靠的状态栏电平猜测。
+- dev-1340 作用域已经用户确认采用方案 1（2026-12-31 14:19）：移除 `land/appGameActive` arm 硬门，只要 `GameGuard.isSuppressed()`（含 App 游戏/视频、host external、local）且 `privilegedPullAvailable()`，transient 沿即 arm；非守护时胶囊盒按既有正常可见性显示，不额外制造 rootPeek 状态。`TransientGate` 日志继续保留 `guard/appGame/land/priv` 诊断字段。不采用“所有非守护沉浸应用也强制 arm”的最宽方案。
+
+## §19.510 dev-1340 实施记录：守护态轻拉临时状态栏不再限横竖屏
+
+- 触发源不变：宿主 `LiveCardProbe` hook 主屏 `CommandQueue.showTransient(statusBars)`，300ms 合并并递增 `trSeq`；经 `role=row` Bundle、`CapsuleClockProvider` 到 `LiveReserve.onTransientStatusBarEdge`。
+- `IslandOverlayService` 回调门控由 `guard && appGame && land && priv` 改为 `guard && priv`；`appGame/land` 仅写入 `App/TransientGate` 供诊断。arm 仍走 `armGuardRootPeek("transient-edge")`，复用 5000ms、已有 peek coalesce、宿主 `IslandBridge.guardPeek` 与 `FlowerCarrier.refresh`，不改 rootPeek 时长和自动消息规则。
+- 无 root/Shizuku 时只记录“守护中轻拉状态栏：root/Shizuku 不可用，花保持隐藏”，不改变普通 PullWin/DockBus。
+- 版本：`BuildTag.DIAG_BUILD=dev-1340`；改前文件与规格备份至 `回溯点 dev-1340/`。未获 Git 指令不 commit/tag/push。
+- 构建记录：dev-1340 已离线 `assembleRelease` 成功，zipalign 后使用正式 island 证书 v2/v3 签名；证书 DN/SHA-256 与正式版一致。APK 为 `气泡胶囊 1.06.18 dev-1340.apk`，大小 `1,957,084` 字节，SHA256 `8e7255dd0eb3f722a7048256cf4e72e259823bac15ea1f00bfdeba90c0e97506`，`classes.dex` 已确认包含 `dev-1340`；CDN `https://aka.doubaocdn.com/s/9dwkQ9anHu`。
+
+## §19.511 dev-1340 回滚至 dev-1339（横屏轻拉临时状态栏回归）
+
+- 用户反馈 dev-1340 “又把横屏临时状态栏修没了”，要求回溯到上一个版本。已按 `回溯点 dev-1340/BuildTag.kt`、`IslandOverlayService.kt` 原样恢复；恢复后 `BuildTag.kt` SHA256 `0165b356...`、`IslandOverlayService.kt` SHA256 `88efd55c4a40e76b3c6c83b9cc553bf2ae9334bd72c41c3260416fb1cfe23891`，与 dev-1339 改后哈希一致；源码树不再保留 dev-1340 的 transient 门控改动。
+- `14:49:02 dev-1340` 诊断定位回归根因：`14:48:28.863 Host/Transient show d=0 types=0x3 sb=1`、`14:48:28.879 Host/TransientEdge push seq=8`，但 App 侧没有对应 `App/TransientEdge seq=8` / `TransientGate`。`LiveReserve.onTransientStatusBar` 当前用 `seq <= transientSbLastSeq` 去重；宿主进程重启后 `transientSbSeq` 从 0 重新递增，而 App 侧 `transientSbLastSeq` 仍停在之前的 14，新序号 8 被当成旧序号丢弃。该去重键跨宿主进程重启失效，与横竖屏门控无关，故 dev-1340 放宽门控也不能在宿主重启后生效。
+- 待确认的修复口径（后续 dev-1341）：transient 序号按“宿主进程代次”区分，例如宿主启动时生成 `trGen`（随机/开机时间）随 `trSeq` 一起上报，App 侧按 `(gen, seq)` 去重并在 `gen` 变化时重置 `transientSbLastSeq`；或主机重启时清空 App 跟踪状态。未确认前不改代码，当前保持 dev-1339 状态。
+- dev-1339 成品 APK 保留未动：`气泡胶囊 1.06.18 dev-1339.apk`，SHA256 `fc787b122e013bbbdcb056c30574b0e9321853a7db73f8ed0e9d534cb085b9ab`。未获 Git 指令不 commit/tag/push。
+
+## §19.512 dev-1341：transient 序号按宿主进程代次去重 + 恢复守护态轻拉口径
+
+- 用户确认按 §19.511 方案实施 dev-1341。
+- 宿主 `LiveCardProbe` 新增 `transientSbGen`（`pid<<32 | elapsedRealtime低32位`，宿主进程内恒定）；`pushRow()` 每次随 `trSeq` 一起下发 `trGen`，`Host/TransientEdge` 日志补 `gen=`。
+- `CapsuleClockProvider` row 分支读取 `trGen`（缺省 0，兼容旧宿主），转 `LiveReserve.onTransientStatusBar(gen, seq)`。
+- `LiveReserve` 记录 `transientSbLastGen`：gen 非 0 且与上次不同时先把 `transientSbLastSeq` 清零，再按 `seq > transientSbLastSeq` 去重；`App/TransientEdge` 日志同时记录 `gen` 与 `seq`，回调仍传 seq。
+- 恢复 dev-1340 的 transient 门控：`guard && priv` 即可 `armGuardRootPeek("transient-edge")`，移除 `land/appGameActive` 硬门；`TransientGate` 继续保留 `guard/appGame/land/priv/allow` 诊断字段。不改 shade/top、普通 PullWin、15s/5s rootPeek、coalesce、launcher 退出、花生命周期及材质规则。
+- 版本：`BuildTag.DIAG_BUILD=dev-1341`；改前文件与规格备份至 `回溯点 dev-1341/`。未获 Git 指令不 commit/tag/push。
+- 构建记录：dev-1341 已离线 `assembleRelease` 成功，zipalign 后使用正式 island 证书 v2/v3 签名；证书 DN/SHA-256 与正式版一致。APK 为 `气泡胶囊 1.06.18 dev-1341.apk`，大小 `1,957,084` 字节，SHA256 `6e10d9ebeaaefb3ceaa16619dc57c2fbd95da130c8cb90d27f124afc08986d3a`，`classes.dex` 已确认包含 `dev-1341`；CDN `https://aka.doubaocdn.com/s/c3D1W7UT2d`。
+
+## §19.513 dev-1342：精简诊断瘦身
+
+- 用户要求“精简诊断”。仅调整精简模式（`IslandPrefs.diagBrief=true`）的导出与展示，不改完整诊断、不改变任何行为/判定/唤醒规则。
+- `formatExport`：精简模式不再在文件头前置 `通知/QS玻璃完整快照=...`（该行可达 26KB）；完整诊断保留。
+- 精简正文的 `通知/QS玻璃：` 摘要行截断为前 300 字 + `…`，避免单行 8KB；完整诊断仍看完整内容。
+- 精简正文 `下拉探环A（App）` 由最近 120 条改为最近 36 条；`下拉探环H（宿主）` 由宿主回传的 120 条裁为最后 36 条（新增 `tailDiagEntries`，按 `] [` 切条，不改变 PullDiag 环形缓冲与完整诊断输出）。
+- 精简正文 `状态栏原始（本轮）` 超过 500 字只留前 500 字 + `…`。
+- 其余守护/瞬态 `Transient*`、`GuardPull`、`RootPeek`、`GuardBase`、`最近链路` 等诊断字段全部保留。
+- 版本：`BuildTag.DIAG_BUILD=dev-1342`；改前文件与规格备份至 `回溯点 dev-1342/`。未获 Git 指令不 commit/tag/push。
+
+> **dev-1359（§19.530）口径修正**：本节「`drawPill` 去掉图标环绘制」只对 `badge=0` 成立。用户 2027-01-01 明确「有消息时，唱片盒或者音乐盒上面都需要叠加顺时针图标环，数字需要显示」——`drawPill` 改为 `badge>0 && icons 非空` 时画环、`badge>0` 时盘心显示未读数字；`badge=0` 仍不画环，保留本节修残留图标的初衷。
+
+## §19.514 dev-1343：横屏胶囊界线/圆角修复 + 唱片盒去残留图标环
+
+- 触发样本：dev-1341 16:35:55 横屏游戏截图（顶部通知胶囊）与 17:31:04 截图/诊断（游戏结束页胶囊盒唱片上残留 4 个上一轮应用图标）。
+- 横屏界线根因：诊断 `磨砂=开 ｜ 透镜=关 ｜ 磨砂层=快照 ｜ GPU=未用`，可见胶囊走快照磨砂；`publishHostBlur` 对整屏帧直接盒式模糊，把顶部临时状态栏全宽暗带（0..84px）的边缘向下糊出约一个模糊半径（约 72px，即 y≈156），正好落在胶囊上部 30px 形成横贯界线。修复：`GlassSnapshot.publishHostBlur` 在绘制源帧后、模糊前，读取 `android:status_bar_height`，用状态栏底下一行画面延伸覆盖顶部状态栏带，再做 `SeparableBlur`；不改模糊半径、不改系统 `setBlurRegions`、不改 AGSL 参数。
+- 横屏圆角根因：截图实测横屏胶囊圆角约 22px（8dp 方形档），而规格要求横屏强制短边一半（880×159 时 79.5px）。原判定只用 `resources.configuration.orientation`，在宿主 SystemUI / 覆盖窗 Context 可能滞后为竖屏。修复：`GlassStyle` 新增 `isLandscapeNow(ctx)`（显示旋转 90/270 优先，再配置方向与 displayMetrics 宽高）与 `isLandscapeView(view)`（先看 rootView 实际宽>高）；`capsuleCornerPx`、`capsulePlate`、`ShadeGlassSkin.radiusOf` 统一改用该判定。
+- 唱片盒残留图标环根因：① `FlowerView.drawPill` 仍按 `icons.isNotEmpty()` 画应用图标环，违反 §12.2 音乐盒只有左封面+中唱片盘+右音柱的形态；② 真正在屏的注入花是 `StatusBarIsland.outFlower`，而 `setBadge(0)` 只清 `flower` 的图标，`outFlower` 保留上一轮图标。修复：`drawPill` 去掉图标环绘制；`StatusBarIsland.setBadge` 同时更新 `flower`/`outFlower` 的角标，并在 `badge==0 && !extraRow` 时同时清空两者图标列表。
+- 未改：消息队列/角标实时刷新链路（`FlowerCarrier.refresh → hostFlower` 本应实时）、胶囊盒显示/隐藏口径、守护与 rootPeek、玻璃/模糊其他参数、诊断格式。未获 Git 指令不 commit/tag/push。
+- 版本：`BuildTag.DIAG_BUILD=dev-1343`；改前源码与规格备份至 `回溯点 dev-1343/`。
+
+## §19.515 dev-1344：逐行系统模糊区与胶囊位置/位移/形状强绑定（大小胶囊统一）
+
+- 触发：dev-1343 17:47 横屏 QQ 飞车加载页 4 条通知胶囊，内部固定横向界线（截图 y≈159/334/509/684），上下拖动时胶囊颜色随位置变化。诊断 `小面板区史 横末` 显示根窗 `scr=0,126`、行屏幕 `y=126/301/476/651`，但下发区 `[760,0,1640,159] [760,175,1640,334]…`——`RowBlurRegions` 提交的是根视图本地坐标，横屏这扇窗的 `setBlurRegions` 按屏幕坐标落位；同时签名只用窗内相对坐标，窗口整体移动不重发，系统糊区固定屏幕不动。用户明确口径：**模糊的形状也要绑定，胶囊是圆的模糊也要圆的，胶囊是方的模糊也要方的；不管大胶囊还是小胶囊**，材质仍走承载-材质强绑定，不得回退快照玻璃。
+- 修改（`RowBlurRegions.kt` 新增统一 `planRegions`/`signatureFor`，所有逐行区域入口共用）：
+  1. **坐标绑定**：按显示旋转 `GlassStyle.isLandscapeNow(root.context)` 区分坐标空间——横屏小面板/宿主行按屏幕坐标提交行的 `getLocationOnScreen` 矩形，横向夹到根视图屏幕范围 `[rootScrX, rootScrX+root.width]`；竖屏维持本窗 Surface 本地坐标（`屏幕坐标 - rootScr`，保留 §19.484 已验证口径）。纵向不夹（小面板拖动先撑窗+`root.translationY`，旧高度会裁没整行）。
+  2. **位移绑定**：`signatureFor` 直接由实际提交的区域规格生成，包含坐标空间、根视图屏幕 x/y、每行屏幕矩形/完整宽高/圆角/透明度/模糊半径；`InboxPanelView`、`HostRowWindow`、`MediaIslandView` 的“几何没变就跳过”统一改用它。窗口整体拖动、行跟手、旋转切换都触发重新下发，不再出现壳走糊底不动。
+  3. **形状绑定**：模糊区四角取该行胶囊完整轮廓的圆角 `GlassStyle.capsuleCornerPx(root.context, row.width, row.height)`：圆形胶囊=短边一半、竖屏方形档=8dp、横屏强制胶囊形同样取短边一半；不按横向裁剪后的宽高重算圆角（仅在可见部分极窄时按短边一半做安全上限），形状/圆方档切换随签名重发。
+  4. **大小胶囊统一**：宿主小面板 `InboxPanelView`/`HostInboxPanel`、宿主大胶囊行 `HostRowWindow`、App 大胶囊窗 `MediaIslandView` 的逐行区域全部走同一出口，不按大小胶囊分两套坐标或形状算法。
+  5. **诊断**：区域结果补 `坐标=屏幕/本地、根屏=x,y、因=首下/强制/位置形状透明度变/host…`，区文本补圆角值；`recordPanelTrace` 横竖槽改用 `isLandscapeNow`；诊断仍按方向分槽冻结。
+- 不变：承载-材质强绑定（宿主 UI 注入仍由宿主 `setBlurRegions` 提供系统模糊，不回退快照玻璃）；横屏 B 口径（背景 30%/内容 70%，窗口 alpha 恒 1）；竖屏视频守护 30% 压暗；竖屏胶囊方形档 8dp；逐行区域每组必须正好 10 个 float（`[半径, alpha, left, top, right, bottom, 圆角TL,TR,BL,BR]`，长度不对会让宿主 native 读越界 abort）；诊断/守护/动画/透明度其他规则不变。
+- 注意事项：
+  1. **竖屏绝不能改成屏幕坐标**：§19.484 真机复证竖屏提交屏幕坐标会把整块区域落到窗外导致零模糊/只剩 tint；横屏才按屏幕坐标。两者由显示旋转统一分流，不能再用 `resources.configuration.orientation` 单判（宿主/覆盖窗常滞后）。
+  2. **纵向不能夹到 root.height**：小面板拖动会先扩窗再把内容层补 `translationY`，根高度晚一帧更新，纵向裁剪会把行整条裁没（表现为拖动时磨砂整块消失）。
+  3. **圆角用行完整宽高算**，不要用横向裁剪后的宽高重算；否则行滑到窗边会突然从圆胶囊变方或半径变小。每区四角值需满足不超可见短边一半的安全上限。
+  4. **改后必须重启 SystemUI 或重启手机再验收**，否则宿主仍跑旧代码，会误判新坐标/形状不生效。
+  5. 验收需同时对照横竖屏截图、宿主自检与拖动事件：横屏 4 行胶囊内部无固定横向界线；上下拖动时糊底随行移动不变色；圆胶囊模糊四角圆、方形档四角 8dp 方；竖屏宿主行仍有正常磨砂不透明灰底；`小面板区史` 出现 `坐标=屏幕`（横屏）与 `根屏=0,126` 等字段。
+- 版本：`BuildTag.DIAG_BUILD=dev-1344`；改前源码与规格备份至 `回溯点 dev-1344/`；未获 Git 指令不 commit/tag/push。
+
+- 构建记录：dev-1344 已离线 `assembleRelease` 成功，zipalign 后使用正式 island 证书 v2/v3 签名，证书 DN/SHA-256 与正式版一致；`aapt` 确认 `io.github.wangyuan15.bubblecapsule` vc618 / 1.06.18，`classes.dex` 含 `dev-1344`；APK `气泡胶囊 1.06.18 dev-1344.apk`，1,957,084 字节，SHA256 `4e62c094278eee65732f2e3404a6ed58861bed1a9feabed033f4de012169670a`。需重启 SystemUI/手机后验收。
+
+## §19.516 dev-1345：大胶囊形状选项只管大胶囊，小胶囊固定圆形且模糊跟随真实轮廓
+
+- 触发：dev-1344 18:36 竖屏完整诊断与用户截图。小面板可见背景为 `GlassPill ... r=79.5`（完整圆形胶囊），但逐行模糊区提交 `角22`（8dp 方形档），用户再次指出“胶囊形状和模糊形状不一致”。根因是 §19.515 的模糊圆角直接读取全局 `capsuleCornerPx()`，而小面板 `InboxPanelView.applyPillBackground()` 固定按 `CAPSULE_H/2` 画圆胶囊；模糊形状绑定了全局设置，而不是该行当前 Drawable 的真实轮廓。
+- 用户确认的新口径（2026-12-31 18:39 后）：设置项更名为 **「大胶囊形状」**，选项为 **「圆形 / 方形」**；该开关只控制大胶囊，**小胶囊固定使用圆形胶囊**。无论大、小胶囊，系统模糊形状都必须与可见胶囊一致。
+- 修改：
+  1. `MainActivity` 设置行由点击切换的「胶囊形状：胶囊/方形」改为标题「大胶囊形状」+ 右侧 `圆形/方形` 分段选项；副标题说明“仅作用于大胶囊；小胶囊固定圆形”。存储键仍为 `capsule_shape_square`，避免旧配置丢失；`false=圆形`、`true=方形`。
+  2. `GlassStyle` 拆分圆角出口：`bigCapsuleCornerPx()` 保留横屏强制圆形、竖屏圆形/8dp 方形档；新增 `smallCapsuleCornerPx()`，始终返回短边一半。旧 `capsuleCornerPx()` 保留为大胶囊别名，供既有大胶囊窗调用点平滑迁移。
+  3. `capsulePlate(..., small=true)` 与小面板材质路径强制圆形；`applyPillBackground()` 将调用方传入的 `radiusPx` 真正传给 `GlassPillDrawable.fixedRadiusPx` 和 `StylePlateDrawable(fixedRadius=true)`，修复此前通用背景方法在玻璃/经典底板路径忽略传入圆角、方形档仍按半高绘制的问题。小面板传入值本来就是半高，因此视觉不变；大胶囊方形档可见背景与模糊区统一为 8dp。
+  4. `GlassPillDrawable.actualCornerRadius()` 与 `StylePlateDrawable.actualCornerRadius()` 暴露当前 bounds/固定半径对应的真实圆角；`RowBlurRegions.planRegions()` 优先读取行背景 Drawable 的实际圆角，背景为空（拆窗行材质在窗背景）时再按 `bigCapsule` 走大胶囊设置或小胶囊圆形兜底。
+  5. `RowBlurRegions.applyOn()/signatureFor()` 新增 `bigCapsule` 参数并写入签名与诊断（`形=大/小`）；`InboxPanelView`、`HostInboxPanel` 小面板链路传 `false`，`HostRowWindow`、`MediaIslandView` 大胶囊链路传 `true`。坐标空间、根屏位置、位移、alpha、半径和完整矩形签名沿用 §19.515，不改变横屏屏幕坐标/竖屏本地坐标结论。
+- 不变：承载-材质强绑定（宿主逐行模糊仍走 `setBlurRegions`，不回退快照玻璃）；横屏大胶囊强制圆形；竖屏视频守护 30% 压暗；横屏 B 方案背景 30%/内容 70%；逐行区域每组仍必须正好 10 个 float；小面板拖动纵向不裁剪；未获 Git 指令不 commit/tag/push。
+- 验收：安装后重启 SystemUI/手机。竖屏小面板即使旧配置为方形，也应可见为全圆角且 `小面板区史 竖末` 出现 `形=小`、`角79`（随实际行高），不再出现可见 `r=79.5` 而模糊 `角22`；大胶囊在「大胶囊形状=方形」时可见背景与模糊区同为约 8dp，切回圆形后同为半高；横屏继续按 §19.472/§19.514/§19.515 强制圆形并使用屏幕坐标。
+- 版本：`BuildTag.DIAG_BUILD=dev-1345`；改前源码与规格备份至 `回溯点 dev-1345/`；未获 Git 指令不 commit/tag/push。
+- 构建记录：dev-1345 已离线 `assembleRelease` 成功，zipalign 后使用正式 island 证书 v2/v3 签名，证书 DN/SHA-256 与正式版一致；`aapt` 确认 `io.github.wangyuan15.bubblecapsule` vc618 / 1.06.18，`classes.dex` 含 `dev-1345`；APK `气泡胶囊 1.06.18 dev-1345.apk`，1,961,180 字节，SHA256 `102dd1508d960362c22c8df150e21495459a67dcbcc41b45e2325c7eb78b9aa8`。需重启 SystemUI/手机后验收。
+
+## §19.517 dev-1346：大胶囊形状横竖屏统一生效，修复方形开关失效
+
+- 触发：dev-1345 19:08 真机截图与诊断（`宿主构建=dev-1345`、`方=true`）。用户在设置页选中「大胶囊形状=方形」，但屏上大胶囊（音乐/微博/微信）仍是圆形；用户明确“横屏竖屏都是同样设置”。
+- 根因：
+  1. `GlassStyle.isLandscapeView()` 把 `rootView.width > rootView.height` 当作横屏；竖屏宿主大胶囊行窗本身是 880x159 宽大于高，被误判成横屏，`capsulePlate()` 的 `landscapeNow` 兜底把 `force=true`，无论开关怎么选都画 1000dp 圆形。
+  2. `bigCapsuleCornerPx()` 与 §19.472 遗留逻辑在横屏强制圆形；`ShadeGlassSkin.radiusOf()`、横屏媒体卡 `mediaRadius()`/`MediaGlassDrawable.getOutline()` 同样横屏强制圆形。
+  3. `MediaRowMaterials.refreshRowMaterials()/syncWindowBlurForRows()/refreshMaterials()` 仍固定用 `ROW_H_DP/2` 重建大胶囊行/窗背景，会把圆角重置为半高。
+- 修改：
+  1. `GlassStyle.isLandscapeView()` 只调用 `isLandscapeNow(view.context)`（显示旋转优先，再配置/屏幕宽高），不再用行窗 root 宽高判定。
+  2. `GlassStyle.bigCapsuleCornerPx()` 去掉横屏强制圆形：横竖屏统一按「大胶囊形状」开关，圆形=短边一半，方形=min(8dp, 短边一半)。
+  3. `GlassStyle.capsulePlate()` 去掉 `landscapeNow` 与 isBigRow 横屏强制，仅保留 `forceCapsule || small`（小胶囊仍固定圆形）。
+  4. `HostRowWindow.applyBackdrop()` 删除 `landscapeCapsule`，不再给 `forceCapsule` 传横屏值。
+  5. `ShadeGlassSkin.radiusOf()` 大胶囊行横竖统一按开关：非方形返回半高，方形返回 min(8dp, 半高)；`mediaRadius()` 与 `MediaGlassDrawable.getOutline()` 的横屏媒体卡胶囊分支同口径。
+  6. `MediaRowMaterials` 三处固定 `ROW_H_DP/2` 改为 `GlassStyle.bigCapsuleCornerPx(host.context, h, h)`。
+- 不变：小胶囊固定圆形；「大胶囊形状」存储键 `capsule_shape_square`（false=圆形/true=方形）；逐行模糊形状仍优先读真实 Drawable 圆角并随签名重发；横屏逐行模糊仍提交屏幕坐标、竖屏本地坐标；承载-材质强绑定（宿主逐行系统模糊，不回退快照玻璃）；未获 Git 指令不 commit/tag/push。
+- 验收：安装后重启 SystemUI/手机。设置「大胶囊形状=方形」后，竖屏宿主大胶囊行（音乐/消息/通话/下载）与 App 大胶囊应为 8dp 方角，逐行模糊区同圆角；横屏同样为方角并在横屏下也提交角约 8dp；切回「圆形」横竖屏都为全圆胶囊。小面板小胶囊始终圆形。
+- 版本：`BuildTag.DIAG_BUILD=dev-1346`；改前源码与规格备份至 `回溯点 dev-1346/`。
+- 构建记录：dev-1346 已离线 `assembleRelease` 成功，zipalign 后使用正式 island 证书 v2/v3 签名，证书 DN/SHA-256 与正式版一致；`aapt` 确认 `io.github.wangyuan15.bubblecapsule` vc618 / 1.06.18，`classes.dex` 含 `dev-1346`；APK `气泡胶囊 1.06.18 dev-1346.apk`，1,961,180 字节，SHA256 `18d7c07529506c1c22c75e89ab8ab54c76a094a496cdfa7019e0e29ba72bd26e`。需重启 SystemUI/手机后验收。
+
+## §19.518 dev-1347：横屏整体退回 1.05.16（逐行模糊本地坐标/恒胶囊圆角/去横屏弃帧/去横屏压暗）
+
+- 触发：用户验收 dev-1346 横屏小面板仍只剩顶部 AGSL 条带、逐行系统模糊未生效，要求对照 `v1.05.16`（提交 `629d4ac`）横屏实现并「横屏退回 1.05.16」。比对确认 1.05.16 横屏与竖屏共用同一套 `RowBlurRegions.applyOn`：`getLocationInWindow(row) - (root origin - root translation)` 本窗本地坐标，横向夹 `[0, root.width]`、纵向不夹，圆角恒 `min(w,h)/2`；无横屏屏幕坐标、无横屏形状判定、无横屏弃帧、无横屏 30/70 压暗。用户确认选「横屏整体退回 1.05.16」（第 1—3 条全退）。
+- 修改：
+  1. `RowBlurRegions.planRegions()`：删除 `screenMode = GlassStyle.isLandscapeNow(...)` 横屏屏幕坐标分支，横竖屏统一本窗本地坐标（`root.getLocationInWindow` 扣 `translationX/Y` 作原点，`row.getLocationInWindow - origin`，横向夹 `[0, root.width]`，纵向不夹）；诊断 `坐标=` 恒为「本地」。根视图 `getLocationOnScreen` 仅保留在签名/诊断中用于窗口位移重发。
+  2. `RowBlurRegions.planRegions()`：模糊区域圆角改回恒 `min(w,h)/2`（1.05.16 胶囊形），不再读行背景 Drawable 实际圆角，也不再按 `bigCapsule` 圆/方档兜底；`bigCapsule` 参数保留仅为调用签名兼容（形=大/小 仅诊断文本）。
+  3. `RowBlurRegions.recordPanelTrace()` 面板方向分槽改用 `resources.configuration.orientation` 判断，不再调用 `GlassStyle.isLandscapeNow`。
+  4. `GlassStyle` 删除 `isLandscapeNow()`、`isLandscapeView()` 横屏形状判定；`bigCapsuleCornerPx()` 保持按「大胶囊形状」开关（无横屏分支），`smallCapsuleCornerPx()` 保持圆形。
+  5. `GlassPillDrawable` 撤销 dev-1197 §19.351 `landFrameMismatch` 横屏弃帧：`frameBmp = snapshot`（横竖同口径采样），删除横屏竖帧跳过计数/诊断字段与「横跳」输出；`plateFallback` 仅按 `snapshot == null` 判断。
+  6. `HostRowWindow.setDim()` 撤销 dev-1321 §19.480 横屏 30/70 压暗：横屏恒不压暗（`column.alpha=1`、`bgScale=1`）；竖屏视频守护保持原列 30% 压暗；窗口表面 alpha 恒 1。
+  7. `IslandSystemUiHost` 宿主自检去掉「横跳/横跳末」字段。
+- 不变：逐行系统模糊仍走 `setBlurRegions` 且承载-材质强绑定（不回退快照玻璃）；每组仍 10 个 float；竖屏本地坐标与纵向不夹；竖屏视频守护 30% 压暗；「大胶囊形状」设置项与 `capsule_shape_square` 存储键保留（只影响可见 Drawable 圆角）；未获 Git 指令不 commit/tag/push。
+- 验收：安装后重启 SystemUI/手机。横屏小面板/大胶囊行诊断 `坐标=本地`、`区=[...]` 为相对内容根的本地矩形（不再出现 `根屏=0,126` 的屏幕矩形），系统逐行模糊应铺满整枚胶囊而非只靠 AGSL 顶部条带；横屏大胶囊不再压暗；1.05.16 已有功能不受影响；竖屏回归应保持原效果。
+- 版本：`BuildTag.DIAG_BUILD=dev-1347`；改前源码与规格备份至 `回溯点 dev-1347/`。
+- 构建记录：dev-1347 已离线 `assembleRelease` 成功，zipalign 后使用正式 island 证书 v2/v3 签名，证书 SHA-256 `58f60ad70062a29fb4d406a56d55b4c4ca25766813f0f48773ab499a70e9ac28` 与正式版一致；`aapt` 确认 `io.github.wangyuan15.bubblecapsule` vc618 / 1.06.18；APK `气泡胶囊 1.06.18 dev-1347.apk`，1,990,047 字节，SHA256 `63aba5317eb1a6c6e4f4c679f5b48e3e8ade93f456f6f9c8a20945e1ca2a85cc`。需重启 SystemUI/手机后验收。
+
+## §19.519 dev-1348：回溯到 dev-1346 + 宿主小面板移窗强制重贴逐行系统模糊
+
+- 触发：dev-1347 21:23:03/21:23:07 两张横屏截图与 21:23:22 完整诊断。横屏音乐大胶囊在顶、3 条小胶囊在 y≈307/482/657 时系统逐行模糊正常（`根屏=0,307 坐标=本地 区=[760,0,1640,159] [760,175,1640,334] [760,350,1640,509]`，图一第三行 screen y≈657–816 整块糊，证实本地坐标生效）；横滑收掉音乐行后 3 条小胶囊上移到 y≈126/301/476（窗顶 126），模糊区没有跟到新窗位，只剩 AGSL 顶部紫带。手点击上下拖动时系统模糊能跟手，说明 Flyme 上 `setBlurRegions` 区域不是随层自动跟窗，而是窗口几何每变一次就要重新 `apply`（与 `HostRowWindow.syncRegions()` 已记录的同款结论一致）；手动拖动每帧都有触摸重绘触发 preDraw 重贴，自动回位 `applyHostGeometry()` 没有这条保障。
+- 用户确认（2026-12-31）：回溯到上个版本 dev-1346（使用 `回溯点 dev-1347/src`，保留 dev-1346 横屏屏幕坐标/圆角绑定/大胶囊形状开关等，撤回 §19.518 的 dev-1347 横屏整体退回 1.05.16），把找到的移窗重贴方法加进去，重建 dev-1348。
+- 基线恢复：
+  1. `RowBlurRegions.kt`、`GlassPillDrawable.kt`、`GlassStyle.kt`、`HostRowWindow.kt`、`BuildTag.kt` 按 `回溯点 dev-1347/src` 还原（即 dev-1346 状态）；`IslandSystemUiHost.kt` 恢复 dev-1197 横跳诊断字段 `横跳=<次数> 横跳末=<帧@坐标 尺寸 tag>`；§19.518 的 dev-1347 横屏退回口径作废。
+- 修复（移窗重贴链路，不改变逐行模糊规格本身）：
+  1. `InboxPanelView.relayout()`：当宿主窗 `p.y != lastRelayoutY` 时，除 `noteRowsMotion()` 外新增 `noteWindowMovedForRegions()`——置 `forceRegionFrame=true`、`root.invalidate()`，并 `root.post` 下一帧再置位+重绘一次（对齐 `HostRowWindow.invalidateGlassForMove()` dev-1042/1043 的补帧做法）。
+  2. `InboxPanelView.rowRegionPreDraw`：消费 `forceRegionFrame`，`syncRowRegions(force=true)` 跳过签名去重强制重发区域；`syncRowRegions()` 增加 `reasonOverride`/`traceTag` 参数并返回下发结果；新增 `forceRowRegionsNow(reason, traceTag)` 供停稳补贴。
+  3. `InboxPanelView.applyHostGeometry()`：新增 `onEnd` 回调；非动画路径与 ValueAnimator 动画 `onAnimationEnd`（仅当前 animator，避免被取消的旧动画误触发）在 `root.post` 后执行 `forceRowRegionsNow("回位落定","settle")` 再回调 `onEnd`；`p.y == y` 时也回调 `onEnd`。动画每帧的 `relayout()` 经第 1 条已强制重贴。
+  4. `HostInboxPanel.rebaseAfterHostBigHidden()`：`p.applyHostGeometry(onEnd = { ... })` 落定后强制 `p.forceRowRegionsNow("宿主移窗后重贴","rebase")`，并 `IslandBridge.hostBlurProbe(ctx, "逐行区域(rebase落定)：$res ｜ 面板${p.realBlurState()}")` 回传宿主自检。
+  5. `HostInboxPanel.pushRowRegions()` 的 `watchRowLayout` 回调：布局重贴结果变化时广播 `逐行区域(layout落定)：...`，补足诊断可见性；`sync/settle/rebase` 结果同时经 `recordPanelTrace` 进入 `小面板区史`。
+- 不变：不改变 dev-1346 的逐行模糊坐标空间（横屏屏幕坐标/竖屏本地坐标）、圆角绑定、大胶囊形状开关、横屏 B 口径与承载-材质强绑定（仍走 `setBlurRegions`，不回退快照玻璃）；每组仍 10 个 float；未获 Git 指令不 commit/tag/push。
+- 验收：安装后重启 SystemUI/手机。横屏音乐大胶囊在顶、3 条小胶囊在 y≈307 时系统模糊正常；横滑收掉音乐大胶囊后小面板上移到 y≈126/301/476，三行系统模糊应整块铺满并跟随上移；手点击上下拖动仍随手跟糊；宿主自检出现 `逐行区域(rebase落定)：已下发 3 区 ... 根屏=0,126`（或新窗位）与 rebase trace。
+- 版本：`BuildTag.DIAG_BUILD=dev-1348`；改前/改后源码与规格备份至 `回溯点 dev-1348/`。
+- 构建记录：dev-1348 已离线 `assembleRelease` 成功，zipalign 4B 后使用正式 island 证书（SHA-256 `58f60ad70062a29fb4d406a56d55b4c4ca25766813f0f48773ab499a70e9ac28`）v2/v3 签名；`aapt` 确认 `io.github.wangyuan15.bubblecapsule` vc618 / 1.06.18、`classes.dex` 含 `dev-1348`；APK `气泡胶囊 1.06.18 dev-1348.apk`，1,990,047 字节，SHA256 `2d021dbab15d03f67b784349e5625507cf73834095788c711b3f7602c0ae94ed`。需重装并重启 SystemUI/手机后验收。
+
+## §19.520 dev-1349：dev-1347 横屏口径 + 保留 dev-1348 移窗强制重贴（修正 dev-1348 带回屏幕坐标的问题）
+
+- 触发：dev-1348 06:38:35 横屏截图与 06:38:47 诊断（精简版，23KB）。用户反馈“横屏模糊还是没有跟着胶囊走”：屏上 2 条小胶囊在 y≈126/301，两个都只剩顶部紫色条带、身体透明。核查 dev-1348（回溯到 dev-1346）的 `RowBlurRegions.planRegions()` 第 176 行 `screenMode = GlassStyle.isLandscapeNow(root.context)` 又在横屏走「屏幕坐标」，而 dev-1347 21:23 图一已证明这台 Flyme 12 要「本窗本地坐标」——第 3 行 screen y≈657–816 整块糊只可能是本地坐标 `[760,350,1640,509]` 落在 screen 657..816；屏幕坐标会整体偏移一个窗顶 y 导致行上无糊只露 AGSL 顶带。dev-1348 回溯 dev-1346 等于把已验证错误的屏幕坐标分支又带回来了，即使加了移窗重贴也贴不到胶囊上。
+- 用户确认（2027-01-01）：dev-1349 采用「dev-1347 横屏口径 + 重贴修复」：横屏坐标/圆角/去弃帧/不压暗全部用 dev-1347，保留 dev-1348 的移窗强制重贴、落定补贴与诊断。
+- 修改：
+  1. 源码 `RowBlurRegions.kt`、`GlassPillDrawable.kt`、`GlassStyle.kt`、`HostRowWindow.kt`、`IslandSystemUiHost.kt` 按 `回溯点 dev-1347/after-src` 恢复（横竖统一本窗本地坐标、恒 `min(w,h)/2` 胶囊圆角、撤销 dev-1197 横屏弃帧、`HostRowWindow.setDim()` 横屏不压暗、宿主自检去掉横跳字段；`GlassStyle` 删除 `isLandscapeNow/isLandscapeView`）。
+  2. 保留 dev-1348 在 `InboxPanelView.kt`/`HostInboxPanel.kt` 的移窗重贴改动：`relayout()` 窗 y 变化时 `noteWindowMovedForRegions()`（forceRegionFrame + invalidate + post 补重绘）；`rowRegionPreDraw` 强制 `syncRowRegions(force=true)`；`syncRowRegions(reasonOverride,traceTag)` 返回结果；新增 `forceRowRegionsNow()`；`applyHostGeometry(onEnd)` 落定 `forceRowRegionsNow("回位落定","settle")`；`rebaseAfterHostBigHidden()` 落定 `forceRowRegionsNow("宿主移窗后重贴","rebase")` 并 `IslandBridge.hostBlurProbe` 直连回传 `逐行区域(rebase落定)：...`；`watchRowLayout` 结果变化回传 `逐行区域(layout落定)：...`（走 `sendToApp` Provider 直连、失败才广播兜底）。
+- 诊断备注：dev-1348 06:38:47 附件为精简诊断（23KB），未包含宿主自检 `逐行区域(...)`/`小面板区史`/`宿主建窗实测` 段落，无法核对 rebase 落定是否执行；后续若仍异常请导出完整诊断（或含 `小面板区史=横末=...` 字段）。
+- 不变：dev-1347 的本地坐标、恒胶囊圆角、横屏不压暗、去横屏弃帧、`BuildTag` 等；承载-材质强绑定；每组仍 10 个 float；未获 Git 指令不 commit/tag/push。
+- 验收：安装后重启 SystemUI/手机。横屏音乐大胶囊在顶、小胶囊在 y≈307 时三行系统模糊正常（图一）；横滑收音乐后小胶囊上移到 y≈126/301，两/三行应整块系统模糊跟到新位置（不再只剩顶部紫带）；手点击上下拖动仍随手跟糊；完整诊断宿主自检应有 `逐行区域(rebase落定)：已下发 ... 根屏=0,126` 及 `小面板区史 横末` 的 `rebase/settle` trace。
+- 版本：`BuildTag.DIAG_BUILD=dev-1349`；改前/改后备份至 `回溯点 dev-1349/`。
+- 构建记录：dev-1349 已离线 `assembleRelease` 成功，zipalign 4B 后使用正式 island 证书（SHA-256 `58f60ad70062a29fb4d406a56d55b4c4ca25766813f0f48773ab499a70e9ac28`）v2/v3 签名；`aapt` 确认 `io.github.wangyuan15.bubblecapsule` vc618 / 1.06.18、`classes.dex` 含 `dev-1349`；APK `气泡胶囊 1.06.18 dev-1349.apk`，1,990,047 字节，SHA256 `2dadb016cde7564560bc0ccc98a23e96fb18f6034f184addadab55c3da671055`。需重装并重启 SystemUI/手机后验收。
+
+
+## §19.521 dev-1350：移窗后脉冲重贴（破 SF 同值去重）+ 落定后多拍复贴
+
+- 触发：dev-1349 06:57:03 完整诊断与用户反馈“还是老样子”。区史 `横末=... layout ori=横 root=2400x525 win=0,0 scr=0,126 lp=0,126,2400x-2,ty=2038 rows=3[...scr=760,126 / 760,301 / 760,476 ... bg=MediaGlassDrawable] res=已下发 3 区（成功(SurfaceControl,float[][])）坐标=本地 形=小 根屏=0,126 因=宿主布局变 ... 区=[760,0,1640,159 角79] [760,175,1640,334 角79] [760,350,1640,509 角79]`；`横史=379409174:sync 根屏=0,229 → 379409536:settle 根屏=0,126 因=回位落定 → 379409538:rebase 根屏=0,126 因=宿主移窗后重贴 → 379409539:sync 强制 → 379409726:layout 根屏=0,126 因=宿主布局变`，宿主建窗实测 `layout落定` 同样「成功」。结论：dev-1348/1349 的“移窗未重贴”假设被证伪——重贴已执行且反射成功，但屏上仍无系统模糊。
+- 分析（两条候选，均与「手动上下拖动行可带动系统模糊」相容：拖动时行区域值每帧变化且窗口早已在撑开过一次的位置）：
+  1. Flyme SF 对 `setBlurRegions` 做同值去重：窗口移窗后区域仍是同一组本窗本地坐标（`[760,0,1640,159]...` 数值不变），重发被当“没变”忽略，旧窗位下 SF 侧缓存的区域状态已失效。
+  2. 窗口 `updateViewLayout` 的位置事务/布局落定晚于本次重贴：动画结束 post 的 settle/rebase 与跟随的 layout 重贴都发生在 WMS 最终位置事务落定前（诊断里 settle→layout 相隔 190ms），被后续事务覆盖。
+- 修改：
+  1. `RowBlurRegions.applyOn()/applyOnImpl()` 新增 `pulse: Boolean=false`：为 true 时先下发一组与本组几何完全相同、仅首区半径 +1px 的占位区域（单独一笔 Transaction），再下发真区域；不改变区域坐标/圆角/alpha 规格，也不清空区域（即使两笔被拆帧也不会出现无糊空洞），用于打破 SF 对同值区域的去重。
+  2. `InboxPanelView.syncRowRegions()`：`force=true` 的强制下发统一带 `pulse=true`。
+  3. `InboxPanelView.applyHostGeometry()`：非动画路径与 ValueAnimator 落定后在 `forceRowRegionsNow` 与 `onEnd` 之后调用 `schedulePostMoveReapply()`；落定后 64/192/420ms 各再强制脉冲重贴一次（traceTag `re0/re1/re2`，原因 `移窗后补拍64/192/420ms`），每次用 `IslandBridge.hostBlurProbe` 直连回传 `逐行区域(移窗落定补/回位落定补 Nms)：...`；面板收起 `hideNow()` 时取消未执行补拍。
+- 不变：本窗本地坐标（横竖统一）、恒 `min(w,h)/2` 胶囊圆角、每组 10 个 float、承载-材质强绑定（仍走 `setBlurRegions`，不回退快照玻璃）、横屏不压暗/不弃帧、`大胶囊形状` 开关、宿主↔App 直连（`hostBlurProbe`→`sendToApp`，广播仅失败兜底）；未获 Git 指令不 commit/tag/push。
+- 验收：安装后重启 SystemUI/手机。横屏小面板在音乐横滑收起上移后（窗顶约 126）三行系统模糊应重新整块铺满并随窗位；拖动不闪；完整诊断宿主自检应出现 `逐行区域(回位落定补64ms/192ms/420ms)：已下发 3 区...` 与 `小面板区史 横史` 里的 `re0/re1/re2` trace。若仍无糊，则下一版改走“移窗后重建面板窗口 SurfaceControl”验证。
+- 版本：`BuildTag.DIAG_BUILD=dev-1350`；改前/改后源码与规格备份至 `回溯点 dev-1350/`。
+- 构建记录：dev-1350 离线 `assembleRelease` 成功，zipalign 4B 后正式 island 证书（SHA-256 `58f60ad70062a29fb4d406a56d55b4c4ca25766813f0f48773ab499a70e9ac28`）v2/v3 签名；`aapt` 确认 `io.github.wangyuan15.bubblecapsule` vc618 / 1.06.18；APK `气泡胶囊 1.06.18 dev-1350.apk`，1,990,047 字节，SHA256 `f8540b62de4b88bbb1346ad5b6d0eb8d470e7b2d3319a4de039979f3a40cdf23`。需重装并重启 SystemUI/手机后验收。
+
+
+## §19.522 dev-1351：测试台显示宿主逐行模糊回传数据（BLUR 事件 + 状态卡）
+
+- 触发：用户用测试台点「应用小胶囊（app_rows）」复测（07:14:28 日志，rows=4/3，面板 y=126），反馈测试台里看不到宿主侧模糊下发数据；此前 07:14 日志只有 App 事件，没有 `逐行区域(...)`、`根屏`、`区=[...]`、`因=` 与落定补拍结果，无法在测试台现场判断系统模糊到底有没有下发/落在哪。
+- 修改：
+  1. `IslandOverlayService` 接收宿主直连回传 `ACTION_HOST_BLUR_PROBE` 时，除原落盘 `IslandPrefs.KEY_HOST_BLUR_PROBE` 外，新增同值去重后写一条链路时间线事件：`BLUR 宿主逐行模糊｜RowBlurRegions｜<回传正文前 260 字>`（含 `已下发 N 区（成功…）坐标=本地 根屏=0,126 区=[760,0,1640,159 角79]… 因=…` 与 dev-1350 的 `移窗后补拍64/192/420ms` 回传），测试台「测试记录（实时行为）」里直接可见；同值不重复记录，避免补刷/补拍刷屏。
+  2. `CapsuleTestActivity.refreshInfo()` 状态卡新增一行 `逐行模糊：<最近一次宿主回传前 220 字>`，700ms 自动刷新，未回传时显示「宿主还没回传」。
+- 不变：测试数据（假消息前缀/应用池/联系人池）、现有按钮与测试链路、逐行模糊坐标与 dev-1350 脉冲重贴逻辑；未获 Git 指令不 commit/tag/push。
+- 用途：安装后打开测试台点「应用小胶囊」，状态卡与实时日志应出现 `逐行模糊：已下发 4 区（成功(SurfaceControl,float[][])）坐标=本地 形=小 根屏=0,126 … 区=[760,0,1640,159 角79] [760,175,1640,334 角79] …`；划走一行后出现 3 区与 `因=宿主布局变`；若走移窗回位则出现 `移窗后补拍64ms/192ms/420ms` 回传。可据此判断是有无下发、坐标是否对齐、还是下发成功后屏上仍无糊。
+- 版本：`BuildTag.DIAG_BUILD=dev-1351`；改前/改后源码与规格备份至 `回溯点 dev-1351/`。
+- 构建记录：dev-1351 离线 `assembleRelease` 成功，zipalign 4B 后正式 island 证书（SHA-256 `58f60ad70062a29fb4d406a56d55b4c4ca25766813f0f48773ab499a70e9ac28`）v2/v3 签名；`aapt` 确认 `io.github.wangyuan15.bubblecapsule` vc618 / 1.06.18；APK `气泡胶囊 1.06.18 dev-1351.apk`，1,990,047 字节，SHA256 `4a2f90fa4e95b8d4488b490d050a6c8669cbeb545c1d4de9fdd720b79933b5e9`。需重装并重启 SystemUI/手机后验收。
+
+
+## §19.523 dev-1352：测试台 BLUR 时间线压缩为坐标优先短行（只改诊断展示）
+
+- 触发：dev-1351 07:20 测试台日志与 07:21:33 完整诊断。原始回传为 `逐行区域(layout落定)：已下发 3 区（成功(SurfaceControl,float[][])）坐标=本地 形=小 根屏=0,126 ... 区=[...]`，但 `IslandTapDiag.renderFull()` 时间线固定只展示 `detail.take(46)`，测试台「测试记录」里正好截在 `成功(SurfaceControl,float`，看不到最关键的 `根屏` 与 `区数组`；状态卡虽保留 220 字，但实时日志不可快速扫读。
+- 真机证据：07:20:37 截图中抖音/微信两行在 y≈126/301 呈完整磨砂胶囊；07:20:39 截图同位置胶囊身体变透明、只剩顶部 AGSL 紫带与左侧蓝条。完整诊断 `小面板区史=横末=380850316 retry ... root=2400x350 scr=0,126 rows=2[880x159 win=760,0/760,175 scr=760,126/760,301 bg=MediaGlassDrawable] res=已下发 2 区 ... 区=[760,0,1640,159 角79] [760,175,1640,334 角79]`，证明：
+  1. 本地模糊区加窗顶 126 后与行屏幕矩形逐像素一致，坐标空间不是整体偏移；
+  2. 同一组坐标在 07:20:37 能显示系统磨砂，07:20:39 又消失，问题更像稳定后模糊区/SF layer 状态、行背景材质包装（`MediaGlassDrawable`）或后续重贴被跳过，而不是首帧几何算错；
+  3. 本次为测试台直接建窗/原地删行，没有音乐大胶囊收起和窗口位移动画，因此 dev-1350 的 `re0/re1/re2` 移窗补拍不会触发，不能用该路径解释。
+- 修改（仅 App 侧诊断文本压缩，不改宿主模糊下发规则）：
+  1. `IslandOverlayService.compactBlurProbeForTimeline()` 从宿主全文提取 `[tag]`、`N区✓/✗`、`根x,y`、首个 `[l,t,r,b]` 与短原因，压到时间线 46 字预算内，例如 `[补240ms] 2区✓ 根0,126 [760,0,1640,159角79]`；解析失败时回退原文前 46 字。
+  2. `ACTION_HOST_BLUR_PROBE` 写入 `IslandTapDiag` 的 detail 改用压缩短行；`IslandPrefs.KEY_HOST_BLUR_PROBE` 与测试台状态卡仍保留宿主全文（220 字），完整诊断不受影响。
+- 不变：`RowBlurRegions` 坐标/圆角/alpha/pulse、`InboxPanelView` 同步与补拍时序、`HostInboxPanel` 25 次补刷、测试数据集和按钮；未获 Git 指令不 commit/tag/push。
+- 待确认的下一诊断项（本版未改）：稳定 2~3 秒后模糊消失时，宿主补刷循环是否因 `rowsMoving()`/`isShowing()`/签名去重而停止；`MediaGlassDrawable` 包装链是否在后续重绘中把 live 中心改为透明/快照回退。若用户同意，下一版只加“在屏期间低频心跳强制复贴 + 跳过原因计数”，或直接验证“定时重建面板 SurfaceControl”，不先改坐标口径。
+- 版本：`BuildTag.DIAG_BUILD=dev-1352`；改前/改后源码与规格备份至 `回溯点 dev-1352/`。
+- 构建记录：dev-1352 离线 `assembleRelease` 成功，zipalign 4B 后使用正式 island 证书（SHA-256 `58f60ad70062a29fb4d406a56d55b4c4ca25766813f0f48773ab499a70e9ac28`）v2/v3 签名；APK `气泡胶囊 1.06.18 dev-1352.apk`，1,994,143 字节，SHA256 `0932bddb4a99ceda973808cfc72837c371c34e64fff9f701a15e5da57767ce13`。需重装并重启 SystemUI/手机后验收。
+
+
+## §19.524 dev-1353：小面板稳定期模糊只读心跳（不改下发/材质规则）
+
+- 用户确认（2027-01-01）：07:29 dev-1352 测试台场景为“短暂有模糊后消失”；下一版优先做只读心跳诊断，不直接改坐标、圆角、补拍、脉冲或材质口径。
+- dev-1352 07:30:37 完整诊断证据：`小面板区史 横末=381410737 retry ... root=2400x525 scr=0,126 rows=3 ... bg=MediaGlassDrawable ... 区=[760,0,1640,159 角79] [760,175,1640,334 角79] [760,350,1640,509 角79]`；可见历史为 `381407718 push → 381407895 retry(+177ms) → 381408645(+927ms) → 381409430(+1712ms) → 381410137(+2419ms) → 381410737(+3019ms)`。这说明：
+  1. 补刷循环在动画/`rowsMoving()` 跳拍后仍持续到约 3 秒，不能据测试台相同文本去重后的日志条数判断“240ms 后任务已停”；
+  2. 最后一次真实 `setBlurRegions` 成功约在 3 秒，之后现有 25 拍循环结束；用户肉眼“稳定后消失”的时间窗与停止周期复贴相邻，但尚不能证明 SF 因停止重发而回收区域；
+  3. 行背景在宿主区史中仍为 `MediaGlassDrawable`，需要在稳定期继续记录其内部是否包着 `GlassPillDrawable`、行/列/根 alpha、退场/快照标记和签名状态。
+- 本版新增（全部只读，不调用 `setBlurRegions`、不清空区域、不替换背景、不改变补拍时序）：
+  1. `RowBlurRegions` 增加进程内计数/时间戳：`applyCount`、`lastApplyAt`、`lastApplyTag`、`lastApplyReason`、`clearCount`、`lastClearAt`，仅记录 `applyOn()` 成功下发与 `clearOn()` 清空。
+  2. `InboxPanelView.scheduleBlurHeartbeat(trigger)` 在宿主面板每次 `HostInboxPanel.pushRowRegions()` 后安排 `500/1000/2000/3000/3800/5000ms` 六个只读快照（3800ms 用于抢在测试台删行后约 4.7s 自动收起前）；新推送取消旧心跳，`hideNow()` 取消未执行心跳。
+  3. 快照正文 `逐行心跳(<ms>,<trigger>)：...` 包含：显示/hiding/regionOn/systemRegionBlur、`rowsMoving` 与 `motionEnd/swipe` 子状态、根/列 alpha、根屏坐标与尺寸、签名 `空/同/变`、距上次成功下发毫秒数/tag/reason/累计次数、距上次清空毫秒数、前两行背景类（`MediaGlass→GlassPill[...]` 反射展开一层）、行 alpha/translation、`exit/fade` tag、`getClipBounds` 裁切尺寸与直接父容器类。07:33:17 dev-1352 诊断另见 `界B交[B0 交[760,126 880x33] 磁]`、`B活区 ... 880x33`，即材质/边界链曾只剩顶部 33px 交带；心跳的裁切/父容器字段用于验证该现象是否发生在宿主小面板行上。
+  4. 心跳经 `IslandBridge.hostBlurProbe` 直连回传 App：写入 `KEY_HOST_BLUR_PROBE` 与完整诊断；测试台 BLUR 时间线压缩为 `[心3000] 3行 移0 龄... MediaG` 一类短行，状态卡保留前 220 字。
+- 明确不做：不把心跳变成强制复贴；不延长/缩短现有 25 次补刷；不把 `MediaGlassDrawable` 改回 `GlassPillDrawable`；不改本地坐标、胶囊圆角、pulse、窗口位移和横竖屏口径。若心跳显示 3 秒后 `龄` 增长同时画面消失，再单独提“低频保活复贴”规格修改并经用户确认；若 alpha/exit/fade/包装层异常，则按材质链路由另一条规格修复。
+- 版本：`BuildTag.DIAG_BUILD=dev-1353`；改前/改后源码与规格备份至 `回溯点 dev-1353/`。
+- 构建记录：dev-1353 离线 `assembleRelease` 成功，zipalign 4B 后使用正式 island 证书（SHA-256 `58f60ad70062a29fb4d406a56d55b4c4ca25766813f0f48773ab499a70e9ac28`）v2/v3 签名；APK `气泡胶囊 1.06.18 dev-1353.apk`，1,994,143 字节，SHA256 `5dbfcfb14ba0263492231d95543d5d3894558deb7e6385a00b103a43db0edc83`。需重装并重启 SystemUI/手机后验收。
+
+
+## §19.525 dev-1354：心跳增加 3800ms 收窗前采样
+
+- dev-1353 初版安排 `500/1000/2000/3000/5000ms`，但 07:20/07:29 测试台删行后约 4.7s 即整组到点收起，`hideNow()` 会取消未执行心跳，5000ms 点通常抓不到。dev-1354 仅在同一只读心跳序列中增加 `3800ms` 采样并保留 5000ms（若面板仍在），不改模糊下发、补刷、材质、坐标或隐藏计时。
+- 版本：`BuildTag.DIAG_BUILD=dev-1354`；改前/改后源码与规格备份至 `回溯点 dev-1354/`。
+- 构建记录：dev-1354 离线 `assembleRelease` 成功，zipalign 4B 后使用正式 island 证书（SHA-256 `58f60ad70062a29fb4d406a56d55b4c4ca25766813f0f48773ab499a70e9ac28`）v2/v3 签名；APK `气泡胶囊 1.06.18 dev-1354.apk`，1994143 字节，SHA256 `7e29bf2205cf894e86009be6d0f13b54f2a70b97c79c18d97d26078199f59b79`。需重装并重启 SystemUI/手机后验收。
+
+
+## §19.526 dev-1355：只读冻结完整心跳史/事件史/GP drawDiag，并让宿主界面注入自报“当前模糊坐标”
+
+- 触发：dev-1354 07:49:25 完整诊断只有一条 `逐行心跳(3800ms,push3)`（宿主自检只保存最后一条 `hostBlurProbe`，500/1000/2000/3000ms 心跳被覆盖）；用户明确 07:48 复测“1–2 秒内消失”（早于 3 秒补刷结束，排除“停了补刷就消失”作为唯一解释），并选择先出只读 dev-1355。
+- 修改（仍然只读，不调用额外 `setBlurRegions`、不清空、不换背景、不改坐标/圆角/pulse/补拍时序/隐藏计时）：
+  1. `RowBlurRegions` 增加诊断环形历史：`diagEvents`（最多 80 条，`apply/clear/skip` 事件）、`heartbeatHistory`（最多 8 条完整心跳），新增 `recordEvent/recordHeartbeat`；`applyOnImpl()` 成功时保存 `lastApplySig/lastApplyRects`（末次真实提交的区数组）。`panelTraceSummary()` 末尾追加 `事件史=` 与 `心跳史=`，导出后仍可看到全部采样点。
+  2. `HostInboxPanel.pushRowRegions()` 的 25 拍 `postDelayed` 与 `watchRowLayout` 在原来直接 return 的分支补记 `skip retry t=N ms=M rowsMoving/empty`、`skip layout rowsMoving`，区分“真的没跑”与“跑了被拦”。
+  3. `InboxPanelView.buildBlurHeartbeat()` 增加：当前实时计算的计划区（只读 `RowBlurRegions.peekCurrentPlanText()`，输出 `签=xxxxxxxx 区=[...]`，与 `lastApplySig` 对比形成 `同签/变签` 的区数组证据）；`末下区=[...]`；每行 `显/附`；`GP全局[path/板绘/缺帧]`；`GlassPillDrawable.drawDiag` 截断从 36/48 字放到 170/180 字；心跳函数本身写入 `RowBlurRegions.recordHeartbeat()` 后再直连回传。
+  4. 宿主界面注入自报“当前模糊坐标”：指宿主每次心跳时以实际行视图现算一遍本地坐标区数组（`现区`）和上一次真正提交的区数组（`末下区`）及签名，两者都进心跳正文；不需要 App 侧计算。系统 `setBlurRegions` 没有 getter，无法回读 SF 内部状态，因此“当前”以注入进程现算 + 末次成功提交为准。
+- 版本：`BuildTag.DIAG_BUILD=dev-1355`；改前/改后源码与规格备份至 `回溯点 dev-1355/`。
+
+- 构建记录：dev-1355 离线 `assembleRelease` 成功，zipalign 4B 后使用正式 island 证书（SHA-256 `58f60ad70062a29fb4d406a56d55b4c4ca25766813f0f48773ab499a70e9ac28`）v2/v3 签名；APK `气泡胶囊 1.06.18 dev-1355.apk`，1994143 字节，SHA256 `5b1788fac2b860db26754bee16d7b7f0a779ad9e28b43b15446e6f017bd2eee6`。需重装并重启 SystemUI/手机后验收。
+
+
+## §19.527 dev-1356：宿主自检/心跳上报精简（不删测试数据）
+
+- 触发：用户 2027-01-01 明确「把测试数据改到精简测试里」并选择“精简的是宿主自检上报”：测试台数据（应用小胶囊等）保持不变，只压缩宿主回传给 App 的诊断文本体积。
+- 修改（只改诊断文本构造，不改模糊下发/坐标/材质/测试数据）：
+  1. `InboxPanelView.compactGp()` 将 `GlassPillDrawable.drawDiag` 压成短键值：`L/F/N/E/G/P/B/帧/T/A/K/b/r`（live/fake/lens/edge/gpu/path/full/帧可用/tint/a/keep/band/r），不再整段 170 字回传；`MediaGlassDrawable` 缩写为 `MediaG`。
+  2. 心跳中 `末下区` 改为 `末区`（末次真实提交区数组）；当签名为 `同签` 时 `现区=同`，仅 `变签/空签` 才附 `现区=签=… 区=[…]`（限 150 字）；`GP全局` 改为 `GPg[P… 板… 缺…]`。
+  3. `RowBlurRegions.heartbeatHistory` 单条截断从 900→620 字，`心跳史=` 输出从 6200→4300 字；事件史/心跳史保留。
+- 版本：`BuildTag.DIAG_BUILD=dev-1356`；改前/改后备份至 `回溯点 dev-1356/`。
+- 构建记录：dev-1356 离线 `assembleRelease` 成功，zipalign 4B 后使用正式 island 证书（SHA-256 `58f60ad70062a29fb4d406a56d55b4c4ca25766813f0f48773ab499a70e9ac28`）v2/v3 签名；APK `气泡胶囊 1.06.18 dev-1356.apk`，1994143 字节，SHA256 `48685121876d843c29c39c8b6779397c5280ea3dcd1af89e2295c4f0b82b75f2`。需重装并重启 SystemUI/手机后验收。
+
+
+## §19.528 dev-1357：精简诊断附带小面板模糊测试尾史
+
+- 触发：用户在 A/B/C 方案中确认 A——把测试台小面板的模糊诊断数据带进精简诊断；不减少测试假数据，不改模糊坐标、补刷、材质、心跳调度和面板时序。
+- 背景：dev-1356 08:03 横屏日志只能在测试台实时时间线看到截断的 `心500ms ... GP(L1`；导出的精简诊断不含 `小面板区史/心跳史/事件史`，且导出时面板已收起（`a=0.00`、`行区域=透明暂不糊`），无法定位 1–2 秒内消失瞬间。
+- 修改（只读诊断）：
+  1. `RowBlurRegions.PanelSlot` 增加 `lastTraceAt/orientation`，按最后一次真实下发轨迹选择横/竖槽。
+  2. 新增 `compactPanelTraceSummary()`：输出当前方向、下发/清空计数与龄、末次 tag/原因/末区、压缩末迹、最后 2 条心跳（抽取行/显藏移/alpha/根屏/签名/龄/末区/现区/GPg/首行背景）和最后 6 条事件；总长度限制 1800 字，字段间不使用完整诊断的 `｜` 分隔，便于 App 端正则截取。
+  3. 宿主完整自检在 `小面板区史` 后新增 `小面板精简史=`；完整 `事件史/心跳史` 保持不变。
+  4. 精简诊断在 `LiveReserve.briefDiag` 后新增 `小面板测试尾史：`，仅截取宿主 `小面板精简史` 到下一宿主字段前；旧宿主无该字段时不显示。
+- 版本：`BuildTag.DIAG_BUILD=dev-1357`；改前/改后源码与规格备份至 `回溯点 dev-1357/`。
+- 构建记录：离线 `:app:assembleRelease` 成功，zipalign 4B 后使用正式 island 证书（SHA-256 `58f60ad70062a29fb4d406a56d55b4c4ca25766813f0f48773ab499a70e9ac28`）完成 v2/v3 签名；APK `气泡胶囊 1.06.18 dev-1357.apk`，1969372 字节，SHA256 `283988d2d89cfb2011ea2432491e47616666fa4e23ceecf4196df65b1860f7a0`。需重装并重启 SystemUI/手机后复测。
+
+## §19.529 dev-1358：心跳补屏幕坐标/跨窗开关/帧源帧龄，宿主注入自报系统模糊坐标 + SF 只读探针
+
+- 触发：用户 2027-01-01 确认「全部做，找到问题」——按 §19.528 后的 4 条拟改项执行，全部为只读诊断，不改任何模糊下发、坐标、圆角、采样、字色、补拍或隐藏时序。
+- 背景（dev-1357 实测）：08:23 局 4 行、窗口 y=126（上方无音乐大胶囊）磨砂整块缺失；08:45 局 2 行、窗口 y=307（上方有音乐大胶囊）磨砂正常。dev-1347 21:23 也有「y≈307 有糊 → 音乐收走面板上移到 y=126 没糊」的同类现象。心跳里下发成功、签名、alpha 都正常，缺的是「系统侧此刻是否真持有/是否允许跨窗模糊」的证据。
+- 修改（只读诊断）：
+  1. `RowBlurRegions`：`RegionPlan` 增加 `screenRects`（每区本地坐标 + 根屏，换算为屏幕坐标，最多 4 条）；成功下发时同步保存 `lastApplyScreenRects`。心跳新增 `屏区=[…]` 与 `lp=x,y,WxH`（LayoutParams 请求窗位/尺寸），和 `根屏=` 一起区分「我们以为的窗位」与「实际窗位」。
+  2. `InboxPanelView`：心跳新增 `跨窗=1/0`（直接调 `WindowManager.isCrossWindowBlurEnabled()`）；attach 时注册 `addCrossWindowBlurEnabledListener`，开关翻转时用 `RowBlurRegions.recordEvent("xblur", "跨窗模糊=开/关")` 记带时间戳事件，`stopRowRegions()` 反注册。心跳新增 `帧=条/位/无/<龄>ms`（`GlassSnapshot.stripFresh()` 判定条带，否则退回 bitmap，带帧龄）。
+  3. `RowBlurRegions.compactHeartbeat()` 改为约 160 字/条：`{ms}/{触发} 行 移 签 跨 帧 屏 lp 龄 因 清 屏区 末`，去掉逐行父链长文本；`compactPanelTraceSummary()` 保留最后 5 条心跳（标签 `心跳5=`），末迹限 220、头部末区限 120，总长仍裁到 1800 字。`recordHeartbeat` 单条存长 620→720，保证新增字段后的 `末区` 不被截掉。
+  4. 新增 `SfBlurProbe`（App 进程）：收到宿主 `心跳(2000ms` 回传时（5 秒冷却、后台线程、8 秒超时、root）抓一次 `dumpsys SurfaceFlinger`，按图层名 `bubblecapsule_panel`/`bubblecapsule` 找 layer 块并摘出含 `blur` 的行（`blurRegions/backgroundBlurRadius`），连同全库 blur 行计数一起落进 `SfBlurProbe.text`，同时记 `SFBLUR` 事件。宿主 SystemUI 进程不跑 su（dev-727 被反复杀）。系统 `setBlurRegions` 没有 getter，这是唯一能回读 SF 侧实际持有区域的途径；若该 ROM 的 dump 无 blur 字段，文本会明确写 `blur=无/全库blur行=0`。
+  5. 精简诊断在 `小面板测试尾史：` 后新增 `小面板SF探针：`（≤420 字）；完整诊断在 `逐行区域：` 后新增 `SF模糊探针（N次）：`（≤600 字）。
+- 明确不做：不改坐标空间（仍为本窗本地坐标）、不改半径/圆角/alpha/tint、不延长补刷、不新增复贴、不把探针结果接入任何判定。
+- 版本：`BuildTag.DIAG_BUILD=dev-1358`；改前/改后源码与规格备份至 `回溯点 dev-1358/`。
+- 构建记录：离线 `:app:assembleRelease` 成功，zipalign 4B 后用正式 island 证书（SHA-256 `58f60ad70062a29fb4d406a56d55b4c4ca25766813f0f48773ab499a70e9ac28`）v2/v3 签名；APK `气泡胶囊 1.06.18 dev-1358.apk`，1969372 字节，SHA256 `616ca13e5bf24d50dfe2dccff5c21ee277c322305712d572623ecb9b8c111cb2`。需重装并重启 SystemUI/手机后复测。
+
+## §19.530 dev-1359：音乐盒/唱片盒有未读消息时叠加顺时针应用图标环并显示盘心数字
+
+- 触发：用户 2027-01-01 明确规则「有消息时，唱片盒或者音乐盒上面都需要叠加顺时针图标环」，并在确认拟改条目时补充「数字需要显示」。按此前约定先列拟改条目（§12.2 形态表、§19.514 口径修正、几何沿用圆形公式、盘心数字）经用户确认后实施。
+- 改动（仅 `FlowerView.kt` 一处绘制逻辑 + 规格）：
+  1. `drawPill()`（音乐盒）：画完唱片后，当 `badge > 0` 时在唱片盘上调用 `drawIconRing(canvas, cx, cy, discR, iconAngle)` 画顺时针应用图标环（`discR = 0.49×高`，与圆形花半径同值；iconSize=0.40R、环半径 `R−iconSize/2−0.12×iconSize`，图标直立，与逆时针 `discAngle` 唱片反向转，最多 6 个）。`badge = 0` 时仍不画环（沿用 dev-1343 防残留口径）。
+  2. 新增 `drawCenterBadge(canvas, cx, cy, radius)`：白圆底（`GlassPlate.hubColor`）+ 淡边（`hubRimColor`）+ 深色数字（`badgePaint`，字号 `hubR*1.25`，`hubR=radius*0.24`）。圆形分支（应用盒/唱片盒）与胶囊分支（音乐盒）共用；**唱片盒由原来“唱片上直接画深色字（深底深字看不见）”改为白圆底＋数字**，保证数字可见。
+  3. `drawPill` 画 `drawRecord` 期间仍临时把 `badge` 按 0 传，避免 `drawVinylRecord` 兜底路径重复画一次数字；随后按 `badge > 0` 画环和数字。
+  4. 规格 §12.2 三形态表更新：唱片盒/音乐盒补「badge>0 叠加顺时针图标环 + 盘心数字」；§19.514 前加口径修正注记（其“不画图标环”只对 badge=0 成立）。
+- 不变：`badge=0` 时 `StatusBarIsland.setBadge` 清空图标列表的残留修复、图标大小/间距公式、旋转速度（唱片 7.2s/圈逆时针、图标环 9.5s/圈顺时针）、三形态切换时机（`setPill(mediaLive)`）、点击热区、烧屏防护；无任何模糊/坐标/诊断改动。
+- 版本：`BuildTag.DIAG_BUILD=dev-1359`；改前/改后源码与规格备份至 `回溯点 dev-1359/`。
+- 构建记录：离线 `:app:assembleRelease` 成功，zipalign 4B 后用正式 island 证书（SHA-256 `58f60ad70062a29fb4d406a56d55b4c4ca25766813f0f48773ab499a70e9ac28`）v2/v3 签名；APK `气泡胶囊 1.06.18 dev-1359.apk`，1969372 字节，SHA256 `88bcd26fee3e57a765ad576bed0835b92c2dc072d1f67b8a29067d9260a66402`，dex 含 `dev-1359`。需重装并重启 SystemUI/手机后复测：音乐在播且有未读消息时，顶部音乐盒/唱片盒上应出现顺时针图标环与未读数字；消息清空后（badge=0）环和数字应消失。
+
+## §19.531 dev-1360：SF 探针抓全 blurRegions 区块数值 + 下发上下文，触发改为任意逐行心跳
+
+- 触发：用户 2027-01-01「继续」——同意按 §19.530 后助手提出的只读诊断项（把 dev-1358 `SfBlurProbe` 里被截断的 `blurRegions { ... }` 后续内容抓全），用于核对 SF 侧实际持有的模糊区域坐标与 App 下发是否一致。
+- 背景（dev-1359 09:34:26 诊断）：SF 探针首次成功：`Layer [131188] bubblecapsule_panel#131188` 区块 `blurRegions.size()=4`、`backgroundBlurRadius=0`、`alpha=1.000000 blend=PREMULTIPLIED`——证明 `setBlurRegions` 事务确实挂到 SF 图层。但每行截 150 字，`blurRegions {` 之后的 bounds/圆角/alpha 数值被丢弃，无法与 App 侧 `末区/屏区=[760,0,1640,159 角79] …` 对比；且该局 App 只下发 3 区（3 行），SF 却报 4 区，需看具体区域数值判断是否为 SF 侧残留旧区域。
+- 修改（只读诊断，不改任何模糊下发/坐标/材质/时序）：
+  1. `SfBlurProbe.probe()`：layer 块边界从固定 140 行改为「从 layer 名行起到下一条 `Layer [..]` 头为止（上限 400 行）」；新增 `extractRegionBlock()` 抓取 `blurRegions { ... }` 整块（兼容单行与多行块，压空白、去重、每行截 120 字、整块上限 520 字、最多 20 行），后缀回退为 `blurRegions.size()` 后 8 行；`blurRegions.size()` 值单列为 `区数=N`；blur 行去重后限 300 字；全库示例行截 70 字。
+  2. `SfBlurProbe.request()`：抓 SF 前冻结 App 侧上下文 `时[apply#N 龄=xxms 清=M 区=...]` 放在文本最前，便于对照「SF 区数/区块」与「本次下发区数/区数组」；结果前缀与诊断文本长度：精简诊断 `小面板SF探针：` 截 420→900 字，完整诊断 `SF模糊探针（N次）：` 截 600→1400 字。
+  3. `IslandOverlayService`：`ACTION_HOST_BLUR_PROBE` 里 SF 探针触发条件由 `心跳(2000ms` 改为任意 `逐行心跳(`（仍保留 5 秒冷却，面板刚展开即可抓一帧 SF 状态，一次展开最多抓 2 次：首拍与 5s 后）。
+- 明确不做：不改坐标空间（仍为本窗本地坐标）、不改半径/圆角/alpha/tint、不改补刷/补拍/心跳调度、不把探针结果接入任何判定、不新增 SF 侧写入。
+- 版本：`BuildTag.DIAG_BUILD=dev-1360`；改前/改后源码与规格备份至 `回溯点 dev-1360/`。
+- 构建记录：离线 `:app:assembleRelease` 成功，zipalign 4B 后用正式 island 证书（SHA-256 `58f60ad70062a29fb4d406a56d55b4c4ca25766813f0f48773ab499a70e9ac28`）v2/v3 签名；APK `气泡胶囊 1.06.18 dev-1360.apk`，1969372 字节，SHA256 `281ccca4ee839edec8874146e7a244a9e483bf4ce1dcded05fee30ff82bc437e`，dex 含 `dev-1360`。需重装并重启 SystemUI/手机后复测：在横屏 QQ 飞车守护下展开小面板（y=126 失败现场）后收起并导出完整诊断，查看 `小面板SF探针` 的 `区数/区块` 是否与 `末区/屏区` 一致。
+
+## §19.532 dev-1361：修 SF 探针区块误匹配 + 宿主心跳上下文（App 侧计数恒 0）
+
+- 触发：用户回传 dev-1360 09:45:27 诊断（未附文字）。解读发现两处探针缺陷，均为只读诊断修正，不改模糊链路。
+- dev-1360 实测：
+  1. `小面板SF探针：时[apply#0 龄=-1ms 清=0 区=] 区数=3 区块[< 0, 0, 0, 1 >] … blurRegions.size()=3 … blurRegions {`。其中 `区块` 抓到的是 `color{< 0,0,0,1>}` 的颜色值——提取器把「同一行里既有 `color{` 又有 `blurRegions.size()`」的 size 行误当成 `blurRegions {` 块开头。
+  2. `时[apply#0]` 恒为初始值：`SfBlurProbe` 跑在 App 进程，而 `RowBlurRegions` 的实际下发发生在宿主 SystemUI 进程，App 进程内的计数/末区永远是 0/空。
+  3. 有效信息：横屏 QQ 飞车守护局（09:44:51 前后）宿主尾史 `向=横 发=35 根=2400x525 屏=0,126 行=3 已下发 3 区（成功）坐标=本地`，5 拍心跳全部同签、`跨=1`、帧龄 17–135ms、`屏区=[760,126,1640,285]`；SF 图层 `bubblecapsule_panel#132225` 可见、alpha=1、`blurRegions.size()=3`、`backgroundBlurRadius=0`。即事务与区域数量在 SF 侧成立，但具体 bounds 数值仍未取到，无法判定坐标是否被按别的空间解释或区域是否为旧值。
+- 修改（仅 `SfBlurProbe.kt`、触发处与诊断截断长度）：
+  1. 块开头改为精确正则 `blurRegions\s*\{`，不再用「同行含 `{` 与 blurRegions」判定；花括号配对收集（兼容单行块与嵌套块），跳过纯括号行、去重，最多 48 行/1100 字。
+  2. 若配对块无 3 个以上数字（Flyme 可能用别的 dump 结构），自动追加 size/开头行之后 14 行原文（前缀 `尾:`），保证下一版能看到真实字段名与数值。
+  3. 新增 `几何[...]`：摘 layer 块内首条含 `crop=`/`sourceCrop` 的行（≤140 字），核对 SF 侧图层裁剪尺寸。
+  4. `request()` 增加 `hostHeartbeat` 参数，由 `IslandOverlayService` 把触发探针的宿主 `逐行心跳(...)` 原文带入；`parseHostHeartbeat()` 抽 `ms/触发、行数、次、清次、跨窗、帧、根屏、lp、屏区、末区`（≤约 300 字），替换误导性的 App 侧 `apply#0`。
+  5. 精简诊断 `小面板SF探针：` 截断 900→1800 字；完整诊断 `SF模糊探针` 1400→2600 字。
+- 明确不做：不改坐标空间、半径、圆角、alpha、补刷/脉冲/心跳调度；探针仍只读、仅 App 进程 root、5s 冷却。
+- 版本：`BuildTag.DIAG_BUILD=dev-1361`；改前/改后源码与规格备份至 `回溯点 dev-1361/`。
+- 构建记录：离线 `:app:assembleRelease` 成功，zipalign 4B 后用正式 island 证书（SHA-256 `58f60ad70062a29fb4d406a56d55b4c4ca25766813f0f48773ab499a70e9ac28`）v2/v3 签名；APK `气泡胶囊 1.06.18 dev-1361.apk`，1973468 字节，SHA256 `d97beca9763b6509fe1e5145dcd549fccb8d0e1f238143ec176dce262465db84`，dex 含 `dev-1361`。复测仍需在横屏 y=126 失败现场展开小面板并尽量同时截图，收起后导出完整诊断。
+
+## §19.533 dev-1362：运动帧 SF 探针 + geom 全量 + clear 来源 + 心跳运动字段（只读诊断）
+
+- 背景：dev-1361 09:53 诊断首次拿到完整 SF 单区 `{radius=15u, cornerRadii=[79.5×4], alpha=1, rect=[760,0,1640,159]}`，宿主 5 拍同签、`跨=1`、帧龄 11–135ms、`屏区=[760,126,1640,285]`；AOSP master 源码核对 `setBlurRegions` 区域为 layer 本地坐标（`LayerSnapshotBuilder` 原样复制、`LayerFE` 设 `blurRegionTransform=localTransformInverse`、`SkiaRenderEngine` 先 concat `positionTransform` 再 concat 逆变换逐区绘制），与当前 `getLocationInWindow` 提交一致。用户回传的进程日志（pid=24056/6143）显示删行补位动画期间区域 Y 在 `175→99→49→0` 追帧、面板隐藏前出现 `空签` 与 clear；09:52:59 深色游戏截图主体均值约 (72,73,81)，无法区分「模糊未合成」与「深色背景下 tint/底板观感变弱」。
+- 结论先行：本版**不改任何模糊/材质/坐标/节拍规则**，只补四类只读证据，用于把坏帧瞬间、删行动画、clear 来源与 SF geom 对齐。
+- 修改：
+  1. `SfBlurProbe` 几何摘要由「首条 crop 行（≤140 字）」改为按 dump 顺序摘全 `geomLayerBounds/geomContentCrop/geomCrop/geomLayerTransform/geomParentTransform/geomBufferTransform/geomUsesSourceCrop/geomBufferUsesDisplayInverseTransform/sourceCrop/composition type/isSecure/geomLayerTransformHint`（去重、≤14 行、700 字）；blur 行尾摘 260→300 字；`SFBLUR` 事件落盘 300→500 字。
+  2. `SfBlurProbe.parseHostHeartbeat` 增补 `移/签/根高/首行 t(x,y)、a、裁(WxH)`（取心跳 `｜` 后第一段），触发原因区分 `逐行心跳` 与 `运动帧`。
+  3. `RowBlurRegions.clearOn(root, why)` 增加来源参数，新增 `lastClearReason`；`markCleared(why)` 写入事件史 `clear #N 来源`；`clearSystemBlurOn` 成功记 `sysclear` 事件，旧 `clear(window, why)` 记 `clearWin`。调用点来源：小面板 `撤回模式/无可见行/refresh开关关/摘窗stop/进撤回层`、`HostInboxPanel` `宿主未接管退场`、`HostRowWindow` `大行摘窗/大行空视图/大行开关关/大行透明`。精简尾史头部 `清=N` 改为 `清=N/来源`。
+  4. `compactHeartbeat` 在 `移=1` 或 `变签/空签` 拍追加 `移tx,ty/行a/裁WxH` 与 `根高`（停稳同签拍不增体积），单拍上限 170→230 字；`compactPanelTraceSummary` 总上限 1800→2200 字。
+  5. 运动帧触发：`InboxPanelView.syncRowRegions` 成功下发后，若 `rowsMoving()||swipeAnimating`，经 `maybeMotionBlurProbe()` 节流（宿主侧 1500ms）发送 `运动帧` 心跳文本；App 侧 `IslandOverlayService` 仍统一走 `SfBlurProbe.request`，**保留 5s 冷却、仅 App 进程 root、8s dumpsys 超时**，不新增任何绘制或事务。
+  6. 诊断截断：精简诊断 `小面板测试尾史` 1800→2200、`小面板SF探针` 1800→2800；完整诊断 `SF模糊探针` 2600→4000。
+- 明确不做：不回退/重开屏幕坐标方案（dev-1347/1348 已真机失败回退）；不改半径 15u/圆角 79.5/alpha；不改删行补刷节拍、淡出快照底板 `rowFadePlate`、字色切换时的玻璃 tint/底色；这些若要改需另列规格项经用户确认。
+- 复测指引：横屏守护局复现「只剩顶部紫带」时尽量停留在亮背景动态画面 2–3s 并录屏；删行/移窗动画会自动尝试触发运动帧 SF 探针（受 5s 冷却限制）；收起通知/控制中心后导出精简+完整诊断，重点看 `几何[...]` 的 crop/layerTransform、心跳 `移t/行a/裁/根高`、事件史 `clear #N 来源` 与 `因=运动帧` 的 SF 区块时间对齐。
+- 版本：`BuildTag.DIAG_BUILD=dev-1362`；改前/改后源码（8 个 kt）与规格备份至 `回溯点 dev-1362/`。
+- 构建记录：离线 `:app:assembleRelease` 成功（首次因 KDoc 内 `geom*/` 的 `*/` 提前闭合注释失败，已改文字），zipalign 4B 后用正式 island 证书（SHA-256 `58f60ad70062a29fb4d406a56d55b4c4ca25766813f0f48773ab499a70e9ac28`）v2/v3 签名；APK `气泡胶囊 1.06.18 dev-1362.apk`，1973468 字节，SHA256 `51444d4c752d07cbc4d8c0ae385ccdf95e9a81bb12dbcdcdbe7984ff30e0456a`，dex 含 `dev-1362`。未 commit/tag/push。
+
+## §19.534 dev-1363：自家注入窗媒体包装只读取证（不改绘制/包装/材质规则）
+
+- 背景：dev-1362 11:58:11 精简诊断（SF `blurRegions.size()=7`、本地坐标 `[760,0,1640,159]`、`cornerRadii=79.5×4`、`alpha=1.0`、层 `bubblecapsule_panel`）与 4 张截图、09:57 旧日志合看：SF 逐行 backdrop blur 位置/圆角/数量全部正确，异常帧行主体确实透出模糊背景，缺的是模块自绘的行底板 `GlassPillDrawable`；异常帧每行只剩行顶 30–32px 平色紫带（颜色≈正常胶囊主体色、无顶部高光/描边），同秒正常/异常可翻转（图3 vs 图4），09:57 相邻心跳行底类名在 `GP(...)` 与 `MediaG>GP(...)` 间来回切 ⇒ 行底色被 ShadeGlassSkin 包成 `MediaGlassDrawable(orig=GlassPillDrawable)` 后走 B 模糊路径把整颗 GP 顶掉。「大胶囊在场正常、划走才坏」对应 `HostInboxPanel.rebaseAfterHostBigHidden` 移窗 + `forceRowRegionsNow("宿主移窗后重贴")` + `schedulePostMoveReapply` 补拍 + `repaintColumnRows` 重挂行底的窗口期。
+- 结论先行：本版**只加只读取证字段，不改任何绘制、包装、拆包、坐标、材质、节拍规则**（用户指示「先出诊断」）。
+- 修改（全部只读）：
+  1. `ShadeGlassSkin.isOwnCapsuleWindowView(v)` / `ownWindowTitle(v)`：沿父链到窗口根，读 `WindowManager.LayoutParams.title` 是否以 `bubblecapsule_` 开头（小面板 `bubblecapsule_panel` / 承载行 `bubblecapsule_carrier` / 花窗 `bubblecapsule_flower` 等）。
+  2. `wrapMediaView(bg,candidate)`：命中自家注入窗只累计 `ownWrapBlockCnt` 并记 `ownWrapBlockInfo`（类名@窗 title 尺寸 原底类名 候选类名），**不返回、不拦截**，照原逻辑继续包装；前 3 次写 `traceKey("自窗裹到 …")`。
+  3. `restoreBadMediaWraps()`：自家注入窗已被包成 `MediaGlassDrawable` 只累计 `ownStillWrapped` / `ownStillWrappedInfo`（裹中@title 尺寸 原类名），坏包判定保持原 `isInNotificationRow` 口径不变。
+  4. `MediaGlassDrawable.draw`：宿主是自家注入窗时调 `ShadeGlassSkin.noteOwnMediaPath(host, orig)`（200ms 节流记 `@title 尺寸 原类名 裹=`），绘制路径不变。
+  5. `scanMedia(root)` 记录扫描根 `mediaScanRootInfo = 类名 宽x高@窗title`，核对是否会扫进自家注入窗。
+  6. `ShadeGlassSkin.summary()` 最前新增 `自窗[裹扫N 裹中N 媒绘N 扫根=… 裹扫末=… 裹中末=… 媒末=…]`；精简诊断「通知/QS玻璃」前 300→480 字。
+  7. `InboxPanelView.applyPillBackground`：重挂行底前若原底既不是 `GlassPillDrawable` 也不是 `StylePlateDrawable`，只累计 `rowBgResetCnt` / `rowBgResetInfo`（类名→GP 尺寸@时刻），随后照旧重挂；心跳 `GPg[...]` 末增 `底重置N:末条`。
+  8. `RowBlurRegions.compactHeartbeat`：新增 `底=bg类名(首行)` 与 `底置=N`（心跳原文 `bg=describeBlurBg(...)` 与 `底重置N`），`屏区` 95→46 字、单拍上限 230→280 字、`compactPanelTraceSummary` 总上限 2200→2700；精简诊断 `小面板测试尾史` 2200→2700。
+- 明确不做：不禁止/不拆 `MediaGlassDrawable` 对 `bubblecapsule_*` 行的包装（拟改口径已列，待真机诊断确认后经用户确认再开）；不动 `GlassPillDrawable` 绘制分支、`RowBlurRegions` 下发、`rowFadePlate`、移窗补拍节拍。
+- 复测指引：横屏守护局复现「只有小胶囊（大胶囊已划走）」时停留 1–2s 再截图；收起通知/控制中心导出精简诊断，重点看 `自窗[裹扫/裹中/媒绘/扫根/裹扫末/裹中末/媒末]`、心跳 `底=GP(…)` 还是 `底=MediaG>GP(…)`、`底置N`、以及 SF 探针是否仍 7 区。
+- 版本：`BuildTag.DIAG_BUILD=dev-1363`；改前/改后源码（5 个 kt：BuildTag/ShadeGlassSkin/InboxPanelView/RowBlurRegions/MainActivity）与规格备份至 `回溯点 dev-1363/`。
+- 构建记录：离线 `:app:assembleRelease` 成功，zipalign 4B 后用正式 island 证书（SHA-256 `58f60ad70062a29fb4d406a56d55b4c4ca25766813f0f48773ab499a70e9ac28`）v2/v3 签名；APK `气泡胶囊 1.06.18 dev-1363.apk`，1977564 字节，SHA256 `0f052648e976453a4490871ab2d933eb17825f1e32ddb14d36c6b96c61db2937`，dex 含 `dev-1363`。未 commit/tag/push。
+
+
+## §19.535 dev-1364：禁止 QS 磁贴换底钩子把自家注入窗行当白卡包玻璃（根因修复）
+
+- 背景：dev-1363 12:29:19 精简诊断 `自窗[裹扫0 裹中0 媒绘1439 … 媒末=@bubblecapsule_panel 880x159 原=GlassPillDrawable 裹=false]` + 心跳常态 `MediaG>GP(…)`、`底置6`。源码核查：`wrapMediaView`/`ensureOneTarget` 均登记 `mediaWraps`，与 `裹=false` 矛盾；实际入口是全局 `View.setBackground/setBackgroundDrawable` after 钩子 `onTileBackgroundChanged(v)`（dev-1171）的通用浅底白卡分支 `isMainQsCoverCandidate(v, cur)`：行是 880x159 非文字控件、`isQsLightCardDrawable(GlassPillDrawable)` 因类名含 `Drawable` 返回 true、且 `v.isShown` 为真（面板窗自身可见，与 QS 是否展开无关），于是 `wrapQsTile(row, GP)` 构造 `MediaGlassDrawable(v, orig=GP, v)` 并登记 `qsTileSaved/qsTileTargets`（不写 `mediaWraps`）。行随即被当作主 QS 磁贴（`isMainQsBoundaryHost=true`）走横屏 x≥1200 界裁 + zone="磁" B 模糊/AGSL 边带，把整颗 `GlassPillDrawable` 顶掉；`repaintColumnRows` 重挂 GP 后钩子又包回，对应 `底置6` 与 `GP↔MediaG>GP` 翻转。
+- 结论先行：本版**只做两件事**——① 自家注入窗（`bubblecapsule_*`，`isOwnCapsuleWindowView`）不进入 QS 磁贴换底/包裹/扫描链；② 已被误包的行就地还原原底并摘出 qs 名单。不改任何模糊半径/圆角/坐标/材质/淡出/节拍规则，主 QS 磁贴（`NotificationShadeWindowView` 内）路径不变。
+- 修改（`ShadeGlassSkin.kt`）：
+  1. 新增诊断计数 `ownQsSkipCnt/ownQsSkipInfo`（`noteOwnQsSkip`，200ms 节流）与 `ownQsUnwrapCnt/ownQsUnwrapInfo`；`summary()` `自窗[...]` 追加 `钩拦N 摘N 钩末=… 摘末=…`。
+  2. 新增 `releaseOwnQsWrap(v, why)`：宿主底为 `MediaGlassDrawable` 或登记在 `qsTileSaved/qsTileTargets` 时，先从 `qsTileSaved` 移除、从 `qsTileTargets` 移除该 v；若当前底是 `MediaGlassDrawable` 则用 `tileBgSelf` 自保护把 `v.background` 还原为 `cur.orig`（即原 `GlassPillDrawable`）并 `invalidate`，计 `摘N`。
+  3. `onTileBackgroundChanged(v)` 最前：`isOwnCapsuleWindowView(v)` → `noteOwnQsSkip("钩")` + `releaseOwnQsWrap("钩")` 后直接返回。
+  4. `wrapQsTile(v, cur, forceEditTile)` 入口（`cur is MediaGlassDrawable` 之后）：`isOwnCapsuleWindowView(v)` → `noteOwnQsSkip("包")` + `releaseOwnQsWrap("包")` 返回 false，覆盖全部扫描/探针/编辑态调用点。
+  5. `isMainQsCoverCandidate(v, d)` 入口：`isOwnCapsuleWindowView(v)` 直接返回 false，自家窗视图永不进入 QS 浅底白卡候选。
+  6. `applyQsTrans()` 遍历 `qsTileTargets`：遇自家注入窗行 `releaseOwnQsWrap(v, "扫")` 并跳过。
+  7. `MediaGlassDrawable.draw`：宿主是自家注入窗时 `noteOwnMediaPath` 后 `releaseOwnQsWrap(host, "绘")`，本帧直接 `drawOrigOnly(canvas)`（画原底 GP）并 return，绝不走 `drawMedia` B 路径。
+- 明确不做：不把 `isQsLightCardDrawable` 的「类名含 Drawable」口径改掉（影响面未验证）；不动主 QS 磁贴的隐藏态重包（dev-1216 §19.370，系统换底后当场包回避免下拉首帧露白）；不改 `GlassPillDrawable`、`RowBlurRegions`、`HostInboxPanel` 移窗补拍；未 commit/tag/push、未删旧回溯点。
+- 复测指引：横屏守护局让大胶囊划走/小面板 3–4 行只剩顶带场景复现；心跳 `底=` 应从 `MediaG>GP(…)` 变为稳定 `GP(…)`，`底置` 不再持续增长；收起通知/控制中心导出精简诊断，看 `自窗[裹扫… 媒绘… 钩拦N 摘N … 媒末…]`：`钩拦/摘` 应>0、`媒绘` 不再随帧暴涨；正常帧/异常帧对比截图 + SF 探针仍 7 区。
+- 版本：`BuildTag.DIAG_BUILD=dev-1364`；改前/改后源码（BuildTag/ShadeGlassSkin）与规格备份至 `回溯点 dev-1364/`。
+
+### §19.536 dev-1365（vc618）测试台大胶囊建窗失败原因回传：守护分量/保持态/窗口异常不再只给 ok=false（2027-01-01）
+
+- 现象：dev-1363 真机日志（12_54 起新进程，12:58:38 测试台点「新消息大胶囊」）显示 `CapsuleRouter ... 统一走大面板 ... showBigMessageAttempt hadWindow=false count=1` → `建窗返回 ok=false` → `RECOVER ... 重建实例重试` → 二次仍 false → `FALLBACK 大面板失败 pkg=com.taobao.taobao`，但 `ROUTE 承载模式=1 强制不回落，本次不换承载`；测试台只看得到 `ok=false`，无法区分是守护拦截、保持态、视图未就绪还是 WindowManager 拒绝 addView。旧代码中 `MediaWindowFactory.ensureWindow` 的守护分支为静默 `return false`，`attachWindow`/`addView` 异常只写 `GlassStyle.attachFail`，`MediaIslandView.showMessage` 的保持/空视图分支也直接 false。
+- 口径（只读取证，不改任何拦截/回落/承载规则）：
+  1. `BigCapsulePanelHost` 新增 `@Volatile var lastFailReason: String?` 与 `clearFailReason()`；成功建窗/成功展示清空，测试台复位与切换承载时清空。`reset()` 不清原因，保证 RECOVER 重建后第二次失败仍可覆盖/保留首次结论。
+  2. `GameGuard.stateText()` 输出 `supp/local/external/appGame/appVideo/videoLocal/videoExternal/peek` 八个分量；守护静默拦截分支改为写 `lastFailReason="守护拦截 ..."` 并发 `IslandTapDiag SKIP/GameGuard`（注明测试台未传 force）。
+  3. `CapsuleInterruptHold.active()` 拦截分支（建窗与展示两处）写 `保持:<stateText>` 并发 `SKIP/CapsuleInterrupt`；`showMessage` 视图未就绪写 `root/row/params` 三态。
+  4. 窗口添加失败汇总 Dialog 通道 `GlassStyle.attachFail` 与兜底 `wm.addView` 异常类名+message 前 100 字，写 `窗口添加失败 ...` 并发 `CRASH/MediaWindow`；`showMessageOnly` 对未记录的 false 补 `ensureWindow=false（未记录分支）`。
+  5. `IslandOverlayService.showBigMessageAttempt`：外层异常写 `建窗抛异常 ...`；`FALLBACK 大面板失败 ... 因=<reason>`；`RECOVER ... 因=<reason>`；强制不回落 `ROUTE ... 因=<reason>`。测试台 `CapsuleTestActivity.refreshLog()` 既有事件流直接展示，无需新 UI。
+- 明确不做：**不**把测试台点击改成 `force=true`（是否允许测试操作绕过游戏守护属行为口径变更，待用户确认）；**不**改 `CARRIER_UI` 强制不回落策略；**不**改守护判定、保持态判定、窗口类型/权限；不改 QS 换底与 dev-1364 自家窗豁免；未 commit/tag/push、未删旧回溯点。
+- 复测指引：游戏/守护态与桌面态分别在测试台点「新消息大胶囊」；失败时测试台记录应直接出现 `因=守护拦截 supp=true ...`、`因=保持:...`、`因=窗口添加失败 dialog=... addView=...` 或 `因=视图未就绪 ...`；把该条事件与完整诊断「承载原因」、logcat `CapsuleRouter/IslandWM` 一并回传。
+- 版本：`BuildTag.DIAG_BUILD=dev-1365`；改前/改后源码（BuildTag/BigCapsulePanelHost/GameGuard/MediaWindowFactory/MediaIslandView/IslandOverlayService/CapsuleTestActivity）与规格备份至 `回溯点 dev-1365/`。
+
+### §19.537 dev-1366（vc618）QS 添加/收纳面板停用 AGSL、改用模块纯色底（保留系统模糊）
+
+- 背景：用户在 dev-1365 之后确认“卡顿最大是可见磁贴每帧玻璃全链路”，明确要求「面板添加期间停用 AGSL，用我们的颜色作为背景」；三项确认结果为：底色用 **solidTint 纯色兜底**、**只停 AGSL 保留系统模糊**、范围**只改添加/收纳面板**（`tile_edit_scroll_view` 内磁贴）。
+- 生效口径（仅限 `storageScrollViewOf(host) != null`，即 `tile_edit_scroll_view` 后代；含 `qsEditMode` 未识别到的“独编”路径；普通主 QS、通知卡、胶囊盒、横屏 `x=1200` 界线、滑块形状与触摸/ripple 均不改）：
+  1. `drawMediaInner()`：凡 `isAddPanelFlatHost(host)` 且玻璃通路放行（`on`）时，不再进入 AGSL 分支——不调用 `buildPlan()`、不画 edgeOnly 边缘/整面玻璃/`drawQyinCoat()`；`frostedB` 时仍先调用 `drawBNativeBlurCenter()` 保留系统 B 模糊中心（并沿用收纳视口裁剪/park 口径），之后调用 `drawAddPanelFlatFill()` 叠一层 `GlassStyle.solidTint(ctx)` 纯色圆角底（半径沿用 `mediaRadius()`，alpha=宿主 `drawAlpha`×solidTint alpha）。若 B 中心因引擎失败（`bMissAllowsSnapshot`）仍继续画纯色底并返回 true；若因 `bstop`（退场/不可见/界裁等）拒绝则保持原返回 false 口径。非磨砂时直接画纯色底返回 true，不再走整面 AGSL。
+  2. `EditAgslOverBlurDrawable.draw()`（`qsEditMode` 真时的编辑组合背景）：`addPanelFlat` 时跳过 `probeEditBoundaryCross()` 只读采样；第 1 步系统 `blur` 绘制完全保留，第 2 步不再调 `drawEditFrostedRim()` / `glass.draw()`，改为在 `clip` 内调用 `drawAddPanelFlatFill()` 画 solidTint 纯色圆角底（`keptBlur` 记录当帧是否画出系统模糊）。
+  3. 退出恢复：不做任何状态缓存；退出添加面板或收纳列表不可见后，下一次正常绘制自动回到原玻璃路径（或按 dev-1329/1330/1331 口径裁剪/早退）。不改 `GlassStyle` 颜色/浓度口径、`solidTint` 计算公式、AGSL 公式、圆角来源、滚动裁剪与既有 `收滚裁/空停/快外/精/跳` 计数。
+- 诊断：`bStatText()` 新增 `添平[直N/组M/糊K]` 与 200ms 节流 `平末[...]`；`直`=`drawMediaInner` 直接路径（收纳磁贴常规路径），`组`=`EditAgslOverBlurDrawable` 组合路径，`糊`=当帧保留了系统 B 模糊的次数。`BuildTag.DIAG_BUILD="dev-1366"`，版本仍 `1.06.18/vc618`。
+- 明确不在本版：不改 120ms `sweepEditVisibleTiles` 扫描频率、不改滚动回调 `parkStorageOverflowBBlur` 全缓存扫描、不加高速保护带（原方案 A 不再启用）、不改滚动期全停方案 B、不改编辑页顶部已添加磁贴（保持原玻璃）。
+- 备份：`回溯点 dev-1366/`（before-src/after-src：`ShadeGlassSkin.kt`、`BuildTag.kt`，before/after sha256、spec-before/spec-after、apk-sha256）。未 commit/tag/push。
+- 复测：安装并重启 SystemUI → QS 编辑 → 右下角「+ 添加」→ 快速 fling 收纳列表 2~3 次。预期：面板内磁贴不再出现 AGSL 折射/高光边缘，显示为系统模糊+模块纯色圆角底；普通主 QS/通知卡玻璃不变；诊断 `添平[...]` 增长（`糊` 随磨砂模式增长），`滚帧均耗时/卡顿/峰值` 与 `收滚裁/空停/快外/跳` 仍可观察；退出编辑后磁贴恢复原玻璃。
+
+### §19.538 dev-1367（vc618）QS 添加面板卡顿只读分段耗时诊断（不改外观/绘制/扫描规则）
+
+- 背景：dev-1366 真机诊断（14:47:57）显示 `添平[直3064/组0/糊3064]` 证明停 AGSL 分支已生效，但滚动仍 `滚帧363/均48ms/卡267/峰150ms`，且 `玻绘13885次/386ms/峰2916us` 表明 `drawMedia` 的 CPU 累计仅 386ms，48ms 均帧不花在 AGSL CPU 上。用户选择“先加只读分段耗时诊断”：不改外观、不改任何绘制/扫描/裁剪规则，只加计时，判断剩余耗时在 UI 扫描（手写 Kotlin 逻辑）、View/RenderThread/SF 还是 GPU。
+- 改动（全部只读计时；`ShadeGlassSkin.kt`）：
+  1. 新增计时字段 `pdSegSumUs/pdSegMaxUs/pdSegCnt`（8 段）、`pdPreN/SumUs/MaxUs`、`pdBusyPreN/SumUs/MaxUs`、`pdFrameBusy`、`pdMediaN/SumUs/MaxUs`、`pdBBlurN/SumUs/MaxUs`、`pdScrollParkN/SumUs/MaxUs`；`pdTime(idx, block)` 仅在 `lastShadeTouchAt` 600ms 内计时，`System.nanoTime()` 微秒。
+  2. `qsPreDraw`：`pdFrameBusy=false` 后包整个 `enforceQsState()` 计 `预N次均/峰us`；若帧尾 `qsScrollBusy` 判定滚动态则同步累计到 `滚预N次均/峰us`（滚动帧内的 preDraw 合计）。
+  3. `enforceQsState` 细分 8 段 `段[...]`：`显包`=`anyTargetVisible` 的 `qsTileTargets.any{visibleFraction}`；`滞回`=`staleTiles` 的 `qsTileTargets.none{visibleFraction}`；`编态`=`updateQsEditMode()`；`编标`=两处 `for(tv) markEditGlassTile(tv)`；`过态`=`applyQsTrans()`；`编扫`=`sweepEditVisibleTiles(now)`；`主扫`=`sweepQsVisibleTiles(now)`；`紧补`=`tightRescanVisibleQs(now, becameVisible)`。
+  4. `drawMedia` 改同名 wrapper 计时（原实现改名 `drawMediaImpl`），累计 `玻绘N次均/峰us`；`drawBNativeBlurCenter` 同法（`drawBNativeBlurCenterImpl`），累计 `B糊N次均/峰us`；`parkStorageOverflowBBlur` 同法（`parkStorageOverflowBBlurImpl`），累计 `滚停N次均/峰us`。
+  5. `summary()` 在 `滚帧...玻绘...` 行后追加 `pdSummaryText()` 输出：`耗段[预N次均Xus峰Yus 滚预N次均Xus峰Yus 玻绘N次均Xus峰Yus B糊N次均Xus峰Yus 滚停N次均Xus峰Yus 段[显包均/峰×次 滞回... 编态... 编标... 过态... 编扫... 主扫... 紧补...]]`。
+- 判读口径：若滚动期 `滚预` 远小于帧间隔（48ms），且 `段[...]` 各 segment 合计也小，则卡顿主要在 View 自身 draw / RenderThread / SF / GPU（下一步再考虑滚动期停 B 模糊或降载）；若 `滚预` 或某段接近 48ms，则该段（如 `显包/滞回/编态/过态/紧补`）即主因，可针对优化（如按 `qsEditMode` 跳过全目标 `visibleFraction` 或缓存）。`玻绘/B糊/滚停` 与 `滚预` 分开统计，互不重叠计入。
+- 明确不做：不改 `添平` flat 分支、不改系统模糊、不改 120ms 节流、不改任何触发条件/裁剪/圆角/颜色；不调 `logcat` 频率。未 commit/tag/push、未删旧回溯点。
+- 版本：`BuildTag.DIAG_BUILD=dev-1367`（1.06.18/vc618）；APK `气泡胶囊 1.06.18 dev-1367.apk`（1,981,660 字节，SHA256 `ba731a65b57ff8ec23c923eb6944b870935ae2b58c151f66d224b069f4c5cdb0`，签名证书 SHA-256 `58f60ad7…e9ac28`）。
+- 备份：`回溯点 dev-1367/`（before-src 取 dev-1366 after-src 的 `ShadeGlassSkin.kt`/`BuildTag.kt`，before-sha256、spec-before；after-src/after-sha256/spec-after/apk-sha256 同步补齐）。
+- 复测：安装并重启 SystemUI → QS 编辑 → 添加面板快速 fling 2~3 次 → 收起通知/控制中心后导出精简诊断，回传 `耗段[...]` 一行与 `滚帧` 行。
+
+### §19.539 dev-1368（vc618）QS 添加面板磁贴：停系统 B 模糊，改整面 AGSL + 模块纯色底（保留 Qyin 光感）
+
+- 背景：dev-1367 完整诊断（15:26:21）实测 `滚帧523/均20ms/卡202/峰89ms`；`耗段[预3580次均607us峰47201us 滚预522次均1413us峰10512us 玻绘22653次均62us峰4826us B糊10164次均41us峰5261us 滚停741次均113us峰2060us]`，`段`（显包14µs/滞回6/编态4/编标67/过态47/编扫9µs）——手写 UI 线程合计约 2.5~4ms/帧，远小于 20ms 均帧；剩余耗时在 UI 线程外，最大嫌疑是保留的系统 B 模糊（`B糊成9481`、`通糊[BackgroundBlurDrawable r=180]`，滚动窗内约 19 次/帧）。用户 2027-01-01 明确指示「把系统模糊改成agsl，agsl背景用我们纯色底看看」，并确认：AGSL 叠 Qyin 光感、透明度用 宿主alpha×solidTint alpha、按拟改条目实施。
+- 生效口径（仅限 `isAddPanelFlatHost()` = `tile_edit_scroll_view` 后代磁贴，含 `qsEditMode` 未识别的“独编”路径；主 QS、顶部已添加磁贴、通知卡、滑块、详情、横屏 `x=1200` 界线均不改）：
+  1. **停系统 B 模糊**：`drawMediaInner` 添平面板分支不再调用 `drawBNativeBlurCenter()`、不再登记/更新系统 `BackgroundBlurDrawable` 模糊区，并 `parkBBlur(host)` 清掉可能残留的旧 B 模糊区；`EditAgslOverBlurDrawable.draw()` 的添加面板组合路径不再画第 1 步系统 `blur`，改为 `parkBlurDrawable(blur, edit=true)` 停用。
+  2. **整面 AGSL + 纯色底**：新增 `drawAddPanelSolidAgsl()`：`content` 输入改为按 `GlassStyle.solidTint(ctx)` RGB 生成并缓存的 4×4 纯色 `Bitmap`（`LruCache<Int,Bitmap>(4)`，不读壁纸/实时条带快照，不走 `buildPlan()` 帧源门槛）；直接构造 `Plan`：`texScale=1f`、`offset=0`、`radius=addPanelFlatRadius`、`tint=0`（不二次染 liveTint）、`clarity/ripple` 同主 QS（`qyinOn→qyinClarity`、`rippleOn`）、`gp=GlassStyle.gpuParams`、`alpha=宿主drawAlpha×solidTint自身alpha/255`；调用现成 `draw(host, canvas, plan, edgeOnly=false)` 画整面（含 `uEdgeOnly=0`、`fullBand=false`）。
+  3. **Qyin 光感**：`drawQyinCoat(view, canvas, plan, force=false)` 增 `force` 参数；`drawAddPanelSolidAgsl` 在 `aSolid<0.8`（`draw()` 内默认跳过）时以 `force=true` 补叠同一 `QyinGlassFx.drawCoat`，观感与主 QS AGSL 光感同款。
+  4. **回退**：`GlassGpu` 不可用、绘制失败或 `solidTint` 透明为 0 时退回 `drawAddPanelFlatFill()` 纯色圆角底（仍不画系统 B 模糊、不回退系统白底/原底）。非磨砂（透明/纹理）档同样走整面 AGSL 纯色底，失败再退纯色填充。
+  5. **诊断**：`添平[直N/组M/糊K]` 改为 `添平[直N/组M/玻K]`（`玻`=成功画成 AGSL 纯色底的次数，`平末` 显示 `直/组+玻 或 纯色`）；`qsGpuDrawCnt/qsGpuDrawUsSum/qsGpuDrawUsMax` 同步累计添平面板 AGSL 耗时；修复 dev-1367 `pdSummaryText()` 中 `段` 标签 `$segNames[i]` → `${segNames[i]}`（此前显示为 `[Ljava.lang.String;@…`）。
+  6. 退出添加面板：下一次正常绘制自动回到原玻璃路径（含系统模糊 + AGSL 边缘带），不需缓存复位；`restoreAddPanelTiles` 等既有逻辑不动。
+- 明确不做：不改主 QS/通知卡/滑块/详情/胶囊盒的 AGSL 与 B 模糊流程；不改 `GlassStyle.solidTint/liveTint/gpuParams` 公式、`GlassGpu` AGSL 着色器公式、`mediaRadius`、圆角、文字颜色；不改 120ms 扫描与滚动回调 `parkStorageOverflowBBlur`；未 commit/tag/push、未删旧回溯点。
+- 版本：`BuildTag.DIAG_BUILD=dev-1368`（1.06.18/vc618）；APK `气泡胶囊 1.06.18 dev-1368.apk`（1,981,660 字节，SHA256 `4a86dc777593b5b6531b54fc67498bbd47a6b05dce1d3238223fa40b962975eb`，证书 SHA-256 `58f60ad7…e9ac28`）。
+- 备份：`回溯点 dev-1368/`（before/after-src：`ShadeGlassSkin.kt`、`BuildTag.kt`，sha256、spec-before/after、apk-sha256）。
+- 复测：安装并重启 SystemUI/手机 → QS 编辑 → 添加面板内观察磁贴应为「模块纯色底 + AGSL 立体高光/边缘 + Qyin 光感」，不再有系统实时模糊；快速 fling 看 `滚帧/耗段`，`添平[...]` 的 `玻` 应随绘制增长、`B糊` 不再因添加面板增长；诊断完整导出。
+
+### §19.540 dev-1369（vc618）添加面板 AGSL 纯色底去掉 Qyin 光感 + 滚动帧间隔直方图/慢帧上下文（只读）
+
+- 背景：dev-1368 真机完整诊断（16:01:08）确认 `添平[直4652/组0/玻4652]` 全部走整面 AGSL 纯色底、0 回退，`光感=13548` 光感在叠；但帧统计反而变差：`滚帧483/均30ms/卡231/峰195ms`（dev-1367 为 `523/均20ms/卡202/峰89ms`），`滚预483次均2122us峰14132us`，`玻绘25080次均77us峰4998us`，`预1366次均1341us峰75487us`。用户反馈「卡顿感更强」，并要求「先4 把光感去掉」：去掉添加面板 AGSL 纯色底的 Qyin 光感，同时补一条只读的帧间隔直方图确认剩余卡顿形态。
+- 改动（`ShadeGlassSkin.kt`，只影响添加/收纳面板 AGSL 纯色底 + 新增只读统计）：
+  1. **去掉光感**：`Plan` 新增 `noCoat: Boolean = false`；`draw()` 末尾改 `if (!edgeOnly && !plan.noCoat) drawQyinCoat(view, canvas, plan)`；`drawAddPanelSolidAgsl()` 构造 `Plan(..., noCoat = true)` 并删除原 `drawQyinCoat(host, canvas, plan, force = true)` 补叠。这样添加/收纳面板磁贴只画「整面 AGSL + solidTint 纯色底」，不再有 Qyin 光感（clipPath + 2 层 LinearGradient）；主 QS/通知卡/滑块/详情/胶囊盒的光感路径完全不变（`drawQyinCoat` 的 `force` 参数保留，其他调用 `force=false` 行为同旧）。
+  2. **滚动帧间隔直方图**：新增 `scrollHist: IntArray(7)`，在 `qsPreDraw` 的滚动帧 `dt` 统计处按 `<12 / 12-17 / 17-24 / 24-34 / 34-50 / 50-100 / ≥100 ms` 分桶累计；`summary()` 在 `滚帧…玻绘…` 行后输出 `帧布[<12:a/12-17:b/17-24:c/24-34:d/34-50:e/50-100:f/≥100:g]`。
+  3. **慢帧上下文**：新增 `lastPreDrawUs`（每帧 `enforceQsState()` 耗时，`qsPreDraw` 写入）与 `slowFrameInfo`；当滚动帧 `dt ≥ 50ms` 时记录 `慢帧末[dt ms 预Xms 编0/1 玻绘N B糊M]`（`预` 为该帧自身 preDraw 耗时，`玻绘/B糊` 为当时累计调用数），用于判断大卡顿帧是否由我们 UI 线程造成。全部只读统计，不改任何绘制/扫描/裁剪/形状/颜色/开关。
+- 明确不做：不改 AGSL 着色器公式与参数（`gp/clarity/ripple` 读取不变）、不改系统 B 模糊停用口径、不改 120ms 扫描与 `parkStorageOverflowBBlur`、不改主 QS 等其它路径光感、不改 `添平[直/组/玻]` 诊断字段。
+- 版本：`BuildTag.DIAG_BUILD=dev-1369`（1.06.18/vc618）；APK `气泡胶囊 1.06.18 dev-1369.apk`（1,981,660 字节，SHA256 `9660c49269a388afc6df0cc6accdbcb33a56c8a16f73440618d2991093ce78b5`，证书 SHA-256 `58f60ad7…e9ac28`）。
+- 备份：`回溯点 dev-1369/`（before/after-src：`ShadeGlassSkin.kt`、`BuildTag.kt`，sha256、spec-before/after、apk-sha256）。未 commit/tag/push。
+- 复测：安装并重启 SystemUI/手机 → QS 编辑 → 添加面板快速 fling 2~3 次 → 收起通知/控制中心导出**完整诊断**，回传 `滚帧…帧布[…] 慢帧末[…] 耗段[…]` 与 `添平[…]`/`光感=`，对照 16:01:08 看：① 光感是否不再叠加（`光感` 不随添加面板增长、观感少一层柔光）；② 帧分布是「普遍 24-34ms」还是「多数快 + 少数 ≥50ms 慢帧」；③ 慢帧的 `预Xms` 是否接近该帧 `dt`。
+
+### §19.541 dev-1370（vc618）QS 添加/收纳面板滚动期降载：fling/滚动中只画纯色圆角底，停稳恢复整面 AGSL 纯色底（无光感）
+
+- 背景：dev-1369 真机完整诊断（16:14:28）`滚帧1662/均23ms/卡553/峰406ms`，新增的帧直方图 `帧布[<12:735/12-17:214/17-24:136/24-34:149/34-50:242/50-100:162/≥100:19]` 显示卡顿是「少数帧长尾」而非普遍慢（57% 帧 <17ms，25.5% 帧 ≥34ms 含 19 帧 ≥100ms）；`慢帧末[55ms 预0ms 编0 …]` 与 `滚预1662次均1220us峰23786us`、`段[显包9/滞回5/编态3/过态94/主扫71/紧补9 µs]`、`玻绘46024次均107us`、`B糊13350次均52us` 表明 UI 线程手写逻辑每帧约 3~5ms，长尾在 View 自绘 + RenderThread/GPU 阶段，最大嫌疑是每块可见磁贴每帧一次的整面 AGSL RuntimeShader 填充。用户选方案 1：「fling/滚动期间临时不画 AGSL，只画纯色圆角填充，停稳恢复 AGSL 纯色底」，确认按拟改条目实施。
+- 生效口径（仅限 `isAddPanelFlatHost()` = `tile_edit_scroll_view` 后代磁贴，含「独编」路径；`drawMediaInner` 直绘与 `EditAgslOverBlurDrawable.draw` 编辑组合层两条路径共用同一判定）：
+  1. **滚动时间戳**：`attachStorageScrollClipListener(sv)` 的 `OnScrollChangedListener` 内新增 `storageLastScrollAt = SystemClock.uptimeMillis()`（先写时间戳，再 `parkStorageOverflowBBlur(sv,"滚")`，行为不变）；新增 `isAddPanelScrolling(host)`：`storageLastScrollAt>0 && now-storageLastScrollAt<120` 视为滚动中（回调里会 `attachStorageScrollClipListener` 兜底挂载）。
+  2. **滚动中只画纯色圆角底**：新增 `drawAddPanelFlatAuto(host,canvas,radius,alpha)`：滚动中调 `drawAddPanelFlatFill()`（颜色 `GlassStyle.solidTint`、alpha=宿主 drawAlpha×solidTint alpha、半径 `addPanelFlatRadius`/`mediaRadius`），不调用 `drawAddPanelSolidAgsl()`（不录 RuntimeShader、不调 `draw()`）；系统 B 模糊照旧停用（`parkBBlur`/`parkBlurDrawable`），不回退系统白底/原底。
+  3. **停稳恢复**：距最后一次滚动回调 ≥120ms 自动恢复 dev-1368/1369 的整面 AGSL 纯色底（`noCoat=true`、无 Qyin 光感），无额外状态复位；`drawAddPanelFlatAuto` 在非滚动时 `agslOk` 成功计数 `滚玻`，失败退回 `drawAddPanelFlatFill`。
+  4. **诊断**：`添平[直N/组M/玻K]` → `添平[直N/组M/玻K/滚色J/滚玻R]`：`直`/`组`/`玻` 含义不变（滚动纯色也计入 `直`，`玻` 仅 AGSL 成功）；`滚色`=滚动期纯色填充次数，`滚玻`=停稳后整面 AGSL 成功次数（含直绘与编辑组合层）；`平末` 200ms 节流，滚动时显示 `滚色 <类名> WxH`；`bAdd` 滚动期标签 `平滚色`。
+- 明确不做：不改主 QS/顶部已添加磁贴/通知卡/滑块/详情/胶囊盒/横屏 `x=1200` 界线；不改 120ms 扫描节流、`parkStorageOverflowBBlur`、`storageEarlyOutsideReject` 离屏短路、`GlassGpu` 着色器与 `gp/clarity/ripple` 读取、`solidTint` 公式、圆角、字色、系统 B 模糊停用口径；未 commit/tag/push、未删旧回溯点。
+- 版本：`BuildTag.DIAG_BUILD=dev-1370`（1.06.18/vc618）；APK `气泡胶囊 1.06.18 dev-1370.apk`（1,981,660 字节，SHA256 `2669bdc7228ef2f4d7c031d1ba28632b26ada9b5abe4b64fb0e271fb01b97dfe`，证书 SHA-256 `58f60ad7…e9ac28`）。
+- 备份：`回溯点 dev-1370/`（before/after-src：`ShadeGlassSkin.kt`、`BuildTag.kt`，sha256、spec-before/after、apk-sha256）。
+- 复测：安装并重启 SystemUI/手机 → QS 编辑 → 添加面板快速 fling 2~3 次 → 收起通知/控制中心导出**完整诊断**，对照 16:14:28 看：① `添平[…]` 中 `滚色` 随 fling 增长、`滚玻` 主要在停稳后增长；② 观感：滚动中磁贴为纯色圆角块（无立体高光/边缘），停稳后恢复 dev-1369 的 AGSL 纯色玻璃；③ `帧布[…]` 的 ≥34ms 长尾是否明显收窄、`玻绘` 均耗时/次数是否大降；若长尾不变，则瓶颈在系统自身绘制/合成而非模块 AGSL。
+
+### §19.542 dev-1371（vc618）QS 添加/收纳面板磁贴：停用整面 AGSL，改为「模块 solidTint 纯色圆角底 + Qyin 光感」，滚动/停稳一致（撤销 dev-1370 滚动期纯色降载）
+
+- 背景：dev-1370 两场诊断（16:33:21 `滚帧239/均27ms/峰92ms`、16:40:03 `滚帧714/均21ms/峰92ms`，合计帧布 950 帧：`<17ms 46.7% / 17-24 9.6% / 24-34 16.7% / 34-50 18.1% / 50-100 8.8% / ≥100 0%`）显示滚动期改纯色后 ≥34ms 长尾仍在（dev-1369 为 25.5%，两场合计 23.3%），UI 线程 `滚预` 均 1.4ms → 卡顿主体不在 AGSL/手写逻辑。用户 2027-01-01 指示「把 AGSL 改成光感，底色还是我们的颜色试试」，并补充「滚动时也是叠加光感」（滚动与停稳口径一致）。
+- 生效口径（仅限 `isAddPanelFlatHost()` = `tile_edit_scroll_view` 后代磁贴，含「独编」路径；`drawMediaInner` 直绘与 `EditAgslOverBlurDrawable.draw` 编辑组合层共用 `drawAddPanelFlatAuto`）：
+  1. **停用整面 AGSL**：删除 `drawAddPanelSolidAgsl()` 与 `addPanelSolidBitmap/addPanelSolidBmps`（不再录 RuntimeShader、`qsGpuDraw*` 不再因添平面板增长）；`Plan.noCoat` 参数保留但不再由添平面板使用。系统 B 模糊照旧停用（`parkBBlur`/`parkBlurDrawable`），不回退系统白底。
+  2. **纯色圆角底**：`drawAddPanelFlatFill()`（`GlassStyle.solidTint`、alpha=宿主 drawAlpha×solidTint alpha、半径 `addPanelFlatRadius`/`mediaRadius`）不变。
+  3. **Qyin 光感**：`drawQyinCoat(plan, force)` 拆出 `drawQyinCoatRaw(view, canvas, w, h, radius, alpha): Boolean`（原 `drawQyinCoat` 改为调用它，行为不变）；新增 `drawAddPanelCoat(host, canvas, radius, alpha)` 在纯色底上叠同一 `QyinGlassFx.drawCoat`（圆角 `clipPath`、强度 `clarity/100×0.6×aSolid`，`aSolid`=宿主 alpha×solidTint alpha/255，`qyinOn=false`/`clarity=0`/失败返回 false 保留纯色底）。
+  4. **滚动/停稳一致**：撤销 dev-1370 `storageLastScrollAt`/`isAddPanelScrolling`/`addPanelRollFillCnt`/`addPanelRollAgslCnt` 及 `OnScrollChangedListener` 内时间戳写入；`drawAddPanelFlatAuto` 恒为「纯色底 + 光感」，滚动中同样叠光感。
+  5. **诊断**：`添平[直N/组M/玻K/滚色J/滚玻R]` → `添平[直N/组M/光K]`（`光`=成功叠光感次数，含直绘与编辑组合层；`直/组` 含义不变）；`平末` 显示 `+光 / 纯色`；`bAdd` 标签 `平玻`→`平光`；`光感=` 计数将随添平面板增长。
+- 明确不做：不改主 QS/顶部已添加磁贴/通知卡/滑块/详情/胶囊盒的 AGSL 与光感；不改 `GlassStyle.solidTint/qyinOn/qyinClarity` 公式、`QyinGlassFx` 梯度、圆角、字色、120ms 扫描、`parkStorageOverflowBBlur`、`storageEarlyOutsideReject`；未 commit/tag/push、未删旧回溯点。
+- 版本：`BuildTag.DIAG_BUILD=dev-1371`（1.06.18/vc618）；APK `气泡胶囊 1.06.18 dev-1371.apk`（1,981,660 字节，SHA256 `e6480e95e0e871be8391b0477f4704151faa0eff8d9566eec09cdfd6000b22b9`，证书 SHA-256 `58f60ad7…e9ac28`）。
+- 备份：`回溯点 dev-1371/`（before/after-src：`ShadeGlassSkin.kt`、`BuildTag.kt`，sha256、spec-before/after、apk-sha256）。
+- 复测：安装并重启 SystemUI/手机 → QS 编辑 → 添加面板观察磁贴应为「模块纯色圆角底 + 上层斜向柔光/右下冷光」，无 AGSL 立体折射/边缘高光；快速 fling 时滚动中同样有光感；导出**完整诊断**看 `添平[直…/组…/光…]`（应随绘制增长、`平末` 为 `直+光`）、`光感=` 随添平面板增长、`滚帧/帧布` 与 16:40:03 对照。
+
+### §19.543 dev-1372（vc618）QS 添加/收纳面板滚动期「原底直通」对照实验：滚动中不叠任何模块层，停稳恢复纯色+光感
+
+- 背景：dev-1371 真机完整诊断（16:56:50，583 帧）`添平[直5048/组0/光5048]` 全部为「纯色底+Qyin 光感」，但 `滚帧583/均31ms/卡316/峰126ms`、`帧布[<12:121/12-17:70/17-24:67/24-34:67/34-50:126/50-100:131/≥100:1]`（≥34ms 占 44.3%），`慢帧末[51ms 预0ms]`；dev-1369/1370/1371 三版在 AGSL、滚动纯色降载、纯色+光感之间切换后长尾始终存在（25%~44%，会话波动大）。为区分「模块覆盖层引发的重绘」与「Flyme 编辑页系统侧自身滚动成本」，用户同意做决定性对照：滚动/fling 中添平面板磁贴完全交系统原底。
+- 生效口径（仅限 `isAddPanelFlatHost()` = `tile_edit_scroll_view` 后代磁贴，含「独编」路径；`drawMediaInner` 直绘与 `EditAgslOverBlurDrawable.draw` 编辑组合层两条路径）：
+  1. **滚动判定**：恢复 `storageLastScrollAt`——`attachStorageScrollClipListener` 的 `OnScrollChangedListener` 先写 `SystemClock.uptimeMillis()` 再执行原 `parkStorageOverflowBBlur(sv,"滚")`；`isAddPanelScrolling(host)` = 已挂监听且 `now-storageLastScrollAt<120ms`。
+  2. **直绘路径滚动中原底直通**：`drawMediaImpl` 添平面板分支在滚动中 `noteAddPanelRollBare()` + `bAdd("磁.平滚直")` 后直接 `return false`：**不** `parkBBlur`、不画纯色/光感、不计 `mediaPainted`；由 `MediaGlassDrawable` 画系统原底并受原生裁剪（此前已 park 的 B 模糊区保持停用态，不在该帧复活）。
+  3. **编辑组合层滚动中原底直通**：`EditAgslOverBlurDrawable.draw` 在 `withdraw`/`forceHidden` 优先分支之后、可见矩形计算之前，若 `addPanelFlat && isAddPanelScrolling`，则 `noteAddPanelRollBare()` + `parkBlurDrawable(blur, edit=true)` + `glass.drawOrigOnly(canvas)` 后返回（与 forceHidden 同画法，受父容器原生裁剪）。
+  4. **停稳恢复**：距最后滚动回调 ≥120ms 自动恢复 dev-1371 口径：`parkBBlur` + `drawAddPanelFlatAuto`（`drawAddPanelFlatFill` 纯色圆角底 + `drawAddPanelCoat` Qyin 光感）；编辑路径同理。无需状态复位。
+  5. **诊断**：`添平[直N/组M/光K]` → `添平[直N/组M/光K/滚直J]`；`滚直`=滚动期原底放行次数（直绘+编辑组合层合计），滚动帧不再计入 `直/组/光`；`平末` 200ms 节流显示 `滚直 <类名> WxH`；`bAdd` 标签 `平滚直`。
+- 观感代价（仅对照实验）：快速 fling 期间磁贴短暂回到系统原色（白/灰底），停稳约 120ms 后恢复模块纯色+光感。
+- 明确不做：不改主 QS/顶部已添加磁贴/通知卡/滑块/详情/胶囊盒/横屏 `x=1200` 界线；不改 `parkStorageOverflowBBlur`、`storageEarlyOutsideReject`、120ms 扫描、`solidTint/qyin` 公式、圆角、字色；不删除 dev-1371 纯色/光感代码（停稳路径继续使用）；未 commit/tag/push、未删旧回溯点。
+- 判读：若滚动中原底直通后 `帧布` ≥34ms 长尾与 `滚帧` 均帧基本不变 → 卡顿在 Flyme 编辑页系统侧（磁贴自绘/RenderThread/SF），模块侧收手并选一个可接受观感版本定版；若长尾明显收窄 → 是模块覆盖层（纯色/光感/每帧属性写入）引发的额外重绘，再做最小覆盖优化（如滚动期只在滚动开始/结束各画一次、跳过每帧 coat）。
+- 版本：`BuildTag.DIAG_BUILD=dev-1372`（1.06.18/vc618）；APK `气泡胶囊 1.06.18 dev-1372.apk`（1,981,660 字节，SHA256 `1bca64425e3bc75f33a6443cfe9c802f3f34da0ac690e5dea7065aae848a10ff`，证书 SHA-256 `58f60ad7…e9ac28`）。
+- 备份：`回溯点 dev-1372/`（before/after-src：`ShadeGlassSkin.kt`、`BuildTag.kt`，sha256、spec-before/after、apk-sha256）。
+- 复测：安装并重启 SystemUI/手机 → QS 编辑 → 添加面板连续快速 fling 2~3 次（留意滚动中是否短暂系统原色、停稳恢复）→ 收起通知/控制中心导出**完整诊断**，回传 `滚帧…帧布[…] 慢帧末[…] 耗段[…]` 与 `添平[…/滚直J]`；建议同一路径、相近时长再滑一次以便与 16:56:50（583 帧/均31ms/≥34ms 44.3%）对照。
+
+### §19.544 dev-1373（vc618）托管目标名单清理：移除 detached 旧磁贴引用 + 回插守卫（不改任何绘制/外观）
+
+- 背景：dev-1372 诊断（17:08:22）`QS失联[因=不可见留玻 … 块217[att43/显0/vis0/fr0/玻211]]` 显示 `qsTileTargets` 累计到 217 个目标，仅 43 个 attached、211 个背景仍是 `MediaGlassDrawable`（dev-1369 `块34`、dev-1371 `块96`、dev-1372 `块217` 逐场增长）。只读排查原因：① `qsTileTargets`（`CopyOnWriteArrayList<View>`）与 `qsTileSaved`（`LinkedHashMap<View, Drawable?>`）均为强引用，detached 旧磁贴 View 被名单强引用无法回收；② 只有 `probeQsNow()` 重建名单时才淘汰 detached，而 `restoreAddPanelTiles()`（退编回插 `addPanelSaved`/`editReleasedSaved`）、`releaseEditGlassTile()`、`restoreOneAddPanelTile()` 回插 `qsTileTargets` 时不判 attached、不设上限，`不可见留玻`（面板收起）也不重建名单 → 跨多轮进出编辑页累积。
+- 改动（`ShadeGlassSkin.kt`，只清名单引用与回插守卫，不改任何玻璃/AGSL/纯色/光感/系统模糊绘制与外观）：
+  1. **新增 `pruneDetachedQsTargets(reason)`**：`qsTileTargets` 中 `!isAttachedToWindow` 的项先按探针同一 detached 口径还原原底（`tileBgSelf` 包裹、`v.background = qsTileSaved.remove(v) ?: ColorDrawable(0)`、`invalidate()`、`qsCleanRestoreCnt++`）再从名单移除；`qsTileSaved` 中未在 `qsTileTargets` 的 detached 键同样还原后移除；`qsSliderTargets`、`addPanelTiles` 中 detached 项只移除名单引用（`addPanelSaved` 状态仍由 `restoreAddPanelTiles` 处理）。attached（含不可见/离屏）项一律不动，保留 dev-1216/1217「永不撤玻」口径。累计移除数记 `pruneDetachedCnt`，末次原因 `pruneDetachedInfo`。
+  2. **调用时机**：`enforceQsState` 内 `sweepQsVisibleTiles` 之后按 120ms 节流（`lastQsPruneAt`）调用一次（O(n) 只读 `isAttachedToWindow`）；`不可见留玻` 分支在 `noteQsLost` 之前调用（"收隐"）；`restoreAddPanelTiles()` 末尾调用（"退编"）。
+  3. **回插守卫**：`restoreAddPanelTiles()` 的 `glassRestored` 回插、`releaseEditGlassTile()`、`restoreOneAddPanelTile()` 改为仅 `v.isAttachedToWindow` 时写 `qsTileSaved[v]` 并在 `qsTileTargets.size < 128 && none{===v}` 时回插 `qsTileTargets`；`restoreAddPanelTiles()` 的 `parkedMigrated`（已有 attached 判断）增加 `qsTileTargets.size >= 128 && none{===v}` 时跳过。128 为回插上限（探针重建上限 96+120，留余量）。
+  4. **诊断**：`noteQsLost` 快照 `块N[att…/显…/vis…/fr…/玻…]` 后追加 `裁N`（`pruneDetachedCnt` 累计值）；`块N` 格式与其它字段不变。
+- 明确不做：不改 `probeQsNow()` 合并/重建与 `dev-1216/1217 永不撤玻` 口径；不改 `MediaGlassDrawable`/`orig` 恢复公式；不改所有绘制路径（AGSL/纯色/光感/系统模糊/B 模糊）、120ms 扫描节流、`parkStorageOverflowBBlur`、`storageEarlyOutsideReject`；不改 dev-1372 的滚动原底直通实验口径；未 commit/tag/push、未删旧回溯点。
+- 版本：`BuildTag.DIAG_BUILD=dev-1373`（1.06.18/vc618）；APK `气泡胶囊 1.06.18 dev-1373.apk`（1,981,660 字节，SHA256 `39b0bdf66449bc57401eefca2ac7454c22e264b539294e8af3ee37d0b408f99b`，证书 SHA-256 `58f60ad7…e9ac28`）。
+- 备份：`回溯点 dev-1373/`（before/after-src：`ShadeGlassSkin.kt`、`BuildTag.kt`，sha256、spec-before/after、apk-sha256）。
+- 复测：安装并重启 SystemUI/手机 → 连续进出 QS 编辑/添加面板 5~8 次（可顺便快划）→ 收起通知/控制中心导出**完整诊断**，对照：`QS失联[…块N[att…/…] 裁N]` 中 `块N` 应稳定在在窗磁贴量级（约 ≤60）、`att` 接近 `块`、`裁N` 随进出增长；主 QS/编辑页/添加面板玻璃观感与 dev-1372 一致（本版不改绘制）。
+
+### §19.545 dev-1374（vc618）添加面板 fling 滚动链降载对照：跳过高频 invalidate/park，停稳补一次 + `滚链` 计数
+
+- 背景：用户以 LSPosed 禁用模块并重启做基线，QS 添加/收纳面板原生快划「非常丝滑」，确认卡顿由模块引入。dev-1372 已让添加面板磁贴滚动中原底直通（无 AGSL/纯色/光感/B 模糊绘制），但滚动时模块的滚动联动仍在执行。代码只读定位到三条高频链路：
+  1. 收纳列表子 View 滚动回收/位移触发 `onViewMoved(offset=true)` → `invalidateGlassSubtree(mover)`（每次最多 160 节点 BFS）+ `invalidateOffsetOverlayTargets`；
+  2. 编辑态纵向 `scrollTo` 经 12ms 节流调用 `invalidateQsMoveTargetsThrottled()`，一次 invalidate `qsTileTargets/qsSliderTargets/qsDetailTargets/addPanelTiles` 全部目标；
+  3. `OnScrollChangedListener` 每次滚动调用 `parkStorageOverflowBBlur(sv,"滚")`，且 `sampleStandalonePanel()` 采样时也会以 `"采"` 调用 overflow park。
+- 本版为**临时性能对照口径**（仅作用于 `tile_edit_scroll_view` 收纳/添加面板滚动窗口；主 QS 横滑、通知、滑块、详情、媒体卡、胶囊盒等路径不变）：
+  1. 新增 `storageLastScrollAt` 120ms 滚动窗口判断 `isStorageRollRecent(sv)`；`attachStorageScrollClipListener()` 记录 `lastStorageScrollSv`，滚动回调只更新时间戳、累计 `park跳` 并安排停稳任务，不再逐帧 `parkStorageOverflowBBlur("滚")`。
+  2. `sampleStandalonePanel()` 的 `"采"` park 在同一滚动窗口内跳过并安排停稳补 park；非滚动时行为不变。
+  3. `onViewMoved(offset=true)` 中，若 `isAddPanelScrolling(mover)` 为真，跳过 `invalidateGlassSubtree()` 与 `invalidateOffsetOverlayTargets()`，累计 `偏跳` 并安排停稳任务；页面级 mover 与非收纳容器位移不走此分支。
+  4. `onQsScrollTo()` 识别收纳容器纵向滚动（`isStorageScrollView(v)` 或 `storageScrollViewOf(v)`），更新滚动时间戳并累计 `移`；当原条件 `qsEditMode && dy!=0` 会触发全量 invalidate 时，滚动窗口内跳过该次调用，累计 `刷跳` 与当次四类目标总数 `×N块`。横向分页 `dx!=0` 不跳过。
+  5. 新增合并的 `addRollSettleRunnable`（最后一次滚动事件后 140ms 执行一次）：`parkStorageOverflowBBlur(sv,"停补")`，并对 `qsTileTargets/qsSliderTargets/qsDetailTargets/addPanelTiles` 中 attached 目标统一 `invalidate()` 一次，恢复停稳后的纯色+光感/玻璃采样坐标；连续滚动通过 `removeCallbacks` 合并。累计 `补` 与实际 invalidate 块数。
+  6. 诊断 `bStatText()` 在 `添平[…]` 后追加：`滚链[移N/偏跳N/刷跳N×M块/park跳N/补N×K块]`。原有 `滚帧/帧布/慢帧末/耗段/添平/块N/裁N` 字段不变。
+- 明确不做：不改任何颜色、圆角、AGSL/Qyin/系统模糊材质公式；dev-1372「滚动原底直通、停稳纯色+光感」绘制口径保留；不改 dev-1373 detached 清理；不把本降载扩展到主 QS/通知滚动；未 commit/tag/push、未删旧回溯点。
+- 风险与回退：滚动中跳过 invalidate/park 期间，离屏磁贴模糊区回收与顶部已添加磁贴采样坐标可能短暂不更新；140ms 停稳任务统一补 park/invalidate。若出现残影/模糊方块/停稳后玻璃不恢复，按 `回溯点 dev-1374/before-src` 回退本版。
+- 版本：`BuildTag.DIAG_BUILD=dev-1374`（1.06.18/vc618）；APK `气泡胶囊 1.06.18 dev-1374.apk`（1,985,756 字节，SHA256 `e739db7455cf41c2264565c454a0ba9a96cde32efbaae398eb713cad0c1ff9e6`，证书 SHA-256 `58f60ad70062a29fb4d406a56d55b4c4ca25766813f0f48773ab499a70e9ac28`）。
+- 备份：`回溯点 dev-1374/`（before/after-src、sha256、spec-before/after、apk-sha256）。
+- 复测：安装重启 SystemUI/手机 → 连续快划添加/收纳面板（fling 与抬手惯性滚动都试），主观对比是否接近禁用模块基线；停稳后确认磁贴纯色+光感恢复、无残留模糊方块/白块；收起通知中心后导出**完整诊断**，回传 `滚帧/帧布/慢帧末/耗段/添平/滚链`。
+
+### §19.546 dev-1375（vc618）编辑首进玻璃晚叠保守修复：detached 宽限 + 进编定向补绘 + `进史/独帧` 冻结时间线
+
+- 背景：dev-1374 两场诊断（18:09、18:13）显示 `滚链[偏跳0/刷跳0]`，当前 Flyme 添加面板走 `qsEditMode=false` 的独编路径，滚动 invalidate 门控未命中，实际降载只命中 park；18:13 为同进程累计（`裁583/清退557/B糊17806`）。用户真机对比反馈“第一次进入编辑时，上半区已添加磁贴/滑块的玻璃与磨砂还没叠上，第二次才完整”。编辑转场会批量 `setBackground` 换底并伴随旧 View detach/重建，dev-1373 的立即 detached 还原可能误处理转场中短暂离屏/重挂的托管 View，且首进后缺少针对上半区的 0/120/300ms 定向补绘。
+- 改动（`ShadeGlassSkin.kt`，保守修复，不改颜色/圆角/材质公式/滑块形态）：
+  1. **detached 清理 1000ms 宽限**：新增 `qsDetachedSince: WeakHashMap<View,Long>` 与 `detachGraceHold(v,now)`。`pruneDetachedQsTargets()` 对 `qsTileTargets/qsTileSaved/qsSliderTargets/addPanelTiles` 中 detached 项先记录首次 detached 时间；1s 内跳过还原/移除，重新 attached 时清除时间戳并保留现有 `MediaGlassDrawable` 与托管关系；超期仍 detached 才按原口径还原背景并移除。诊断失联快照由 `裁N` 改为 `裁N/缓W`（W=当前宽限表项数）。
+  2. **进入编辑/独编定向补绘**：新增 `scheduleEditEnterKicks(source)`，在以下三个进入信号触发（500ms 同源去重）：`updateQsEditMode()` 扫描态/轮询态 false→true（来源 `编锚扫描/编锚轮询`），以及 `sampleStandalonePanel()` 首次发现 `tile_edit_scroll_view` 可见（来源 `独编面板`）。进入后 0/120/300ms 执行 `editEnterKick()`：仅遍历已在 `qsTileTargets` 且可见的上半区磁贴，缺 `MediaGlassDrawable` 时调用既有 `wrapQsTile(v,d)` 补包，并对磁贴与 `qsSliderTargets` 发一次 `invalidate()`，由既有 B 模糊/AGSL 绘制链重新武装；不做全树 BFS、不移动系统布局、不改变滑块形态。
+  3. **进入时间线冻结**：新增最多 28 条的 `editEnterHist`，记录 `进 <来源> 块N 滑M`、每次 `补<delay> <来源> 显V 包W 玻G`、首次上半区玻璃绘制 `首玻 <mode> <View>`、`编退/独编隐`；诊断在 `独编[…]` 后追加 `进史[补K/包W/玻G …]`。诊断必须收起面板后导出，时间线保留收起前最后一次/最近会话。
+  4. **独编会话帧分布**：进入时清零 `editSess*`，`enforceQsState` 滚动帧统计中当 `standaloneWasShown=true` 时额外记录 `独帧N/均Xms/卡J/峰Mms 布[<12/12-17/17-24/24-34/34-50/50-100/≥100]`，避免与主 QS/开关面板帧混在同一 `滚帧` 累计桶。
+  5. 保留 dev-1374 的滚动 park 降载/停稳补绘与 `滚链` 计数、dev-1373 的超期 detached 清理；本版不回退这些实验口径。
+- 未做与限制：未硬挂 `Window.OnFrameMetricsAvailableListener`——SystemUI 通知遮罩通过 WindowManager 直接添加 `NotificationShadeWindowView`，公开路径拿不到对应 PhoneWindow/Window；本版先用编辑会话帧分布、`滚预/玻绘/B糊` 与进入时间线定位。若仍需 RenderThread/GPU 分段，下一步经 root `dumpsys gfxinfo com.android.systemui` 会话 reset/导出或 Perfetto 验证，改前另列规格。
+- 版本：`BuildTag.DIAG_BUILD=dev-1375`（1.06.18/vc618）；APK `气泡胶囊 1.06.18 dev-1375.apk`（1,985,756 字节，SHA256 `4537a3886b1a59fc026551d07c27955c6cffa8b56c854c9a687aa5ecce51805e`，证书 SHA-256 `58f60ad70062a29fb4d406a56d55b4c4ca25766813f0f48773ab499a70e9ac28`）。
+- 备份：`回溯点 dev-1375/`（before/after-src、sha256、spec-before/after、apk-sha256）。
+- 复测：安装并重启 SystemUI/手机 → 第一次进入编辑/添加面板，立即观察上半区玻璃/磨砂是否在 0~300ms 内补齐；连续进出 2~3 次并快划添加列表；收起通知/控制中心导出**完整诊断**，回传 `进史/独帧/滚链/滚帧/帧布/慢帧末/耗段/QS失联(裁/缓)`。若出现退出编辑后旧玻璃残留，按 `回溯点 dev-1375/before-src` 回退宽限策略。
+
+### §19.547 dev-1376（vc618）收纳面板弹出时暂停上半区 AGSL/Qyin（性能对照，保留 B 模糊中心）
+
+- 背景：dev-1375 18:28 诊断显示首进包装并非延迟点（`+15ms 显18/包0/玻17`、`+17ms 首玻 B糊`），但独编滚动会话 `独帧174/均46ms/卡127/峰135ms`，其中 ≥34ms 101 帧、≥50ms 74 帧；Java 业务分段峰值不能解释全部长尾，需要验证上半区 QS 磁贴/滑块在收纳面板弹出期间继续绘制 AGSL 边带、整面折射与 Qyin 光感的 GPU/合成成本。用户明确选择“仅停 AGSL/Qyin，保留系统 B 模糊中心”的对照口径。
+- 实验口径（临时，不代表最终材质定版）：
+  1. 新增 `isStoragePanelAgslPauseActive()`：严格编辑态 `qsEditMode=true` 期间生效；`qsEditMode=false` 的独编路径以 `tile_edit_scroll_view` 缓存引用的 attached/VISIBLE/shown/alpha/可见比例判定，结果缓存 100ms，避免逐磁贴遍历父链。面板隐藏、退出编辑或进入新一轮编辑会话后自动恢复 AGSL/Qyin。
+  2. 新增 `pauseTopQsAgsl(host,where)` 宿主白名单：仅处理 `qsTileTargets`、`qsSliderTargets`、`addPanelSaved` 中不属于底部 `tile_edit_scroll_view` 候选列表的上半区 QS 磁贴/滑块/严格编辑托管块；排除底部收纳候选、宿主大胶囊行、系统媒体卡、详情卡和过渡玻璃，避免误伤其他业务。
+  3. 主 QS 磨砂 B 路：`drawBNativeBlurCenter()` 照常绘制；暂停期跳过 `draw(edgeOnly=true)` 边缘 AGSL、成功后的 `drawQyinCoat()`、快照磨砂的 `drawRim` 以及 B 中心失败后的整面 AGSL 兜底。B 中心成功即按成功返回，不把“未画 AGSL 边带”误判为边缘失败，也不主动 park B 模糊。非磨砂档没有 B 中心可保留，暂停期返回 false 交系统原底，避免透明空洞。
+  4. 滑块：`sliderDrawAfter()` 暂停期不画 AGSL 边带/整面兜底且不执行“边缘失败后撤 B”；`sliderDrawBefore()` 的 B 模糊中心与蓝条/白轨原生内容链保持不变，非磨砂整面 AGSL 分支同步跳过。
+  5. 严格编辑组合层 `EditAgslOverBlurDrawable`：底部候选列表仍走 dev-1371/1372 既有纯色+Qyin/滚动直通分支；上半区非 `addPanelFlat` 磨砂组合在 B 模糊已绘制时，`drawEditFrostedRim()` 直接返回，跳过 AGSL 边带与 Qyin。
+  6. 诊断新增 `停折[总N/磁N/滑N/编N]` 与 250ms 节流末样本 `停折末[来源 View WxH]`；计数在每次 `scheduleEditEnterKicks()` 新会话清零，便于和 `独帧/帧布/滚链/B分` 同局对照。
+- 已知视觉影响：本版是用户确认的性能 A/B，不是“模糊与折射同进退”最终规则的恢复；收纳/编辑面板可见期间，上半区可能呈现“有系统磨砂中心、无 AGSL 折射边/液态光感”的半套材质，退出面板后恢复。若性能无明显改善，应按 `回溯点 dev-1376/before-src` 回退本实验，继续用 root `dumpsys gfxinfo com.android.systemui` 或 Perfetto 查 RenderThread/SurfaceFlinger；不得把该临时半套状态直接定版。
+- 版本：`BuildTag.DIAG_BUILD=dev-1376`（1.06.18/vc618）；APK `气泡胶囊 1.06.18 dev-1376.apk`（1,985,756 字节，SHA256 `8a2abe726b652d9ef00e54911f51ed84bd9678b29e0521a580278772a2826e5d`，证书 SHA-256 `58f60ad70062a29fb4d406a56d55b4c4ca25766813f0f48773ab499a70e9ac28`）。
+- 备份：`回溯点 dev-1376/`（before/after-src、sha256、spec-before/after、apk-sha256）。
+- 复测：安装重启 SystemUI/手机 → 进入收纳/编辑面板并快划，主观对比 `独帧/帧布/卡帧/峰帧` 是否较 dev-1375 改善；同时确认上半区 B 模糊仍在、蓝条/音量条形态与交互正常、退出编辑后 AGSL/Qyin 恢复；收起通知/控制中心导出完整诊断，回传 `停折/停折末/独帧/滚帧/帧布/慢帧末/B分/滚链/进史`。
+
+### §19.548 dev-1377（vc618）编辑会话计数、离屏静块短路、gfxinfo 摘要与底部 Qyin 暂停
+
+- 背景：dev-1376 18:42 完整诊断中 `停折[总3192/磁2584/滑608/编0]`、`B糊10918退0`，暂停门控与 B 中心保留均生效；独编会话为 `135帧/均39ms/卡91/峰115ms`，较 dev-1375 的 `174帧/均46ms/卡127/峰135ms` 仅有小幅改善且操作样本不同，不能判定根因。全局累计 `绘进79207/玻绘39497/收空23562/快外23562/跳25943/添平光2844` 无法归因到单次会话。用户选择同时执行“会话计数+离屏短路+gfxinfo”和“底部 Qyin 也暂停”。
+- 会话级归因：
+  1. 新增 `editPerfBase` 与 `editPerfValues()`，在每次 `scheduleEditEnterKicks()` 新会话记录 `钩/玻/B/光/空/外/跳/静跳/平光/底停/滚直/park跳/补/补块/停折` 基线；`editEnterDiagText()` 末尾输出 `进耗[...]` 增量，未增长字段省略。
+  2. 原有进程累计字段不重置，避免破坏既有诊断口径；仅 dev-1376 已声明的 `停折` 与本版新增 `底停/静跳` 在新会话清零。
+- 离屏收纳静块短路：
+  1. 新增 `storageScrollGeneration`，`tile_edit_scroll_view` 每次滚动回调递增；`storageOutsideQuietGen` 按 host 记录“已确认完全离屏且 B 已 park”的滚动代次。
+  2. `storageQuietFastReject()` 在 `drawMedia()` 计时、GlassStyle、plan、B 统计之前只做 WeakHashMap 代次与 blur visible 检查；命中 `静跳` 时直接交还原 Drawable。
+  3. `storageEarlyOutsideReject()` 仅在滚动代次变化、B 仍可见或首次离屏时执行视口几何、`noteStorageOrigFallback()`、`rejectStorageOutside()` 与 park；重新进入视口（relation≠2）移除标记。滚动后代次变化会自动恢复完整几何判定，不缓存旧坐标。
+- 底部候选 Qyin：`drawAddPanelCoat()` 在 `isStoragePanelAgslPauseActive()` 期间直接返回 false，只保留 dev-1371 纯色 fill；新增 `底停` 计数和全局 `添平[.../底停N/...]`。滚动中原底直通口径不变。
+- gfxinfo 系统帧摘要：
+  1. 新编辑会话开始时后台守护线程执行 `dumpsys gfxinfo com.android.systemui reset`，3s 超时，不在主线程起 shell。
+  2. 严格编辑退出（扫描/轮询 `编退`）或独编面板隐藏（`独编隐`）后延迟 700ms，后台执行 `dumpsys gfxinfo com.android.systemui`，解析 `Total frames/Janky frames/50/90/95/99th percentile/Number Missed Vsync`，写入 `进史 ... gfx[来源 总/卡/p50/p90/p95/p99/漏V]`；root 不可用或超时则记录 rc 与截断输出，不影响绘制。
+  3. 该命令只在进入/退出编辑时触发，不挂每帧监听；SystemUI 无公开 PhoneWindow，因此本版仍不使用 `Window.OnFrameMetricsAvailableListener`。
+- 安全边界：不改颜色、圆角、滑块形态、横屏界线、通知/媒体/详情/胶囊盒逻辑；不删除 B 模糊，不改变面板隐藏后的恢复路径。若 `静跳` 导致快速滚回时候选磁贴短暂无玻璃，按 `回溯点 dev-1377/before-src` 回退代次短路，仅保留计数/gfxinfo。
+- 版本：`BuildTag.DIAG_BUILD=dev-1377`（1.06.18/vc618）；APK `气泡胶囊 1.06.18 dev-1377.apk`（1,989,852 字节，SHA256 `8e52dbe1835ecc1695e292734fe87e0b2eec5ffad96cf63fa9115a9921e4920b`，证书 SHA-256 `58f60ad70062a29fb4d406a56d55b4c4ca25766813f0f48773ab499a70e9ac28`）。
+- 备份：`回溯点 dev-1377/`（before/after-src、sha256、spec-before/after、apk-sha256）。
+- 复测：安装重启 SystemUI/手机 → 进入收纳面板快划 10 秒以上 → 收起面板并等待约 1 秒让 gfxinfo 落诊断 → 收起通知/控制中心导出完整诊断；回传 `进史/gfx/进耗/独帧/帧布/添平/滚链/静跳`，并说明滚回候选区是否有白块、玻璃不恢复或模糊残留。
+
+### §19.549 dev-1378（vc618）修复 gfxinfo 采集：SystemUI 进程直调 dumpsys 优先、su 兜底
+
+- 背景：dev-1377 18:58:54 完整诊断 `进史[补9/包0/玻156 独帧23/均27ms/卡13/峰78ms 布[6/4/0/4/7/2/0] gfx[gfx采集失败:独编隐 rc=-1 Cannot run program "su": error=13, Permission denied]+1ms 进 独编面板 ... +2853ms 独编隐]`，`进耗[钩3064/玻986/B589/光139/空312/外312/跳316/静跳355/底停83/滚直36/park跳9/补2/补块171/停折651]`。会话计数、`静跳`、`底停`、`停折` 均生效；但 SystemUI 进程起 `su` 被 SELinux 拒绝（error=13），gfxinfo 摘要未采集到；且本次独编会话仅 2.85s、23 帧、只有 2 次小幅滚动（sy 0→-204→165），不能替代 10 秒连续 fling 样本。
+- 修复口径（不改材质/绘制逻辑）：
+  1. 新增 `runDirectGfxDumpsys(extra,timeout)`：SystemUI 进程直接 `ProcessBuilder("/system/bin/dumpsys","gfxinfo","com.android.systemui", ...extra)`，异步读输出、超时销毁。
+  2. `requestEditGfxReset()`：先直调 `dumpsys gfxinfo com.android.systemui reset`；返回码 0 且输出无 `Permission Denial/requires/Unknown/Exception` 即判定成功并记 `直`，否则兜底 `RootShell.run(...)` 并记 `su`；两者失败写 `gfx重置失败[...]`。
+  3. `requestEditGfxCapture()`：先直调 `dumpsys gfxinfo com.android.systemui`，输出含 `Total frames` 或 `Janky frames` 即解析并记 `重置X 来源 直 总..`；否则 su 兜底；两者失败把 `直[...] su[...]` 原因都写入 `gfx[...]`。
+  4. 保留 dev-1377 会话计数、静跳、底停和 dev-1376 上半区暂停口径；仅修采集通道和错误信息。
+- 版本：`BuildTag.DIAG_BUILD=dev-1378`（1.06.18/vc618）；APK `气泡胶囊 1.06.18 dev-1378.apk`（1,989,852 字节，SHA256 `28a2553c6ce15c37643ee5de87f05cb49f884e218a0078fa5bb04c8fca7af9c5`，证书 SHA-256 `58f60ad70062a29fb4d406a56d55b4c4ca25766813f0f48773ab499a70e9ac28`）。
+- 备份：`回溯点 dev-1378/`。
+- 复测：安装重启 SystemUI/手机 → 进入收纳/编辑面板，**连续上下快划至少 10 秒**，确保会话帧数接近或超过 100 → 退出并等 1 秒 → 收起通知/控制中心导出完整诊断；重点回传 `gfx[...]`、`进耗[...]`、`独帧/帧布`、`滚史`、`添平`、`停折`。若 `gfx` 仍失败，把 `直[...] su[...]` 原文发来，不再在 SystemUI 内继续加 su 尝试。
+
+### §19.550 dev-1379（vc618）收纳 fling 候选磁贴最前置原生旁路：跳过内层几何/B/Qyin/统计
+
+- 背景：dev-1378 19:06 长样本已打通 SystemUI 直调 gfxinfo：`总1251/卡871(69.62%)/p50=53/p90=113/p95=129/p99=150/漏V672`；同局 `独帧304/均43ms/卡207/峰127ms`。会话计数中 `停折4884`、`底停280/光0` 证明上半 AGSL/Qyin 与底部 Qyin 暂停均命中，但 `空11772/外11772/跳14335`、`静跳3136`、`滚直3511` 仍高；`静跳` 依赖滚动代次不变，连续 fling 时代次持续变化，无法覆盖主要滚动帧。既有 dev-1372 滚动直通位于 `drawMediaImpl()` 内，前面仍有计时、详情覆盖判断、离屏几何、clip、alpha、GlassStyle 配置读取、pause 门控等成本。
+- 用户确认方案：dev-1379 采用“滚动期最前置原生旁路”，仅作用于 `tile_edit_scroll_view` 候选列表；停稳后恢复既有 dev-1371/1376/1377 材质与降载口径。
+- 生效口径：
+  1. 新增 `addPanelRollEarlyCnt` 与 `storageRollNativeFastReject(host)`：仅用缓存的 `storageScrollViewOf(host)` 归属、`attachStorageScrollClipListener()` 和 `storageLastScrollAt` 判断是否处于最后一次滚动回调 120ms 内；不做屏幕视口几何、`getLocationOnScreen`、B blur 状态、白冻记录、Qyin/AGSL、`parkBBlur` 或 plan 构建。
+  2. `drawMedia()` 在 `storageQuietFastReject()`、`System.nanoTime()` 计时和 `drawMediaImpl()` 之前调用该短路；命中即返回 false。对 `MediaGlassDrawable` 背景由既有 `drawOrigOnly()` 画系统原 Drawable（orig alpha 已由 `setAlpha()` 同步），对 View after-draw 钩子则表示本帧不叠加模块层；原生父容器裁剪与 View alpha 不变。
+  3. 停稳 ≥120ms 后自动回到原路径：底部候选仍按 dev-1371 纯色底（dev-1377 面板期 Qyin 暂停）绘制，离屏块仍走 dev-1377 代次静块短路与 park 逻辑；不主动还原/重包 View，不改变系统布局。
+  4. 严格编辑组合层 `EditAgslOverBlurDrawable` 保留 dev-1372 分支及退出/forceHidden 优先顺序；当前 Flyme 独编路径实测以 `MediaGlassDrawable` 为主，本版最前置短路首先覆盖该主路径，避免在退出编辑转场中跳过必要的组合层 withdraw。
+  5. 诊断：`进耗[...]` 在 `滚直` 后新增 `前滚N`（会话增量）；全局 `添平[.../滚直J/前滚K]`；200ms 节流末样本 `平末[前滚 <类名> WxH]`。原有 `滚直/静跳/空/外/跳/B/停折/底停/gfx` 字段保留。
+- 明确不做：不改颜色、圆角、滑块形态、蓝条/音量条、横屏 `x=1200` 界线、通知/媒体/详情/胶囊盒；不删除 B 模糊、AGSL、Qyin 或任何停稳材质代码；不把 120ms 窗口扩展到主 QS/通知/页面横滑；未 commit/tag/push、未删旧回溯点。
+- 风险与回退：fling 中候选磁贴会短暂回到系统原底（与 dev-1372 相同的临时观感），但本版进一步减少每帧内层判定；若快速滚回时出现白块、模糊残留、停稳后不恢复或退出编辑异常，按 `回溯点 dev-1379/before-src` 回退到 dev-1378。
+- 版本：`BuildTag.DIAG_BUILD=dev-1379`（1.06.18/vc618）。
+- 复测：安装重启 SystemUI/手机 → 进入收纳/编辑面板连续快划至少 10 秒，主观对比是否比 dev-1378 更接近禁用模块基线；停稳与快速滚回后确认纯色底恢复、无白块/残影/模糊方块；退出编辑再进一次确认背景正常；收起通知/控制中心导出完整诊断，回传 `gfx/进耗（尤其 前滚/滚直/静跳/空外跳/B）/独帧/帧布/滚史/添平`。
+
+### §19.551 dev-1380（vc618）收纳 fling 窗口内暂停 preDraw 主扫/紧补：滚动期每帧预扫降载
+
+- 背景（dev-1379 19:31:52 完整诊断）：`前滚8242/滚直0`，候选磁贴最前置旁路已大量命中；`gfx[重置直 独编隐 直 总961/卡551(57.34%)/p50=22/p90=69/p95=97/p99=250/漏V450]`，较 dev-1378（69.62%，p50=53）明显改善；`独帧216/均37ms/卡136/峰120ms 布[28/20/25/40/38/62/3]`。`进耗[钩23570/玻2947/B2860/光280/空209/外209/跳209/静跳497/底停164/前滚8242/park跳454/补3/补块396/停折3146]` 显示候选列表自身绘制已显著下降。但 `耗段[预719次均3652us峰74433us 滚预289次均5301us峰74433us 玻绘4136次均163us峰13373us B糊4225次均103us峰29141us ... 段[显包11/58µs×334 滞回9/46µs×319 编态10/63µs×319 过态135/1153µs×319 主扫242/1800µs×319 紧补19/273µs×319]]` 与 `慢帧末[61ms 预10ms 编0 玻绘3887 B糊4045]` 表明：滚动帧内 `enforceQsState` 仍每帧执行 `applyQsTrans`（过态）与 `sweepQsVisibleTiles`（主扫）并跑 `tightRescanVisibleQs`（紧补），合计约 3.2ms/帧、峰 74ms；顶部区非候选宿主仍各帧重画玻绘/B糊约 3.8ms/帧。`白帧4 ConnectivityQSTileViewImpl@88,329` 属顶部区、不在 `tile_edit_scroll_view` 内，非 `前滚` 误命中。
+- 用户选定方案（2 选 1 中选 1）：只停 `主扫 + 紧补`，保留 `过态 applyQsTrans`。
+- 生效口径：
+  1. `enforceQsState` 的 `qsVisible` 分支内计算 `storageRollPre = isStorageRollRecent() && isStoragePanelAgslPauseActive()`（仅缓存的时间戳/parent 归属与 100ms 可见缓存，不做全树查询）。
+  2. `storageRollPre == true` 时：跳过 `pdTime(7) { tightRescanVisibleQs(now, becameVisible) }`（计 `滚紧跳`）与 `pdTime(6) { sweepQsVisibleTiles(now) }`（计 `滚扫跳`）；`applyQsTrans()`、`updateQsEditMode()`、`becameVisible` 首探、`scanCompactQsHeader`、detached 清理与 `pdTime` 内其余轻量段保持不变。
+  3. 停稳首个 preDraw（`storageRollPre == false` 且上次跳过）：把 `lastQsSweepAt=0 / qsTightLastAt=0 / qsTightWinCnt=0` 放开节流，当帧立即恢复主扫与紧补（计 `滚补扫`）；既有 `addRollSettleRunnable`（滚动停稳 140ms 的 park + 目标 invalidate）保持不动。
+  4. 非收纳滚动（主 QS 下拉/通知滚动/页面横滑等）不命中 `isStorageRollRecent()`，扫描与紧补逻辑完全不变。
+  5. 诊断：`进耗` 增加 `滚扫跳N / 滚紧跳N / 滚补扫N`；全局 `添平[.../前滚N/滚扫跳N/滚紧跳N/滚补扫N]`；`resetStandaloneSession()` 复位 `storageRollPreSkipped`。
+- 明确不做：不改 `applyQsTrans`/停折暂停范围、不改上半区玻绘/B 模糊提交、不改材质颜色/圆角/滑块/横屏界线/胶囊盒；不扩展到主 QS 或通知列表；不 commit/tag/push、不删旧回溯点。
+- 风险与回退：滚动期暂停主扫/紧补期间，若系统新换底的非候选阴影磁贴可能短暂不被发现（由 setBackground 钩子、停稳 `滚补扫` 与既有 `addRollSettleRunnable` 兜底）；若停稳后出现白块/玻璃缺失/模糊残留，或 `滚扫跳/滚紧跳` 命中但 gfx 无改善，按 `回溯点 dev-1380/before-src` 回退到 dev-1379。
+- 版本：`BuildTag.DIAG_BUILD=dev-1380`（1.06.18/vc618）。
+- 复测：安装重启 SystemUI/手机 → 进入收纳/编辑面板连续上下快划 10 秒 → 停稳、快速滚回、退出编辑各看一次 → 收起通知/控制中心导出完整诊断；回传 `gfx/进耗（重点 前滚/滚扫跳/滚紧跳/滚补扫/停折）/独帧/帧布/滚预耗段/添平`，并说明滚动与停稳后有无白块或玻璃不恢复。
+
+### §19.552 dev-1381（vc618）收纳 fling 窗口内编辑态降载：保留边界遮罩 mask，延后编扫 BFS/cover 重建与第二轮编标
+
+- 背景（dev-1380 20:05 诊断，同进程 pid 29237，单次编辑会话累计 1817 帧）：`添平[直1659/组572/光0/底停1711/滚直3512/前滚101377/滚扫跳3465/滚紧跳2828/滚补扫16]`，会话 `进耗[.../前滚72403/滚扫跳2584/滚紧跳1947/滚补扫12/park跳2382/补12/补块1140/停折21718]`；独编帧 `1817帧/均16ms/卡526(28.9%)/峰95ms 布[<12:860/12-17:191/17-24:190/24-34:432/34-50:127/50-100:17/≥100:0]`，较 dev-1379 19:31（216帧/均37ms/卡63%/≥50ms 30%/≥100ms 3帧）大幅改善。剩余 preDraw 热点（全局累计）：`滚预2385次均981us峰19572us`，段 `编扫1007/19343µs×449`（sweepEditVisibleTiles）、`编标264/5708µs×722`（每帧两次 markEditGlassTile 全量循环）、`过态53/5022µs×2765`；主扫/紧补已降到 31/16µs 均。`白帧75` 仍为首次进编辑 +520ms 的 `UnifiedQSTileView:... bg=null` 容器，非滚动引入。
+- 用户确认范围：滚动窗口内只保留 `addPanelSaved` 的边界裁切 mask（y=1189 界线不动），把编扫的 BFS 补包 / cover 重建和第二轮 `编标` 延后到停稳补扫。
+- 生效口径：
+  1. `enforceQsState` 在 `updateQsEditMode()` 之后计算 `storageRollPre = isStorageRollRecent() && isStoragePanelAgslPauseActive()`（与 dev-1380 同取值点）；停稳复位（清 `lastQsSweepAt / qsTightLastAt / qsTightWinCnt`）提前到该帧 mark 循环之前，并新增 `lastEditSweepAt = 0L` 使停稳首帧立即做一次完整编扫；`storageRollRescanKickCnt`（滚补扫）计数不变。
+  2. `editActive` 时 `applyQsTrans()` 之后的第二轮 `markEditGlassTile` 全量循环在 `storageRollPre` 下跳过（计 `编标跳`）；`applyQsTrans()` 之前的第一轮循环保留。
+  3. `sweepEditVisibleTiles(now, rollDefer)`：120ms 节流与 `addPanelSaved` 的遮罩遍历保持（隐藏释放、复合层换底重建、`editMaskReason` + `applyEditTileMask/clearEditTileMask`，覆盖 `祖a/裁/收a/收移/收态/板/隐`）。`rollDefer=true` 时不调用 `buildEditCoverLayers()`，改用缓存 `editCoverSnap`（非空时刷新 `editCoverSnapAt`）；不构造 `buildEditSweepRoots()`、不跑 ≤1100 节点 BFS、不调用 `markEditGlassTile`、不调用 `finishEditBoundaryCandidates/finishEditPanelNodes`（不覆盖已有边界快照）；改用 `editPanelSnap` 的收滚节点调用 `noteEditPanelScroll` 保留滚史；计 `编扫跳` 并照常 `recordEditSweep`。
+  4. 非滚动帧 / 停稳首帧 `rollDefer=false`：编扫完整路径（重建 cover、BFS、边界/面板节点采集）原样执行。
+  5. 诊断：`进耗` 增加 `编扫跳N / 编标跳N`；`编耗` 追加 `/跳N 标跳N`；`resetStandaloneSession` 不改这些进程累计计数（进耗为编辑会话增量）。
+- 明确不做：不改 `applyQsTrans`（过态）与停折/材质/颜色/圆角/滑块/横屏 x=1200 界线；不改主 QS 与通知列表滚动路径；不改首次进编辑的白帧检测与 kick 补包时机；不 commit/tag/push、不删旧回溯点。
+- 风险与回退：滚动期跳过 BFS 后，新露出的候选/上半区磁贴或系统换底磁贴可能最多延迟到停稳首帧（≤1 帧 + 140ms settle invalidate）才重包；若停稳后出现白块、玻璃缺失、遮罩残留或 gfx 无进一步改善，按 `回溯点 dev-1381/before-src` 回退到 dev-1380。
+- 版本：`BuildTag.DIAG_BUILD=dev-1381`（1.06.18/vc618）。
+- 复测：安装重启 SystemUI/手机 → 打开收纳/编辑面板连续快划多轮 10 秒以上 → 停稳观察一次、再快划停稳、退出编辑 → 收起通知/控制中心导出完整诊断；重点回传 `独帧均/卡/峰/布`、`进耗（前滚/滚扫跳/编扫跳/编标跳/滚补扫）`、`编耗`、`滚预耗段`，并说明滚动与停稳后有无白块/玻璃不恢复/界线越界。
+
+### §19.553 dev-1382（vc618）编辑页 AGSL/Qyin 暂停收窄到收纳 fling 窗口，停稳恢复
+
+- 背景：dev-1381 20:29（壁纸源开、实时条带关、SystemUI 新建进程）同路径独编会话约 22s：gfx `总4480/卡314(7.01%)/p50=7/p90=16/p95=19/p99=34`，`独帧1249/均10ms/卡51(4.1%)`；20:31 用户关闭「折射桌面壁纸」并重启 SystemUI 后，约 18.4s 会话为 gfx `总1766/卡984(55.72%)/p50=18/p90=36/p95=44/p99=97`、`独帧640/均21ms/卡251(39.2%)`，且 `前滚/玻/B/光/停折` 会话频率放大约 8～12 倍。该对照说明实时条带抓帧与高频重绘是滚动负载来源之一，但不改变 dev-1376 临时门控的观感问题：用户 20:25 截图反馈“进编辑面板后只有系统模糊、没有 AGSL”。代码确认 `isStoragePanelAgslPauseActive()` 在严格编辑态 `qsEditMode=true` 或独编面板可见期间全程为真，导致静止浏览和停稳后也跳过 AGSL 边带/整面折射/Qyin。
+- 用户确认方向：先做 A 方案，把 dev-1376/1377 的“面板可见期暂停”收窄为“仅收纳列表滚动窗口暂停”；壁纸自适应条带与默认值调整另列规格，不在本版修改。
+- 生效口径：
+  1. 保留 `isStoragePanelAgslPauseActive()` 的“编辑/收纳面板是否可见”语义，继续供 dev-1380/1381 扫描降载门控 `storageRollPre` 使用；新增 `isStorageAgslRollPauseActive()`，仅当面板可见且 `isStorageRollRecent()`（`tile_edit_scroll_view` 最后滚动回调 120ms 内）时为真。
+  2. `pauseTopQsAgsl()` 与底部候选 `drawAddPanelCoat()` 改用滚动窗口门控；静止进入编辑页、浏览已添加磁贴/滑块、滚动停稳超过 120ms 后恢复 AGSL 边缘/整面折射与 Qyin。B 模糊中心、系统模糊提交、滑块原生轨道/蓝条、`y=1189` 裁切和横屏边界均不变。
+  3. 新增一次性恢复边沿计数 `storageAgslResumeCnt`（诊断名 `AGSL恢/恢`）：滚动暂停 episode 开始后置位 `storageAgslRollPaused`；既有 `addRollSettleRunnable` 在最后一次滚动 140ms 后执行 park 补做与四类 QS 目标 `invalidate()` 前清除该标记并计数一次，使停稳帧立即重绘 AGSL/Qyin。连续滚动通过既有 `removeCallbacks/postDelayed` 合并，不重复计数。
+  4. 新一轮 `scheduleEditEnterKicks()` 会话清零 `停折/底停/AGSL恢` 与暂停 episode 标记；进程累计诊断 `停折[...]` 末尾追加 `/恢N`，`进耗[...]` 追加 `AGSL恢N`（仅增量 >0）。
+  5. 收纳候选列表滚动中原生旁路、dev-1379 `前滚`、dev-1380 `滚扫跳/滚紧跳/滚补扫`、dev-1381 `编扫跳/编标跳` 与停稳补扫逻辑保持不变；本版只改变 AGSL/Qyin 暂停的时间范围和恢复重绘。
+- 明确不做：不修改「折射桌面壁纸」默认值、不新增滚动期挂起实时条带/壁纸源自动切换、不改 root/Shizuku/无障碍帧源与字色判定；不删除 B 模糊或用快照玻璃替代系统模糊；不改主 QS、通知、媒体卡、详情、胶囊盒、横屏 `x=1200` 与竖屏 `y=1189` 边界；未 commit/tag/push、未删旧回溯点。
+- 风险与回退：滚动期仍暂停 AGSL/Qyin 以保留 fling 降载，若停稳 140ms 后出现 AGSL/Qyin 未恢复、边缘残留或额外重绘卡顿，按 `回溯点 dev-1382/before-src` 回退到 dev-1381；若静止编辑页恢复 AGSL 后 GPU 负载/发热明显上升，再单独评估滚动期自适应条带方案。
+- 版本：`BuildTag.DIAG_BUILD=dev-1382`（1.06.18/vc618）。
+- 复测：安装重启 SystemUI/手机 → 进入编辑页但不滚动，确认顶部磁贴/滑块与候选区恢复 AGSL/Qyin；连续快划时允许临时降载，停稳约一帧后折射/光感恢复且无白块/模糊残留；退出再进、横竖屏各看一次；收起通知/控制中心导出完整诊断，回传 `进耗（停折/AGSL恢/底停）`、`停折[...]`、`独帧/帧布/gfx` 与主观滚动流畅度。
+
+### §19.554 dev-1383（vc618）收纳 fling 窗口合并实时条带广播失效，停稳补最后一帧
+
+- 背景：dev-1382 20:45 壁纸关/实时条带开样本仍为约 26.7s 编辑会话 gfx 卡顿 53.14%、`独帧均19ms/卡29.1%`，会话 `前滚43065/玻11528/B11700/光5149/停折10876`；20:50 壁纸开且有真实 fling 的样本为 gfx 卡顿 4.71%、`独编帧均10ms`。代码核对发现 `GlassSnapshot` 每收到一帧实时条带都会在主线程 `notifyViews()`，对所有已 `register(view)` 且 `isShown` 的玻璃宿主执行 `invalidate()`；dev-1379～1382 的滚动旁路、扫描延后和 AGSL 暂停只减少单次绘制内部工作，没有切断条带帧对整棵 QS 玻璃树的失效唤醒。壁纸静态源不会逐帧产生该广播，因此与真机主观改善和计数方向一致。
+- 用户确认：按助手推荐方向实施滚动期条带广播抑制实验；本版只处理条带驱动的 QS 失效合并，不改壁纸开关、抓帧来源或默认值。
+- 生效口径：
+  1. `GlassSnapshot` 新增仅用于实时条带帧的 `stripViewInvalidateFilter` 与 `条收/跳块/跳帧` 只读计数；壁纸帧、无障碍/Shizuku 帧、hostBlur 帧和 `fireReady()` 仍走原 `notifyViews()`，不被本闸门延迟。
+  2. `ShadeGlassSkin` 将过滤范围限定为 `isStorageRollRecent()`（缓存的 `tile_edit_scroll_view` 归属仍 attached，且最后滚动回调/识别到的纵向 `onQsScrollTo` 在 120ms 内）。窗口内仅推迟 `qsTileTargets / qsSliderTargets / qsDetailTargets / addPanelTiles / addPanelSaved` 中 QS/编辑玻璃宿主的条带 `invalidate()`；媒体卡、详情外窗口、宿主大胶囊行、胶囊盒和其他注册 View 不命中过滤，继续随条带刷新。
+  3. 被跳过期间最新条带 Bitmap、`contentVersion`、原点/缩放和字色采样仍照常更新；本改动只跳过 View 失效，不丢帧、不停止条带接收/转发、不改变 root/Shizuku/无障碍抓帧与字色判定。
+  4. 最后一次滚动 140ms 后复用既有 `addRollSettleRunnable`：原有 B blur park 补做与 `qsTileTargets/qsSliderTargets/qsDetailTargets/addPanelTiles` 重绘保持不变；若本滚动 episode 内存在被跳过的条带失效，则计一次 `条补`，使停稳帧读取最新条带并恢复折射/B 模糊坐标。连续滚动仍由既有 remove/postDelayed 合并为一次 settle。
+  5. 新编辑会话 `scheduleEditEnterKicks()` 将 `条补` 清零，并以当前 `GlassSnapshot` 累计跳块数作为会话基线；`进耗[...]` 增加 `条收N/条跳N/条补N`（仅增量 >0），全局诊断增加 `条刷[收N/跳块N/跳帧N/补N]`。
+- 明确不做：不修改「折射桌面壁纸」开关语义/默认值，不做滚动期自动切换壁纸源，不关闭实时条带或系统 B 模糊，不改 AGSL/Qyin 停稳恢复口径、滑块原生形态、蓝条边界、横屏 `x=1200`、竖屏 `y=1189` 裁切、通知/媒体/详情/胶囊盒逻辑；不把全局 miss 码或 `EditAgslOverBlurDrawable` 诊断识别修正混入本版；未 commit/tag/push、未删旧回溯点。
+- 风险与回退：收纳 fling 中 QS 玻璃宿主可能少几次条带驱动重绘（与 dev-1379 滚动降载同属临时窗口），停稳 140ms 必须补刷；若出现停稳后折射冻结、旧帧残影、B 模糊区域错位、顶部磁贴不恢复或退出编辑异常，按 `回溯点 dev-1383/before-src` 回退到 dev-1382。
+- 版本：`BuildTag.DIAG_BUILD=dev-1383`（1.06.18/vc618）。
+- 复测：安装重启 SystemUI/手机，关闭「折射桌面壁纸」并保持实时条带开启 → 进入收纳/严格编辑页连续快划 10 秒以上，停稳停留 2～3 秒，快速滚回和退出编辑各一次；收起通知/控制中心导出完整诊断，回传 `gfx/进耗（条收/条跳/条补/前滚/停折/AGSL恢）/条刷/独帧/帧布`，并说明滚动流畅度、停稳后是否有折射冻结、残影或模糊错位。
+
+### §19.555 dev-1384（vc618）编辑面板静止期合并重复条带帧，运动/进出场/停稳恢复放行
+
+- 背景：dev-1383 21:14 壁纸开样本约 14.00s 独编会话为 gfx `总2973/卡225(7.57%)/p95=21/p99=36/漏V169`、`光244/B555/玻527`、`条刷[收0]`；21:15 壁纸关/实时条带开且未重启 SystemUI 的约 21.75s 同路径样本为 gfx `总3057/卡962(31.47%)/p95=34/p99=57/漏V840`、`光4256/B1566/玻2048`。dev-1383 滚动闸门已命中（会话 `条收434/条跳39296/条补2`，全局 `条刷[收739/跳块39296/跳帧374/补2]`），但该闸门只在最后滚动 120ms 内生效；编辑面板停留、低速滚动间隙和停稳阶段，近似静态条带仍逐帧唤醒顶部 QS/滑块等玻璃宿主。收纳候选自身 Qyin 仅 `平光144`，总会话 `光4256` 说明主要额外提交位于既有 QS/滑块玻璃路径。两次操作时长、fling 强度和磁贴数不同且未重启，不作为严格 A/B；本版先做可回退的重复帧合并实验。
+- 用户确认：按助手提出的 dev-1384 范围实施；不改变「折射桌面壁纸」语义、默认值、抓帧来源、字色判定、系统 B 模糊或 AGSL/Qyin 材质口径。
+- 生效口径：
+  1. `GlassSnapshot` 新增条带主线程通知帧序号 `stripNotifyFrameCount()`；既有 `stripViewInvalidateFilter` 仍只作用于实时条带帧，壁纸、hostBlur、普通快照和字色帧不受影响。
+  2. `ShadeGlassSkin` 的条带策略仅在 `isStoragePanelAgslPauseActive()` 为真（严格编辑 `qsEditMode=true`，或 Flyme 独编 `tile_edit_scroll_view` 面板实际可见）且目标属于 `qsTileTargets / qsSliderTargets / qsDetailTargets / addPanelTiles / addPanelSaved` 时生效；媒体卡、大胶囊行、通知、详情、过渡层、胶囊盒和其他注册 View 不延迟。
+  3. 策略分槽：面板外为放行；最后收纳滚动 120ms 内沿用 dev-1383 滚动合并；`GlassSnapshot.sceneStill()==false`（真实背景在动）放行；进编辑会话前 500ms 与每次滚动 settle 后 300ms 为强制放行；其余“面板可见、滚动窗口外、场景静止”的重复条带帧跳过 QS/编辑宿主的 `invalidate()`。
+  4. 被合并期间条带 Bitmap、原点/缩放、`contentVersion`、hostBlur 与字色采样仍照常更新；View 自身状态变化、系统布局/动画和既有 settle 显式 `invalidate()` 不经过条带过滤器，仍会立即绘制并读取最新帧。退出编辑面板后面板条件为假，所有条带广播恢复原行为。
+  5. `addRollSettleRunnable` 保留原有 B blur park 补做、四类目标显式重绘和 `条补` 判定，并打开 300ms 强制放行窗口；`scheduleEditEnterKicks()` 打开 500ms 强制放行窗口，避免首进/换底/停稳恢复被静态合并延迟。
+  6. 诊断：`进耗[...]` 在 `条跳` 后增加 `条静N/条放N`（会话增量 >0 时输出），全局 `条刷[...]` 改为 `收N/跳块N/跳帧N/静帧N/放帧N/补N`。`条静/静帧` 表示存在已显示 QS 目标的静止合并通知帧，`条放/放帧` 表示运动或强制窗口放行帧；`跳块` 仍为按 View 跳过次数，`跳帧` 仍为至少跳过一个 View 的通知帧。
+- 明确不做：不做壁纸自适应切换、不关闭实时条带、不降低 root/Shizuku/无障碍抓帧频率、不把静态判定用于字色或壁纸选择；不改滑块形态/蓝条边界、横屏 `x=1200`、竖屏 `y=1189` 裁切、通知/媒体/详情/胶囊盒/游戏守护；不修正全局 B miss 码串台和严格编辑白帧探针识别；未 commit/tag/push、未删旧回溯点。
+- 风险与回退：若静态判定漏检小幅动态背景，编辑面板内 QS 玻璃可能少几次条带驱动重绘；但系统 View 自身失效、真实运动 600ms 判定、进出场/settle 强制窗口和退出后面板放行构成兜底。若出现静止画面折射冻结、状态变化不刷新、停稳残影、退出编辑不恢复或滚动流畅度无改善，按 `回溯点 dev-1384/before-src` 回退到 dev-1383。
+- 版本：`BuildTag.DIAG_BUILD=dev-1384`（1.06.18/vc618）。
+- 复测：安装并重启 SystemUI/手机，关闭「折射桌面壁纸」、保持实时条带开启；进入独编/严格编辑页后先静止 3～5 秒，再连续快划 10 秒以上，停稳 2～3 秒，快速滚回、切换磁贴状态（如可行）并退出编辑。收起通知/控制中心后导出诊断，回传 `gfx/进耗（条收/条跳/条静/条放/条补/光/B/玻/前滚）/条刷/独帧/帧布`，并确认静止、滚动、停稳和退出后无折射冻结、旧帧残影、白块或模糊错位。
+
+### §19.556 dev-1385（vc618）仅修编辑会话诊断冻结与 Flyme 独编独立会话采样
+
+- 背景：dev-1384 21:39 严格编辑样本在 21:42 同一进程再次导出时，`编进1/编帧891/gfx 总3756/卡514(13.68%)/+19145ms 编退` 完全未变，但全局与 `进耗` 的 `条收/条静/条放/条补` 继续增长（`条静` 由 3 增至 607、`条放` 由 30 增至 84、`条补` 由 5 增至 14），且 `独帧` 由 1016 增至 2670。核对代码确认：`editPerfBase` 只在严格编辑进入时建立，退出后 `editPerfDeltaText()` 继续用当前全局值相减；`recordEditSessionFrame()` 未按当前编辑会话门控；`sampleStandalonePanel()` 与 `standaloneEditSummaryText()` 以 `editEnterCnt>0` 直接返回，导致严格编辑退出后的 Flyme 独编页面既无法建立独立基线，也不输出 `独编[...]` 摘要，却继续把全局增量混入严格编辑的 `进耗/独帧`。该混样本不能用于评估静止/滚动性能。
+- 用户确认：仅按助手列出的诊断口径修改项实施 dev-1385；不改条带合并、材质、壁纸源、抓帧频率、默认值或页面行为。
+- 生效口径：
+  1. 严格编辑进入时清空 strict 冻结快照；严格编辑退出时在 `updateQsEditMode` 两个分支先 `freezeStrictSessionSnapshot()`，把 `补/包/玻`、`独帧/均/卡/峰/布`、`进耗[...]`、`进史` 历史文本一次性冻结，退出后的全局增量不再计入；`gfx` 由既有 `requestEditGfxCapture(..., "strict")` 异步完成后写入 `strictFrozenGfx`。
+  2. 严格编辑帧统计仅在 `qsEditMode` 或 `standaloneWasShown` 会话内记录；`editEnterDiagText()` 在严格编辑进行中输出实时 `进史/进耗`，退出后输出冻结的 `进史/进耗`，不再随全局计数变化。
+  3. Flyme 独编路径不再因 `editEnterCnt>0` 被永久屏蔽：`sampleStandalonePanel()` 仅在 `qsEditMode` 时跳过，并增加严格退出后 `editModeLastTrueAt` 500ms 宽限，避免退出动画残留的 `tile_edit_scroll_view` 误开独编会话。独编首次可见时 `clearSoloFrozenSnapshot()`、重置独编树采样并 `scheduleEditEnterKicks("独编面板")`，复用同一套按键/进入补包、`editPerfBase` 基线和 gfx reset（重置原因区分 `进独编`）；独编隐藏时 `freezeSoloSessionSnapshot()` 冻结 `独帧/独耗/独史`，并 `requestEditGfxCapture("独编隐", "solo")` 把 gfx 写入 `soloFrozenGfx`。
+  4. `独编[...]` 摘要不再因 `editEnterCnt>0` 隐藏，除原有 `龄/显/界/采样/越/编树/滚史` 外，增加 `独史[补/包/玻 独帧... gfx[...] +...]独耗[...]`；独编进行中显示实时值，隐藏后显示冻结会话快照。严格编辑进行中仍隐藏独编摘要，避免两套现场同时输出。
+  5. 全局 `条刷[...]` 仍保持进程累计值，不改其字段定义；本次只修正会话归属、冻结与独编摘要。`requestEditGfxCapture` 新增槽位参数 `strict/solo/live`，strict/solo 结果不再覆盖实时 `editGfxInfo`。
+- 明确不做：不修改条带静态合并策略、滚动窗口、AGSL/Qyin 暂停/恢复、系统 B 模糊、滑块、裁切边界、壁纸/条带开关默认值或宿主注入行为；不修正 `白帧/糊码` 探针口径；未 commit/tag/push、未删旧回溯点。
+- 风险与回退：若冻结快照导致严格编辑退出后的 `进史/进耗` 不显示、独编摘要缺失或 gfx 槽位错位，按 `回溯点 dev-1385/before-src` 回退到 dev-1384；该版本不改变运行时绘制，只影响诊断输出。
+- 版本：`BuildTag.DIAG_BUILD=dev-1385`（1.06.18/vc618）。
+- 复测：安装并重启 SystemUI/手机；① 在严格编辑页静止 3～5 秒后滚动 10 秒、停稳退出，收起通知/控制中心立即导出一次；② 再进入 Flyme 独编页静止 3～5 秒后滚动，再退出并导出一次。检查严格编辑 `进史/进耗` 在导出时应保持不变，独编出现 `独编[...]独史[...]独耗[...] gfx`，且 `条静/条放` 只归属于对应会话。
+
+### §19.557 dev-1386（vc618）编辑面板条带失效过滤扩到语义 QS 宿主，补残漏诊断
+
+- 背景：dev-1385 21:57 完整诊断首次给出干净 Flyme 独编会话（`qsEditMode=false`、`编进0`；`+1ms 进 → +29646ms 独编隐`，冻结后不再增长）：`独帧1286/均12ms/卡92/峰74ms`、`gfx 总4563/卡1030(22.57%)/p50=8/p90=21/p95=32/p99=77`；会话 `条收749/条静176/条放32/条补6/条跳75066`。按 `条收749` 折算，会话 `玻2244≈2.996/帧`、`B1428≈1.906/帧`、`光5172≈6.905/帧`，说明每帧条带仍有约 3 个已注册玻璃宿主通过过滤并被 `invalidate()`；`B分` 中 `媒0/详0`、仅磁贴/滑块有绘制，`B因` 也记录到祖层 `mz_qs_root a=0.00` 的 `QSTileViewImpl` 仍在尝试 B 糊。代码核对：`GlassSnapshot.notifyViews()` 对条带帧仅检查 `v.isShown`，`ShadeGlassSkin.isStripDeferredQsHost()` 只按 `qsTileTargets/qsSliderTargets/qsDetailTargets/addPanelTiles/addPanelSaved` 对象身份命中，未进入这些集合的包裹层、旧宿主或隐藏 QS 磁贴仍逐帧被唤醒。该样本同一操作路径下仍比壁纸开（参考 `独帧均9ms/卡21/峰45`）卡顿，且过滤命中证据与漏网比例吻合。
+- 用户确认：按助手列出的 dev-1386 规格项实施；只扩大条带失效过滤到语义 QS 宿主并补诊断，不改采样源、默认值、材质与绘制链路。
+- 生效口径：
+  1. `isStripDeferredQsHost(v)` 在原有身份集合之外，增加语义归属：`isQsTileClassName(v.javaClass.name) || isQsTileNode(v) || isSliderBarView(v) || storageScrollViewOf(v) != null`；命中即按既有 `stripCoalesceMode()` 的 `1=滚动合并 / 2=真实运动放行 / 3=进出场或 settle 强制放行 / 4=静止合并` 处理，不单独改变 120/140/300/500ms 阈值。
+  2. 过滤仍仅在 `isStoragePanelAgslPauseActive()` 为真（严格编辑 `qsEditMode=true` 或 Flyme 独编 `tile_edit_scroll_view` 可见）且处理实时条带帧时生效；壁纸帧、hostBlur 帧、普通快照与字色帧不经过该过滤器。媒体卡、大胶囊行、通知玻璃、详情外窗口、胶囊盒、系统 B 模糊中心和 settle 显式重绘保持原行为，不纳入拦截。
+  3. 对面板活跃期仍通过过滤的非目标注册宿主只记账不拦截：累计 `stripResidualPassViews`（会话诊断名 `条余`）并按类名累计前 3 类写入全局 `余类[类×次数]`（200ms 节流更新）；用于确认原约 3 个/帧的漏网 QS 宿主是否归零，同时保留对媒体/通知/大胶囊行等有意放行宿主的可见性。
+  4. 全局诊断 `条刷[...]` 在 `/放帧` 后追加 `/余N`，其后输出节流 `余类[...]`；`editPerfValues()` 新增 `"条余"`，因此 `进耗/独耗` 按会话基线输出 `条余N`（增量 >0 时）。
+  5. 诊断仍沿用 `独编/独史/独耗/gfx` 的 dev-1385 冻结口径，不修改 `qsEditMode` 识别路径（本机该页面仍走 Flyme 独编）、不新增严格编辑白帧探针修正。
+- 明确不做：不切换壁纸源/默认值、不关闭或暂停实时条带抓帧及转发、不改字色判定与根帧源、不修改 AGSL/Qyin 材质口径、滑块形态/蓝条、横屏 `x=1200`、竖屏 `y=1189` 裁切、胶囊盒、通知/媒体/详情玻璃逻辑；未 commit/tag/push、未删旧回溯点。
+- 风险与回退：语义匹配可能把某些非编辑页 QS 磁贴/滑块/包裹层也纳入条带延迟失效，但只在编辑/收纳面板可见期生效，面板外与退出后自动恢复原广播；若出现静止/滚动时磁贴玻璃不刷新、停稳后折射冻结、旧帧残影、白块或 B 模糊不恢复，按 `回溯点 dev-1386/before-src` 回退到 dev-1385。
+- 版本：`BuildTag.DIAG_BUILD=dev-1386`（1.06.18/vc618）。
+- 复测：安装并重启 SystemUI/手机，关闭「折射桌面壁纸」并保持实时条带开启；进入独编编辑页连续快划 10 秒以上、停稳 2～3 秒后退出，收起通知/控制中心导出完整诊断；重点核对 `独耗[条收/条跳/条静/条放/条余/玻/B/光/前滚]`、全局 `条刷[.../余N]` 与 `余类[...]`、`独帧均/卡/峰/布`、`gfx`。预期 `条余` 不再约为 `条收×3`、`玻/B/光` 会话增量明显下降或接近壁纸开水平，且停稳后 AGSL/B/Qyin 正常恢复、无白卡或残影。
+
+### §19.558 dev-1387（vc618）通知背景宿主纳入编辑面板条带延迟失效，退出补刷
+
+- 背景：dev-1386 22:12 独编会话（26.04s）为 `独帧950/均14ms/卡80/峰64ms`、`gfx 总3471/卡1149(33.10%)`，`条收516/条静121/条放18/条跳51700/条余2575`，全局 `余类[NotificationBackgroundVi×2561]`。`条余2575/516≈4.99 个/帧`，说明仍被条带唤醒的已非 QS 磁贴，而是 `NotificationBackgroundView`；同会话 `玻1178/516≈2.28`、`B903/516≈1.75`、`光3240/516≈6.28` 与每帧约 5 个通知背景被 `invalidate()` 同步，且验证了 dev-1386 的 QS 语义扩展未覆盖通知宿主。通知卡在编辑/收纳面板可见期被遮挡或不可见，但其注册 View 仍 `isShown`，每帧条带都会使其失效重绘。
+- 用户确认：按助手列出的 dev-1387 规格项实施；只把编辑面板期的通知背景宿主纳入延迟失效并补退出刷新，不改采样源/默认值/材质。
+- 生效口径：
+  1. 新增 `isStripNotificationHost(v)`：类名包含 `NotificationBackgroundView`、`ExpandableNotificationRow` 或 `NotificationCardView` 的已注册宿主识别为通知玻璃宿主。
+  2. `isStripDeferredQsHost(v)` 在原有身份集合与 QS 语义集合之外纳入 `isStripNotificationHost(v)`；判定顺序为身份集合 → 通知宿主 → QS 类名/滑块/收纳容器 → `isQsTileNode`，避免通知宿主每帧走 `resName` 等高成本检查。
+  3. 通知宿主只在 `isStoragePanelAgslPauseActive()` 为真且 `stripCoalesceMode()` 为 `1=滚动合并` 或 `4=静止合并` 时跳过实时条带 `invalidate()`；`2=真实运动放行 / 3=进出场或 settle 强制放行 / 面板外` 仍按原逻辑放行；通知内容变化由系统自身 `invalidate()` 触发的绘制不经过条带过滤器，仍立即刷新。
+  4. 新增 `GlassSnapshot.invalidateRegisteredViews(selector)`（主线程安全，按选择器对已注册且 `isShown` 的 View 做一次 `invalidate()`，不经过条带过滤）。`onStoragePanelExitRefresh()` 在独编隐藏与严格编辑退出的分支中：清 `storagePanelOpenCacheAt=0`、`storagePanelOpenCache=false`，并仅对 `isStripNotificationHost` 注册宿主补一次失效，避免退出编辑后通知中心立即下拉读到旧条带玻璃。
+  5. `条余/余类` 诊断保留；本版预期 `条余` 从约 5 个/帧降到约 0（若仍有非通知残留类会继续在 `余类` 显示）。不修改既有 `条静/条放/条补/独帧/gfx` 口径与 120/140/300/500ms 阈值。
+- 明确不做：不改壁纸源开关/默认值、实时条带抓帧与转发、字色判定、玻/AGSL/Qyin 材质、滑块形态/蓝条、横屏 `x=1200`、竖屏 `y=1189` 裁切、媒体卡/大胶囊行/胶囊盒/游戏守护；未 commit/tag/push、未删旧回溯点。
+- 风险与回退：若编辑面板可见期有通知卡实际露出而未刷新，可能出现短暂旧帧；由系统失效、`2/3` 放行窗口、面板退出补刷与下一帧条带兜底。若退出编辑后通知中心白卡、玻璃缺失、残影，或 `条余` 归零但 `独帧/gfx` 无改善，按 `回溯点 dev-1387/before-src` 回退到 dev-1386，再查条带纹理上传/RenderThread 层。
+- 版本：`BuildTag.DIAG_BUILD=dev-1387`（1.06.18/vc618）。
+- 复测：安装并重启 SystemUI/手机，关闭「折射桌面壁纸」并保持实时条带开启；进入独编编辑页连续快划 10 秒以上、停稳 2～3 秒后退出，立即下拉通知中心检查通知玻璃刷新，再收起通知/控制中心导出完整诊断。重点核对 `独耗[条收/条跳/条静/条放/条余/玻/B/光/前滚]`、全局 `条刷[.../余N]` 与 `余类[...]`、`独帧均/卡/峰/布`、`gfx`；预期 `条余≈0`、`余类` 不再出现大量 `NotificationBackgroundVi`，`玻/B/光` 会话增量明显下降，退出编辑后通知卡无旧帧、无白卡或残影。
+
+### §19.559 dev-1388（vc618）残留 ImageView 入过滤 + 编辑面板期宿主侧条带发布挂起
+
+- 背景：dev-1387 22:21 独编会话（21.92s）验证通知背景延迟生效：`余类[ImageView×507]`、`条余508/507≈1.00/帧`，`光` 由 6.28/帧降至 1.99/帧，`白帧1/隙白0`；但 `独帧1014/均14ms/卡105(10.4%)/峰56ms`、`gfx 总2847/卡978(34.35%)/p50=9/p95=32/p99=57`，流畅度未改善；同会话 `玻1356/507≈2.67`、`B801≈1.58`，主线程 `滚预均1769us`、`玻绘均176us`、`B糊均82us` 仍远小于 14ms 帧间隔。判断通知宿主重绘解决的是 Qyin/局部绘制量，剩余帧时间更可能来自实时条带 540x1200 位图每帧发布导致的 RenderThread 纹理上传/GPU 采样与抓帧管线负载；本轮先在宿主侧隔离“位图发布/纹理重上传”变量，不改 root 抓帧源。
+- 用户确认：按助手列出的 dev-1388 规格项 1、2 实施；不改壁纸源/默认值、不改抓帧源与材质。
+- 生效口径：
+  1. `ShadeGlassSkin` 新增弱引用集合 `qsWrappedKnown`：`wrapQsTile()` 成功改底后登记宿主；`isStripDeferredQsHost()` 将 `qsWrappedKnown` 纳入延迟集合，覆盖已还原/脱管但仍在 `GlassSnapshot` 注册的旧 QS 宿主（本轮残留 `ImageView`）。诊断 `余链[类:资源 父=类/资源]` 仍按 200ms 节流记录残留宿主，`条余/余类` 保留。
+  2. `GlassSnapshot` 新增 `stripPublishHold` 与 `setStripPublishHold()`：`adoptStrip()` 在挂起期仍读空管道、`stripRx++` 并累计 `stripHeldFrameCnt`，但**不写 `stripBytes` 到 Bitmap、不切换 `strip`、不更新 `stripScale/origin/stripAt/contentVersion`、不调用 `noteSceneMotion/publishHostBlur/notifyViews`**；`stripFresh()` 在挂起期保持当前静态帧可用，释放后 1.5s 内仍视为可用，等下一帧发布替换；`main` 线程仍可继续等待。
+  3. `ShadeGlassSkin.updateStripPublishHold()` 依据 `isStoragePanelAgslPauseActive()` 与 `stripCoalesceMode()` 仅在 `1=滚动合并` 或 `4=静止合并` 时挂起；`2=真实运动放行 / 3=进出场或 settle 强制放行 / 面板外` 不挂起。`qsPreDraw` 每帧更新；`scheduleEditEnterKicks()` 设 500ms 强制窗口后调用更新并 560ms 复查；`addRollSettleRunnable` 设 300ms 强制窗口后释放挂起并 360ms 复查；`onStoragePanelExitRefresh()` 移除复查、强制释放挂起并清面板缓存。
+  4. 诊断：`GlassSnapshot` 新增 `条持`（挂起丢弃帧数）、`条复`（释放次数）；`editPerfValues()` 追加 `条持/条复`（`进耗/独耗` 增量），全局 `条刷[...]` 在 `/余` 后追加 `/持N/复N`；`余类[...]` 后追加 `余链[...]`（如有残留）。
+- 明确不做：不暂停 `WmFrameProbe`/system_server 抓帧与转发、不改 `stripBytes`/管道拷贝频率、不改壁纸源开关/默认值、不改字色判定、AGSL/Qyin 材质、滑块、边界裁切、通知/媒体/大胶囊行/胶囊盒逻辑；未 commit/tag/push、未删旧回溯点。
+- 风险与回退：挂起期编辑面板内玻璃采样保持最后一帧，若背景在面板后变化可能出现短暂旧帧；由真实运动/强制窗口/停稳/退出释放与 `stripFresh` 释放宽限兜底。若出现停稳或退出后折射冻结、旧帧残影、白卡、通知不刷新，按 `回溯点 dev-1388/before-src` 回退到 dev-1387；若 `条持` 命中但 `独帧/gfx` 无改善，下一步再单独评估暂停抓帧 demand。
+- 版本：`BuildTag.DIAG_BUILD=dev-1388`（1.06.18/vc618）。
+- 复测：安装并重启 SystemUI/手机，关闭「折射桌面壁纸」并保持实时条带开启；进入独编编辑页连续快划 10 秒以上、停稳 2～3 秒后退出，收起通知/控制中心导出完整诊断。重点核对 `独耗[条收/条持/条复/条余/玻/B/光/前滚]`、全局 `条刷[.../余/持/复/补]` 与 `余链[...]`、`独帧均/卡/峰/布`、`gfx`；预期 `条余≈0`、`条持` 大量命中、`条复` 随 settle 增加，观察 `独帧/gfx` 是否较 dev-1387 的 `14ms/34.35%` 下降，并确认停稳/退出后无折射冻结、残影或白卡。
+
+### §19.560 dev-1389（vc618）编辑面板期暂停 system_server 条带抓帧 demand（实验项 3）
+
+- 背景：dev-1388 22:33 独编会话（29.747s）验证宿主侧条带发布挂起实现并生效：`条收778/条持755/条余0`（97% 帧丢弃，仅约 23 帧发布）、`余类/余链` 无残留、`条跳53514→386`；`玻1356→1331`（每帧1.34→0.97）、`B801→996`（0.79→0.72）、`光1009→843`（1.00→0.61）；`gfx` 卡顿率 `34.35%→23.71%`（p95 32→26/p99 57→48）、`滚帧` `21ms/卡481/峰472→14ms/卡170/峰153`、会话 `独帧均14→12ms、卡105(10.4%)→97(7.0%)`；但对照 dev-1383 壁纸源/无实时条带（独帧均9ms/卡21/峰45）仍有差距。因宿主几乎不再换图，剩余卡顿主嫌疑是仍在运行的 `WmFrameProbe` root 抓帧 + `glass_strip` 管道读取/转发（540×1200×4≈2.59MB/帧、30ms 间隔，约 85MB/s 多跳拷贝）；本轮只停抓帧源验证因果，不改材质/字色/裁切。
+- 另注意：dev-1388 诊断显示 `系统框架窗探针：v=dev-1379`，说明 system_server 的 `WmFrameProbe` 仍是旧代码；本版改到 `WmFrameProbe` 后**必须重启手机（重启 system_server/Zygote）**才能加载新探针，仅重启 SystemUI 不够。
+- 生效口径：
+  1. `ShadeGlassSkin.updateStripPublishHold()`：编辑/独编面板活跃（`isStoragePanelAgslPauseActive()`）时不再按 mode 细分，整段设置 `GlassSnapshot.stripPublishHold=true`（抓帧停后无新帧，防 `stripFresh` 过期）；面板外/退出为 false。`qsPreDraw`、`scheduleEditEnterKicks`、`addRollSettleRunnable` 仍调用更新；`onStoragePanelExitRefresh()` 显式释放 hold 并推送恢复。
+  2. SystemUI → App：`ShadeGlassSkin.syncStripCapturePause(active)` 在面板活跃变化时调用 `CapsuleClockProvider.probe_state` 新角色 `strip_panel`（Bundle `active`），写 App 进程 `GlassSnapshot.editPanelCapturePause`；失败 500ms 重试。`glass_query` 新增返回 `strip_capture_pause`。诊断会话/全局 `条刷` 增加 `/停推N/停败M`（`停推`=成功推送次数，`停败`=失败次数）。
+  3. App → system_server：`WmFrameProbe.queryGlassConfig()` 读取 `strip_capture_pause`；缓存 TTL 在 `shadePanelVisible() || stripCapturePause` 时缩短为 200ms，其余仍 1000ms；`captureDemand()` 在算完 `has/shadeGlass` 后若 `stripCapturePause` 直接 `stripState=编辑停抓`、`stripPauseSkipCnt++` 并返回 false（不再选窗/抓 Surface/写管道）；状态由 paused→false 时 `stripResumeCnt++`。诊断 `抓窗=` 追加 `停抓=N 复抓=M`。
+  4. 退出顺序：停止 hold 并推 `active=false`；within ~200ms `glass_query` 刷到 false，抓帧恢复（空闲轮询 120ms + 抓帧 ~30ms，总约 0.3s，`stripHoldReleaseAt` 留 1.5s 宽限）；下一帧发布时面板已非活跃，`notifyViews` 正常补一次 QS/通知失效并刷新玻璃。
+- 明确不做：不改面板外抓帧间隔/内容/缩放、不关闭实时条带默认值、不改壁纸源默认值、不改字色/AGSL/Qyin/滑块/裁切、不改 `WmFrameProbe` 抓窗/合成算法；未 commit/tag/push、未删旧回溯点。
+- 风险与回退：面板活跃期抓帧停 + 宿主发布冻结，编辑页内玻璃采样保持最后一帧（可能旧帧 ~1 秒级），退出后约 0.3s 内刷新；若停抓后出现编辑页白卡/透明度异常/退出后长期不刷新/停抓不复抓，按 `回溯点 dev-1389/before-src` 回退 dev-1388。若宿主侧 `停推` 不增长或 `停败` 增长，先查 `lastUiCtx/Hooks.currentApplication()` 与 provider 调用权限。
+- 版本：`BuildTag.DIAG_BUILD=dev-1389`（1.06.18/vc618）。
+- 复测：安装 APK 后**重启手机**；确认诊断 `系统框架窗探针：v=dev-1389` 且 `抓窗=` 带 `停抓/复抓`；关闭「折射桌面壁纸」保持实时条带开启；进入独编编辑页连续快划 10 秒以上、停稳 2～3 秒后退出，收起通知/控制中心导出完整诊断。预期：会话期 `条收` 不再增长（仅停抓前/退出后极少数帧）、`系统框架窗探针` 出现 `抓窗=编辑停抓 停抓>0 复抓>=1`、`成` 在编辑期不增长；观察 `独帧/gfx/滚帧` 是否接近 dev-1383 的 `9ms/卡21`，并确认编辑页与退出后玻璃/通知刷新正常。
+
+### §19.561 dev-1390（vc618）编辑页材质统一实验：所有 QS 磁贴+滑块改「系统 B 模糊中心 + 无折射 AGSL 边缘 + Qyin」
+
+- 背景：图一编辑页上半区已添加磁贴/滑块是完整系统模糊 + AGSL 边缘折射 + Qyin（背景文字弯折明显），下半区候选磁贴因 dev-1371/1372 降载口径是「模块 solidTint 纯色圆角底 + Qyin」平涂，用户反馈上下割裂。用户确认：测试编辑页所有 QS 磁贴（含滑块）统一为「中间系统模糊 + 四周停用折射的 AGSL 玻璃材质」，看是否会卡顿；只改编辑页内部材质，页外主 QS/通知/胶囊/媒体卡/大胶囊保持原折射，不统一。
+- 生效口径（实验开关 `ShadeGlassSkin.EDIT_PAGE_UNIFIED_MAT_TEST=true`）：
+  1. 范围 `isEditPageMaterialHost(host)`：严格编辑 `qsEditMode=true` 下编辑目标（`addPanelSaved`/`addPanelTiles`/`qsTileTargets`/`qsSliderTargets`/`isSliderBarView`/`isAddPanelFlatHost`）；独编 `standaloneWasShown=true` 且面板可见期间（`tile_edit_scroll_view` 后代与 `qsTileTargets`/`qsSliderTargets`/`addPanelTiles`/滑块）；不含页外通知、宿主大胶囊、媒体卡、详情等。
+  2. 编辑页 AGSL 停折射但保留玻璃边缘：`draw()` 对 `isEditPageMaterialHost(view)` 传 `ior=1.001f`（`kRaw≈0`，无边缘位移弯折）与 `disp=0f`（无色散），仍保留 `edgeOnly=true` 边缘带、tint、菲涅尔/高光与 Qyin 光感；不改全局折射率/厚度/带宽/清透度滑杆，不改 `GlassGpu` 公式与页外调用。
+  3. 候选磁贴统一为 B 模糊 + 无折射 AGSL 边缘：`drawMediaInner` 的 `isAddPanelFlatHost` 纯色分支在实验期跳过，候选走 `frostedB`（`targetB` 对添平面板候选也为 true）→ `drawBNativeBlurCenter`（系统模糊中心，保留 `tile_edit_scroll_view` 视口裁剪与 `parkStorageOverflowBBlur`）+ `draw(host, edgeOnly=true)`（无折射）+ `drawQyinCoat`；严格编辑 `EditAgslOverBlurDrawable` 同样 `addPanelFlat=false`，画原生模糊后走 `drawEditFrostedRim`（无折射）。
+  4. 滚动/fling 不切换材质：实验期 `isStorageAgslRollPauseActive()` 恒 false（不暂停 AGSL/Qyin）、`storageRollNativeFastReject()` 恒 false（不做原始底直通）、`isAddPanelScrolling()` 恒 false（不滚直）；候选/上部磁贴/滑块滚动与停稳均同一材质。保留 `isStorageRollRecent()` 对扫描/条带失效合并与离屏 `storageEarlyOutsideReject/storageQuietFastReject` 的既有降载。
+  5. 保留 dev-1389：编辑/独编会话期条带发布挂起与 system_server `WmFrameProbe` 停抓/退出复抓不变；滑块 `drawSliderBefore`（B 模糊中心）/`drawSliderAfter`（`drawSliderGlass` 无折射边带）统一为同材质。
+  6. 诊断：新增 `编材测[无折N/磁N/滑N/候N/候糊M/败R]` 与 `测末[无折边/整 类名 WxH 磁/滑/候]`；`无折`=编辑页无折射 AGSL 成功绘制次数（按磁贴/滑块/候选分计），`候糊`=候选 B 模糊中心成功次数，`败`=编辑页材质 B/AGSL 失败次数；`editPerfValues()` 追加 `无折/候糊/材败` 进入 `进耗/独耗` 会话增量。原有 `添平/停折/前滚/滚直` 在实验期应≈0。
+- 明确不做：不改页外主 QS/通知/媒体卡/详情/宿主大胶囊/胶囊盒的 AGSL 折射与系统模糊；不改 `GlassGpu` 公式、材质档开关默认值、壁纸源/实时条带默认值、字色、滑块原生轨道/蓝条、横屏 `x=1200`、竖屏 `y=1189` 裁切；不改 root/Shizuku 抓帧；未 commit/tag/push、未删旧回溯点。
+- 风险与回退：候选磁贴从平涂改为逐块系统 B 模糊 + AGSL 边缘，系统模糊区域数量与 GPU 绘制负载明显上升，可能卡顿、模糊创建失败/回退白底；若出现候选区白块、模糊空洞、滚动明显卡顿或停稳不恢复，按 `回溯点 dev-1390/before-src` 回退 dev-1389。
+- 版本：`BuildTag.DIAG_BUILD=dev-1390`（1.06.18/vc618）；APK `气泡胶囊 1.06.18 dev-1390.apk`。
+- 复测：安装并重启 SystemUI/手机（本版未改 `WmFrameProbe`，但保留 dev-1389 停抓）；关闭「折射桌面壁纸」保持实时条带开；进入独编编辑页先静止 2～3 秒观察顶部已添加磁贴、滑块与底部候选磁贴是否统一为同一紫色玻璃观感（无背景明显弯折），再连续快划 10 秒以上、停稳 2～3 秒、退出；收起通知/控制中心导出完整诊断，回传 `编材测[...]`、`测末[...]`、`进耗/独耗[无折/候糊/材败]`、`独帧/帧布/gfx/滚帧`、`B分/B拒因/添平/停折`，并说明是否卡顿、候选区是否白块/空洞。
+
+### §19.562 dev-1391（vc618）编辑页全量平涂统一：宿主 alpha × solidTint alpha + Qyin 合一次绘制
+
+- 背景：dev-1390 的“系统 B 模糊中心 + 无折射 AGSL 边缘”实验方向被用户改为更彻底统一：编辑页上下都用 dev-1371 的「模块纯色圆角底 + Qyin 光感」材质；用户指出「宿主 alpha × solidTint alpha 上面只叠了一层 Qyin 斜向柔光/高光，滚动时也一样」，要求把底色和 Qyin 做在一起、只替换/绘制一次。
+- 生效口径（`ShadeGlassSkin.EDIT_PAGE_FLAT_UNIFIED=true`，`EDIT_PAGE_UNIFIED_MAT_TEST=false` 关闭 dev-1390 无折射实验）：
+  1. **范围 `isEditPageFlatHost(host)`**：严格编辑 `qsEditMode=true` 或独编 `standaloneWasShown=true` 期间，命中 `tile_edit_scroll_view` 后代（`isAddPanelFlatHost`）、`addPanelSaved/addPanelTiles`、上部 `qsTileTargets/qsSliderTargets`、滑块 `isSliderBarView` 以及编辑页内 `mediaWraps` 媒体卡；排除宿主大胶囊行、详情玻璃、过渡玻璃与页外主 QS/通知/胶囊。
+  2. **统一材质**：编辑页磁贴与滑块不再画系统 B 模糊、不再画 AGSL 边缘/整面折射；统一为 `GlassStyle.solidTint` 底色（alpha = 宿主 alpha × solidTint alpha）+ Qyin 主光（左上→右下斜向白/冷光带）+ Qyin 背光冷光（右下窄冷光）；Qyin 强度 `clarity/100 × 0.6 × 有效底色 alpha`，与旧 `drawAddPanelCoat` 一致。
+  3. **单次合成绘制**：新增 `EditFlatQyinGpu`（AGSL RuntimeShader），把 solidTint 底色、主光渐变（8 停靠点）、背光渐变（4 停靠点）按 SRC_OVER 合成，一次 `canvas.drawRoundRect(..., radius, radius, paint)` 输出；`drawAddPanelFlatAuto` 先走单次合成，AGSL 不可用/编译失败/软件 Canvas 时回退旧 `drawAddPanelFlatFill + drawAddPanelCoat` 两段绘制。
+  4. **只替换一次、逐帧不改底**：编辑页磁贴沿用既有的一次性背景包装（独编 `MediaGlassDrawable` / 严格编辑 `EditAgslOverBlurDrawable`），进入编辑页时替换一次后每帧只调用统一材质绘制，不再每帧换 Drawable/切背景；`EditAgslOverBlurDrawable` 对编辑页全部命中 `isEditPageFlatHost` 走纯色+Qyin 路径并 park 原生模糊。
+  5. **滚动/fling 一致**：`isStorageAgslRollPauseActive()` / `storageRollNativeFastReject()` / `isAddPanelScrolling()` 在平涂统一期均返回 false；编辑页不切系统原底直通、不暂停 Qyin、不切 AGSL，从头到尾同一材质。保留离屏 `storageEarlyOutsideReject/storageQuietFastReject`、扫描/条带降载与 dev-1389 停抓。
+  6. **滑块**：`sliderDrawBefore` 在系统蓝条/轨道 onDraw 之前，用同一次合成绘制画纯色圆角底 + Qyin；`sliderDrawAfter` 检测编辑页平涂后直接返回，不再叠 AGSL 边缘/Qyin 二次绘制；蓝条、白轨、滑块原生形态与边界不变。
+  7. **诊断**：新增 `编平[合N/回M/磁N/滑N/候N/败N]` 与 `平末[合一/回退+光/无色 类型 类名 WxH]`；`合`=单次 AGSL 合成成功绘制次数（磁/滑/候分计），`回`=AGSL 不可用回退两段次数，`败`=回退后 Qyin 也未画次数；`editPerfValues()` 追加 `平合/平回/平磁/平滑/平候/平败` 进会话 `进耗/独耗`。原 `添平` 同步增长，`编材测/停折/前滚` 在平涂期应≈0。
+- 明确不做：不改页外主 QS/通知/媒体卡/详情/宿主大胶囊/胶囊盒的 AGSL 折射与系统模糊；不改 `GlassStyle.solidTint/qyinOn/qyinClarity`、Qyin 渐变颜色/停靠点/角度、圆角、字色；不改滑块蓝条/原生轨道与横屏 `x=1200`、竖屏 `y=1189` 边界；不改 root/Shizuku 抓帧与 dev-1389 停抓；未 commit/tag/push、未删旧回溯点。
+- 风险与回退：新 AGSL 若在真机编译失败，`EditFlatQyinGpu` 会标记 failed 并自动回退旧两段绘制（诊断 `回` 增长、`合=0`），外观不变；若编辑页出现纯色块过高/无色、滑块蓝条被盖、候选区白块或滚动卡顿，按 `回溯点 dev-1391/before-src` 回退 dev-1390（并移除新增 `EditFlatQyinGpu.kt`）。
+- 版本：`BuildTag.DIAG_BUILD=dev-1391`（1.06.18/vc618）；APK `气泡胶囊 1.06.18 dev-1391.apk`。
+- 复测：安装并重启 SystemUI/手机（未改 `WmFrameProbe`）；关闭「折射桌面壁纸」保持实时条带开；进入独编编辑页静止观察顶部已添加磁贴、音乐卡、亮度/音量滑块与底部候选磁贴是否统一为同一紫色纯色+斜向光感（无背景弯折、无系统模糊），再连续快划 10 秒以上观察滚动期是否保持同一材质不闪回原白；退出编辑确认页外主 QS/通知玻璃仍为原 AGSL 折射。收起通知/控制中心导出完整诊断，回传 `编平[合/回/磁/滑/候/败]`、`平末`、`进耗/独耗[平合/平回/平磁/平滑/平候/平败]`、`独帧/帧布/gfx/滚帧`、`添平/停折/前滚/编材测`，并说明滚动是否流畅、有无白块/无色或滑块异常。
+
+### §19.563 dev-1392（vc618）收纳滚动期也统一平涂：编辑期放行收纳离屏短路 + 离屏候选预包裹
+
+- 背景：dev-1391 08:48:14 独编诊断显示 `编平[合3708/回0/磁1556/滑182/候1970/败0]`、会话 `平合842/平候481`，但滚动期 `添平[滚扫跳4652/滚紧跳4652/滚补扫22]`、`滚链[park跳5492]`、`收滚/静跳` 仍大量命中；用户截图显示滚动中收纳列表部分候选磁贴仍为系统浅白原底，停稳后才恢复紫色平涂。原因是编辑页平涂虽在 `drawMediaInner` 命中，但滚动前/滚动中仍有两道旧降载把候选磁贴交回系统原底：① `applyQsTrans` 对 `visibleFraction<0.02` 的离屏候选直接跳过包裹，ScrollView 滚动复放其离屏 RenderNode 时仍是系统原底；② `storageEarlyOutsideReject/storageQuietFastReject` 对离屏绘制的收纳后代直接短路交原底，候选在离屏录制 RenderNode 时录下系统原底，滚动进入视口时不会自动重录。用户明确要求「收纳列表滚动时也要统一、不退回」。
+- 生效口径（仅 `EDIT_PAGE_FLAT_UNIFIED=true` 且 `qsEditMode || standaloneWasShown` 的编辑/独编面板活跃期，页外不变）：
+  1. `storageEarlyOutsideReject(host)`：在 `attachStorageScrollClipListener(sv)` 后，编辑平涂活跃期直接清 `storageOutsideQuietGen[host]` 并返回 false，不判离屏、不 park、不计 `收空`，让离屏收纳后代也走 `drawMediaImpl → drawMediaInner` 平涂分支；`editFlatRollBypassCnt++`。
+  2. `storageQuietFastReject(host)`：若该 host 已被标记离屏且编辑平涂活跃，清标记并返回 false，避免滚动中重新绘制被旧代次标记短路回原底；`editFlatRollBypassCnt++`。非编辑/独编期仍按原滚动代次短路。
+  3. `applyQsTrans()`：低可见门槛 `visibleFraction(v)<0.02` 处，若编辑平涂活跃且 `isAddPanelFlatHost(v)`（`tile_edit_scroll_view` 后代），不跳过，直接 `wrapQsTile(v, cur)` 预包裹；成功计 `editFlatFarWrapCnt++`、`changed=true`，失败照旧 `noteQsApplyRej`。主 QS 页外低可见目标仍按原规则跳过。这样进入编辑页首次扫描即把收纳列表全部候选（含屏外）包成 `MediaGlassDrawable` 并 `invalidate()`，滚动前/滚动中的 RenderNode 都录制平涂。
+  4. 保留 `EDIT_PAGE_FLAT_UNIFIED` 既有材质口径：`宿主 alpha × solidTint alpha + Qyin 主光/背光一次合成`、滑块原生蓝条/轨道、`isAddPanelScrolling/isStorageAgslRollPauseActive/storageRollNativeFastReject` 平涂期恒 false；不恢复系统 B 模糊/AGSL 折射。`sweepEditVisibleTiles` 滚动降载、条带挂起、dev-1389 停抓仍保留，仅靠预包裹 + 放行离屏短路保证滚动不露原底。
+  5. 诊断：`编平[...]` 末尾追加 `/滚放${editFlatRollBypassCnt}/远包${editFlatFarWrapCnt}`；`editPerfValues()` 追加 `平滚/平远` 进入会话 `进耗/独耗`。`滚放`=编辑平涂期离屏短路放行次数（含静跳清除），`远包`=离屏候选预包裹成功次数。
+- 明确不做：不改页外主 QS/通知/媒体卡/详情/大胶囊/胶囊盒与滑块蓝条/原生轨道/裁切边界；不改 `GlassStyle.solidTint/qyinOn/qyinClarity`、Qyin 渐变、圆角、字色；不改壁纸源/实时条带/`WmFrameProbe` 停抓逻辑；`applyQsTrans` 不在 `qsEditMode=true` 严格编辑分支（入口已有 `if (qsEditMode) continue`）改为全扫，本机独编由本项覆盖；未 commit/tag/push、未删旧回溯点。
+- 风险与回退：编辑平涂期离屏候选也执行 `wrapQsTile` 与平涂 `drawMedia`，首帧包裹 30+ 候选可能增加一次性 ~几毫秒开销；之后仅 invalidate/首次录制走平涂，不增加常驻全树扫描。若出现编辑页进入首帧卡顿明显、滚动白块/错位、离屏候选包裹后透明空洞或退出后页外主 QS 残留平涂，按 `回溯点 dev-1392/before-src` 回退 dev-1391（本版未新增文件）。
+- 版本：`BuildTag.DIAG_BUILD=dev-1392`（1.06.18/vc618）；APK `气泡胶囊 1.06.18 dev-1392.apk`，SHA256 `c56ba949d61e45aeb30efe4e0cae974a43ad83d776bd0aa7f42f44305a4c0919`，大小 1,998,044 字节。
+- 复测：安装并重启 SystemUI/手机（未改 `WmFrameProbe`）；关闭「折射桌面壁纸」保持实时条带开；进入独编编辑页先停 2～3 秒确认上下磁贴/滑块均为紫色平涂，再连续上下快划 10 秒以上，确认滚动过程中候选磁贴始终紫色平涂、不再闪回系统浅白，停稳后不突变；退出编辑确认页外主 QS/通知仍为原 AGSL 折射。收起通知/控制中心导出完整诊断，回传 `编平[.../滚放/远包]`、`平末`、`进耗/独耗[平合/平候/平滚/平远]`、`独帧/帧布/gfx/滚帧`、`收滚/添平` 与滚动录屏或抽帧。
+
+### §19.564 dev-1393（vc618）胶囊盒亮灭屏即时响应：亮屏立即归位，息屏进入防烧屏轮换
+
+- 背景：dev-1303 只在 60 秒 `tick` 轮询里发现亮屏并 `resetPoint()`，且 `IslandOverlayService` 仅听亮屏自愈、未监听 `ACTION_SCREEN_OFF`；用户明确要求「息屏时胶囊盒防烧屏，亮屏时胶囊盒归位」，亮屏归位不能延迟到下一拍。
+- 生效口径：
+  1. `FlowerBurnIn` 在首个花窗目标 `register()` 时用目标 `applicationContext` 动态注册 `ACTION_SCREEN_ON / ACTION_SCREEN_OFF` 广播（API≥33 用 `RECEIVER_NOT_EXPORTED`，旧版兼容注册），在 App 与宿主/SystemUI 进程均生效；最后一个目标 `unregister()` 时注销广播，避免常驻泄漏。
+  2. 亮屏（`ACTION_SCREEN_ON` 或首次注册时 `PowerManager.isInteractive==true`）：立即取消位移动画、`point=0`、`curDx=curDy=0`、`resetPoint()` 通知所有已注册花窗回基准位，`pausedReason="亮屏"`、`screenPaused=true`；不再等 60 秒 tick。仍保留 60 秒兜底 tick（只归位/暂停，不移动）。
+  3. 息屏（`ACTION_SCREEN_OFF`）：立即清 `screenPaused` 与暂停原因，重置计时并按 60 秒节拍进入既有 8 格点轮换（横 ±8dp、纵 ±2dp、700ms 缓动）；位移幅度、格点顺序、动画时长不变。
+  4. 保留：锁屏/夜间（00:00–07:00）花内容层 alpha×0.9、触摸/播放/新通知 3 秒恢复、胶囊盒不透明度 50%–100% 滑杆、位置调整/触摸/面板展开/实况让位/转屏重建暂停与结束约 3 秒恢复；不改玻璃/AGSL/模糊/圆角/窗口位置基线。
+  5. 诊断：`FlowerBurnIn.diagText` 在 `实α=.. [降亮=锁/夜]` 后追加 `换屏[亮N/灭M]`（亮/灭屏状态切换计数）；亮屏时 `暂停=亮屏`、`dx=0.0 dy=0.0` 应即时出现。
+- 明确不做：不改防烧屏默认开关、幅度、节拍、alpha 规则；不改其它窗口/胶囊/通知/QS；不改 `IslandOverlayService` 亮屏自愈；未 commit/tag/push、未删旧回溯点。
+- 风险与回退：动态广播可能收到重复亮灭屏事件，已用 `lastInteractive` 去重；宿主进程若注册失败则仍由 60 秒 tick 兜底（归位最迟 60 秒）。若出现亮屏后花窗仍偏移、息屏后不轮换、重复注册泄漏或异常耗电，按 `回溯点 dev-1393/before-src` 回退 dev-1392。
+- 版本：`BuildTag.DIAG_BUILD=dev-1393`（1.06.18/vc618）；APK `气泡胶囊 1.06.18 dev-1393.apk`，SHA256 `e5db42eeef089583acdd7e8bb08ac9a2748daea23976db1d65f0b76a7932262f`，大小 2,002,140 字节。
+- 复测：安装并重启 SystemUI/手机；亮屏状态看诊断 `防烧屏:` 应为 `暂停=亮屏 dx=0.0 dy=0.0`；息屏等待 ≥60 秒再亮屏，亮屏瞬间应看到胶囊盒立即回到基准位、诊断 `换屏[亮N/灭M]` 切换计数增长且 `dx=0.0 dy=0.0`；再息屏 2～3 分钟确认花窗按 60 秒节拍在 8 格点间移动，锁屏/夜间 alpha 仍生效；同时检查触摸/位置调整暂停与恢复不变。
+
+### §19.565 dev-1394（vc618）取消 Aicy 建议的 LSPosed 推荐应用作用域
+
+- 背景：用户确认最低运行只保留系统界面 + 系统框架（`android`，界面显示 Flyme 系统服务），Aicy 建议仅作可选实况卡探针，要求把 Aicy 建议的「推荐应用」取消。
+- 生效口径：
+  1. `app/src/main/resources/META-INF/xposed/scope.list` 移除 `com.meizu.suggestion`，只保留 `com.android.systemui` 与 `android`；LSPosed 不再把「Aicy 建议」标为本模块推荐应用。
+  2. 保留代码内 `DynamicIslandHook` 的 `com.meizu.suggestion` 只读 `LiveCardProbe/SurfaceLayerProbe` 分支与 App 内可选「Aicy 建议（实况卡本体）」作用域开关：用户手动勾选/开关仍可启用实况卡探针，不删除功能。
+  3. 已勾选 Aicy 的旧安装不会因升级自动取消勾选，需用户在 LSPosed 手动取消或在模块页关闭该开关；本次仅取消推荐标记，不改核心作用域、`xposed_scope.xml`、`ScopeBridge.FRAMEWORK=android`。
+- 明确不做：不改 Aicy 探针代码、不改实况卡让位逻辑、不改核心系统界面/系统框架作用域；未 commit/tag/push、未删旧回溯点。
+- 风险与回退：LSPosed 可能缓存 APK 作用域列表，更新 APK 后需在 LSPosed 重新打开模块页/刷新作用域；若新装后核心作用域消失或 LSPosed 报模块作用域异常，按 `回溯点 dev-1394/before-src/scope.list` 恢复 dev-1393。
+- 版本：`BuildTag.DIAG_BUILD=dev-1394`（1.06.18/vc618）；APK `气泡胶囊 1.06.18 dev-1394.apk`，SHA256 `105fde31f8b6682664f95b9165b2ad001b56a9dfa81c6b5549df0bff11098ac8`，大小 2,002,140 字节。
+- 复测：覆盖安装后到 LSPosed 模块作用域页确认「Aicy 建议」不再带推荐应用标记（已勾选状态需手动取消）；确认系统界面、Flyme 系统服务（android）仍在作用域内，胶囊/通知/防烧屏与系统框架窗探针正常。
+
+### §19.566 dev-1395（vc618）修正系统框架作用域：恢复 `system` 推荐，修正 `ScopeBridge.FRAMEWORK=system`
+
+- 背景：dev-1394 09:49 诊断显示 LSPosed 作用域只有 `android`、`com.android.systemui` 两项时，`系统框架窗探针：没装载`、`条带=无(rx=0)`、`帧源=无`、`底图=无`，AGSL 边缘全部 `缘失/无帧`（`缘退3121`、`色补3689`），只剩系统 B 模糊与紫色 tint，通知中心呈无折射平涂。根因是 LSPosed 3.x 中 `system_server` 的 `onSystemServerStarting` 由 `system`（系统框架）作用域触发，`android`（界面显示 Flyme 系统服务）不触发；dev-1394 将 `android` 留作核心作用域并移除 Aicy 时未保留 `system`，且 `ScopeBridge.FRAMEWORK` 仍写 `"android"`，导致模块诊断与「请求框架作用域」也误认。
+- 生效口径：
+  1. `app/src/main/resources/META-INF/xposed/scope.list` 改为 `com.android.systemui`、`system` 两项（取消 Aicy 不变，移除误留的 `android` 推荐）；`xposed_scope.xml` 同步为 `com.android.systemui`、`system`。
+  2. `ScopeBridge.FRAMEWORK` 由 `"android"` 改为 `"system"`：App 内框架作用域勾选判断/请求入口指向 LSPosed 的「系统框架」。
+  3. 不改 `DynamicIslandHook` 的 `onPackageLoaded("android")` 分支，既有手动勾选 `android` 的安装仍可用；不需主动取消用户已勾的 `android`，但必须勾 `system` 才能装载窗探针/实时条带。
+- 明确不做：不改 B 模糊/AGSL 绘制逻辑、玻璃材质、通知/QS 布局、防烧屏、Aicy 只读探针代码；未 commit/tag/push、未删旧回溯点。
+- 风险与回退：更新 APK 后需在 LSPosed 重新勾选「系统框架（system）」并重启手机/SystemUI 使 `system_server` 重新加载模块；若作用域页不显示系统框架，先刷新 LSPosed 模块页缓存。回退按 `回溯点 dev-1395/before-src` 恢复 dev-1394。
+- 版本：`BuildTag.DIAG_BUILD=dev-1395`（1.06.18/vc618）；APK `气泡胶囊 1.06.18 dev-1395.apk`。
+- 复测：LSPosed 作用域勾选「系统界面 + 系统框架(system)」并重启手机；展开通知中心后诊断应显示 `系统框架窗探针：... hooks=...`、`条带=有(rx>0)`、`帧源=有`，AGSL `缘失` 不再持续增长；截图应恢复背景折射纹理与系统模糊，不再只呈紫色平涂。若背景本身为均匀浅灰，系统 B 模糊观感仍弱，但折射边缘应可见拉伸纹理。
+
+## §19.567（2027-01-02）正式版 1.06.20（vc620）· dev-1395 基线
+
+- 用户确认 dev-1395 无遗留问题，要求制作发布版，版本号 `1.06.20`。
+- 版本：`versionName=1.06.20`、`versionCode=620`；`META-INF/xposed/module.prop` 同步 `version=1.06.20`、`versionCode=620`；`BuildTag.DIAG_BUILD="1.06.20"`。
+- 发布说明：`docs/release-notes-1.06.20.md`，汇总 dev-1326～dev-1395：QS 编辑页统一平涂+Qyin、收纳滚动回退修复、编辑期降载、胶囊盒亮灭屏即时响应、未读图标环、横屏圆角与宿主模糊重贴、守护态轻拉 rootPeek、作用域修正为系统界面+系统框架(system)并取消 Aicy 推荐。
+- 产物：`气泡胶囊 1.06.20 正式版.apk`，2,002,140 字节，SHA256 `531cee1a55edb7433989efb0365f0301e1249b1099397bb905dab92221ef2a08`；zipalign 4B、apksigner v2/v3 正式证书签名，证书 CN=DynamicIsland / SHA-256 `58f60ad70062a29fb4d406a56d55b4c4ca25766813f0f48773ab499a70e9ac28`；APK 内 versionName=1.06.20 / versionCode=620 且 module.prop 同步；改前备份 `回溯点 1.06.20/`。
+- 明确不做：未 commit/tag/push；未生成源码包（用户未下源码包指令）；未清理旧 dev APK/回溯点（用户未下清理指令）。
+- 验收：安装后 LSPosed 勾选「系统界面 + 系统框架(system)」并重启手机；诊断应显示 App/宿主构建均为 `1.06.20`，系统框架窗探针正常装载、条带 rx>0、帧源有；通知中心折射、系统 B 模糊、胶囊盒防烧屏与 QS 编辑页统一材质正常。

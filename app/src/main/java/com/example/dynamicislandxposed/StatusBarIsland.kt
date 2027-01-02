@@ -651,8 +651,14 @@ object StatusBarIsland {
         if (nextBadge != badge) FlowerBurnIn.notifyActivity()
         badge = nextBadge
         if (!disabled) {
+            // dev-1343 §19.514：真正在屏的注入花是 outFlower（独立 2024 窗），
+            // 以前 setBadge 只清 flower 的图标，outFlower 挂着上一轮图标清不掉。
             flower?.setBadge(badge)
-            if (badge == 0 && !extraRow) flower?.setAppIcons(emptyList())
+            outFlower?.setBadge(badge)
+            if (badge == 0 && !extraRow) {
+                flower?.setAppIcons(emptyList())
+                outFlower?.setAppIcons(emptyList())
+            }
         }
         // dev-1300：以前 disabled 直接 return，独立花窗不会被收；必须照样走一遍收花判定。
         showFlowerIfNeeded()
@@ -731,6 +737,16 @@ object StatusBarIsland {
     }
 
     /** badge 有值就把花朵摆出来，位置跟着「位置调整」里的花朵偏移走，允许负值挪到状态栏上面 */
+    private fun logFlowerDecision(reason: String) {
+        val peek = GameGuard.rootPeekActive()
+        FlowerLoopDiag.event(
+            "Injected", "显隐",
+            "$reason b=$badge l=$mediaLive d=$mediaDocked x=$extraRow game=$gameHidden guard=${GameGuard.isSuppressed()} peek=$peek",
+            dedupeMs = 500L,
+            dedupeKey = "dec:$reason:$badge:$mediaLive:$mediaDocked:$extraRow:$gameHidden:${GameGuard.isSuppressed()}:$peek"
+        )
+    }
+
     private fun showFlowerIfNeeded() {
         val box = flowerHit
         if (box == null) {
@@ -740,6 +756,7 @@ object StatusBarIsland {
                 ((gameHidden || GameGuard.isSuppressed()) && !GameGuard.rootPeekActive()) ||
                 (badge <= 0 && !mediaLive && !extraRow)
             ) {
+                logFlowerDecision(if (disabled) "无引用且禁用" else "无引用清理")
                 removeOverlayFlower()
                 removeTouchPad()
                 removeCutoutPad()
@@ -748,6 +765,7 @@ object StatusBarIsland {
         }
         // 大胶囊在屏也不藏（2026-12-09 统一口径）：原来这里 hostBigCovered 就整组 GONE
         if ((gameHidden || GameGuard.isSuppressed()) && !GameGuard.rootPeekActive()) {
+            logFlowerDecision("守护隐藏")
             box.visibility = View.GONE
             flower?.stopSpin()
             removeOverlayFlower()
@@ -756,6 +774,7 @@ object StatusBarIsland {
             return
         }
         if (disabled) {
+            logFlowerDecision("开关禁用")
             box.visibility = View.GONE
             flower?.stopSpin()
             removeOverlayFlower()
@@ -766,6 +785,7 @@ object StatusBarIsland {
         // 注入层是唯一画花的人（宿主那扇 2038 窗口在状态栏下面，画花也点不到）：
         // badge>0 是消息花，badge=0 且播放器收着是唱片花，两者都没有才隐藏。
         if (badge <= 0 && !mediaLive && !extraRow) {
+            logFlowerDecision("空态撤花")
             box.visibility = View.GONE
             flower?.stopSpin()
             removeOverlayFlower()
@@ -813,6 +833,7 @@ object StatusBarIsland {
         // 挖孔那一块归屏幕装饰窗管：把同样大小的一块透明可点 View 放到它最上层，
         // 不然点在盘面上（挖孔里）会被装饰窗吃掉。
         syncCutoutPad(touchPx, g.left, g.top)
+        logFlowerDecision(if (mediaLive) "唱片展示" else if (badge > 0) "消息展示" else "单行展示")
     }
 
     /** 只收胶囊，花朵（未读角标）保留 —— 通知被别的逻辑 hide 一下不会把花闪没 */
@@ -846,6 +867,11 @@ object StatusBarIsland {
 
     /** 彻底收掉：消息清空、用户划走时用 */
     fun hideAll() {
+        FlowerLoopDiag.event(
+            "Injected", "hideAll",
+            "b=$badge l=$mediaLive x=$extraRow expanded=$expanded",
+            dedupeMs = 300L
+        )
         hide()
         badge = 0
         flower?.stopSpin()
@@ -1261,6 +1287,11 @@ object StatusBarIsland {
                 }
             )
             Log.d(TAG, "overlay flower added type=$used ${boxW}x$boxH at $left,$top")
+            FlowerLoopDiag.event(
+                "Injected", "加花窗",
+                "type=$used ${boxW}x$boxH@$left,$top b=$badge l=$mediaLive x=$extraRow",
+                dedupeMs = 300L
+            )
         } else {
             val holder = outBox ?: return
             val p = outParams ?: return
@@ -1270,6 +1301,11 @@ object StatusBarIsland {
                 p.x = leftNow
                 p.y = topNow
                 runCatching { wm.updateViewLayout(holder, p) }
+                FlowerLoopDiag.event(
+                    "Injected", "移花窗",
+                    "${boxW}x$boxH@$leftNow,$topNow",
+                    dedupeMs = 500L
+                )
             }
         }
         // 广播没把封面送到（刚重启 SystemUI / 大图被 Binder 拒）就在这里自己捞一张；
@@ -1308,6 +1344,11 @@ object StatusBarIsland {
         FlowerBurnIn.unregister(flowerCarrierKey)
         FlowerBurnIn.setTouchActive(flowerCarrierKey, false)
         val box = outBox ?: return
+        FlowerLoopDiag.event(
+            "Injected", "摘花窗",
+            "b=$badge l=$mediaLive x=$extraRow d=$mediaDocked",
+            dedupeMs = 300L
+        )
         val fl = outFlower
         val wm = outWm
         // 先摘字段，避免清理期间又有 syncOverlayFlower 复用同一扇正在摘的窗；

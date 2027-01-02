@@ -321,6 +321,12 @@ object WmFrameProbe {
         queryGlassConfig(ctx)
         val shadeGlass = shadeGlassOn && shadePanelVisible()
         shadeGlassDemand = shadeGlass
+        // dev-1389 §19.560：编辑/独编面板活跃时 App 侧标记停抓，直接跳过后续抓帧（不选窗、不抓 Surface）。
+        if (stripCapturePause) {
+            stripPauseSkipCnt++
+            stripState = "编辑停抓"
+            return false
+        }
         if (!has && !shadeGlass) {
             stripState = "待机"
             return false
@@ -663,6 +669,10 @@ object WmFrameProbe {
 
     @Volatile private var stripScalePctCache = 50
     @Volatile private var stripLiveOn = true
+    // dev-1389 §19.560：编辑/独编面板活跃期由 App 侧经 glass_query 下发，探针停抓条带并释放 root 抓帧负载。
+    @Volatile private var stripCapturePause = false
+    @Volatile private var stripPauseSkipCnt = 0L
+    @Volatile private var stripResumeCnt = 0L
     /** dev-1073 §19.236：通知中心玻璃皮肤开关（来自 App glass_query 的 shade_glass_enabled，旧 App 按关） */
     @Volatile private var shadeGlassOn = false
     /** dev-1073 §19.236：本拍抓帧需求是否由「通知玻璃 + 通知面板在屏」贡献（仅用于诊断标记） */
@@ -675,7 +685,11 @@ object WmFrameProbe {
      */
     private fun queryGlassConfig(ctx: Context) {
         val now = android.os.SystemClock.elapsedRealtime()
-        if (now - stripScaleQueryAt < 1000L) return
+        // dev-1389 §19.560：面板可见或当前处于停抓时用 200ms 快缓存，保证进/退编辑页 ≤~200ms 停抓/复抓；
+        // 其余场景仍 1s 缓存，避免无谓 binder 往返。
+        val fast = shadePanelVisible() || stripCapturePause
+        val ttl = if (fast) 200L else 1000L
+        if (now - stripScaleQueryAt < ttl) return
         stripScaleQueryAt = now
         val b = runCatching {
             ctx.contentResolver.call(
@@ -699,6 +713,9 @@ object WmFrameProbe {
         }
         // dev-1073 §19.236：通知中心玻璃开关；旧 App 没有这个字段 → 按关
         shadeGlassOn = b.getBoolean("shade_glass_enabled", false)
+        val paused = b.getBoolean("strip_capture_pause", false)
+        if (stripCapturePause && !paused) stripResumeCnt++
+        stripCapturePause = paused
     }
 
     private fun currentStripScale(ctx: Context): Float {
@@ -1267,7 +1284,7 @@ object WmFrameProbe {
         // 开头打构建号：system_server 只能靠「重启 Zygote」换代码，光看 hooks 数分不清新旧，
         // 有这个 v= 就能一眼判断这行到底是哪个版本吐出来的。
         val stripInfo = "抓窗=${stripState}${if (shadeGlassDemand) "(通知玻璃)" else ""} 宿主窗=${if (stripSeenHost) "有" else "无"} " +
-            "成=$stripOk 败=$stripFail ${stripFps}fps 耗=${stripCostMs}ms " +
+            "成=$stripOk 败=$stripFail ${stripFps}fps 耗=${stripCostMs}ms 停抓=$stripPauseSkipCnt 复抓=$stripResumeCnt " +
             "源=${stripMode.ifBlank { "-" }} 叠窗=${overlayDiag.take(110)} 仅窗=${stripOnlyWindow.take(170)} 表=${stripSurfaceSrc.ifBlank { "-" }} 图=${stripImgDiag.ifBlank { "-" }} " +
             "目标=${stripTarget.ifBlank { "-" }} 目标史=${stripTargetHist.ifBlank { "-" }} 候选窗=${appCandDiag.take(140)} 注=${stripNote.take(90)}"
         val note = "v=${BuildTag.DIAG_BUILD} hooks=$hookCount $stripInfo 候选=$seen 卡底=$best 卡窗=[$sb] 大窗=[$bigs] 自定义窗=[$cust] 遮罩=" +

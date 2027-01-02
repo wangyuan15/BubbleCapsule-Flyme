@@ -292,7 +292,9 @@ object IslandSystemUiHost {
             StatusBarIsland.styleDiag() + "｜" + NowArt.diag() +
             "｜岛计时=" + CapsuleCountdown.diagText() +
             "｜" + SpectrumTap.diag() +
-            "｜游戏守护=" + GameGuard.diag() + "｜触摸区=" + IslandTouchRegion.mode + "｜" + flowerLast
+            "｜游戏守护=" + GameGuard.diag() + "｜触摸区=" + IslandTouchRegion.mode + "｜" + flowerLast +
+            "｜花环=" + FlowerLoopDiag.summary(10) +
+            "｜下拉探环H=" + PullDiag.summary(120)
 
     /** IslandView 的花被点到了（用来区分“没点到花”还是“点到了但面板没开”） */
     fun noteStatusBarFlowerTap() {
@@ -465,10 +467,6 @@ object IslandSystemUiHost {
             "%.0f".format(GlassPillDrawable.winLastH) + ")" +
             " 窗缺=" + GlassPillDrawable.winSnapMissing +
             " 板绘=" + GlassPillDrawable.plateDrawCount +
-            " 横跳=" + GlassPillDrawable.landFrameSkipCount +
-            (if (GlassPillDrawable.landFrameLastInfo.isNotBlank()) {
-                " 横跳末=" + GlassPillDrawable.landFrameLastInfo
-            } else "") +
             " 窗参:" + GlassPillDrawable.winUniforms
         val diag = "收:$flowerRxDiag ｜ 注模:${HostRowWindow.lastBlurDiag} ｜ $drawDiag ｜ 画:" +
             (runCatching { StatusBarIsland.diagText() }.getOrElse { "取不到(${it.javaClass.simpleName})" })
@@ -494,6 +492,12 @@ object IslandSystemUiHost {
     ) {
         if (badge >= 0) lastBadge = badge
         flowerRxDiag = "${stamp()} badge=$badge docked=$mediaDocked live=$mediaLive extra=$extraRows"
+        FlowerLoopDiag.event(
+            "HostCmd", "花指令",
+            "b=$badge d=$mediaDocked l=$mediaLive x=$extraRows",
+            dedupeMs = 250L,
+            dedupeKey = "cmd:$badge:$mediaDocked:$mediaLive:$extraRows"
+        )
         // dev-901：每次开花前若还没收到完整配置就再要一次（首次索要可能早于 App 接收器就绪）
         maybeRequestConfig(ctx)
         // 这一拍没走直连（广播兜底）说明 sink 还没建：顺手登记一次，下一拍起改走直连
@@ -530,6 +534,11 @@ object IslandSystemUiHost {
                     runCatching { v.hide(animateCollapse = false) }
                 }
             }
+            FlowerLoopDiag.event(
+                "HostCmd", "撤花分支",
+                "l=$mediaLive d=$mediaDocked 旧窗=${v != null && v.hasWindow} dockAlive=${mediaDockAlive()}",
+                dedupeMs = 250L
+            )
             sendFlowerState(ctx, mediaLive || badge > 0)
             return
         }
@@ -552,6 +561,11 @@ object IslandSystemUiHost {
             StatusBarIsland.setMediaLive(mediaLive)
             // 只有下载 / VPN 行：让注入花按「应用盘」露出来，图标环里是那个应用自己
             StatusBarIsland.setExtraRow(extraRows)
+            FlowerLoopDiag.event(
+                "HostCmd", "注入展",
+                "b=$badge d=$mediaDocked l=$mediaLive x=$extraRows",
+                dedupeMs = 250L
+            )
             // 位置页正在预览胶囊时不能收这扇窗：ACk/心跳会把 App 的通路再走一遍
             // （App 收 ACK 就补发一次 hostFlower），以前这里无条件 hide，
             // 表现出来就是「胶囊刚出现就被收起」，位置根本拖不了。
