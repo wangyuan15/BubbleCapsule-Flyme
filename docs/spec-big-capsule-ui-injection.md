@@ -7676,3 +7676,11 @@ dev-1003 实测成功读到壁纸（`帧源=桌面壁纸`、`模=桌壁`、`源=
 - 产物：`气泡胶囊 1.06.20 正式版.apk`，2,002,140 字节，SHA256 `531cee1a55edb7433989efb0365f0301e1249b1099397bb905dab92221ef2a08`；zipalign 4B、apksigner v2/v3 正式证书签名，证书 CN=DynamicIsland / SHA-256 `58f60ad70062a29fb4d406a56d55b4c4ca25766813f0f48773ab499a70e9ac28`；APK 内 versionName=1.06.20 / versionCode=620 且 module.prop 同步；改前备份 `回溯点 1.06.20/`。
 - 明确不做：未 commit/tag/push；未生成源码包（用户未下源码包指令）；未清理旧 dev APK/回溯点（用户未下清理指令）。
 - 验收：安装后 LSPosed 勾选「系统界面 + 系统框架(system)」并重启手机；诊断应显示 App/宿主构建均为 `1.06.20`，系统框架窗探针正常装载、条带 rx>0、帧源有；通知中心折射、系统 B 模糊、胶囊盒防烧屏与 QS 编辑页统一材质正常。
+
+### 发布回执（2027-01-02）
+
+- release commit：`d03929d`（`release: 1.06.20 (vc620) 正式版（dev-1395 基线）`），已推送 `origin/main`。
+- 标签：`v1.06.20-d1395`（annotated），已推送。
+- GitHub Release：<https://github.com/wangyuan15/BubbleCapsule-Flyme/releases/tag/v1.06.20-d1395>，标题 `1.06.20 正式版（dev-1395）`，非草稿/非预发布，资产 `1.06.20.apk`（2,002,140 字节，SHA256 `531cee1a55edb7433989efb0365f0301e1249b1099397bb905dab92221ef2a08`）。
+- LSPosed / Xposed Modules Repository Release：<https://github.com/Xposed-Modules-Repo/io.github.wangyuan15.bubblecapsule/releases/tag/620-1.06.20>，tag `620-1.06.20`，标题 `1.06.20`，资产 `1.06.20.apk`（同 SHA256）。
+- 两个远端资产已下载复核，SHA256 与本地正式 APK 完全一致；未生成源码包、未清理旧 dev 测试产物。
