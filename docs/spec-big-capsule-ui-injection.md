@@ -7684,3 +7684,4 @@ dev-1003 实测成功读到壁纸（`帧源=桌面壁纸`、`模=桌壁`、`源=
 - GitHub Release：<https://github.com/wangyuan15/BubbleCapsule-Flyme/releases/tag/v1.06.20-d1395>，标题 `1.06.20 正式版（dev-1395）`，非草稿/非预发布，资产 `1.06.20.apk`（2,002,140 字节，SHA256 `531cee1a55edb7433989efb0365f0301e1249b1099397bb905dab92221ef2a08`）。
 - LSPosed / Xposed Modules Repository Release：<https://github.com/Xposed-Modules-Repo/io.github.wangyuan15.bubblecapsule/releases/tag/620-1.06.20>，tag `620-1.06.20`，标题 `1.06.20`，资产 `1.06.20.apk`（同 SHA256）。
 - 两个远端资产已下载复核，SHA256 与本地正式 APK 完全一致；未生成源码包、未清理旧 dev 测试产物。
+- 发布说明更新：`docs/release-notes-1.06.20.md` 重写为面向用户的功能说明（玻璃材质、编辑页统一、胶囊盒防烧屏/未读图标环、横屏宿主模糊、守护 rootPeek、作用域修正、性能与安装验证），并同步更新 GitHub Release 与 LSPosed 仓库 Release 正文。
