@@ -7707,3 +7707,11 @@ dev-1003 实测成功读到壁纸（`帧源=桌面壁纸`、`模=桌壁`、`源=
 - 产物：`气泡胶囊 1.06.20 正式版.apk`，2,002,140 字节，SHA256 `8c0dc8572b03a132fdf89f89d2aaefbc6646b93ce1e29146a84b48c4668fc81c`；zipalign 4B、apksigner v2/v3 正式证书签名，证书合并 SHA-256 仍为 `58f60ad70062a29fb4d406a56d55b4c4ca25766813f0f48773ab499a70e9ac28`；APK 内 versionName=1.06.20 / versionCode=620、module.prop 1.06.20/620、DEX 含构建标记 `1.06.20`。
 - 备份：`回溯点 1.06.20-dev-1396/` 保存旧正式版（dev-1395）APK、before/after 源码、旧发布说明与规格；旧 dev-1396 测试 APK/回溯点保留未清理，未生成源码包。
 - 复测：安装后重启手机或重启 Zygote，确认诊断 `系统框架窗探针：v=1.06.20 ... 焦=.../app=... 退桌=N 跳残留=N 缺焦=N`；关闭「折射桌面壁纸」，从外卖/微信返回桌面并展开通知中心，折射应来自当前桌面内容且 `目标` 不再为后台残留应用。
+
+### 发布回执（2027-01-02 重发）
+
+- release commit：`ab33050`（`release: 1.06.20 (vc620) 正式版重发（dev-1396 基线）`），已推送 `origin/main`；新标签 `v1.06.20-d1396`（annotated，指向 `ab33050`）已推送。
+- 撤下旧发布：已删除 GitHub Release/tag `v1.06.20-d1395` 与 LSPosed Release/tag `620-1.06.20`（旧资产 SHA256 `531cee1a...`），远端标签引用均已确认 404；本地旧标签 `v1.06.20-d1395` 同步删除，旧正式 APK 备份在 `回溯点 1.06.20-dev-1396/旧正式版-1.06.20-dev-1395.apk`。
+- GitHub Release：<https://github.com/wangyuan15/BubbleCapsule-Flyme/releases/tag/v1.06.20-d1396>，标题 `1.06.20 正式版（dev-1396）`，非草稿/非预发布，已标记 Latest；资产 `1.06.20.apk`（2,002,140 字节，SHA256 `8c0dc8572b03a132fdf89f89d2aaefbc6646b93ce1e29146a84b48c4668fc81c`）。
+- LSPosed / Xposed Modules Repository Release：<https://github.com/Xposed-Modules-Repo/io.github.wangyuan15.bubblecapsule/releases/tag/620-1.06.20>，tag `620-1.06.20`（target `main`），标题 `1.06.20`，非草稿/非预发布，已标记 Latest；资产 `1.06.20.apk`（同字节数、同 SHA256）。
+- 两个远端资产均重新下载复核，SHA256 与本地正式 APK 完全一致；两个 Release 正文与 `docs/release-notes-1.06.20.md` 内容一致（仅平台补末尾空行）。未生成源码包、未清理旧 dev 测试产物/旧回溯点。
