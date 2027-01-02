@@ -4540,7 +4540,8 @@ internal object ShadeGlassSkin {
         // dev-1080 §19.246：通知中心与胶囊同源——只有低延迟实时条带启用（壁纸源关）时才用条带；
         // 壁纸源开时只用壁纸帧，不再混用背后的实时条带（§19.241 的优先条带口径已回退）
         val stripBmp = if (stripOn) GlassSnapshot.strip?.takeIf { GlassSnapshot.stripFresh() } else null
-        val bitmapBmp = if (frameSource) GlassSnapshot.bitmap?.takeIf { GlassSnapshot.bitmapUsable() } else null
+        // dev-1396 §19.568：壁纸源关闭后只允许实时条带，不再拿残留壁纸位图作兜底
+        val bitmapBmp = if (wallOn) GlassSnapshot.bitmap?.takeIf { GlassSnapshot.bitmapUsable() } else null
         val snapshot = stripBmp ?: bitmapBmp
         // dev-1205：编辑页只读探针——buildPlan 是否在编辑态被调用/卡在哪一步。
         if (qsEditMode) editPlanCallCnt.incrementAndGet()
@@ -4813,9 +4814,10 @@ internal object ShadeGlassSkin {
                     )
                 }
                 if (!drewBlur) {
-                    val bm = GlassSnapshot.bitmap?.takeIf {
+                    val wallOn = runCatching { GlassStyle.wallpaperSourceEnabled(view.context) }.getOrDefault(false)
+                    val bm = if (wallOn) GlassSnapshot.bitmap?.takeIf {
                         GlassSnapshot.bitmapUsable() && it !== GlassSnapshot.sharp
-                    }
+                    } else null
                     if (bm != null) {
                         val s = GlassSnapshot.scale.coerceAtLeast(0.0001f)
                         val sl = (vox * s).toInt().coerceIn(0, bm.width - 1)

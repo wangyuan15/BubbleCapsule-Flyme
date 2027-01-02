@@ -7685,3 +7685,25 @@ dev-1003 实测成功读到壁纸（`帧源=桌面壁纸`、`模=桌壁`、`源=
 - LSPosed / Xposed Modules Repository Release：<https://github.com/Xposed-Modules-Repo/io.github.wangyuan15.bubblecapsule/releases/tag/620-1.06.20>，tag `620-1.06.20`，标题 `1.06.20`，资产 `1.06.20.apk`（同 SHA256）。
 - 两个远端资产已下载复核，SHA256 与本地正式 APK 完全一致；未生成源码包、未清理旧 dev 测试产物。
 - 发布说明更新：`docs/release-notes-1.06.20.md` 重写为面向用户的功能说明（玻璃材质、编辑页统一、胶囊盒防烧屏/未读图标环、横屏宿主模糊、守护 rootPeek、作用域修正、性能与安装验证），并同步更新 GitHub Release 与 LSPosed 仓库 Release 正文。
+
+### §19.568 dev-1396（1.06.20/vc620）桌面关闭壁纸源时误抓残留应用窗：按前台焦点选窗 + 桌面优先 + 壁纸帧门控
+
+- 背景：用户反馈「折射桌面壁纸」关闭后在桌面折射出其他画面。10:46:35 诊断显示 `壁纸源=false 实时条带=true`、`帧源=条带`、`条带=540x1200(6541ms前 rx=3240)`，但 `目标=takeoutnew`、`目标史=10:46:28:takeoutnew@1080x2400 叠窗0`、`候选窗=launcher:L0...;takeoutnew:L0...`。即关闭壁纸源后系统框架条带抓到残留外卖应用窗 `takeoutnew`，不是桌面；`pickAppWindow()` 只按尺寸/visible/mLayer 选窗并跳过 launcher，且 `pickDesktop()` 只在无应用窗时才走，导致桌面场景被后台残留窗劫持。另 `bitmapUsable()` 对 `wallpaperFrame` 无条件放行、壁纸异步加载完成时未再次校验源开关，存在切源竞态残留。
+- 生效口径：
+  1. `WmFrameProbe.resolveFocus()` 从 WMS/DisplayContent 读取（RootWindowContainer 顶层 DisplayContent 方法/字段/`mChildren` 扫描三层兜底） `mCurrentFocus`/`mFocusedApp`（含 `mFocusedWindow`、RootWindowContainer 顶层 DisplayContent 兜底），识别当前焦点应用/桌面；通知栏或状态栏获焦时沿用最近一次真实应用/桌面焦点。焦点未知时不猜残留应用窗。
+  2. `pickAppWindow()` 仅允许抓当前焦点 Activity/包名对应的应用窗（优先 `mActivityRecord` 身份匹配，再包名匹配，当前焦点窗本身为应用时直接采用），排除非主显示、退出中/销毁中、不可见与不匹配焦点的残留窗；当前台为 launcher/home 时直接返回空，统一走 `pickDesktop()` 壁纸层+启动器层合成；桌面层取不到时不发布旧应用条带。launcher 包名识别兼容 `*launcher*`、`com.android.home`、`*.home`。
+  3. 壁纸源关闭后只允许实时条带：`GlassPillDrawable`、`ShadeGlassSkin.buildPlan()` 的位图 fallback 仅在 `wallpaperSourceEnabled=true` 时参与；`GlassSnapshot.finish()` 在处理开始与发布前再次校验 `desktopFrame && !wallpaperSourceEnabled`，防止在途壁纸加载/模糊完成后覆盖切源结果；`bitmapUsable()` 对 `wallpaperFrame` 增加当前源开关校验；`ShadeGlassSkin` 的 hostBlur 失败兜底位图同样受壁纸源门控。
+  4. 诊断：`系统框架窗探针` 追加 `焦=<当前焦点>/<app焦点>`、`退桌=N`（走桌面合成次数）、`跳残留=N`（因焦点不匹配/非主显示/退出中跳过候选数）、`缺焦=N`（焦点未知保守不抓次数）；保留 `目标/目标史/候选窗`。
+- 明确不做：不改 AGSL/系统模糊/材质/圆角/胶囊外观、不改壁纸开关含义、不新增权限或作用域、不改普通应用窗分辨率与采样比例；未 commit/tag/push、未生成源码包、未清理旧回溯点/旧 APK。
+- 风险与回退：WMS 字段在 Flyme 上若取不到，焦点将落入「焦点未知」并保守走桌面合成/不抓，可能暂时无折射但不至于再抓后台残留窗；诊断 `焦=.../app=...` 可确认字段是否命中。若出现应用内条带停在桌面、抓帧失败或新字段异常，按 `回溯点 dev-1396/before-src` 回退 dev-1395 并恢复 `BuildTag`。
+- 版本：`BuildTag.DIAG_BUILD=dev-1396`（版本仍 1.06.20/vc620）；APK `气泡胶囊 1.06.20 dev-1396.apk`，2,002,140 字节，SHA256 `f739830c1f11f76669306da4aa75b6e8d6a397aefc8390a99a41510a119cbf44`，zipalign 4B、apksigner v2/v3 正式证书签名。
+- 复测：关闭「折射桌面壁纸」，在外卖/聊天等 App 使用后返回桌面，收起再展开通知中心/下拉，诊断应出现 `焦=.../app=...`、`退桌` 增长且 `目标=...` 为桌面/launcher 或 `目标史` 不再出现残留 `takeoutnew`；桌面折射应来自当前桌面内容；切回 App 后应抓当前焦点应用；再次开关壁纸源确认无旧壁纸/旧应用帧残留。
+
+## §19.569（2027-01-02）正式版 1.06.20 重发（dev-1396 基线，版本号不变）
+
+- 用户要求「重新发布正式版，把刚才的撤掉，重新发布版本号不变」：撤销 2027-01-02 上午基于 dev-1395 的 1.06.20 正式发布（GitHub Release/tag `v1.06.20-d1395` 与 LSPosed Release/tag `620-1.06.20`），以 dev-1396 为基线重新制作并发布 1.06.20（versionCode 620）正式版。
+- 源码口径：沿用 §19.568 的 `WmFrameProbe` 前台焦点选窗/桌面优先/排除残留窗与 `GlassSnapshot`/`GlassPillDrawable`/`ShadeGlassSkin` 壁纸源门控；仅将 `BuildTag.DIAG_BUILD` 由 `dev-1396` 改为 `1.06.20`，`versionName=1.06.20`、`versionCode=620`、`module.prop` 保持 1.06.20/620。
+- 发布说明：更新 `docs/release-notes-1.06.20.md`（同步根目录 `气泡胶囊 1.06.20 发布说明.md` / `气泡胶囊 1.06.20 更新说明.md`），基线改为 dev-1396，补充关闭「折射桌面壁纸」后按前台焦点选窗、桌面优先合成、残留窗排除、切源门控与新诊断字段，并在升级验证中明确须重启手机/重启 Zygote 才能更新 system_server 内探针。
+- 产物：`气泡胶囊 1.06.20 正式版.apk`，2,002,140 字节，SHA256 `8c0dc8572b03a132fdf89f89d2aaefbc6646b93ce1e29146a84b48c4668fc81c`；zipalign 4B、apksigner v2/v3 正式证书签名，证书合并 SHA-256 仍为 `58f60ad70062a29fb4d406a56d55b4c4ca25766813f0f48773ab499a70e9ac28`；APK 内 versionName=1.06.20 / versionCode=620、module.prop 1.06.20/620、DEX 含构建标记 `1.06.20`。
+- 备份：`回溯点 1.06.20-dev-1396/` 保存旧正式版（dev-1395）APK、before/after 源码、旧发布说明与规格；旧 dev-1396 测试 APK/回溯点保留未清理，未生成源码包。
+- 复测：安装后重启手机或重启 Zygote，确认诊断 `系统框架窗探针：v=1.06.20 ... 焦=.../app=... 退桌=N 跳残留=N 缺焦=N`；关闭「折射桌面壁纸」，从外卖/微信返回桌面并展开通知中心，折射应来自当前桌面内容且 `目标` 不再为后台残留应用。

@@ -347,7 +347,8 @@ class GlassPillDrawable(
         // dev-926：只认新鲜帧。抓帧停了还拿着旧 strip 当背景，页面一滑动就是一层「残影」；
         // 条带 3 秒、bitmap 2 秒内有效，过期就退回干净兜底底色。壁纸常驻帧由 bitmapUsable 放行。
         val stripBmp = if (useStrip && liveStripOn) GlassSnapshot.strip?.takeIf { GlassSnapshot.stripFresh() } else null
-        val bitmapBmp = if (frameSourceOn) GlassSnapshot.bitmap?.takeIf { GlassSnapshot.bitmapUsable() } else null
+        // dev-1396 §19.568：壁纸源关闭后只允许实时条带，不再拿残留壁纸位图作兜底
+        val bitmapBmp = if (wallpaperOn) GlassSnapshot.bitmap?.takeIf { GlassSnapshot.bitmapUsable() } else null
         val snapshot = stripBmp ?: bitmapBmp
         // dev-1090：壁纸源开启但宿主手里没帧（切源清帧/宿主重启/帧被清）时，主动向 App 索要当前壁纸帧
         if (snapshot == null && wallpaperOn) GlassSnapshot.requestReshareIfNeeded(host.context)

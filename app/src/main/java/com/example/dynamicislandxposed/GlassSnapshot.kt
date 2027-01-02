@@ -1136,7 +1136,12 @@ object GlassSnapshot {
         if (b.isRecycled || at <= 0L) return false
         // dev-1005：桌面壁纸帧常驻；dev-1044：宿主共享的实时帧在无本地条带时按新鲜度使用，
         // 不能因 wallpaperFrame=false 被直接判废。
-        if (wallpaperFrame) return true
+        // dev-1396 §19.568：壁纸源已经关闭时，不得再把残留/在途壁纸帧当常驻帧放行。
+        if (wallpaperFrame) {
+            val c = lastCtx
+            if (c != null && !GlassStyle.wallpaperSourceEnabled(c)) return false
+            return true
+        }
         val age = SystemClock.elapsedRealtime() - at
         if (age <= freshMs) return true
         if (!stripFresh(3_000L)) return false
@@ -1621,6 +1626,11 @@ object GlassSnapshot {
         nativeWallpaper: Boolean = false,
         lockScreenMode: Boolean = false
     ): Boolean {
+        // dev-1396 §19.568：壁纸源关闭瞬间，在途的壁纸读取/模糊尚未完成也不得发布
+        if (desktopFrame && !GlassStyle.wallpaperSourceEnabled(context)) {
+            if (recycleSrc) runCatching { src.recycle() }
+            return false
+        }
         val srcW = src.width
         if (srcW <= 1) return false
         // dev-1115 §19.268：壁纸帧保留源像素尺寸（不强制缩到 1080 宽），由 origin/coverW 映射回屏幕坐标
@@ -1669,6 +1679,8 @@ object GlassSnapshot {
         val usedHomeBase = homeLayer && homeBase != null && !homeBase!!.isRecycled
         if (recycleSrc) runCatching { src.recycle() }
         punchOut(sharpDst, rects, scaleF, ox, oy)
+        // dev-1396 §19.568：模糊/拷贝期间若用户已关闭壁纸源，丢弃这张在途壁纸帧（不写底图、不发布）
+        if (desktopFrame && !GlassStyle.wallpaperSourceEnabled(context)) return false
         // 桌面整屏帧抹完后存成壁纸底图。dev-894：除了停稳 ≥320ms，还必须核对
         // 「请求截屏前记下的 capsuleMoveSeq」与此刻完全一致 —— 无障碍截屏回调是异步的，
         // 请求后胶囊只要动过（哪怕只动了几十像素），punchOut 用的旧矩形就和画面里

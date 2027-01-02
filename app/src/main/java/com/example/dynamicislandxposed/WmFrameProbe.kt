@@ -243,6 +243,15 @@ object WmFrameProbe {
     @Volatile
     private var stripTargetHist = "-"
     private var stripLastTarget = ""
+
+    // dev-1396 §19.568：按 WMS 焦点/顶层 Activity 选抓帧目标，避免桌面时抓到后台残留应用窗。
+    @Volatile private var focusDiag = "-"
+    @Volatile private var desktopFallbackCnt = 0L
+    @Volatile private var staleWindowSkipCnt = 0L
+    @Volatile private var focusMissCnt = 0L
+    private var wmsRef: java.lang.ref.WeakReference<Any>? = null
+    private var lastFocusedAppRef: java.lang.ref.WeakReference<Any>? = null
+    @Volatile private var lastFocusedPkg = ""
     @Volatile
     private var stripOk = 0L
     @Volatile
@@ -417,32 +426,230 @@ object WmFrameProbe {
     @Volatile
     private var stripComposeCount = 0
 
-    private fun pickAppWindow(): AppWindow? {
+    private class FocusInfo(
+        val app: Any?,
+        val appPkg: String,
+        val curWs: Any?,
+        val curPkg: String,
+        val home: Boolean,
+        val why: String
+    )
+
+    private fun isSystemUiPkg(p: String): Boolean =
+        p == "com.android.systemui" || p == "com.flyme.systemui" || p.contains("systemui", true)
+
+    private fun isLauncherPkg(p: String): Boolean {
+        val low = p.lowercase()
+        return low.contains("launcher") || low == "com.android.home" || low.endsWith(".home")
+    }
+
+    private fun exiting(ws: Any): Boolean =
+        Hooks.getObjectField(ws, "mAnimatingExit") == true ||
+            Hooks.getObjectField(ws, "mDestroying") == true ||
+            Hooks.getObjectField(ws, "mRemoved") == true
+
+    /** ActivityRecord 包名：多字段兜底，Android/Flyme 字段名不同也不至于空。 */
+    private fun activityPkg(ar: Any?): String {
+        ar ?: return ""
+        for (n in arrayOf("packageName", "mPackageName")) {
+            val v = Hooks.getObjectField(ar, n)
+            if (v is String && v.isNotEmpty()) return v
+        }
+        val info = Hooks.getObjectField(ar, "mInfo") ?: Hooks.getObjectField(ar, "info")
+        if (info != null) {
+            val v = Hooks.getObjectField(info, "packageName")
+            if (v is String && v.isNotEmpty()) return v
+        }
+        val comp = Hooks.getObjectField(ar, "mActivityComponent")
+        if (comp != null) {
+            val v = Hooks.getObjectField(comp, "packageName") ?: runCatching {
+                comp.javaClass.getMethod("getPackageName").invoke(comp)
+            }.getOrNull()
+            if (v is String && v.isNotEmpty()) return v
+        }
+        val m = Regex("([A-Za-z][\\w]+(?:\\.[\\w]+)+)/").find(ar.toString())
+        if (m != null) return m.groupValues[1]
+        return ""
+    }
+
+    /** WindowState.mWmService 缓存：system_server 内可直接读焦点字段。 */
+    private fun findWms(): Any? {
+        wmsRef?.get()?.let { return it }
+        synchronized(lock) {
+            for (ws in entries.keys) {
+                val w = Hooks.getObjectField(ws, "mWmService") ?: Hooks.getObjectField(ws, "mService")
+                val name = w?.javaClass?.name ?: continue
+                if (name.contains("WindowManagerService")) {
+                    wmsRef = java.lang.ref.WeakReference(w)
+                    return w
+                }
+            }
+        }
+        return null
+    }
+
+    /** Android 版本差异兜底：RootWindowContainer.mChildren / mDisplayContents 里取主显示 DisplayContent */
+    private fun scanDisplayContent(root: Any): Any? {
+        val topId = (Hooks.getObjectField(root, "mTopFocusedDisplayId") as? Int) ?: 0
+        val found = ArrayList<Any>(2)
+        fun add(o: Any?) {
+            if (o == null) return
+            val n = o.javaClass.name
+            if (n.contains("DisplayContent")) found.add(o)
+        }
+        fun scan(container: Any?) {
+            container ?: return
+            when (container) {
+                is Array<*> -> container.forEach { add(it) }
+                is Iterable<*> -> container.forEach { add(it) }
+                is Map<*, *> -> container.values.forEach { add(it) }
+                is android.util.SparseArray<*> -> {
+                    for (i in 0 until container.size()) add(container.valueAt(i))
+                }
+                is android.util.ArrayMap<*, *> -> {
+                    for (i in 0 until container.size) add(container.valueAt(i))
+                }
+                else -> {
+                    val f = container.javaClass.fields.firstOrNull { it.name == "mDisplay" }
+                    add(f?.let { runCatching { it.get(container) }.getOrNull() })
+                }
+            }
+        }
+        for (field in arrayOf("mChildren", "mDisplayContents", "mDisplays")) {
+            scan(Hooks.getObjectField(root, field))
+        }
+        if (found.isEmpty()) return null
+        for (d in found) {
+            val id = (Hooks.getObjectField(d, "mDisplayId") as? Int) ?: -1
+            if (id == topId) return d
+        }
+        return found.first()
+    }
+
+    /**
+     * dev-1396 §19.568：当前前台焦点。优先 WMS/DisplayContent 的 mCurrentFocus、
+     * mFocusedApp；通知栏/状态栏获焦时沿用最近一次真实应用/桌面焦点。
+     * 焦点未知时返回空并保守走桌面/不抓，不能靠 layer 猜后台残留窗。
+     */
+    private fun resolveFocus(): FocusInfo {
+        val wms = findWms()
+        var cur: Any? = null
+        var app: Any? = null
+        if (wms != null) {
+            cur = Hooks.getObjectField(wms, "mCurrentFocus") ?: Hooks.getObjectField(wms, "mFocusedWindow")
+            app = Hooks.getObjectField(wms, "mFocusedApp")
+            if (cur == null || app == null) {
+                val root = Hooks.getObjectField(wms, "mRoot")
+                var dc: Any? = null
+                if (root != null) {
+                    dc = runCatching {
+                        findNoArgMethod(root.javaClass, "getTopFocusedDisplayContent")?.invoke(root)
+                    }.getOrNull()
+                        ?: Hooks.getObjectField(root, "mTopFocusedDisplayContent")
+                        ?: Hooks.getObjectField(root, "mFocusedDisplayContent")
+                }
+                if (dc == null) {
+                    dc = Hooks.getObjectField(wms, "mFocusedDisplayContent")
+                        ?: Hooks.getObjectField(wms, "mTopFocusedDisplayContent")
+                        ?: runCatching {
+                            findNoArgMethod(wms.javaClass, "getDefaultDisplayContentLocked")?.invoke(wms)
+                        }.getOrNull()
+                }
+                if (dc == null && root != null) dc = scanDisplayContent(root)
+                if (dc != null) {
+                    if (cur == null) {
+                        cur = Hooks.getObjectField(dc, "mCurrentFocus")
+                            ?: Hooks.getObjectField(dc, "mFocusedWindow")
+                    }
+                    if (app == null) app = Hooks.getObjectField(dc, "mFocusedApp")
+                }
+                if (cur == null && root != null) cur = Hooks.getObjectField(root, "mCurrentFocus")
+                if (app == null && root != null) app = Hooks.getObjectField(root, "mFocusedApp")
+            }
+        }
+        val curPkg = cur?.let { runCatching { attrsPkg(it) }.getOrDefault("") }.orEmpty()
+        val curType = cur?.let { runCatching { attrsType(it) }.getOrDefault(0) } ?: 0
+        val curIsApp = cur != null && curType in 1..99 && curPkg.isNotEmpty() && !isSystemUiPkg(curPkg)
+        var appPkg = activityPkg(app)
+        if (curIsApp) {
+            // 当前焦点窗本身是普通应用（含弹窗/对话框），比可能滞后的 mFocusedApp 更直接
+            val curAr = Hooks.getObjectField(cur!!, "mActivityRecord")
+            val needCur = app == null || (curAr != null && app !== curAr) || appPkg.isEmpty()
+            if (needCur) {
+                app = curAr ?: cur
+                appPkg = curPkg
+            }
+        } else if (app == null && !appPkg.isEmpty()) {
+            appPkg = ""
+        }
+        if (app != null && appPkg.isNotEmpty() && !isSystemUiPkg(appPkg)) {
+            lastFocusedAppRef = java.lang.ref.WeakReference(app)
+            lastFocusedPkg = appPkg
+        }
+        if (cur != null && curType in 1..99 && isLauncherPkg(curPkg)) {
+            return FocusInfo(null, curPkg, cur, curPkg, true, "焦窗桌面")
+        }
+        if (appPkg.isNotEmpty()) {
+            if (isLauncherPkg(appPkg)) return FocusInfo(null, appPkg, cur, curPkg, true, "焦点桌面")
+            if (!isSystemUiPkg(appPkg)) {
+                return FocusInfo(app, appPkg, cur, curPkg, false, if (curIsApp) "焦窗应用" else "焦点应用")
+            }
+        }
+        val lastPkg = lastFocusedPkg
+        if (lastPkg.isNotEmpty()) {
+            if (isLauncherPkg(lastPkg)) return FocusInfo(null, lastPkg, cur, curPkg, true, "上次桌面")
+            if (!isSystemUiPkg(lastPkg)) {
+                return FocusInfo(lastFocusedAppRef?.get(), lastPkg, cur, curPkg, false, "上次应用")
+            }
+        }
+        if (curIsApp) return FocusInfo(cur, curPkg, cur, curPkg, false, "当前窗应用")
+        return FocusInfo(null, "", cur, curPkg, false, "焦点未知")
+    }
+
+    private fun pickAppWindow(count: Boolean = false): AppWindow? {
         val ctx = context ?: return null
         val dm = ctx.resources.displayMetrics
         val sw = dm.widthPixels
         val sh = dm.heightPixels
+        val fs = resolveFocus()
+        focusDiag = "${fs.why} 焦=${fs.curPkg.substringAfterLast('.').take(12)}" +
+            "/app=${fs.appPkg.substringAfterLast('.').take(12)}"
+        if (fs.home) return null
         var best: AppWindow? = null
         var bestLayer = Int.MIN_VALUE
         var bestArea = 0L
+        var skipped = 0
         val cand = ArrayList<Pair<Int, String>>()
         synchronized(lock) {
             for ((ws, e) in entries) {
                 if (e.type !in 1..99) continue
-                if (e.pkg.isEmpty() || e.pkg == "com.android.systemui" || e.pkg == "com.flyme.systemui") continue
+                if (e.pkg.isEmpty() || isSystemUiPkg(e.pkg)) continue
                 val w = e.r - e.l
                 val h = e.b - e.t
                 if (w <= 0 || h <= 0) continue
                 if (w < sw * 0.65f || h < sh * 0.35f) continue
+                val did = Hooks.getObjectField(ws, "mDisplayId") as? Int
+                if (did != null && did != 0) { skipped++; continue }
+                if (exiting(ws)) { skipped++; continue }
                 val layer = (Hooks.getObjectField(ws, "mLayer") as? Int) ?: 0
                 val vv = Hooks.getObjectField(ws, "mViewVisibility") as? Int
                 val hs = Hooks.getObjectField(ws, "mHasSurface") as? Boolean
                 val av = activityVisible(ws)
                 val flag = "${if (visible(ws)) "V" else "-"}${if (hs == false) "s" else "s+"}v${vv ?: "?"}a${if (av == false) "-" else "+"}"
                 if (cand.size < 6) cand.add(layer to "${e.pkg.substringAfterLast('.').take(12)}:L$layer:$flag:${w}x$h@${e.t}")
-                // 桌面窗层不含壁纸（透明区 alpha=0），采玻璃会黑块；桌面沿用无障碍+homeBase 兜底
-                if (e.pkg.contains("launcher", ignoreCase = true)) continue
                 if (!visible(ws)) continue
+                // 桌面窗层不含壁纸（透明区 alpha=0），采玻璃会黑块；桌面交给 pickDesktop 合成
+                if (isLauncherPkg(e.pkg)) continue
+                val ar = Hooks.getObjectField(ws, "mActivityRecord")
+                val matched = when {
+                    fs.app != null || fs.appPkg.isNotEmpty() -> {
+                        (fs.app === ws) || (fs.app != null && ar != null && ar === fs.app) ||
+                            (fs.appPkg.isNotEmpty() && e.pkg == fs.appPkg)
+                    }
+                    fs.curWs != null -> ws === fs.curWs || (fs.curPkg.isNotEmpty() && e.pkg == fs.curPkg)
+                    else -> false
+                }
+                if (!matched) { skipped++; continue }
                 val area = w.toLong() * h.toLong()
                 if (layer > bestLayer || (layer == bestLayer && area > bestArea)) {
                     bestLayer = layer
@@ -450,7 +657,11 @@ object WmFrameProbe {
                     best = AppWindow(ws, e.pkg, e.l, e.t, w, h, layer)
                 }
             }
+            if (fs.app == null && fs.appPkg.isEmpty() && fs.curWs == null && best == null) {
+                if (count) focusMissCnt++
+            }
         }
+        if (count && skipped > 0) staleWindowSkipCnt += skipped
         appCandDiag = if (cand.isEmpty()) "-" else cand.sortedByDescending { it.first }
             .joinToString(";") { it.second }
         return best
@@ -724,7 +935,7 @@ object WmFrameProbe {
     }
 
     private fun captureStrip(ctx: Context): Boolean {
-        val win = pickAppWindow()
+        val win = pickAppWindow(count = true)
         if (win != null) {
             val cands = resolveSurfaces(win.ws)
             if (cands.isEmpty()) throw IllegalStateException("无窗层SurfaceControl(${win.pkg})")
@@ -764,6 +975,7 @@ object WmFrameProbe {
             noteTarget(tShort)
             return finishStrip(ctx, bytes, w, h, win.l, win.t, actualScale)
         }
+        desktopFallbackCnt++
         val desk = pickDesktop() ?: throw IllegalStateException("无前台应用窗/桌面窗")
         return captureDesktopStrip(ctx, desk)
     }
@@ -1286,7 +1498,8 @@ object WmFrameProbe {
         val stripInfo = "抓窗=${stripState}${if (shadeGlassDemand) "(通知玻璃)" else ""} 宿主窗=${if (stripSeenHost) "有" else "无"} " +
             "成=$stripOk 败=$stripFail ${stripFps}fps 耗=${stripCostMs}ms 停抓=$stripPauseSkipCnt 复抓=$stripResumeCnt " +
             "源=${stripMode.ifBlank { "-" }} 叠窗=${overlayDiag.take(110)} 仅窗=${stripOnlyWindow.take(170)} 表=${stripSurfaceSrc.ifBlank { "-" }} 图=${stripImgDiag.ifBlank { "-" }} " +
-            "目标=${stripTarget.ifBlank { "-" }} 目标史=${stripTargetHist.ifBlank { "-" }} 候选窗=${appCandDiag.take(140)} 注=${stripNote.take(90)}"
+            "目标=${stripTarget.ifBlank { "-" }} 目标史=${stripTargetHist.ifBlank { "-" }} 候选窗=${appCandDiag.take(140)} " +
+            "焦=${focusDiag.take(90)} 退桌=$desktopFallbackCnt 跳残留=$staleWindowSkipCnt 缺焦=$focusMissCnt 注=${stripNote.take(90)}"
         val note = "v=${BuildTag.DIAG_BUILD} hooks=$hookCount $stripInfo 候选=$seen 卡底=$best 卡窗=[$sb] 大窗=[$bigs] 自定义窗=[$cust] 遮罩=" +
             (if (!shadeSeen) "没见" else (if (shadeVis) "显" else "隐")) + " " + shadeFrame
         send(best, note, shadeVis)
